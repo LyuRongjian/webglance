@@ -77,9 +77,11 @@ python tests\http_fixture.py --port 18123
 .\webglance_embed_host.exe --selftest-url-async http://127.0.0.1:18123/ `
     http://127.0.0.1:18123/ http-title http-body
 .\webglance_embed_host.exe --selftest-url-cancel http://127.0.0.1:18123/slow
+.\webglance_embed_host.exe --selftest-url-progress http://127.0.0.1:18123/big
+.\webglance_embed_host.exe --selftest-input
 ```
 
-宿主只需要 `webglance.dll`、`webglance.dll.a` 和 `include\webglance.h`；C ABI、线程约束、事件和当前边界见 [docs/EMBEDDING.md](docs/EMBEDDING.md)。
+宿主只需要 `webglance.dll`、`webglance.lib`（MSVC）或 `webglance.dll.a`（MinGW）和 `include\webglance.h`；C ABI、线程约束、事件和当前边界见 [docs/EMBEDDING.md](docs/EMBEDDING.md)。
 
 打包：
 
@@ -95,7 +97,7 @@ python tests\http_fixture.py --port 18123
 webglance/
   src/                引擎与 Win32 外壳，以及 host_api.cpp（嵌入 DLL）
   include/            webglance.h（公开 C ABI）
-  samples/embed_host/ 最小宿主示例，带 --selftest / --selftest-url / --selftest-url-async / --selftest-url-cancel / --capture / --capture-url
+  samples/embed_host/ 最小宿主示例，带 --selftest / --selftest-url / --selftest-url-async / --selftest-url-cancel / --selftest-url-progress / --selftest-input / --capture / --capture-url
   deps/               vendored 第三方源码（litehtml/lexbor/quickjs/SDL3/...）
   tests/              页面夹具、验收脚本、三套自检入口、http_fixture.py
   tools/              打包、安装、崩溃符号化
@@ -113,7 +115,7 @@ webglance/
 
 当前最重要的不是继续补零散 CSS，而是把“能替代 WebView”这件事补成产品能力：
 
-1. 嵌入 API 第二阶段：补进度/加载中状态、输入/焦点验收和 MSVC `.lib`；
+1. 嵌入 API 第二阶段已落地：HTTP/异步导航、协作式取消、`LOAD_PROGRESS`、宿主输入/焦点自检、MSVC `.lib`；
 2. HTTP cookie 与 `document.cookie` 统一，并跨进程持久化；
 3. woff2 / 外部字体、WebSocket、CORS 等主流站点高频缺口；
 4. `window.open` / `postMessage` 的窗口与消息桥；

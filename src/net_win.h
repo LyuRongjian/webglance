@@ -28,13 +28,16 @@ int mini_ele_http_request(const char *url, const char *method, const char *heade
 
 /* 可取消版本：is_canceled(ctx) 返回非 0 时尽早返回 -2。
  * 连接/发送/接收本身的阻塞不会被打断，最长仍受 timeout_ms 约束；读响应体的
- * 64 KB 循环里会检查。正常完成仍返回 0。 */
+ * 64 KB 循环里会检查。on_progress 可为 NULL；total=0 表示服务器没给
+ * Content-Length。正常完成仍返回 0。 */
 int mini_ele_http_request_cancelable(const char *url, const char *method, const char *headers,
                                      const char *body, int body_len, int timeout_ms,
                                      char **out_body, int *out_len, int *out_status,
                                      char **out_headers, char **out_final_url,
                                      char *err, int errcap,
-                                     int (*is_canceled)(void *ctx), void *cancel_ctx);
+                                     int (*is_canceled)(void *ctx), void *cancel_ctx,
+                                     void (*on_progress)(void *ctx, long long received, long long total),
+                                     void *progress_ctx);
 
 /* 本地文件。url 可以是 "file:///C:/x/y.html"、绝对路径 "C:/x/y.html"，或相对 base_dir 的
  * "data/a.json"。成功返回 0 并填状态码（恒 200）与一个推断出来的 content-type。

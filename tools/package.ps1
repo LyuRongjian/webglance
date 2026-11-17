@@ -7,6 +7,8 @@
     build\dist\webglance.exe
     build\dist\index.html
     build\dist\embed\webglance.dll
+    build\dist\embed\webglance.dll.a
+    build\dist\embed\webglance.lib
     build\dist\embed\include\webglance.h
     build\dist\embed\webglance_embed_host.exe
     build\dist\app\pure-admin\...
@@ -62,6 +64,13 @@ Copy-Item -LiteralPath $embedHeader -Destination (Join-Path $embedDir "include\w
 if (Test-Path -LiteralPath $implib) {
     Copy-Item -LiteralPath $implib -Destination (Join-Path $embedDir "webglance.dll.a")
 }
+# 同一份 DLL 再生成 MSVC 导入库；C ABI 在 x64 上不需要额外名字修饰。
+$makeLib = Join-Path $root "tools\make_msvc_lib.ps1"
+if (Test-Path -LiteralPath $makeLib) {
+    & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass `
+        -File $makeLib -Dll $dll -OutLib (Join-Path $embedDir "webglance.lib")
+    if ($LASTEXITCODE -ne 0) { throw "生成 webglance.lib 失败（exit=$LASTEXITCODE）" }
+}
 if (Test-Path -LiteralPath $embedHost) {
     Copy-Item -LiteralPath $embedHost -Destination (Join-Path $embedDir "webglance_embed_host.exe")
 }
@@ -111,8 +120,11 @@ webglance $version（Windows x64 便携版 / 未签名）
 宿主嵌入（阶段 1）：
   embed\webglance.dll        嵌入运行时
   embed\webglance.dll.a      MinGW 导入库
+  embed\webglance.lib        MSVC 导入库（x64 C ABI）
   embed\include\webglance.h  公开 C ABI
   embed\webglance_embed_host.exe --selftest ..\index.html
+  embed\webglance_embed_host.exe --selftest-input
+  embed\webglance_embed_host.exe --selftest-url-progress http://127.0.0.1:18123/big
   embed\webglance_embed_host.exe --selftest-url http://127.0.0.1:18123/ http://127.0.0.1:18123/ http-title http-body
   embed\webglance_embed_host.exe --selftest-url-async http://127.0.0.1:18123/ http://127.0.0.1:18123/ http-title http-body
   embed\webglance_embed_host.exe --selftest-url-cancel http://127.0.0.1:18123/slow

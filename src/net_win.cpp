@@ -418,7 +418,8 @@ HINTERNET http_session()
 int do_http(const char *url, const char *method, const char *headers, const char *body, int body_len,
             int timeout_ms, char **out_body, int *out_len, int *out_status, char **out_headers,
             char **out_final_url, char *err, int errcap,
-            int (*is_canceled)(void *ctx), void *cancel_ctx)
+            int (*is_canceled)(void *ctx), void *cancel_ctx,
+            void (*on_progress)(void *ctx, long long received, long long total), void *progress_ctx)
 {
     *out_body = nullptr;
     *out_len = 0;
@@ -583,6 +584,16 @@ int do_http(const char *url, const char *method, const char *headers, const char
     std::string body_text;
     if(method_upper != "HEAD")
     {
+        /* 进度只统计网络层收到的字节；gzip 的 total 是压缩后长度。 */
+        DWORD content_length = 0;
+        DWORD content_length_size = sizeof content_length;
+        WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &content_length, &content_length_size,
+                            WINHTTP_NO_HEADER_INDEX);
+        long long total = (long long) content_length;
+        long long received = 0;
+        if(on_progress) on_progress(progress_ctx, 0, total);
+
         std::vector<char> chunk;
         chunk.resize(64 * 1024);
         while(true)
@@ -607,6 +618,8 @@ int do_http(const char *url, const char *method, const char *headers, const char
                 return -1;
             }
             if(read == 0) break;
+            received += (long long) read;
+            if(on_progress) on_progress(progress_ctx, received, total);
             if(body_text.size() + read > (size_t) kMaxResponseBytes)
             {
                 char msg[160];
@@ -967,7 +980,7 @@ extern "C" int mini_ele_http_request(const char *url, const char *method, const 
     if(err && errcap > 0) err[0] = '\0';
 #ifdef _WIN32
     return do_http(url, method, headers, body, body_len, timeout_ms, out_body, out_len, out_status, out_headers,
-                   out_final_url, err, errcap, nullptr, nullptr);
+                   out_final_url, err, errcap, nullptr, nullptr, nullptr, nullptr);
 #else
     (void) url; (void) method; (void) headers; (void) body; (void) body_len; (void) timeout_ms;
     (void) out_body; (void) out_len; (void) out_status; (void) out_headers; (void) out_final_url;
@@ -981,16 +994,19 @@ extern "C" int mini_ele_http_request_cancelable(const char *url, const char *met
                                                 char **out_body, int *out_len, int *out_status,
                                                 char **out_headers, char **out_final_url,
                                                 char *err, int errcap,
-                                                int (*is_canceled)(void *ctx), void *cancel_ctx)
+                                                int (*is_canceled)(void *ctx), void *cancel_ctx,
+                                                void (*on_progress)(void *ctx, long long received,
+                                                                    long long total),
+                                                void *progress_ctx)
 {
     if(err && errcap > 0) err[0] = '\0';
 #ifdef _WIN32
     return do_http(url, method, headers, body, body_len, timeout_ms, out_body, out_len, out_status, out_headers,
-                   out_final_url, err, errcap, is_canceled, cancel_ctx);
+                   out_final_url, err, errcap, is_canceled, cancel_ctx, on_progress, progress_ctx);
 #else
     (void) url; (void) method; (void) headers; (void) body; (void) body_len; (void) timeout_ms;
     (void) out_body; (void) out_len; (void) out_status; (void) out_headers; (void) out_final_url;
-    (void) is_canceled; (void) cancel_ctx;
+    (void) is_canceled; (void) cancel_ctx; (void) on_progress; (void) progress_ctx;
     if(err && errcap > 0) std::snprintf(err, (size_t) errcap, "HTTP 只支持 Windows");
     return -1;
 #endif

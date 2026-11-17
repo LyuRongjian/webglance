@@ -59,7 +59,7 @@ MinGW 链接：
 g++ host.cpp -I include -L build -lwebglance -o host.exe
 ```
 
-MSVC 目前没有生成 `.lib`；可以用 `LoadLibrary` + `GetProcAddress` 动态加载，或者后续补 `.def`/`.lib`。
+MSVC 用 `build\dist\embed\webglance.lib`（由 `tools\make_msvc_lib.ps1` 从 DLL 生成，COFF x86-64 导入库）；本机没有 MSVC `cl.exe`/`link.exe`，所以只做了符号与格式检查，真实 MSVC 链接/运行验收未做。
 
 ## API 一览
 
@@ -71,7 +71,7 @@ MSVC 目前没有生成 `.lib`；可以用 `LoadLibrary` + `GetProcAddress` 动�
 | `webglance_load_html(html, base_dir, document_url)` | 加载内存 HTML；`base_dir` 解析相对资源，`document_url` 作为 `location.href` |
 | `webglance_load_file(path)` | 加载 UTF-8 本地文件；路径本身也按 UTF-8 解释，内部用 `_wfopen`，支持中文/非 ASCII 路径；自动取文件目录做 `base_dir`，生成 `file:///` URL |
 | `webglance_navigate(url)` | 同步导航 http(s) 文档；WinHTTP 抓取、跟随 302、按响应头/`<meta>` charset 解码、最终 URL 作为 `location.href` 与相对资源基准 |
-| `webglance_navigate_async(url)` | 异步导航；立即返回，后台线程抓取，结果通过 `LOAD_FINISHED` 回到创建线程建页；可用 `cancel_navigation` 协作式取消 |
+| `webglance_navigate_async(url)` | 异步导航；立即返回，后台线程抓取，结果通过 `LOAD_FINISHED` 回到创建线程建页；抓取过程发 `LOAD_PROGRESS`，可用 `cancel_navigation` 协作式取消 |
 | `webglance_is_loading(handle)` | 是否有异步导航在途；抓取完成但结果尚未回 UI 线程时仍返回 1 |
 | `webglance_cancel_navigation(handle)` | 标记取消当前异步导航；协作式，读响应体时尽快退出，阻塞在连接/发送/接收时最长等一个超时 |
 | `webglance_resize(w, h)` | 改子窗口和页面视口 |
@@ -92,6 +92,7 @@ MSVC 目前没有生成 `.lib`；可以用 `LoadLibrary` + `GetProcAddress` 动�
 | `NAVIGATION` | 1 replace / 2 reload | URL |
 | `NEW_TAB` | 0 | URL |
 | `ERROR` | -1 | 宿主级错误 |
+| `LOAD_PROGRESS` | 百分比 0–100；总长度未知时 -1 | `received/total` 字节数 |
 
 `NAVIGATION` / `NEW_TAB` 只是**页面意图**，不会自动跳转；宿主收到后自己决定是重建页面、开新窗口还是忽略。这是阶段 1 的刻意选择，避免把浏览器导航策略塞进 DLL。
 
@@ -139,9 +140,11 @@ python tests\http_fixture.py --port 18123
 .\webglance_embed_host.exe --selftest-url-async http://127.0.0.1:18123/ `
     http://127.0.0.1:18123/ http-title http-body
 .\webglance_embed_host.exe --selftest-url-cancel http://127.0.0.1:18123/slow
+.\webglance_embed_host.exe --selftest-url-progress http://127.0.0.1:18123/big
+.\webglance_embed_host.exe --selftest-input
 ```
 
-当前通过项：同步和异步的 200 文档、302 最终 URL、响应头 GBK、`<meta>` GBK、gzip 响应、相对 `fetch('pixel.png')`（base_dir 生效），以及 `/slow` 取消（`is-loading-after=0`、`last-error=navigate: canceled`）。
+当前通过项：同步和异步的 200 文档、302 最终 URL、响应头 GBK、`<meta>` GBK、gzip 响应、相对 `fetch('pixel.png')`（base_dir 生效）、`img.src` 绝对 URL、`/slow` 取消（`is-loading-after=0`、`last-error=navigate: canceled`）、`/big` 进度（`percent=100 bytes=262237/262237`），以及宿主输入/焦点（点选输入框、`WM_CHAR` 输入、按钮内联 `onclick`）。
 
 抓图：
 
@@ -153,8 +156,8 @@ python tests\http_fixture.py --port 18123
 
 ## 尚未做
 
-- 异步导航支持协作式取消，但没有进度和加载中状态回调；阻塞在连接/发送/接收时取消不会立刻生效。
-- 没有 MSVC `.lib`、没有自动化输入/焦点测试、没有多实例压力测试。
+- 异步导航有 `LOAD_PROGRESS`，但连接/发送/接收阻塞时回调无法推进；同步导航不发进度事件；阻塞时取消要等一个超时周期。
+- MSVC `.lib` 已生成，但本机没有 MSVC 工具链，真实链接/运行验收未做；没有多实例压力测试。
 - 没有进程隔离/沙箱；内容按可信或半可信处理。
 - `window.open`、`postMessage`、cookie 统一 jar 等仍是后续阶段。
 - 宿主没有拿到滚动条/光标形状之外的可访问性信息；需要更多宿主控制时再加 API，而不是把内部结构暴露出去。

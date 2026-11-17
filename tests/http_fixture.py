@@ -11,6 +11,7 @@
   /gbk          Content-Type: text/html; charset=gbk
   /gbk-meta     无 charset 响应头，文档内 <meta charset="gbk">
   /slow         延迟 1 秒返回，用于验证异步导航取消
+  /big          256 KB 响应，用于验证 LOAD_PROGRESS
 """
 
 import argparse
@@ -38,6 +39,12 @@ GBK_META = (
     "<!doctype html><html><head><meta charset=\"gbk\"><title>meta标题</title></head>"
     "<body><p id=\"p\">meta正文</p></body></html>"
 ).encode("gbk")
+
+BIG = (
+    "<!doctype html><html><head><title>big-title</title></head><body><p>big-body</p>"
+    + ("x" * (256 * 1024))
+    + "</body></html>"
+).encode("utf-8")
 
 # 1x1 transparent PNG.
 PIXEL = bytes.fromhex(
@@ -87,6 +94,8 @@ class Handler(BaseHTTPRequestHandler):
                 b"<!doctype html><html><head><title>slow-title</title></head>"
                 b"<body><p>slow-body</p></body></html>",
                 "text/html; charset=utf-8")
+        elif path == "/big":
+            self.send_bytes(BIG, "text/html; charset=utf-8")
         else:
             self.send_bytes(b"<h1>not found</h1>", "text/html; charset=utf-8", status=404)
 

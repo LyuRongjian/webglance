@@ -35,6 +35,7 @@ namespace
 {
 const wchar_t *kChildClass = L"WebGlance.Embed.Child";
 const UINT      kNavDone   = WM_APP + 1;
+const UINT      kNavProgress = WM_APP + 2;
 ATOM            g_child_class = 0;
 
 /* 异步导航的抓取结果；后台线程写，UI 线程读。 */
@@ -54,6 +55,9 @@ struct nav_job
 
     std::atomic<bool> done{false};
     std::atomic<int>  cancel{0};
+    std::atomic<long long> progress_received{0};
+    std::atomic<long long> progress_total{0};
+    std::atomic<int>       progress_pending{0};
 };
 
 struct webglance_impl
@@ -395,6 +399,15 @@ static int nav_is_canceled(void *ctx)
     return static_cast<nav_job *>(ctx)->cancel.load() ? 1 : 0;
 }
 
+/* 后台线程只记录最新进度，合并成一条消息，回调仍在 UI 线程发。 */
+static void nav_on_progress(void *ctx, long long received, long long total)
+{
+    nav_job *job = static_cast<nav_job *>(ctx);
+    job->progress_received.store(received);
+    job->progress_total.store(total);
+    if(job->progress_pending.exchange(1) == 0) PostMessageW(job->hwnd, kNavProgress, 0, 0);
+}
+
 static void perform_nav_job(std::shared_ptr<nav_job> job)
 {
     char *body = nullptr;
@@ -407,7 +420,7 @@ static void perform_nav_job(std::shared_ptr<nav_job> job)
     int rc = mini_ele_http_request_cancelable(job->request.c_str(), "GET", nullptr, nullptr, 0,
                                               job->timeout_ms, &body, &len, &status, &headers,
                                               &final_raw, request_error, (int) sizeof(request_error),
-                                              nav_is_canceled, job.get());
+                                              nav_is_canceled, job.get(), nav_on_progress, job.get());
 
     std::string html;
     std::string final_url;
@@ -643,6 +656,25 @@ static LRESULT CALLBACK child_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
             std::shared_ptr<nav_job> job = h->nav;
             h->nav.reset();
             apply_nav_job(h, job);
+        }
+        return 0;
+
+    case kNavProgress:
+        if(h && h->nav)
+        {
+            h->nav->progress_pending.store(0);
+            long long received = h->nav->progress_received.load();
+            long long total    = h->nav->progress_total.load();
+            int percent = -1;
+            if(total > 0)
+            {
+                percent = (int) (received * 100 / total);
+                if(percent > 100) percent = 100;
+                if(percent < 0) percent = 0;
+            }
+            char text[64];
+            std::snprintf(text, sizeof(text), "%lld/%lld", received, total);
+            emit(h, WEBGLANCE_EVENT_LOAD_PROGRESS, percent, text);
         }
         return 0;
 

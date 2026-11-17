@@ -39,7 +39,9 @@ enum
     WEBGLANCE_EVENT_CONSOLE = 4,      /* code = 0 log / 1 warn / 2 error；text = 一行 */
     WEBGLANCE_EVENT_NAVIGATION = 5,   /* 页面请求导航；text = URL，code = 1 表示 replace */
     WEBGLANCE_EVENT_NEW_TAB = 6,      /* 页面请求新标签；text = URL */
-    WEBGLANCE_EVENT_ERROR = 7         /* 宿主级错误；text = 说明 */
+    WEBGLANCE_EVENT_ERROR = 7,       /* 宿主级错误；text = 说明 */
+    WEBGLANCE_EVENT_LOAD_PROGRESS = 8 /* 异步导航下载进度；code = 百分比（total 未知时 -1），
+                                        text = "received/total" 字节数 */
 };
 
 typedef void (*webglance_event_cb)(void *user, int type, int code, const char *text);
@@ -84,7 +86,8 @@ WEBGLANCE_API int webglance_navigate(webglance_t *handle, const char *url);
 /* 异步导航：立即返回，网络在后台线程抓取，结果通过 LOAD_FINISHED 事件回到
  * 创建线程后重建页面。返回 0 表示已开始，-1 表示参数错误或已有导航在途；
  * 同一句柄同一时间只允许一个异步导航（同步 navigate 在途时也会拒绝）。
- * 当前没有取消接口；销毁句柄会等待后台抓取结束。 */
+ * 下载过程中会发 LOAD_PROGRESS；可用 webglance_cancel_navigation 取消。
+ * 销毁句柄会等待后台抓取结束（最长一个超时周期）。 */
 WEBGLANCE_API int webglance_navigate_async(webglance_t *handle, const char *url);
 
 /* 是否有异步导航在途（含已抓完、等待 UI 线程处理结果的短暂窗口）。 */

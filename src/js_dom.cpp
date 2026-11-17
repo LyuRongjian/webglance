@@ -1283,7 +1283,19 @@ JSValue element_remove_attribute_ns(JSContext* ctx, JSValueConst this_val, int a
 /* 浏览器里 <link>/<img>/<a> 的 href/rel/src 是**反射属性**：写 `link.rel = "stylesheet"`
  * 等价于 setAttribute，append 之后读 attribute 才算数。Vite 的 __vitePreload 正是用
  * 属性赋值建 stylesheet link；只存成 JS 自有属性的话，引擎看不到 rel，动态 CSS 永远不生效。 */
+static std::string url_resolve(const std::string& base, const std::string& spec);
 static const char* kReflectedAttrs[] = {"href", "rel", "src"};
+
+/* 浏览器把 href/src 当 URL 属性：读出来是绝对 URL，`getAttribute` 才是原文。
+ * 用页面自己的 document URL 解析；data:/blob:/# 片段原样返回。 */
+static std::string absolute_property_url(const std::string& raw)
+{
+    if(raw.empty() || raw[0] == '#') return raw;
+    if(raw.compare(0, 5, "data:") == 0 || raw.compare(0, 5, "blob:") == 0) return raw;
+    if(!g_engine || g_engine->page_href.empty()) return raw;
+    if(g_engine->page_href.find("://") == std::string::npos) return raw;
+    return url_resolve(g_engine->page_href, raw);
+}
 
 JSValue element_get_reflected_attr(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int magic)
 {
@@ -1294,7 +1306,9 @@ JSValue element_get_reflected_attr(JSContext* ctx, JSValueConst this_val, int, J
         element, reinterpret_cast<const lxb_char_t*>(kReflectedAttrs[magic]),
         std::strlen(kReflectedAttrs[magic]), &len);
     if(!value) return JS_NULL;
-    return JS_NewString(ctx, to_std(value, len).c_str());
+    std::string text = to_std(value, len);
+    if(magic != 1) text = absolute_property_url(text);
+    return JS_NewString(ctx, text.c_str());
 }
 
 JSValue element_set_reflected_attr(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic)
@@ -2259,6 +2273,9 @@ static void insert_args_at(lxb_dom_node_t* parent, lxb_dom_node_t* ref, JSContex
     {
         lxb_dom_node_t* node = this_element(ctx, argv[i]);
         if(!node || node == parent) continue;
+        /* `el.prepend(el.firstChild)` / `before(x)` 里 x 已在目标位置：浏览器是空操作，
+         * 这里若再 dom_insert 到自身之前，Lexbor 会把节点摘掉。 */
+        if(node == ref) continue;
         if(node->type == LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT)
         {
             /* 阶段24：与 element_insert_before 同一口径，搬不动就停（见那里的注释）。 */
@@ -5698,6 +5715,11 @@ void define_element_class(JSContext* ctx)
     JS_SetPropertyStr(ctx, proto, "appendChild", JS_NewCFunction(ctx, element_append_child, "appendChild", 1));
     JS_SetPropertyStr(ctx, proto, "before", JS_NewCFunction(ctx, element_before, "before", 1));
     JS_SetPropertyStr(ctx, proto, "after", JS_NewCFunction(ctx, element_after, "after", 1));
+    JS_SetPropertyStr(ctx, proto, "append", JS_NewCFunction(ctx, element_append_many, "append", 1));
+    JS_SetPropertyStr(ctx, proto, "prepend", JS_NewCFunction(ctx, element_prepend_many, "prepend", 1));
+    JS_SetPropertyStr(ctx, proto, "replaceWith",
+                      JS_NewCFunction(ctx, element_replace_with, "replaceWith", 1));
+    JS_SetPropertyStr(ctx, proto, "remove", JS_NewCFunction(ctx, element_remove_self, "remove", 0));
     JS_SetPropertyStr(ctx, proto, "insertBefore",
                       JS_NewCFunction(ctx, element_insert_before, "insertBefore", 2));
     JS_SetPropertyStr(ctx, proto, "removeChild", JS_NewCFunction(ctx, element_remove_child, "removeChild", 1));
@@ -8969,6 +8991,71 @@ JSValue event_constructor(JSContext* ctx, JSValueConst, int argc, JSValueConst* 
     return ev;
 }
 
+/* 内联 on<type> 属性：HTML 解析出来的 `onclick="..."` 和 `el.onclick = fn`
+ * 浏览器都会在事件到达该节点时调用。属性代码按函数体包一层，this 指向当前节点，
+ * 第一个参数是 event；返回 false 等价 preventDefault。 */
+static void call_inline_handler(js_engine* engine, lxb_dom_node_t* node, JSValueConst current,
+                                const std::string& type, JSValueConst ev, bool include_property = true)
+{
+    if(!engine || !engine->ctx || !node || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return;
+    lxb_dom_element_t* el = as_element(node);
+    if(!el) return;
+
+    JSContext* ctx  = engine->ctx;
+    std::string name = "on" + type;
+
+    JSValue prop = JS_UNDEFINED;
+    if(include_property)
+    {
+        prop = JS_GetPropertyStr(ctx, current, name.c_str());
+        if(JS_IsFunction(ctx, prop))
+        {
+            JSValue result = JS_Call(ctx, prop, current, 1, &ev);
+            if(JS_IsException(result))
+            {
+                JSValue exception = JS_GetException(ctx);
+                std::string detail = js_exception_text(ctx, exception);
+                std::fprintf(stderr, "[js] %s 内联处理器出错：%s\n", type.c_str(), detail.c_str());
+                console_push(engine, 2, "[js] " + type + " 内联处理器出错：" + detail);
+                JS_FreeValue(ctx, exception);
+            }
+            else if(JS_IsBool(result) && !JS_ToBool(ctx, result))
+                engine->prevented = true;
+            JS_FreeValue(ctx, result);
+        }
+        JS_FreeValue(ctx, prop);
+    }
+
+    std::string code = get_attr_string(el, name.c_str());
+    if(code.empty()) return;
+
+    std::string wrapped = "(function(event){" + code + "\n})";
+    JSValue fn = JS_Eval(ctx, wrapped.c_str(), wrapped.size(), "<inline-event-handler>", JS_EVAL_TYPE_GLOBAL);
+    if(JS_IsException(fn))
+    {
+        JSValue exception = JS_GetException(ctx);
+        std::string detail = js_exception_text(ctx, exception);
+        std::fprintf(stderr, "[js] %s 内联属性编译失败：%s\n", type.c_str(), detail.c_str());
+        console_push(engine, 2, "[js] " + type + " 内联属性编译失败：" + detail);
+        JS_FreeValue(ctx, exception);
+        return;
+    }
+
+    JSValue result = JS_Call(ctx, fn, current, 1, &ev);
+    if(JS_IsException(result))
+    {
+        JSValue exception = JS_GetException(ctx);
+        std::string detail = js_exception_text(ctx, exception);
+        std::fprintf(stderr, "[js] %s 内联属性出错：%s\n", type.c_str(), detail.c_str());
+        console_push(engine, 2, "[js] " + type + " 内联属性出错：" + detail);
+        JS_FreeValue(ctx, exception);
+    }
+    else if(JS_IsBool(result) && !JS_ToBool(ctx, result))
+        engine->prevented = true;
+    JS_FreeValue(ctx, result);
+    JS_FreeValue(ctx, fn);
+}
+
 /* 同步派发：沿父链走（bubbles 为真才走），监听器按注册顺序调。
  * 返回 true = 被 preventDefault 取消了（`dispatchEvent` 的返回值就是它的反）。 */
 bool dispatch_js_event(js_engine* engine, lxb_dom_node_t* target, JSValueConst ev)
@@ -8987,30 +9074,35 @@ bool dispatch_js_event(js_engine* engine, lxb_dom_node_t* target, JSValueConst e
 
     for(lxb_dom_node_t* node = target; node && !engine->stop; node = bubbles ? node->parent : nullptr)
     {
-        auto found = engine->listeners.find(node);
-        if(found == engine->listeners.end()) continue;
-        if(type == "click" && found->second.size() > 1)
-            std::fprintf(stderr, "[click] node type=%d listeners=%zu\n", (int) node->type, found->second.size());
-
         JSValue current = wrap_element(ctx, node);
         JS_SetPropertyStr(ctx, ev, "currentTarget", current);
 
-        for(const auto& listener : found->second)
+        auto found = engine->listeners.find(node);
+        if(found != engine->listeners.end())
         {
-            if(listener.type != type) continue;
-            JS_SetPropertyStr(ctx, ev, "defaultPrevented", JS_NewBool(ctx, engine->prevented));
-            JSValue result = JS_Call(ctx, listener.fn, current, 1, &ev);
-            if(JS_IsException(result))
+            if(type == "click" && found->second.size() > 1)
+                std::fprintf(stderr, "[click] node type=%d listeners=%zu\n", (int) node->type,
+                             found->second.size());
+
+            for(const auto& listener : found->second)
             {
-                JSValue exception = JS_GetException(ctx);
-                std::string detail = js_exception_text(ctx, exception);
-                std::fprintf(stderr, "[js] %s 监听器出错：%s\n", type.c_str(), detail.c_str());
-                console_push(engine, 2, "[js] " + type + " 监听器出错：" + detail);
-                JS_FreeValue(ctx, exception);
+                if(listener.type != type) continue;
+                JS_SetPropertyStr(ctx, ev, "defaultPrevented", JS_NewBool(ctx, engine->prevented));
+                JSValue result = JS_Call(ctx, listener.fn, current, 1, &ev);
+                if(JS_IsException(result))
+                {
+                    JSValue exception = JS_GetException(ctx);
+                    std::string detail = js_exception_text(ctx, exception);
+                    std::fprintf(stderr, "[js] %s 监听器出错：%s\n", type.c_str(), detail.c_str());
+                    console_push(engine, 2, "[js] " + type + " 监听器出错：" + detail);
+                    JS_FreeValue(ctx, exception);
+                }
+                JS_FreeValue(ctx, result);
+                if(engine->stop) break; /* stopPropagation：同一节点上剩下的监听器也别调 */
             }
-            JS_FreeValue(ctx, result);
-            if(engine->stop) break; /* stopPropagation：同一节点上剩下的监听器也别调 */
         }
+
+        if(!engine->stop) call_inline_handler(engine, node, current, type, ev);
     }
 
     JS_SetPropertyStr(ctx, ev, "defaultPrevented", JS_NewBool(ctx, engine->prevented));
@@ -12146,6 +12238,9 @@ bool dispatch_event(js_engine* engine, lxb_dom_node_t* target, const char* type,
             }
             JS_FreeValue(ctx, handler);
         }
+
+        /* HTML 里的 onclick="..." 没有编译进 on<type> 槽位；属性代码在这里补跑。 */
+        call_inline_handler(engine, node, current, type, event, false);
     }
 
     /* 阶段17 第二片：事件处理里改的响应式状态要在**本次派发**里就落到 DOM。

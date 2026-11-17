@@ -667,6 +667,7 @@ struct render_font {
     unsigned char *atlas;
     int            shelf_x, shelf_y, shelf_h;
     glyph_t       *cache[GLYPH_CACHE_CAP];
+    render_font_t *fallback; /* 主字体缺字时的回退字体（同字号/字重，归本对象所有） */
 };
 
 static int utf8_next(const unsigned char **p)
@@ -889,6 +890,39 @@ static render_font_t *font_from_blob(font_blob *blob, const char *label, int siz
     return font;
 }
 
+/* 主字体不一定覆盖所有文字：微软雅黑有拉丁/CJK，但没有阿拉伯、希伯来等。
+ * 回退字体只装一个对象，按**缺字**逐字切换；不改变页面 CSS 的字族选择。 */
+static void font_attach_fallback(render_font_t *font, const char *skip)
+{
+    if(!font || font->fallback) return;
+    static const char *kFallbacks[] = {
+        "C:\\Windows\\Fonts\\tahoma.ttf",  /* 阿拉伯/希伯来 */
+        "C:\\Windows\\Fonts\\segoeui.ttf", /* 拉丁扩展 */
+        "C:\\Windows\\Fonts\\arial.ttf",
+    };
+    for(size_t i = 0; i < sizeof(kFallbacks) / sizeof(kFallbacks[0]); ++i)
+    {
+        const char *path = kFallbacks[i];
+        if(skip && path && strcmp(path, skip) == 0) continue;
+        font_blob *blob = font_blob_acquire(path);
+        if(!blob) continue;
+        render_font_t *fb = font_from_blob(blob, path, font->size_px, font->bold);
+        if(fb)
+        {
+            font->fallback = fb;
+            return;
+        }
+    }
+}
+
+static render_font_t *font_for_cp(render_font_t *font, int cp)
+{
+    if(!font) return NULL;
+    if(stbtt_FindGlyphIndex(&font->info, cp)) return font;
+    if(font->fallback && stbtt_FindGlyphIndex(&font->fallback->info, cp)) return font->fallback;
+    return font;
+}
+
 static void glyph_cache_clear(render_font_t *font)
 {
     for(int i = 0; i < GLYPH_CACHE_CAP; ++i)
@@ -1031,7 +1065,9 @@ render_font_t *render_font_load(const char *path, int size_px, int bold)
         return NULL;
     }
 
-    return font_from_blob(blob, used, size_px, bold);
+    render_font_t *font = font_from_blob(blob, used, size_px, bold);
+    if(font) font_attach_fallback(font, used);
+    return font;
 }
 
 /* 阶段25：@font-face 的字体（字节来自 font_face.cpp，不是文件）。
@@ -1045,12 +1081,16 @@ render_font_t *render_font_load_memory(const char *key, const unsigned char *byt
         fprintf(stderr, "[font] @font-face 字节缓存失败：%s\n", key ? key : "(null)");
         return NULL;
     }
-    return font_from_blob(blob, key ? key : "font-face", size_px, bold);
+    render_font_t *font = font_from_blob(blob, key ? key : "font-face", size_px, bold);
+    if(font) font_attach_fallback(font, key);
+    return font;
 }
 
 void render_font_free(render_font_t *font)
 {
     if(!font) return;
+    render_font_free(font->fallback);
+    font->fallback = NULL;
     glyph_cache_clear(font);
     free(font->atlas);
     font_blob_release(font->blob); /* 只是还引用，最后一个使用者才真正 free 字节 */
@@ -1079,22 +1119,27 @@ static float text_advance(render_font_t *font, const char *utf8, int *ok, float 
 {
     float                pen  = 0.0f;
     int                  prev = 0;
+    render_font_t       *prev_font = NULL;
     const unsigned char *p    = (const unsigned char *) utf8;
     while(*p)
     {
         int cp = utf8_next(&p);
         if(!cp) break;
-        if(prev) pen += (float) stbtt_GetCodepointKernAdvance(&font->info, prev, cp) * font->scale;
-        glyph_t *g = glyph_get(font, cp);
+        render_font_t *use = font_for_cp(font, cp);
+        if(prev && prev_font == use)
+            pen += (float) stbtt_GetCodepointKernAdvance(&use->info, prev, cp) * use->scale;
+        glyph_t *g = glyph_get(use, cp);
         if(!g)
         {
             if(ok) *ok = 0;
             pen += spacing;
             prev = cp;
+            prev_font = use;
             continue;
         }
         pen += g->advance + spacing;
         prev = cp;
+        prev_font = use;
     }
     return pen;
 }
@@ -1142,6 +1187,7 @@ static void draw_text_spaced(render_ctx_t *ctx, render_font_t *font, const char 
 
     float                pen  = (float) x;
     int                  prev = 0;
+    render_font_t       *prev_font = NULL;
     const unsigned char *p    = (const unsigned char *) utf8;
 
     while(*p)
@@ -1149,14 +1195,16 @@ static void draw_text_spaced(render_ctx_t *ctx, render_font_t *font, const char 
         int cp = utf8_next(&p);
         if(!cp) break;
 
-        if(prev) pen += (float) stbtt_GetCodepointKernAdvance(&font->info, prev, cp) * font->scale;
+        render_font_t *use = font_for_cp(font, cp);
+        if(prev && prev_font == use)
+            pen += (float) stbtt_GetCodepointKernAdvance(&use->info, prev, cp) * use->scale;
 
-        glyph_t *g = glyph_get(font, cp);
+        glyph_t *g = glyph_get(use, cp);
         if(g)
         {
             if(g->gw && g->gh)
             {
-                blit_glyph(ctx, font, g, (int) floorf(pen + 0.5f) + g->ox, baseline_y + g->oy, color);
+                blit_glyph(ctx, use, g, (int) floorf(pen + 0.5f) + g->ox, baseline_y + g->oy, color);
             }
             pen += g->advance + spacing;
         } else
@@ -1164,6 +1212,7 @@ static void draw_text_spaced(render_ctx_t *ctx, render_font_t *font, const char 
             pen += spacing;
         }
         prev = cp;
+        prev_font = use;
     }
 }
 

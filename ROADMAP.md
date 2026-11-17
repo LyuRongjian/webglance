@@ -27,17 +27,19 @@
 - `navigate` 已接 HTTP/HTTPS、302 最终 URL、响应头/`<meta>` charset、gzip、相对资源基准；
 - `navigate_async` 后台线程抓取，结果回 UI 线程建页；`is_loading` 查询在途状态，`cancel_navigation` 做协作式取消；
 - 加载、标题、console、导航意图、新标签、错误事件回调；
-- 示例宿主 `samples/embed_host`，带 `--selftest`、`--selftest-url`、`--selftest-url-async`、`--selftest-url-cancel` 与 `--capture`；
+- 示例宿主 `samples/embed_host`，带 `--selftest`、`--selftest-url`、`--selftest-url-async`、`--selftest-url-cancel`、`--selftest-url-progress`、`--selftest-input` 与 `--capture`；
 - 自检：正文 775 字符、`1+1=2`、异常返回 -1、缩放 800x600、内存 HTML 标题/正文；
-- HTTP fixture 自检：同步/异步 200、302、GBK 响应头、GBK meta、gzip、相对 fetch、`/slow` 取消；
+- HTTP fixture 自检：同步/异步 200、302、GBK 响应头、GBK meta、gzip、相对 fetch、`/slow` 取消、`/big` 进度；
+- `LOAD_PROGRESS` 事件：`code` 为百分比（总长度未知时 -1），`text` 为 `received/total`；
+- 宿主输入/焦点自检：真实鼠标消息点选输入框、`WM_CHAR` 输入、按钮内联 `onclick` 执行；
+- `tools/make_msvc_lib.ps1` 用项目内 `gendef` + `llvm-dlltool` 生成 `webglance.lib`（COFF x86-64 导入库）；
 - 抓图 `docs/evidence/embed-host.png` 证明 DLL 子窗口真的绘制了页面。
 
 仍未完成：
 
-- 异步导航没有进度和加载中状态；取消在连接/发送/接收阻塞时需要等超时；
-- 输入/焦点只做了消息映射，没有宿主级自动化验收；
-- 没有 MSVC `.lib`；
-- 没有多实例/压力测试，没有进程隔离。
+- 异步进度在连接/发送/接收阻塞时无法推进；同步导航不发进度事件；取消在阻塞时需要等超时；
+- 没有多实例/压力测试，没有进程隔离；
+- MSVC `.lib` 已生成，但本机没有 MSVC `cl.exe`/`link.exe`，真实 MSVC 链接验收未做。
 
 验收：一个最小 Win32 宿主把 webglance 嵌进自己的窗口，加载本地 `index.html`，收到标题/加载/控制台事件，并能执行一段 JS 改页面文本。
 

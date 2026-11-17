@@ -6,6 +6,8 @@
  * --selftest-url：同上，但走 webglance_navigate 抓 HTTP 文档。
  * --selftest-url-async：走 webglance_navigate_async，等到 is_loading 清零再检查。
  * --selftest-url-cancel：对慢响应启动异步导航后立刻取消，验证错误回到 UI 线程。
+ * --selftest-url-progress：抓 256 KB 响应，验证 LOAD_PROGRESS 收到 100%。
+ * --selftest-input：向子窗口发鼠标/字符消息，验证点选聚焦、输入和按钮点击。
  * --capture：不显示窗口，把子窗口当前帧保存为 BMP；--capture-url 走 HTTP。
  *
  * 这个文件只依赖 include/webglance.h 的 C ABI；它证明“外部宿主 + DLL + 子 HWND”这条路径，
@@ -62,6 +64,10 @@ static bool is_http_url_text(const std::string &text)
 
 static webglance_t *g_page = nullptr;
 static int           g_selftest = 0;
+static int           g_progress_count = 0;
+static int           g_progress_percent = -1;
+static long long     g_progress_received = 0;
+static long long     g_progress_total = 0;
 
 static void on_event(void *user, int type, int code, const char *text)
 {
@@ -76,6 +82,12 @@ static void on_event(void *user, int type, int code, const char *text)
     case WEBGLANCE_EVENT_NAVIGATION: name = "navigate"; break;
     case WEBGLANCE_EVENT_NEW_TAB: name = "new-tab"; break;
     case WEBGLANCE_EVENT_ERROR: name = "error"; break;
+    case WEBGLANCE_EVENT_LOAD_PROGRESS:
+        name = "progress";
+        ++g_progress_count;
+        g_progress_percent = code;
+        if(text) std::sscanf(text, "%lld/%lld", &g_progress_received, &g_progress_total);
+        break;
     default: break;
     }
     std::fprintf(stderr, "[host] %s code=%d %s\n", name, code, text ? text : "");
@@ -236,6 +248,119 @@ static int run_capture(const char *path, const char *out_path, bool remote)
     return saved ? 0 : 6;
 }
 
+static bool eval_rect(webglance_t *page, const char *js, int *x, int *y)
+{
+    char out[256] = {0};
+    char err[256] = {0};
+    if(webglance_eval(page, js, out, (int) sizeof(out), err, (int) sizeof(err)) != 0) return false;
+    int left = 0, top = 0, width = 0, height = 0;
+    if(std::sscanf(out, "%d %d %d %d", &left, &top, &width, &height) != 4) return false;
+    *x = left + width / 2;
+    *y = top + height / 2;
+    return true;
+}
+
+static void click_child(HWND child, int x, int y)
+{
+    SendMessageW(child, WM_MOUSEMOVE, 0, MAKELPARAM(x, y));
+    SendMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+    SendMessageW(child, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
+}
+
+static int run_selftest_input(void)
+{
+    HWND parent = make_parent(900, 600, 0);
+    if(!parent) return 2;
+
+    webglance_options opts;
+    std::memset(&opts, 0, sizeof(opts));
+    opts.width  = 900;
+    opts.height = 600;
+    opts.background = 0xFFFFFFFFu;
+
+    g_page = webglance_create(parent, &opts, on_event, nullptr);
+    if(!g_page)
+    {
+        DestroyWindow(parent);
+        return 3;
+    }
+
+    const char *html =
+        "<!doctype html><html><head><style>"
+        "input{position:absolute;left:40px;top:40px;width:240px;height:36px}"
+        "button{position:absolute;left:40px;top:100px;width:120px;height:36px}"
+        "</style></head><body>"
+        "<input id=\"name\" value=\"\">"
+        "<button id=\"btn\" onclick=\"document.getElementById('out').textContent='clicked'\">go</button>"
+        "<p id=\"out\">idle</p></body></html>";
+    if(webglance_load_html(g_page, html, nullptr, "https://embed.test/input") != 0)
+    {
+        webglance_destroy(g_page);
+        g_page = nullptr;
+        DestroyWindow(parent);
+        return 4;
+    }
+    pump_for(200);
+    HWND child = (HWND) webglance_hwnd(g_page);
+
+    int x = 0, y = 0;
+    int rect_ok = eval_rect(g_page,
+        "var r=document.getElementById('name').getBoundingClientRect();"
+        "Math.round(r.left)+' '+Math.round(r.top)+' '+Math.round(r.width)+' '+Math.round(r.height)",
+        &x, &y);
+    int clicked = 0;
+    if(rect_ok)
+    {
+        click_child(child, x, y);
+        pump_for(80);
+        SendMessageW(child, WM_CHAR, 'a', 0);
+        SendMessageW(child, WM_CHAR, 'b', 0);
+        pump_for(80);
+        clicked = 1;
+    }
+
+    char state[256] = {0};
+    char serr[256] = {0};
+    int  state_rc = webglance_eval(g_page,
+        "(document.getElementById('name').value||'')+'|'+(document.activeElement?document.activeElement.id:'')",
+        state, (int) sizeof(state), serr, (int) sizeof(serr));
+    int text_ok = clicked && state_rc == 0 && std::strcmp(state, "ab|name") == 0;
+
+    int bx = 0, by = 0;
+    int button_rect = eval_rect(g_page,
+        "var r=document.getElementById('btn').getBoundingClientRect();"
+        "Math.round(r.left)+' '+Math.round(r.top)+' '+Math.round(r.width)+' '+Math.round(r.height)",
+        &bx, &by);
+    if(button_rect)
+    {
+        char hit[256] = {0};
+        char herr[256] = {0};
+        std::string hit_js =
+            "var e=document.elementFromPoint(" + std::to_string(bx) + "," + std::to_string(by) +
+            ");e?(e.id||e.tagName):'none'";
+        webglance_eval(g_page, hit_js.c_str(), hit, (int) sizeof(hit), herr, (int) sizeof(herr));
+        std::printf("button-center=%d,%d hit=%s\n", bx, by, hit[0] ? hit : herr);
+        click_child(child, bx, by);
+        pump_for(80);
+    }
+    char out_text[256] = {0};
+    int  out_rc = webglance_eval(g_page, "document.getElementById('out').textContent",
+                                 out_text, (int) sizeof(out_text), serr, (int) sizeof(serr));
+    int button_ok = button_rect && out_rc == 0 && std::strcmp(out_text, "clicked") == 0;
+
+    std::printf("input-rect=%s click=%d state=%s\n", rect_ok ? "ok" : "FAIL", clicked,
+                state_rc == 0 ? state : serr);
+    std::printf("button-rect=%s out=%s\n", button_rect ? "ok" : "FAIL",
+                out_rc == 0 ? out_text : serr);
+    std::printf("check input-text=%s\n", text_ok ? "ok" : "FAIL");
+    std::printf("check input-button=%s\n", button_ok ? "ok" : "FAIL");
+
+    webglance_destroy(g_page);
+    g_page = nullptr;
+    DestroyWindow(parent);
+    return (text_ok && button_ok) ? 0 : 5;
+}
+
 static int run_selftest(const char *path)
 {
     HWND parent = make_parent(1000, 700, 0);
@@ -384,6 +509,59 @@ static int run_selftest_url_cancel(const char *url)
     return canceled_ok ? 0 : 5;
 }
 
+static int run_selftest_url_progress(const char *url)
+{
+    HWND parent = make_parent(1000, 700, 0);
+    if(!parent) return 2;
+
+    webglance_options opts;
+    std::memset(&opts, 0, sizeof(opts));
+    opts.width  = 1000;
+    opts.height = 700;
+    opts.background = 0xFFFFFFFFu;
+
+    g_progress_count = 0;
+    g_progress_percent = -1;
+    g_progress_received = 0;
+    g_progress_total = 0;
+
+    g_page = webglance_create(parent, &opts, on_event, nullptr);
+    if(!g_page)
+    {
+        DestroyWindow(parent);
+        return 3;
+    }
+    if(webglance_navigate_async(g_page, url) != 0)
+    {
+        std::fprintf(stderr, "[host] progress-selftest: start failed: %s\n", webglance_last_error(g_page));
+        webglance_destroy(g_page);
+        g_page = nullptr;
+        DestroyWindow(parent);
+        return 4;
+    }
+    DWORD started = GetTickCount();
+    while(webglance_is_loading(g_page) && GetTickCount() - started < 10000)
+        pump_for(30);
+
+    char title[256] = {0};
+    char terr[256] = {0};
+    int  title_rc = webglance_eval(g_page, "document.title", title, (int) sizeof(title),
+                                   terr, (int) sizeof(terr));
+    int progress_ok = g_progress_count >= 1 && g_progress_total > 0 &&
+                      g_progress_received >= g_progress_total && g_progress_percent == 100;
+
+    std::printf("url=%s\n", url);
+    std::printf("progress-count=%d percent=%d bytes=%lld/%lld\n", g_progress_count,
+                g_progress_percent, g_progress_received, g_progress_total);
+    std::printf("title=%s\n", title_rc == 0 ? title : terr);
+    std::printf("check url-progress=%s\n", progress_ok ? "ok" : "FAIL");
+
+    webglance_destroy(g_page);
+    g_page = nullptr;
+    DestroyWindow(parent);
+    return progress_ok ? 0 : 5;
+}
+
 static int run_selftest_url(const char *url, const char *expect_href,
                             const char *expect_title, const char *expect_body,
                             bool async_nav)
@@ -481,9 +659,10 @@ static int run_selftest_url(const char *url, const char *expect_href,
     int title_ok = title_rc == 0 && title[0] != '\0';
     if(expect_title && expect_title[0] && std::strstr(title, expect_title) == nullptr)
         title_ok = 0;
-    /* 根页面的相对图片应能被 DOM 找到；当前引擎的 img.src 仍返回属性原文，
-     * 不强行要求绝对 URL，只要求指向 pixel.png。 */
-    int image_ok = image_rc == 0 && (image[0] == '\0' || std::strstr(image, "pixel.png") != nullptr);
+    /* img.src 是 URL 属性：浏览器返回绝对 URL，getAttribute 才是原文。 */
+    int image_ok = image_rc == 0 &&
+                   (image[0] == '\0' ||
+                    (std::strncmp(image, "http", 4) == 0 && std::strstr(image, "pixel.png") != nullptr));
     int rel_ok = image_rc == 0 && (image[0] == '\0' ||
                                    (relfetch_rc == 0 && std::strstr(relfetch, "200")));
     int ok = (title_ok && href_ok && body_ok && image_ok && rel_ok) ? 0 : 5;
@@ -555,6 +734,16 @@ int main(int, char **)
     if(args.size() >= 3 && args[1] == "--selftest-url-cancel")
     {
         return run_selftest_url_cancel(args[2].c_str());
+    }
+
+    if(args.size() >= 3 && args[1] == "--selftest-url-progress")
+    {
+        return run_selftest_url_progress(args[2].c_str());
+    }
+
+    if(args.size() >= 2 && args[1] == "--selftest-input")
+    {
+        return run_selftest_input();
     }
 
     if(args.size() >= 3 && args[1] == "--selftest")
