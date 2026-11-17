@@ -1521,7 +1521,7 @@ base URL 已接进两条入口：
   新增的是 `src/ws_win.cpp` 与 `src/ws_win.h`，没有引入 libwebsockets/uwebsockets；
 - `br` 与 `deflate` 解码复用已入库的 Brotli decoder（`deps/woff2/brotli`，MIT）
   和已入库的 `puff`（zlib 许可）；`Content-Encoding` 逐层从后往前解；
-- HTTP 缓存是 `src/net_win.cpp` 内部的进程内 LRU（64 条 / 32 MB），没有外部缓存库。
+- HTTP 缓存是 `src/net_win.cpp` 内部的进程内 LRU（64 条 / 32 MB），没有外部缓存库；`Intl` 是 `src/js_dom.cpp` 里的轻量 JS shim，也没有引入 ICU。
 
 验收（均 exit 0）：
 - `tests/ws_fixture.py` 回显：文本/二进制/close；
@@ -1529,14 +1529,15 @@ base URL 已接进两条入口：
 - `/cache-page` 连续两次 fetch 只发一次网络请求；
 - `/codec-page` 同时读 `deflate` 与 `br`（`codec-156-250`）；
 - `_s46_postmsg.html` 同窗口 `postMessage` + `MessageEvent`；
+- `_s46_intl2.html` 的 `¥12,345.60` / `25%` / `2026/11/18` / `A、B和C` / `2天前`；
 - `_s46_api.html` 的 `crypto` / `requestIdleCallback` / `structuredClone` /
   `document.fonts` / `visualViewport` shim；
 - 旧回归 root/gzip/redirect/gbk/gbk-meta/cookie/cookie-read/async/cancel/progress 全通过；
 - `--selftest-js` / `--selftest-ui` / `--selftest-tray` / `--selftest-input` 全通过。
 
-体积：`webglance.dll` 11,970,062 → **12,040,206** 字节（+70,144）；
-`webglance.exe` 12,987,406 → **13,058,062** 字节（+70,656）；
-`webglance_embed_host.exe` 保持 323,598 字节；便携包 9,691,973 → **9,755,013** 字节（约 9.30 MB），仍低于 20 MB 上限。
+体积：`webglance.dll` 11,970,062 → **12,051,470** 字节（+81,408）；
+`webglance.exe` 12,987,406 → **13,069,326** 字节（+81,920）；
+`webglance_embed_host.exe` 保持 323,598 字节；便携包 9,691,973 → **9,761,943** 字节（约 9.31 MB），仍低于 20 MB 上限。
 
 边界：permessage-deflate、SRI、HTTP/2 显式协商、cookie SameSite/PSL、iframe
 独立子文档、`window.open` 跨窗口消息桥仍未做；CORS 只覆盖标准预检路径。

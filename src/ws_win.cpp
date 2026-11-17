@@ -1,7 +1,7 @@
 /* WebSocket 客户端：只复用 Windows 自带 WinHTTP WebSocket API。
  *
- * 这份实现刻意保持同步：握手在 open 里完成，poll 用 1 ms 超时取一条消息。
- * 页面 JS 用 setInterval 轮询，不引入线程、队列和第二套生命周期。 */
+ * 握手在 open 里完成；接收放在独立线程阻塞等待，消息进队列，页面 JS 每 30 ms
+ * poll 一次取队列，避免把 UI 线程卡在 WinHttpWebSocketReceive 上。 */
 
 #include "ws_win.h"
 

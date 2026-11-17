@@ -39,6 +39,7 @@
 | 阿拉伯/希伯来等 RTL 文本 | 字形有回退字体但按 LTR 顺序逐字绘制，连写和 RTL 重排不正确 | 字体回退到 Tahoma；没有 bidi/shaping |
 | cookie 的 SameSite / PSL / 多进程并发 | 跨站请求的 cookie 发送策略、二级域名边界、多个实例同时写 jar 不精确 | 基础 cookie 已统一并持久化；SameSite/Public Suffix List 未做，最后写入者胜 |
 | 宿主 API 的 HTTP 导航已有同步/异步两种 | 异步有 `LOAD_PROGRESS` 和协作式取消，但连接/发送/接收阻塞时进度不能推进、取消要等超时；同步仍会占住 UI 线程 | 已支持 HTTP/302/charset/gzip；进度只统计网络层已收字节 |
+| `Intl` 的完整 CLDR 数据 | 多语言货币/日期/复数规则的精细本地化 | 只有轻量 shim：数字、日期、列表、相对时间、排序和复数的最常用路径；不加载 ICU/CLDR |
 | 无 WebSocket | 实时通知、协作、IM、部分后台推送不可用 | 已实现 ws/wss 文本/二进制/close；permessage-deflate 未做 |
 | 无 CORS 预检 / SRI / HTTP2 显式协商 | 跨域 API、现代 CDN、部分资源加载失败 | CORS 预检与 ACAO/ACAM/ACAH 校验已接；SRI 与 HTTP/2 显式协商未做 |
 | `window.open` 无 WindowProxy/opener/postMessage | OAuth 弹窗、支付回跳、父子页面通信失效 | 独立进程窗口，`window.opener` 恒为 `null` |

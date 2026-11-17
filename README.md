@@ -25,7 +25,7 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 
 “现代 Web 的主流网页能跑”按三层解释，避免把目标误读成“和 Chromium 一样”：
 
-- **A 层，必须可用**：现代管理后台/SPA 的常见栈。ES2020、ESM、fetch/XHR、表单、history/hash 路由、CSS 变量/flex/grid、SVG、Canvas 2D、localStorage/sessionStorage、统一且可持久化的 cookie jar、外部样式与脚本、gzip/deflate/br、HTTP 内存缓存（ETag/Last-Modified/304）、UTF-8/GBK 页面、内联与外部 `@font-face`（ttf/otf/woff1/woff2）、WebSocket（ws/wss 文本/二进制/close）。
+- **A 层，必须可用**：现代管理后台/SPA 的常见栈。ES2020、ESM、fetch/XHR、表单、history/hash 路由、CSS 变量/flex/grid、SVG、Canvas 2D、localStorage/sessionStorage、统一且可持久化的 cookie jar、外部样式与脚本、gzip/deflate/br、HTTP 内存缓存（ETag/Last-Modified/304）、UTF-8/GBK 页面、内联与外部 `@font-face`（ttf/otf/woff1/woff2）、WebSocket（ws/wss 文本/二进制/close）、`Intl.NumberFormat` / `DateTimeFormat` / `ListFormat` / `RelativeTimeFormat` 轻量实现。
 - **B 层，尽快补齐**：CORS 预检已在 fetch/XHR 共用路径落地（跨域 OPTIONS + ACAO/ACAM/ACAH 校验）；iframe 独立子文档、`position: sticky`、阴影/滤镜/动画过渡、窗口消息桥（`postMessage` 已支持同窗口异步派发）。
 - **C 层，明确后置**：WebGL、WebAudio、WebRTC、IndexedDB、Workers/Service Worker、成熟音视频、完整 CDP 调试。
 

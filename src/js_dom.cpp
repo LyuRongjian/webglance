@@ -10898,6 +10898,205 @@ static void install_web_api_shim(JSContext* ctx)
     };
   }
 
+  /* 阶段46 第二片：Intl 轻量 shim。QuickJS 这版没编 ICU，现代后台常用
+   * Intl.NumberFormat / DateTimeFormat 做金额、百分比和日期展示；没有 Intl
+   * 时页面经常在模块顶层直接抛 TypeError。这里只覆盖最常见的格式化路径，
+   * 不追求完整 CLDR。 */
+  if (!g.Intl) {
+    var intlLocale = function (locales) {
+      if (typeof locales === 'string') return locales;
+      if (locales && locales.length) return String(locales[0]);
+      return (g.navigator && g.navigator.language) || 'zh-CN';
+    };
+    var intlIsZh = function (locale) { return String(locale || '').toLowerCase().indexOf('zh') === 0; };
+    var intlPad = function (n, w) { var s = String(n); while (s.length < w) s = '0' + s; return s; };
+    var intlGroup = function (s) {
+      var neg = s.charAt(0) === '-';
+      if (neg) s = s.slice(1);
+      var out = '', n = 0;
+      for (var i = s.length - 1; i >= 0; i--) {
+        if (n && n % 3 === 0) out = ',' + out;
+        out = s.charAt(i) + out; n++;
+      }
+      return (neg ? '-' : '') + out;
+    };
+    var intlTrim = function (s, minFrac) {
+      if (s.indexOf('.') < 0) return s;
+      while (s.length && s.charAt(s.length - 1) === '0' && s.split('.')[1].length > minFrac) s = s.slice(0, -1);
+      if (s.charAt(s.length - 1) === '.') s = s.slice(0, -1);
+      return s;
+    };
+    var intlCurrency = function (code) {
+      var c = String(code || 'CNY').toUpperCase();
+      var sym = { CNY: '¥', USD: '$', EUR: '€', GBP: '£', JPY: '¥', KRW: '₩', HKD: 'HK$', TWD: 'NT$', AUD: 'A$', CAD: 'C$' };
+      return sym[c] || c;
+    };
+
+    function NumberFormat(locales, options) {
+      this.locale = intlLocale(locales);
+      this.options = options || {};
+    }
+    def(NumberFormat.prototype, 'resolvedOptions', function () {
+      return { locale: this.locale, numberingSystem: 'latn', style: this.options.style || 'decimal',
+               currency: this.options.currency || undefined,
+               minimumFractionDigits: this.options.minimumFractionDigits,
+               maximumFractionDigits: this.options.maximumFractionDigits };
+    });
+    def(NumberFormat.prototype, '_parts', function (value) {
+      var v = Number(value);
+      if (!isFinite(v)) return [{ type: 'nan', value: 'NaN' }];
+      var o = this.options, style = o.style || 'decimal';
+      var minFrac = o.minimumFractionDigits;
+      var maxFrac = o.maximumFractionDigits;
+      if (style === 'percent') { v *= 100; if (maxFrac == null) maxFrac = 0; if (minFrac == null) minFrac = 0; }
+      else if (style === 'currency') { if (maxFrac == null) maxFrac = 2; if (minFrac == null) minFrac = 2; }
+      else { if (maxFrac == null) maxFrac = 3; if (minFrac == null) minFrac = 0; }
+      var neg = v < 0; v = Math.abs(v);
+      var fixed = v.toFixed(Math.min(Math.max(maxFrac, 0), 20));
+      fixed = intlTrim(fixed, Math.min(Math.max(minFrac, 0), 20));
+      var sp = fixed.split('.'), intPart = sp[0], frac = sp[1] || '';
+      var parts = [];
+      if (neg) parts.push({ type: 'minusSign', value: '-' });
+      if (style === 'currency') {
+        var c = o.currencyDisplay === 'code' ? String(o.currency || 'CNY') : intlCurrency(o.currency);
+        parts.push({ type: 'currency', value: c });
+      }
+      var grouped = intlGroup(intPart);
+      var j = 0;
+      while (j < grouped.length) {
+        if (grouped.charAt(j) === ',') { parts.push({ type: 'group', value: ',' }); j++; }
+        else {
+          var k = j; while (k < grouped.length && grouped.charAt(k) !== ',') k++;
+          parts.push({ type: 'integer', value: grouped.slice(j, k) }); j = k;
+        }
+      }
+      if (frac) { parts.push({ type: 'decimal', value: '.' }); parts.push({ type: 'fraction', value: frac }); }
+      if (style === 'percent') parts.push({ type: 'percentSign', value: '%' });
+      return parts;
+    });
+    def(NumberFormat.prototype, 'format', function (value) {
+      var parts = this._parts(value), s = '';
+      for (var i = 0; i < parts.length; i++) s += parts[i].value;
+      return s;
+    });
+    def(NumberFormat.prototype, 'formatToParts', function (value) { return this._parts(value); });
+    NumberFormat.supportedLocalesOf = function (l) { return l || []; };
+
+    var intlMonths = { 'zh-CN': ['一月','二月','三月','四月','五月','六月','七月','八月','九月','十月','十一月','十二月'],
+                       'en-US': ['January','February','March','April','May','June','July','August','September','October','November','December'] };
+
+    function DateTimeFormat(locales, options) {
+      this.locale = intlLocale(locales);
+      this.options = options || {};
+    }
+    def(DateTimeFormat.prototype, 'resolvedOptions', function () {
+      return { locale: this.locale, calendar: 'gregory', numberingSystem: 'latn',
+               timeZone: 'Asia/Shanghai', year: 'numeric', month: 'numeric', day: 'numeric' };
+    });
+    def(DateTimeFormat.prototype, '_date', function (date) {
+      var d = date === undefined ? new Date() : (date instanceof Date ? date : new Date(date));
+      if (!(d instanceof Date) || isNaN(d.getTime())) return { d: null, parts: [{ type: 'literal', value: 'Invalid Date' }] };
+      var o = this.options, locale = this.locale, zh = intlIsZh(locale);
+      var dateStyle = o.dateStyle, timeStyle = o.timeStyle;
+      var showY = o.year !== undefined || dateStyle, showM = o.month !== undefined || dateStyle,
+          showD = o.day !== undefined || dateStyle;
+      if (!showY && !showM && !showD && o.hour === undefined && o.minute === undefined &&
+          o.second === undefined && !timeStyle && !dateStyle) { showY = showM = showD = true; }
+      var parts = [], push = function (type, value) { parts.push({ type: type, value: value }); };
+      if (showY) push('year', String(d.getFullYear()));
+      if (showY && (showM || showD)) push('literal', zh ? '/' : '/');
+      if (showM) {
+        if (o.month === 'long') push('month', (intlMonths[zh ? 'zh-CN' : 'en-US'] || intlMonths['en-US'])[d.getMonth()]);
+        else push('month', intlPad(d.getMonth() + 1, o.month === '2-digit' ? 2 : 1));
+      }
+      if (showM && showD) push('literal', '/');
+      if (showD) push('day', intlPad(d.getDate(), o.day === '2-digit' ? 2 : 1));
+      var showTime = o.hour !== undefined || o.minute !== undefined || o.second !== undefined || timeStyle;
+      if (showTime) {
+        if (parts.length) push('literal', zh ? ' ' : ' ');
+        var h = d.getHours(), hour12 = o.hour12 === true || (o.hour12 !== false && !zh);
+        var hp = hour12 ? (h % 12 || 12) : h;
+        push('hour', intlPad(hp, o.hour === '2-digit' ? 2 : 1));
+        push('literal', ':');
+        push('minute', intlPad(d.getMinutes(), o.minute === '2-digit' || o.minute !== undefined ? 2 : 1));
+        if (o.second !== undefined || timeStyle) { push('literal', ':'); push('second', intlPad(d.getSeconds(), 2)); }
+        if (hour12) push('literal', ' '); if (hour12) push('dayPeriod', h < 12 ? 'AM' : 'PM');
+      }
+      return { d: d, parts: parts };
+    });
+    def(DateTimeFormat.prototype, 'format', function (date) {
+      var ps = this._date(date).parts, s = '';
+      for (var i = 0; i < ps.length; i++) s += ps[i].value;
+      return s;
+    });
+    def(DateTimeFormat.prototype, 'formatToParts', function (date) { return this._date(date).parts; });
+    DateTimeFormat.supportedLocalesOf = function (l) { return l || []; };
+
+    function Collator(locales, options) {
+      this.locale = intlLocale(locales); this.options = options || {};
+    }
+    def(Collator.prototype, 'compare', function (a, b) {
+      a = String(a); b = String(b);
+      if (typeof a.localeCompare === 'function') return a.localeCompare(b, this.locale, this.options);
+      return a < b ? -1 : (a > b ? 1 : 0);
+    });
+    def(Collator.prototype, 'resolvedOptions', function () { return { locale: this.locale, usage: 'sort', sensitivity: 'variant' }; });
+    Collator.supportedLocalesOf = function (l) { return l || []; };
+
+    function ListFormat(locales, options) {
+      this.locale = intlLocale(locales); this.options = options || {};
+    }
+    def(ListFormat.prototype, 'format', function (list) {
+      var a = [], i;
+      for (i = 0; i < (list ? list.length : 0); i++) a.push(String(list[i]));
+      var zh = intlIsZh(this.locale), type = this.options.type || 'conjunction';
+      if (a.length < 2) return a.join('');
+      var last = zh ? (type === 'disjunction' ? '或' : '和') : (type === 'disjunction' ? 'or' : 'and');
+      if (a.length === 2) return zh ? a[0] + last + a[1] : a[0] + ' ' + last + ' ' + a[1];
+      return zh ? a.slice(0, -1).join('、') + last + a[a.length - 1]
+                : a.slice(0, -1).join(', ') + ', ' + last + ' ' + a[a.length - 1];
+    });
+    def(ListFormat.prototype, 'formatToParts', function (list) {
+      return [{ type: 'element', value: this.format(list) }];
+    });
+    def(ListFormat.prototype, 'resolvedOptions', function () { return { locale: this.locale, type: this.options.type || 'conjunction', style: 'long' }; });
+
+    function RelativeTimeFormat(locales, options) {
+      this.locale = intlLocale(locales); this.options = options || {};
+    }
+    def(RelativeTimeFormat.prototype, 'format', function (value, unit) {
+      var n = Number(value), u = String(unit || 'second');
+      var zh = intlIsZh(this.locale);
+      var names = { second: ['秒','second'], minute: ['分钟','minute'], hour: ['小时','hour'], day: ['天','day'], week: ['周','week'], month: ['个月','month'], year: ['年','year'] };
+      var nm = names[u] || [u, u];
+      if (zh) return n === 0 ? '现在' : (n > 0 ? n + nm[0] + '后' : Math.abs(n) + nm[0] + '前');
+      return n === 0 ? 'now' : (n > 0 ? 'in ' + n + ' ' + nm[1] + (Math.abs(n) === 1 ? '' : 's')
+                                     : Math.abs(n) + ' ' + nm[1] + (Math.abs(n) === 1 ? '' : 's') + ' ago');
+    });
+    def(RelativeTimeFormat.prototype, 'formatToParts', function (value, unit) {
+      return [{ type: 'literal', value: this.format(value, unit) }];
+    });
+    def(RelativeTimeFormat.prototype, 'resolvedOptions', function () { return { locale: this.locale, numeric: 'always', style: 'long' }; });
+
+    function PluralRules(locales, options) {
+      this.locale = intlLocale(locales); this.options = options || {};
+    }
+    def(PluralRules.prototype, 'select', function (n) {
+      n = Math.abs(Number(n));
+      return n === 1 ? 'one' : 'other';
+    });
+    def(PluralRules.prototype, 'resolvedOptions', function () { return { locale: this.locale, type: 'cardinal', pluralCategories: ['one', 'other'] }; });
+
+    g.Intl = {
+      NumberFormat: NumberFormat, DateTimeFormat: DateTimeFormat, Collator: Collator,
+      ListFormat: ListFormat, RelativeTimeFormat: RelativeTimeFormat, PluralRules: PluralRules,
+      getCanonicalLocales: function (l) {
+        if (typeof l === 'string') return [l];
+        return l ? Array.prototype.slice.call(l) : [];
+      }
+    };
+  }
+
   if (g.navigator && !g.navigator.clipboard) {
     g.navigator.clipboard = {
       writeText: function (text) {
