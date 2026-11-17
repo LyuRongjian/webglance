@@ -48,6 +48,7 @@ opt.height = 700;
 
 webglance_t *w = webglance_create(parent, &opt, on_event, NULL);
 webglance_load_file(w, "C:\\path\\to\\index.html");
+webglance_navigate(w, "https://example.com/");
 ```
 
 子窗口由 DLL 创建，父窗口只需要正常跑消息循环；尺寸变化时调用 `webglance_resize`，或者让示例宿主那样在 `WM_SIZE` 里转发。
@@ -69,6 +70,7 @@ MSVC 目前没有生成 `.lib`；可以用 `LoadLibrary` + `GetProcAddress` 动�
 | `webglance_hwnd` | 取内部子窗口，用于焦点/可见性控制 |
 | `webglance_load_html(html, base_dir, document_url)` | 加载内存 HTML；`base_dir` 解析相对资源，`document_url` 作为 `location.href` |
 | `webglance_load_file(path)` | 加载 UTF-8 本地文件；路径本身也按 UTF-8 解释，内部用 `_wfopen`，支持中文/非 ASCII 路径；自动取文件目录做 `base_dir`，生成 `file:///` URL |
+| `webglance_navigate(url)` | 同步导航 http(s) 文档；WinHTTP 抓取、跟随 302、按响应头/`<meta>` charset 解码、最终 URL 作为 `location.href` 与相对资源基准 |
 | `webglance_resize(w, h)` | 改子窗口和页面视口 |
 | `webglance_tick(now_ms)` | 手动推一帧；子窗口自带 16ms 定时器，普通宿主不用调 |
 | `webglance_eval(code, out, cap, err, cap)` | 在页面全局作用域求值；成功 0、异常 -1 |
@@ -93,6 +95,7 @@ MSVC 目前没有生成 `.lib`；可以用 `LoadLibrary` + `GetProcAddress` 动�
 ## 线程与生命周期
 
 - 单进程、单 UI 线程。页面、子窗口、回调都在创建它的线程上。
+- `webglance_navigate` 目前在 UI 线程同步执行，最长等 `http_timeout_ms`（默认 15 秒）；网络慢时宿主窗口会短暂无响应。异步抓取/取消是下一片。
 - 不要在回调里做阻塞等待；页面正在渲染/重建，重入容易把状态搅乱。
 - `webglance_destroy` 之后句柄不可再用；宿主父窗口销毁前应先调它。
 - `webglance_eval` 是轻量探针，不是 CDP：对象结果是 `[object Object]`，DOM 对象不能结构化返回。
@@ -116,17 +119,33 @@ MSVC 目前没有生成 `.lib`；可以用 `LoadLibrary` + `GetProcAddress` 动�
 - `webglance_resize(800,600)` 后 `documentElement.clientWidth/Height = 800x600`；
 - `webglance_load_html` 加载内存页，标题/正文都能读回。
 
+HTTP 导航验收（先起本地 fixture）：
+
+```powershell
+python tests\http_fixture.py --port 18123
+.\webglance_embed_host.exe --selftest-url http://127.0.0.1:18123/ `
+    http://127.0.0.1:18123/ http-title http-body
+.\webglance_embed_host.exe --selftest-url http://127.0.0.1:18123/redirect `
+    http://127.0.0.1:18123/final redirect-title redirect-body
+.\webglance_embed_host.exe --selftest-url http://127.0.0.1:18123/gbk `
+    http://127.0.0.1:18123/gbk 中文标题 中文正文
+.\webglance_embed_host.exe --selftest-url http://127.0.0.1:18123/gbk-meta `
+    http://127.0.0.1:18123/gbk-meta meta标题 meta正文
+```
+
+当前通过项：200 文档、302 最终 URL、响应头 GBK、`<meta>` GBK、gzip 响应、相对 `fetch('pixel.png')`（base_dir 生效）。
+
 抓图：
 
 ```powershell
 .\webglance_embed_host.exe --capture index.html _embed.bmp
 ```
 
-`WM_PRINTCLIENT` 会把子窗口当前帧画到 DIB，示例宿主保存 BMP。`docs/evidence/embed-host.png` 是这次验收的 PNG 版本，能看到标题、正文、圆角卡片和彩色边框。
+`WM_PRINTCLIENT` 会把子窗口当前帧画到 DIB，示例宿主保存 BMP。`docs/evidence/embed-host.png` 是本地页验收的 PNG 版本；`docs/evidence/embed-http-gbk.png` 是 `--capture-url http://127.0.0.1:18123/gbk` 的 GBK 页面抓图。
 
 ## 尚未做
 
-- HTTP/HTTPS 文档加载、重定向、charset 转换、相对资源基址还没有接到宿主 API；`load_file` 只覆盖本地 UTF-8。
+- HTTP/HTTPS 已能直接导航，但仍是 UI 线程同步抓取：没有异步加载、加载中状态、取消和进度；`http_timeout_ms` 默认 15 秒。
 - 没有 MSVC `.lib`、没有自动化输入/焦点测试、没有多实例压力测试。
 - 没有进程隔离/沙箱；内容按可信或半可信处理。
 - `window.open`、`postMessage`、cookie 统一 jar 等仍是后续阶段。

@@ -14,6 +14,7 @@
 
 #include "webglance.h"
 #include "page.h"
+#include "net_win.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -61,6 +62,7 @@ struct webglance_impl
     int        parser = 1;
     uint32_t   background = 0;
     int        default_font_size = 16;
+    int        http_timeout_ms = 15000;
 };
 
 static webglance_impl *handle_of(HWND hwnd)
@@ -218,6 +220,34 @@ static void emit_load_finished(webglance_impl *h, bool ok, const std::string &er
     }
 }
 
+static int load_html_internal(webglance_impl *h, const std::string &html,
+                              const std::string &base_dir, const std::string &document_url,
+                              bool notify_start)
+{
+    if(!h)
+    {
+        return -1;
+    }
+
+    h->last_error.clear();
+    if(notify_start)
+        emit(h, WEBGLANCE_EVENT_LOAD_STARTED, 0,
+             document_url.empty() ? "about:blank" : document_url.c_str());
+    h->html         = html;
+    h->base_dir     = base_dir;
+    h->document_url = document_url;
+
+    std::string error;
+    if(!create_page(h, h->html, h->base_dir, h->document_url, &error))
+    {
+        set_error(h, error.c_str());
+        emit_load_finished(h, false, error);
+        return -1;
+    }
+    emit_load_finished(h, true, "");
+    return 0;
+}
+
 static std::string dir_of(const std::string &path)
 {
     size_t slash = path.find_last_of("\\/");
@@ -233,6 +263,101 @@ static std::wstring utf8_to_wide(const char *text)
     MultiByteToWideChar(CP_UTF8, 0, text, -1, out.data(), len);
     out.resize((size_t) len - 1);
     return out;
+}
+
+static bool is_http_url(const char *text)
+{
+    return text && (_strnicmp(text, "http://", 7) == 0 || _strnicmp(text, "https://", 8) == 0);
+}
+
+static char ascii_lower(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (char) (c + ('a' - 'A')) : c;
+}
+
+static bool ci_word_at(const char *text, int len, int at, const char *word)
+{
+    int n = (int) std::strlen(word);
+    if(at < 0 || at + n > len) return false;
+    for(int i = 0; i < n; i++)
+        if(ascii_lower(text[at + i]) != word[i]) return false;
+    return true;
+}
+
+/* 从响应头或 <meta> 里抠 charset。输出统一小写，找不到返回 false。 */
+static bool find_charset(const char *text, int len, std::string *out)
+{
+    if(!text || len <= 0 || !out) return false;
+    for(int i = 0; i + 7 <= len; i++)
+    {
+        if(!ci_word_at(text, len, i, "charset")) continue;
+        int j = i + 7;
+        while(j < len && (text[j] == ' ' || text[j] == '\t')) j++;
+        if(j >= len || text[j] != '=') continue;
+        j++;
+        while(j < len && (text[j] == ' ' || text[j] == '\t' || text[j] == '"' || text[j] == '\'')) j++;
+        std::string value;
+        while(j < len)
+        {
+            char c = ascii_lower(text[j]);
+            if(!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'))
+                break;
+            value.push_back(c);
+            j++;
+        }
+        if(value.size() >= 2)
+        {
+            *out = value;
+            return true;
+        }
+    }
+    return false;
+}
+
+static int charset_codepage(const std::string &charset)
+{
+    if(charset == "utf-8" || charset == "utf8") return 65001;
+    if(charset == "gbk" || charset == "gb2312" || charset == "gb_2312-80") return 936;
+    if(charset == "gb18030") return 54936;
+    if(charset == "big5" || charset == "big5-hkscs") return 950;
+    if(charset == "shift_jis" || charset == "sjis" || charset == "windows-31j") return 932;
+    if(charset == "euc-kr" || charset == "ks_c_5601-1987") return 949;
+    if(charset == "windows-1252" || charset == "iso-8859-1" || charset == "latin1") return 1252;
+    return 0;
+}
+
+/* 把非 UTF-8 的文档字节转成 UTF-8；失败返回空串，调用方保留原始字节。 */
+static std::string decode_document_charset(const char *body, int len, int codepage,
+                                           const std::string &charset)
+{
+    if(!body || len <= 0 || codepage <= 0 || codepage == 65001) return std::string();
+
+    int wlen = MultiByteToWideChar((UINT) codepage, 0, body, len, nullptr, 0);
+    if(wlen <= 0) return std::string();
+    std::wstring wide((size_t) wlen, L'\0');
+    if(MultiByteToWideChar((UINT) codepage, 0, body, len, wide.data(), wlen) != wlen)
+        return std::string();
+
+    int ulen = WideCharToMultiByte(CP_UTF8, 0, wide.data(), wlen, nullptr, 0, nullptr, nullptr);
+    if(ulen <= 0) return std::string();
+    std::string utf8((size_t) ulen, '\0');
+    if(WideCharToMultiByte(CP_UTF8, 0, wide.data(), wlen, utf8.data(), ulen, nullptr, nullptr) != ulen)
+        return std::string();
+    std::fprintf(stderr, "[host] HTTP 文档按 %s 解码（%d → %d 字节）\n",
+                 charset.c_str(), len, ulen);
+    return utf8;
+}
+
+/* 文档 URL 的目录，用于相对资源基准；查询串/片段不参与。 */
+static std::string url_dir(const std::string &url)
+{
+    size_t end = url.find_first_of("?#");
+    if(end == std::string::npos) end = url.size();
+    size_t slash = url.rfind('/', end ? end - 1 : 0);
+    const char *scheme = std::strstr(url.c_str(), "://");
+    if(scheme && slash != std::string::npos && slash >= (size_t) (scheme - url.c_str()) + 3)
+        return url.substr(0, slash);
+    return url.substr(0, end);
 }
 
 static std::string file_url_of(const std::string &path)
@@ -527,6 +652,8 @@ WEBGLANCE_API webglance_t *webglance_create(void *parent_hwnd, const webglance_o
     h->parser   = (options && options->parser == 2) ? 0 : 1;
     h->background = options ? options->background : 0;
     h->default_font_size = (options && options->default_font_size > 0) ? options->default_font_size : 16;
+    h->http_timeout_ms = (options && options->http_timeout_ms > 0) ? options->http_timeout_ms : 15000;
+    if(h->http_timeout_ms < 1000) h->http_timeout_ms = 1000;
     if(options && options->font_family && options->font_family[0]) h->font_family = options->font_family;
 
     h->hwnd = CreateWindowExW(0, kChildClass, L"webglance", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_TABSTOP,
@@ -571,22 +698,8 @@ WEBGLANCE_API int webglance_load_html(webglance_t *handle, const char *html,
         set_error(h, "load_html: null handle or html");
         return -1;
     }
-
-    h->last_error.clear();
-    emit(h, WEBGLANCE_EVENT_LOAD_STARTED, 0, document_url && document_url[0] ? document_url : "about:blank");
-    h->html         = html;
-    h->base_dir     = base_dir ? base_dir : "";
-    h->document_url = document_url ? document_url : "";
-
-    std::string error;
-    if(!create_page(h, h->html, h->base_dir, h->document_url, &error))
-    {
-        set_error(h, error.c_str());
-        emit_load_finished(h, false, error);
-        return -1;
-    }
-    emit_load_finished(h, true, "");
-    return 0;
+    return load_html_internal(h, std::string(html), base_dir ? base_dir : "",
+                              document_url ? document_url : "", true);
 }
 
 WEBGLANCE_API int webglance_load_file(webglance_t *handle, const char *path)
@@ -616,6 +729,84 @@ WEBGLANCE_API int webglance_load_file(webglance_t *handle, const char *path)
     std::string url  = file_url_of(path);
     return webglance_load_html(reinterpret_cast<webglance_t *>(h), text.c_str(),
                                base.empty() ? nullptr : base.c_str(), url.c_str());
+}
+
+WEBGLANCE_API int webglance_navigate(webglance_t *handle, const char *url)
+{
+    webglance_impl *h = reinterpret_cast<webglance_impl *>(handle);
+    if(!h || !url || !url[0])
+    {
+        set_error(h, "navigate: null handle or url");
+        return -1;
+    }
+    if(!is_http_url(url))
+    {
+        char err[512];
+        std::snprintf(err, sizeof(err), "navigate: only http(s), got %s", url);
+        set_error(h, err);
+        return -1;
+    }
+
+    std::string source(url);
+    size_t fragment_at = source.find('#');
+    std::string fragment = fragment_at == std::string::npos ? "" : source.substr(fragment_at);
+    std::string request = fragment_at == std::string::npos ? source : source.substr(0, fragment_at);
+
+    emit(h, WEBGLANCE_EVENT_LOAD_STARTED, 0, source.c_str());
+
+    char *body = nullptr;
+    char *headers = nullptr;
+    char *final_raw = nullptr;
+    int   len = 0;
+    int   status = 0;
+    char  request_error[256] = {0};
+    int   rc = mini_ele_http_request(request.c_str(), "GET", nullptr, nullptr, 0,
+                                     h->http_timeout_ms, &body, &len, &status, &headers,
+                                     &final_raw, request_error, (int) sizeof(request_error));
+
+    if(rc != 0 || status < 200 || status >= 300 || !body || len < 0)
+    {
+        char err[512];
+        std::snprintf(err, sizeof(err), "navigate: %s (HTTP %d, %s)", url, status,
+                      request_error[0] ? request_error : "request failed");
+        set_error(h, err);
+        emit_load_finished(h, false, h->last_error);
+        if(body) mini_ele_bytes_free(body);
+        if(headers) mini_ele_bytes_free(headers);
+        if(final_raw) mini_ele_bytes_free(final_raw);
+        return -1;
+    }
+
+    std::string final_url = (final_raw && final_raw[0]) ? final_raw : request;
+    if(!fragment.empty() && final_url.find('#') == std::string::npos)
+        final_url += fragment;
+
+    std::string charset;
+    int codepage = 0;
+    if(find_charset(headers, headers ? (int) std::strlen(headers) : 0, &charset))
+        codepage = charset_codepage(charset);
+    if(codepage == 0)
+    {
+        int scan = len < 4096 ? len : 4096;
+        if(find_charset(body, scan, &charset))
+            codepage = charset_codepage(charset);
+    }
+
+    std::string html;
+    if(codepage > 0 && codepage != 65001)
+    {
+        std::string decoded = decode_document_charset(body, len, codepage, charset);
+        if(!decoded.empty()) html.swap(decoded);
+    }
+    if(html.empty()) html.assign(body, (size_t) len);
+
+    mini_ele_bytes_free(body);
+    if(headers) mini_ele_bytes_free(headers);
+    if(final_raw) mini_ele_bytes_free(final_raw);
+
+    std::fprintf(stderr, "[host] HTTP 文档最终 URL：%s（charset=%s）\n",
+                 final_url.c_str(), charset.empty() ? "未声明" : charset.c_str());
+    return load_html_internal(h, html, url_dir(final_url), final_url, false);
 }
 
 WEBGLANCE_API int webglance_resize(webglance_t *handle, int width, int height)

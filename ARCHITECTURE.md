@@ -60,6 +60,7 @@ int          webglance_eval(webglance_t*, const char* js,
 - 子窗口自带 16ms `WM_TIMER` 驱动 `page_tick`；宿主父窗口继续拥有自己的消息循环。
 - 鼠标 move/drag/leave/down/up/wheel、键盘、字符输入、Tab 焦点、光标形状都在 DLL 内映射到 `page_*`。
 - 回调上报加载、标题、console、导航意图、新标签、错误；`NAVIGATION` 不自动跳转，由宿主决策。
+- `webglance_navigate` 直接走 WinHTTP：跟随 302、按响应头/`<meta>` charset 解码、最终 URL 作为 `location.href` 和相对资源基准；gzip 由网络层处理。
 - `webglance_eval` 走新增的 `js_eval_global_capture` / `page_eval`，返回字符串结果；对象只得到 `[object Object]`。
 
 边界：
@@ -67,7 +68,7 @@ int          webglance_eval(webglance_t*, const char* js,
 - 所有 API 必须和父窗口在同一个 UI 线程调用；
 - 先做进程内嵌入，进程外隔离后续再评估；
 - ABI 只用 C 结构和不透明指针，不暴露 C++ 类型；
-- `load_file` 只读 UTF-8；HTTP 导航、charset、重定向和相对资源基址仍是下一阶段。
+- `load_file` 只读 UTF-8；`navigate` 已接 HTTP/charset/重定向，但当前同步抓取，异步与取消是下一片。
 
 
 ## 5. 存储与网络
@@ -92,6 +93,6 @@ int          webglance_eval(webglance_t*, const char* js,
 - 目标：`webglance.exe`（独立壳）与 `webglance.dll`（宿主嵌入），两者共用 `webglance_engine` object library；示例宿主 `webglance_embed_host.exe`。
 - 自检：`--selftest-js`、`--selftest-ui`、`--selftest-tray`，必须在 `build` 目录运行。
 - 嵌入自检：`webglance_embed_host.exe --selftest index.html`，覆盖加载、正文、求值、异常、缩放、内存 HTML。
-- 嵌入抓图：`webglance_embed_host.exe --capture index.html _embed.bmp`，走子窗口 `WM_PRINTCLIENT`。
+- 嵌入抓图：`webglance_embed_host.exe --capture index.html _embed.bmp`，走子窗口 `WM_PRINTCLIENT`；`--capture-url` 对 HTTP 页面做同样抓图。
 - 页面验收：`--html` + `--dump` 离屏截图；真窗口验收用 Win32 `PrintWindow`，避免依赖 CU 桌面切换。
 - 兼容性口径见 `docs/COMPATIBILITY.md`，宿主接入细节见 `docs/EMBEDDING.md`，阶段计划见 `ROADMAP.md`。

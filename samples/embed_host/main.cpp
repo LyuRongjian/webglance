@@ -3,6 +3,8 @@
  *
  * 普通运行：显示一个父窗口，把 webglance.dll 创建的子窗口铺满客户区，并加载 index.html。
  * --selftest：不显示窗口，加载页面、跑一小段消息循环、读标题并执行 document.title，成功退出 0。
+ * --selftest-url：同上，但走 webglance_navigate 抓 HTTP 文档。
+ * --capture：不显示窗口，把子窗口当前帧保存为 BMP；--capture-url 走 HTTP。
  *
  * 这个文件只依赖 include/webglance.h 的 C ABI；它证明“外部宿主 + DLL + 子 HWND”这条路径，
  * 不是 webglance.exe 自己启动的浏览器窗口。
@@ -49,6 +51,11 @@ static std::string absolute_path_utf8(const std::string &path)
     wchar_t full[1024];
     DWORD n = GetFullPathNameW(wide.c_str(), (DWORD) (sizeof(full) / sizeof(full[0])), full, nullptr);
     return n > 0 ? utf8_from_wide(full) : path;
+}
+
+static bool is_http_url_text(const std::string &text)
+{
+    return text.compare(0, 7, "http://") == 0 || text.compare(0, 8, "https://") == 0;
 }
 
 static webglance_t *g_page = nullptr;
@@ -165,7 +172,7 @@ static bool save_bmp(const char *path, int width, int height, const uint32_t *pi
     return true;
 }
 
-static int run_capture(const char *path, const char *out_path)
+static int run_capture(const char *path, const char *out_path, bool remote)
 {
     HWND parent = make_parent(1000, 700, 0);
     if(!parent) return 2;
@@ -178,7 +185,15 @@ static int run_capture(const char *path, const char *out_path)
 
     g_page = webglance_create(parent, &opts, on_event, nullptr);
     if(!g_page) return 3;
-    if(webglance_load_file(g_page, path) != 0) return 4;
+    int load_rc = remote ? webglance_navigate(g_page, path) : webglance_load_file(g_page, path);
+    if(load_rc != 0)
+    {
+        std::fprintf(stderr, "[host] capture load failed: %s\n", webglance_last_error(g_page));
+        webglance_destroy(g_page);
+        g_page = nullptr;
+        DestroyWindow(parent);
+        return 4;
+    }
     pump_for(1200);
 
     HWND child = (HWND) webglance_hwnd(g_page);
@@ -320,6 +335,110 @@ static int run_selftest(const char *path)
     return ok;
 }
 
+static int run_selftest_url(const char *url, const char *expect_href,
+                            const char *expect_title, const char *expect_body)
+{
+    HWND parent = make_parent(1000, 700, 0);
+    if(!parent)
+    {
+        std::fprintf(stderr, "[host] url-selftest: parent window failed\n");
+        return 2;
+    }
+
+    webglance_options opts;
+    std::memset(&opts, 0, sizeof(opts));
+    opts.width  = 1000;
+    opts.height = 700;
+    opts.background = 0xFFFFFFFFu;
+
+    g_page = webglance_create(parent, &opts, on_event, nullptr);
+    if(!g_page)
+    {
+        std::fprintf(stderr, "[host] url-selftest: webglance_create failed\n");
+        DestroyWindow(parent);
+        return 3;
+    }
+
+    int nav = webglance_navigate(g_page, url);
+    if(nav != 0)
+    {
+        std::fprintf(stderr, "[host] url-selftest: navigate failed: %s\n", webglance_last_error(g_page));
+        webglance_destroy(g_page);
+        g_page = nullptr;
+        DestroyWindow(parent);
+        return 4;
+    }
+    pump_for(1200);
+
+    char title[512] = {0};
+    char href[1024] = {0};
+    char body[512] = {0};
+    char body_text[1024] = {0};
+    char image[1024] = {0};
+    char err[512] = {0};
+    int title_rc = webglance_eval(g_page, "document.title", title, (int) sizeof(title),
+                                  err, (int) sizeof(err));
+    int href_rc = webglance_eval(g_page, "location.href", href, (int) sizeof(href),
+                                 err, (int) sizeof(err));
+    int body_rc = webglance_eval(g_page, "document.body?document.body.textContent.length:0",
+                                 body, (int) sizeof(body), err, (int) sizeof(err));
+    int text_rc = webglance_eval(g_page, "document.body?document.body.textContent:''",
+                                 body_text, (int) sizeof(body_text), err, (int) sizeof(err));
+    int image_rc = webglance_eval(g_page,
+        "document.getElementById('pic')?document.getElementById('pic').src:''",
+        image, (int) sizeof(image), err, (int) sizeof(err));
+
+    /* 相对 fetch 是 base_dir 的直接证据；只有页面里真的有相对图片时才跑。 */
+    char relfetch[256] = {0};
+    int relfetch_rc = 0;
+    if(image_rc == 0 && image[0])
+    {
+        relfetch_rc = webglance_eval(g_page,
+            "window.__relfetch='pending';fetch('pixel.png')"
+            ".then(r=>{window.__relfetch=r.status+' '+r.headers.get('content-type')})"
+            ".catch(e=>{window.__relfetch='ERR:'+e})",
+            nullptr, 0, err, (int) sizeof(err));
+        pump_for(400);
+        int read_rc = webglance_eval(g_page, "window.__relfetch||'pending'",
+                                     relfetch, (int) sizeof(relfetch), err, (int) sizeof(err));
+        if(read_rc != 0) relfetch[0] = '\0';
+    }
+
+    int href_ok = href_rc == 0 && std::strncmp(href, "http", 4) == 0;
+    if(expect_href && expect_href[0] && std::strstr(href, expect_href) == nullptr)
+        href_ok = 0;
+    int body_ok = body_rc == 0 && std::strcmp(body, "0") != 0;
+    if(expect_body && expect_body[0] && std::strstr(body_text, expect_body) == nullptr)
+        body_ok = 0;
+    int title_ok = title_rc == 0 && title[0] != '\0';
+    if(expect_title && expect_title[0] && std::strstr(title, expect_title) == nullptr)
+        title_ok = 0;
+    /* 根页面的相对图片应能被 DOM 找到；当前引擎的 img.src 仍返回属性原文，
+     * 不强行要求绝对 URL，只要求指向 pixel.png。 */
+    int image_ok = image_rc == 0 && (image[0] == '\0' || std::strstr(image, "pixel.png") != nullptr);
+    int rel_ok = image_rc == 0 && (image[0] == '\0' ||
+                                   (relfetch_rc == 0 && std::strstr(relfetch, "200")));
+    int ok = (title_ok && href_ok && body_ok && image_ok && rel_ok) ? 0 : 5;
+
+    std::printf("url=%s\n", url);
+    std::printf("title=%s\n", title_rc == 0 ? title : err);
+    std::printf("href=%s\n", href_rc == 0 ? href : err);
+    std::printf("body-length=%s\n", body_rc == 0 ? body : err);
+    std::printf("body-text=%s\n", text_rc == 0 ? body_text : err);
+    std::printf("image-src=%s\n", image_rc == 0 ? image : err);
+    std::printf("relative-fetch=%s\n", relfetch[0] ? relfetch : "(none)");
+    std::printf("check url-title=%s\n", title_ok ? "ok" : "FAIL");
+    std::printf("check url-href=%s\n", href_ok ? "ok" : "FAIL");
+    std::printf("check url-body=%s\n", body_ok ? "ok" : "FAIL");
+    std::printf("check url-image=%s\n", image_ok ? "ok" : "FAIL");
+    std::printf("check url-relative-fetch=%s\n", rel_ok ? "ok" : "FAIL");
+
+    webglance_destroy(g_page);
+    g_page = nullptr;
+    DestroyWindow(parent);
+    return ok;
+}
+
 static std::vector<std::string> command_line_args()
 {
     int argc = 0;
@@ -339,7 +458,20 @@ int main(int, char **)
     if(args.size() >= 4 && args[1] == "--capture")
     {
         std::string full = absolute_path_utf8(args[2]);
-        return run_capture(full.c_str(), args[3].c_str());
+        return run_capture(full.c_str(), args[3].c_str(), false);
+    }
+
+    if(args.size() >= 4 && args[1] == "--capture-url")
+    {
+        return run_capture(args[2].c_str(), args[3].c_str(), true);
+    }
+
+    if(args.size() >= 3 && args[1] == "--selftest-url")
+    {
+        return run_selftest_url(args[2].c_str(),
+                                args.size() >= 4 ? args[3].c_str() : "",
+                                args.size() >= 5 ? args[4].c_str() : "",
+                                args.size() >= 6 ? args[5].c_str() : "");
     }
 
     if(args.size() >= 3 && args[1] == "--selftest")
@@ -356,7 +488,7 @@ int main(int, char **)
         path = args[1];
     }
 
-    path = absolute_path_utf8(path);
+    if(!is_http_url_text(path)) path = absolute_path_utf8(path);
     if(g_selftest) return run_selftest(path.c_str());
 
     HWND parent = make_parent(1000, 700, 1);
@@ -370,7 +502,10 @@ int main(int, char **)
 
     g_page = webglance_create(parent, &opts, on_event, nullptr);
     if(!g_page) return 3;
-    if(webglance_load_file(g_page, path.c_str()) != 0)
+    int load_rc = is_http_url_text(path)
+        ? webglance_navigate(g_page, path.c_str())
+        : webglance_load_file(g_page, path.c_str());
+    if(load_rc != 0)
         std::fprintf(stderr, "[host] load failed: %s\n", webglance_last_error(g_page));
 
     ShowWindow(parent, SW_SHOW);

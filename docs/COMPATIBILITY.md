@@ -27,7 +27,7 @@
 | localStorage / sessionStorage | 可用（页面级落盘） |
 | 多标签、托盘、Eruda 面板 | 可用 |
 | WASM（含 SIMD/GC） | 可用 |
-| 宿主嵌入（C ABI / 子 HWND） | 可用（阶段 1 最小闭环：load/eval/resize/事件） |
+| 宿主嵌入（C ABI / 子 HWND） | 可用（阶段 1 最小闭环：load/navigate/eval/resize/事件） |
 | 单文件打包 | 可用 |
 
 已知缺口按影响排序：
@@ -36,7 +36,7 @@
 | --- | --- | --- |
 | 外部 `@font-face` / woff2 | 使用在线字体的站点字体回退，字形和排版偏差 | 只支持内联 `data:` 的 ttf/otf/woff1 |
 | cookie 不统一 | `document.cookie` 与 WinHTTP cookie jar 各自为政，登录态/接口鉴权不可靠 | 页面 JS 独立内存表，不跨进程持久化 |
-| 宿主 API 暂无 HTTP 导航 | 宿主只能先自己抓文档再 `load_html`，或加载本地 UTF-8 文件；重定向/charset/相对基址未接 | 阶段 1 只做 load_file/load_html，HTTP 导航放阶段 2 |
+| 宿主 API 的 HTTP 导航是同步的 | 网络慢时宿主 UI 线程会被占住，最多 `http_timeout_ms` | 已支持 HTTP/302/charset/gzip；异步/取消/进度未做 |
 | 无 WebSocket | 实时通知、协作、IM、部分后台推送不可用 | 未实现 |
 | 无 CORS 预检 / SRI / br / HTTP2 显式协商 | 跨域 API、现代 CDN、部分资源加载失败 | 未实现或只覆盖最简路径 |
 | `window.open` 无 WindowProxy/opener/postMessage | OAuth 弹窗、支付回跳、父子页面通信失效 | 独立进程窗口，`window.opener` 恒为 `null` |

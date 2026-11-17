@@ -113,7 +113,9 @@ webglance $version（Windows x64 便携版 / 未签名）
   embed\webglance.dll.a      MinGW 导入库
   embed\include\webglance.h  公开 C ABI
   embed\webglance_embed_host.exe --selftest ..\index.html
+  embed\webglance_embed_host.exe --selftest-url http://127.0.0.1:18123/ http://127.0.0.1:18123/ http-title http-body
   embed\webglance_embed_host.exe ..\index.html
+  embed\webglance_embed_host.exe http://127.0.0.1:18123/
 详细约定见包外 README/ARCHITECTURE 或项目 docs\EMBEDDING.md。DLL 已静态收掉
 MinGW 运行库，不需要额外分发 libwinpthread-1.dll / libstdc++-6.dll。
 

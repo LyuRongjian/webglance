@@ -52,6 +52,7 @@ typedef struct webglance_options
     int         default_font_size; /* 0 = 16 */
     uint32_t    background;        /* 0xAABBGGRR；0 = 页面默认背景 */
     int         parser;            /* 0/1 = Lexbor（默认）；2 = litehtml 内置 */
+    int         http_timeout_ms;   /* 0 = 15000；仅 webglance_navigate 使用，最小 1000 */
 } webglance_options;
 
 /* 创建子窗口并初始化页面。parent_hwnd 必须是本线程创建的窗口。
@@ -74,6 +75,11 @@ WEBGLANCE_API int webglance_load_html(webglance_t *handle, const char *html,
  * base_dir 自动取文件所在目录，document_url 自动生成 file:/// URL。
  * 返回 0 成功、-1 失败。 */
 WEBGLANCE_API int webglance_load_file(webglance_t *handle, const char *path);
+
+/* 导航到 http(s) 文档。当前版本同步执行：在 UI 线程抓取、跟随 302、按响应头/
+ * <meta> charset 解码，然后重建页面。返回 0 成功、-1 失败；超时由
+ * webglance_options.http_timeout_ms 控制（默认 15 秒）。 */
+WEBGLANCE_API int webglance_navigate(webglance_t *handle, const char *url);
 
 /* 调整子窗口和页面视口。返回 0 成功。 */
 WEBGLANCE_API int webglance_resize(webglance_t *handle, int width, int height);
