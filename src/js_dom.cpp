@@ -10398,6 +10398,8 @@ static void install_web_api_shim(JSContext* ctx)
       version: __miniNative('version')
     };
   }
+  /* 新品牌入口；旧名保留给继承来的页面和夹具。 */
+  if (!g.webglance) g.webglance = g.miniEle;
 
   /* 阶段22 第一片：标准 `<a download>`。捕获阶段先拦下来，避免默认动作；
    * 相对地址用 URL shim 折成绝对地址，本地文件与 http(s) 都由原生层处理。 */

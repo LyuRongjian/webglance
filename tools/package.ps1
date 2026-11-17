@@ -77,20 +77,15 @@ webglance $version（Windows x64 便携版 / 未签名）
 这是 litehtml + Lexbor + QuickJS + SDL3 的桌面 HTML 壳，不是浏览器。
 双击 webglance.exe 加载同目录 index.html；命令行：
 
-  webglance.exe --html app\pure-admin\index.html --hash "#/login"
+  webglance.exe --html index.html
 
 装进当前用户（开始菜单 + 卸载项，不抢默认浏览器）：
   powershell -ExecutionPolicy Bypass -File install.ps1
   powershell -ExecutionPolicy Bypass -File install.ps1 -DesktopShortcut
 卸载：开始菜单快捷方式 / 设置里的 webglance，或运行安装目录的 uninstall.ps1。
 
-演示后台已预置登录态，离线可直接进欢迎页：
-  webglance.exe --html app\pure-admin\index.html --hash "#/welcome"
-
-需要走 mock 登录/接口时，先起本地服务（需要 Python）：
-  python server\xhr_server.py 8123
-再带请求基准启动：
-  webglance.exe --html app\pure-admin\index.html --base-url http://127.0.0.1:8123 --hash "#/login"
+演示页就是包内 index.html；需要看本地请求能力时，可先用任意静态服务器托管页面，
+再以 http:// 地址启动。
 
 分发说明：
   - 本包未做 Authenticode 签名，Windows SmartScreen 可能提示“未知发布者”；
@@ -101,7 +96,7 @@ webglance $version（Windows x64 便携版 / 未签名）
 
 已支持子集：Vue/React + 常见组件库后台页的布局/样式/图标/表单/XHR/图片（PNG/JPEG/
 SVG/WebP、data URI、http(s)）；WebAssembly（WAMR 解释器，validate/compile/instantiate、
-导出函数/内存、函数导入、SIMD、GC）；原生桥 miniEle（openFile/saveFile/readFile/
+导出函数/内存、函数导入、SIMD、GC）；原生桥 webglance（兼容 miniEle 别名；openFile/saveFile/readFile/
 download/notify/openExternal/platform/version、窗口控制、window.open 一窗一进程）。
 
 DevTools：F12 打开 Eruda 3.4.3 面板（console / elements / network / resources /

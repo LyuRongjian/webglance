@@ -28,7 +28,7 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 
 ## 快速开始
 
-构建期暂时复用本机 `mini-ele` 的 Code::Blocks MinGW；也可以设置 `WEBGLANCE_MINGW_BIN` 指向自己的 `MinGW\bin`。
+构建使用项目内 `codeblocks-25.03mingw-nosetup\MinGW`（不提交 Git）；也可以设置 `WEBGLANCE_MINGW_BIN` 指向自己的 `MinGW\bin`。项目内工具链不存在时，`build.ps1` 会回退到本机 mini-ele 的路径。
 
 ```powershell
 Set-Location C:\Users\LyuRongjian\Projects\webglance

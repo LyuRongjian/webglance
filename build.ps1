@@ -3,8 +3,12 @@
 $ErrorActionPreference = 'Stop'
 
 $root    = $PSScriptRoot
-# 工具链不随仓库分发：优先用显式环境变量，其次复用本机 mini-ele 的 Code::Blocks MinGW。
+# 工具链不随仓库提交：优先显式环境变量，其次项目内 Code::Blocks MinGW，最后回退到本机 mini-ele。
 $mingwBin = $env:WEBGLANCE_MINGW_BIN
+$localMingw = Join-Path $root "codeblocks-25.03mingw-nosetup\MinGW\bin"
+if ((-not $mingwBin) -and (Test-Path -LiteralPath (Join-Path $localMingw "g++.exe"))) {
+    $mingwBin = $localMingw
+}
 if (-not $mingwBin) {
     $mingwBin = "C:\Users\LyuRongjian\Projects\mini-ele\codeblocks-25.03mingw-nosetup\MinGW\bin"
 }
