@@ -1,16 +1,17 @@
-/* 阶段25：@font-face（内联 data URI 字体）的最小实现。
+/* 阶段25/45：@font-face（内联 data URI + 外部 URL）的最小实现。
  *
  * 为什么需要它：eruda 的九个图标字体（luna-dom-viewer-icon、luna-icon 等）都是
  * `<style>` 里的 `@font-face { src: url(data:application/x-font-woff;base64,...) }`。
  * 引擎不认 @font-face 时，带 `font-family:luna-dom-viewer-icon` 的箭头就退化成
  * 系统字体的豆腐块（实测宽 6px），既不好看、命中区也只剩 6px，点不动树。
  *
- * 范围：只做"页面内联的 data URI"，格式支持 ttf/otf（sfnt 原样）、woff（zlib 表）
- * 与 woff2（阶段44，复用 Google woff2 + Brotli 解码器）。
- * 不做：外部 url（要网络栈与缓存）、unicode-range、变体字体。
+ * 范围：data URI 与外部 url(...)（http/https、file:///、相对路径），格式支持
+ * ttf/otf（sfnt 原样）、woff（zlib 表）与 woff2（阶段44，复用 Google woff2 + Brotli）。
+ * 外部字体按 URL 缓存，DOM 重建不会重复下载；不做 unicode-range、变体字体。
  * 遇到不支持的来源一律打一条 stderr 后跳过，绝不把坏字节塞给 stb_truetype。 */
 
 #include "font_face.h"
+#include "net_win.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -18,6 +19,7 @@
 #include <string.h>
 
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -38,9 +40,11 @@ struct face_entry
 };
 
 std::map<std::string, face_entry> g_faces;
-int                               g_generation = 0;
-int                               g_registered = 0;
-int                               g_skipped    = 0;
+std::map<std::string, std::vector<unsigned char>> g_external_cache; /* key = base|url */
+std::set<std::string>                             g_external_failed;
+int                                               g_generation = 0;
+int                                               g_registered = 0;
+int                                               g_skipped    = 0;
 
 std::string lower_ascii(const std::string &in)
 {
@@ -102,6 +106,127 @@ std::string normalize_family(const std::string &raw)
         out.push_back(c);
     }
     return lower_ascii(trim(out));
+}
+
+bool has_prefix_ci(const std::string &s, const char *prefix)
+{
+    size_t n = strlen(prefix);
+    return s.size() >= n && lower_ascii(s.substr(0, n)) == prefix;
+}
+
+bool is_http_url(const std::string &s)
+{
+    return has_prefix_ci(s, "http://") || has_prefix_ci(s, "https://");
+}
+
+/* 把 base 归一成目录：base 可以是目录，也可以是 HTML/CSS 文件 URL。
+ * 判断依据只看最后一段是否带 '.'（style.css / page.html），带就取父目录。
+ * 这样 <style> 传 base_dir、import_css 传完整 CSS URL 都能用同一套解析。 */
+std::string base_directory(const std::string &base)
+{
+    std::string b = trim(base);
+    if(b.empty()) return b;
+
+    size_t cut = b.find_first_of("?#");
+    std::string path = cut == std::string::npos ? b : b.substr(0, cut);
+
+    /* URL 只有 origin、没有路径（http://host:port）时本身就是目录，
+     * 不能按“最后一段带点”判成文件，否则会把端口里的点当成扩展名。 */
+    if(is_http_url(path))
+    {
+        size_t scheme_end = path.find("://");
+        size_t first_slash = path.find('/', scheme_end + 3);
+        if(first_slash == std::string::npos) return path;
+    }
+
+    size_t slash = path.find_last_of("/\\");
+    if(slash == std::string::npos)
+    {
+        /* 没有路径分隔符：`style.css` 在当前目录，`fonts` 是当前目录本身 */
+        return path.find('.') == std::string::npos ? path : std::string();
+    }
+
+    if(path.back() == '/' || path.back() == '\\') return path.substr(0, path.size() - 1);
+
+    std::string leaf = path.substr(slash + 1);
+    if(leaf.find('.') != std::string::npos) return path.substr(0, slash);
+    return path;
+}
+
+std::string join_url_path(const std::string &dir, const std::string &rel)
+{
+    if(dir.empty()) return rel;
+    std::string out = dir;
+    if(out.back() != '/' && out.back() != '\\') out.push_back('/');
+    out += rel;
+    return out;
+}
+
+/* 处理 `../` / `./`：只对 http(s) 用；本地路径交给 mini_ele_file_request 解析。 */
+std::string normalize_http_path(const std::string &url)
+{
+    /* 查询串/片段原样保留：CDN 字体常靠 ?v= / 签名参数区分资源。 */
+    size_t suffix_at = url.find_first_of("?#");
+    std::string url_path = suffix_at == std::string::npos ? url : url.substr(0, suffix_at);
+    std::string suffix   = suffix_at == std::string::npos ? std::string() : url.substr(suffix_at);
+
+    size_t scheme = url_path.find("://");
+    if(scheme == std::string::npos) return url;
+    size_t path_start = url_path.find('/', scheme + 3);
+    if(path_start == std::string::npos) return url;
+
+    std::string prefix = url_path.substr(0, path_start);
+    std::string rest   = url_path.substr(path_start);
+    std::vector<std::string> parts;
+    size_t i = 0;
+    while(i < rest.size())
+    {
+        size_t slash = rest.find('/', i);
+        std::string seg = rest.substr(i, slash == std::string::npos ? std::string::npos : slash - i);
+        if(seg == "..")
+        {
+            if(!parts.empty()) parts.pop_back();
+        } else if(!seg.empty() && seg != ".")
+        {
+            parts.push_back(seg);
+        }
+        if(slash == std::string::npos) break;
+        i = slash + 1;
+    }
+    std::string out = prefix;
+    for(size_t k = 0; k < parts.size(); ++k)
+    {
+        out += '/';
+        out += parts[k];
+    }
+    return out + suffix;
+}
+
+/* 外部字体 URL → 可请求的绝对 URL。本地相对路径返回空，由 file_request 用 base 拼。 */
+std::string resolve_external_url(const std::string &raw, const std::string &base)
+{
+    std::string v = trim(raw);
+    if(v.size() >= 2 && (v.front() == '"' || v.front() == '\'') && v.back() == v.front())
+        v = v.substr(1, v.size() - 2);
+    if(v.empty()) return v;
+
+    if(is_http_url(v)) return normalize_http_path(v);
+    if(v.rfind("//", 0) == 0 && is_http_url(base))
+    {
+        size_t colon = base.find(':');
+        return normalize_http_path(base.substr(0, colon + 1) + v);
+    }
+    if(v[0] == '/' && v.size() > 1 && v[1] != '/' && is_http_url(base))
+    {
+        /* 根相对路径：/fonts/a.woff2 取 origin，不是拼到当前目录。 */
+        size_t scheme = base.find("://");
+        size_t host_end = base.find('/', scheme + 3);
+        std::string origin = host_end == std::string::npos ? base : base.substr(0, host_end);
+        return normalize_http_path(origin + v);
+    }
+    if(is_http_url(base))
+        return normalize_http_path(join_url_path(base_directory(base), v));
+    return std::string(); /* 本地路径 */
 }
 
 /* base64 → 字节（忽略空白；遇非法字符即失败） */
@@ -320,6 +445,86 @@ bool looks_like_sfnt(const std::vector<unsigned char> &b)
            tag == 0x74797031u /* typ1 */;
 }
 
+/* 外部字体文件的格式以字节头为准，不看 URL 后缀（CDN 经常用无后缀地址）。 */
+std::string font_kind_from_magic(const std::vector<unsigned char> &b)
+{
+    if(b.size() >= 4 && memcmp(b.data(), "wOF2", 4) == 0) return "woff2";
+    if(b.size() >= 4 && memcmp(b.data(), "wOFF", 4) == 0) return "woff";
+    if(looks_like_sfnt(b)) return "ttf";
+    return std::string();
+}
+
+/* 取外部字体字节：http(s) 走 WinHTTP，其余交给 file_request（支持 file:/// 与相对路径）。
+ * 成功返回 1；失败返回 0 并写 why。结果按 base|url 缓存，DOM 重建不会重复下载。 */
+int load_external_font(const std::string &raw, const std::string &base,
+                       std::vector<unsigned char> &bytes, std::string &why)
+{
+    std::string v = trim(raw);
+    if(v.size() >= 2 && (v.front() == '"' || v.front() == '\'') && v.back() == v.front())
+        v = v.substr(1, v.size() - 2);
+    if(v.empty() || v.rfind("data:", 0) == 0 || lower_ascii(v.substr(0, 5)) == "data:")
+    {
+        why = "空 URL";
+        return 0;
+    }
+
+    std::string key = base + "|" + v;
+    auto cache = g_external_cache.find(key);
+    if(cache != g_external_cache.end())
+    {
+        bytes = cache->second;
+        return 1;
+    }
+    if(g_external_failed.count(key))
+    {
+        why = "之前取过但失败";
+        return 0;
+    }
+
+    std::string absolute = resolve_external_url(v, base);
+    char       *body     = nullptr;
+    int         len      = 0;
+    int         status   = 0;
+    char       *headers  = nullptr;
+    char        err[256] = {0};
+    int         rc       = -1;
+
+    if(!absolute.empty())
+    {
+        rc = mini_ele_http_request(absolute.c_str(), "GET", nullptr, nullptr, 0, 5000,
+                                   &body, &len, &status, &headers, nullptr, err, (int) sizeof(err));
+    } else
+    {
+        std::string local_base;
+        if(!is_http_url(base)) local_base = base_directory(base);
+        rc = mini_ele_file_request(local_base.c_str(), v.c_str(), &body, &len, &status, &headers,
+                                   err, (int) sizeof(err));
+    }
+
+    if(rc != 0 || status < 200 || status >= 300 || !body || len <= 0)
+    {
+        why = err[0] ? err : "取不到字体字节";
+        if(body) mini_ele_bytes_free(body);
+        if(headers) mini_ele_bytes_free(headers);
+        g_external_failed.insert(key);
+        return 0;
+    }
+    if(len > 8 * 1024 * 1024)
+    {
+        why = "字体超过 8 MB";
+        mini_ele_bytes_free(body);
+        mini_ele_bytes_free(headers);
+        g_external_failed.insert(key);
+        return 0;
+    }
+
+    bytes.assign((const unsigned char *) body, (const unsigned char *) body + len);
+    mini_ele_bytes_free(body);
+    mini_ele_bytes_free(headers);
+    g_external_cache[key] = bytes;
+    return 1;
+}
+
 void report_skip(const std::string &family, const std::string &why)
 {
     g_skipped++;
@@ -330,10 +535,11 @@ void report_skip(const std::string &family, const std::string &why)
 
 extern "C" {
 
-int font_face_scan_css(const char *css, size_t len)
+int font_face_scan_css_with_base(const char *css, size_t len, const char *base_url)
 {
     if(!css || len == 0) return 0;
     std::string text(css, len);
+    std::string base = base_url ? base_url : "";
 
     int added = 0;
     size_t pos = 0;
@@ -439,8 +645,18 @@ int font_face_scan_css(const char *css, size_t len)
             int                        rc = data_uri_to_bytes(url_value, bytes, kind);
             if(rc == 0)
             {
-                report_skip(family, "src 不是 data: 内联字体（外部 url 未支持）");
-                continue;
+                std::string why;
+                if(!load_external_font(url_value, base, bytes, why))
+                {
+                    report_skip(family, "外部字体取不到：" + why);
+                    continue;
+                }
+                kind = font_kind_from_magic(bytes);
+                if(kind.empty())
+                {
+                    report_skip(family, "外部字体不是 ttf/otf/woff/woff2");
+                    continue;
+                }
             }
             if(rc < 0)
             {
@@ -476,7 +692,8 @@ int font_face_scan_css(const char *css, size_t len)
 
             face_entry e;
             e.family = family;
-            e.source = kind + " " + std::to_string((unsigned long long) sfnt.size()) + " 字节 → sfnt";
+            e.source = (rc == 0 ? "external " : "") + kind + " " +
+                       std::to_string((unsigned long long) sfnt.size()) + " 字节 → sfnt";
             e.bytes.swap(sfnt);
 
             /* 同一份 CSS 每次重建都会再扫一遍：字节一样就别动注册表，
@@ -500,6 +717,11 @@ int font_face_scan_css(const char *css, size_t len)
     return added;
 }
 
+int font_face_scan_css(const char *css, size_t len)
+{
+    return font_face_scan_css_with_base(css, len, nullptr);
+}
+
 int font_face_lookup(const char *family, const unsigned char **bytes, int *len)
 {
     if(!family || !family[0]) return 0;
@@ -516,6 +738,8 @@ int font_face_generation(void) { return g_generation; }
 void font_face_clear(void)
 {
     g_faces.clear();
+    g_external_cache.clear();
+    g_external_failed.clear();
     g_generation++;
     g_registered = 0;
     g_skipped    = 0;

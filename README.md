@@ -23,8 +23,8 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 
 “现代 Web 的主流网页能跑”按三层解释，避免把目标误读成“和 Chromium 一样”：
 
-- **A 层，必须可用**：现代管理后台/SPA 的常见栈。ES2020、ESM、fetch/XHR、表单、history/hash 路由、CSS 变量/flex/grid、SVG、Canvas 2D、localStorage/sessionStorage、统一且可持久化的 cookie jar、外部样式与脚本、gzip、UTF-8/GBK 页面。
-- **B 层，尽快补齐**：外部 `@font-face`（内联 woff2 已支持）、WebSocket、CORS 预检、缓存、iframe、`position: sticky`、阴影/滤镜/动画过渡、窗口消息桥。
+- **A 层，必须可用**：现代管理后台/SPA 的常见栈。ES2020、ESM、fetch/XHR、表单、history/hash 路由、CSS 变量/flex/grid、SVG、Canvas 2D、localStorage/sessionStorage、统一且可持久化的 cookie jar、外部样式与脚本、gzip、UTF-8/GBK 页面、内联与外部 `@font-face`（ttf/otf/woff1/woff2）。
+- **B 层，尽快补齐**：WebSocket、CORS 预检、缓存、iframe、`position: sticky`、阴影/滤镜/动画过渡、窗口消息桥。
 - **C 层，明确后置**：WebGL、WebAudio、WebRTC、IndexedDB、Workers/Service Worker、成熟音视频、完整 CDP 调试。
 
 不在范围内：像素级复刻 Chromium、DRM/受保护媒体、依赖 Chromium 私有 API 的页面、完整 DevTools 协议。详细清单见 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)。
@@ -120,7 +120,7 @@ webglance/
 
 1. 嵌入 API 第二阶段已落地：HTTP/异步导航、协作式取消、`LOAD_PROGRESS`、宿主输入/焦点自检、MSVC `.lib`；
 2. cookie 已统一并落盘：网络请求、`document.cookie`、302 跳转共用一份 jar，HttpOnly 不暴露给脚本；
-3. 外部字体 URL、WebSocket、CORS 等主流站点高频缺口（内联 woff2 已支持）；
+3. WebSocket、CORS 等主流站点高频缺口（外部字体 URL 已接，内联与外部 woff2 均支持）；
 4. `window.open` / `postMessage` 的窗口与消息桥；
 5. 以真实站点和管理后台组成固定验收集。
 

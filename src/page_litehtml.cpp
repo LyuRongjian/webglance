@@ -14,7 +14,7 @@
 #include "lexbor_bridge.h"
 #include "render_olive.h"
 #include "eruda_asset.h" /* 阶段24：内嵌的 Eruda 3.4.3（DevTools 面板） */
-#include "font_face.h"   /* 阶段25：@font-face（内联 data URI 字体） */
+#include "font_face.h"   /* 阶段25/45：@font-face（内联 data URI 与外部 URL 字体） */
 
 /* 阶段17 第二十六片：SVG 图标要把 DOM 子树序列化回独立 SVG。这里直接读 Lexbor 的
  * 公开 C API（只读，不碰第三方源码）。 */
@@ -1348,6 +1348,7 @@ class olive_container : public document_container
                 text.assign(body, (size_t) len);
                 baseurl = path;
                 resolve_css_vars(text, css_vars);
+                font_face_scan_css_with_base(text.c_str(), text.size(), path.c_str());
             }
             else
             {
@@ -1363,6 +1364,7 @@ class olive_container : public document_container
             text    = read_text_file(path);
             /* 样式表一进来就展开 var()：litehtml 不认变量，晚一步就整条声明失效。 */
             resolve_css_vars(text, css_vars);
+            font_face_scan_css_with_base(text.c_str(), text.size(), path.c_str());
         } else
         {
             std::fprintf(stderr, "[page] @import 失败：%s\n", path.c_str());
@@ -2213,7 +2215,8 @@ page_t *page_create(const char *html, int width, int height, const page_options 
                 /* 阶段12 第三片：`<input value="abc">` 的初值要变成它的文本子节点才能被排版。
                  * 这一步在建树之前做，第一次画出来就有值，不需要等焦点。 */
                 mini_ele::lexbor_init_input_values(mini_ele::lexbor_document_node(p->lex));
-                p->doc = mini_ele::lexbor_build_document(p->lex, p->cont, litehtml::master_css, {}, &p->map);
+                p->doc = mini_ele::lexbor_build_document(p->lex, p->cont, litehtml::master_css, {}, &p->map,
+                                                          p->cont->base_dir);
                 if(p->doc)
                 {
                     std::fprintf(stderr, "[page] 解析器 = Lexbor（阶段3/4），litehtml 只做布局与绘制\n");
@@ -2302,7 +2305,8 @@ page_t *page_create(const char *html, int width, int height, const page_options 
         if(dirty)
         {
             document::ptr rebuilt =
-                mini_ele::lexbor_build_document(p->lex, p->cont, litehtml::master_css, {}, &p->map);
+                mini_ele::lexbor_build_document(p->lex, p->cont, litehtml::master_css, {}, &p->map,
+                                                p->cont->base_dir);
             if(rebuilt)
             {
                 p->doc = rebuilt;
@@ -2782,7 +2786,8 @@ static int rebuild_if_dirty(page *p)
     scroll_state_save(p);
 
     document::ptr rebuilt =
-        mini_ele::lexbor_build_document(p->lex, p->cont, litehtml::master_css, {}, &p->map);
+        mini_ele::lexbor_build_document(p->lex, p->cont, litehtml::master_css, {}, &p->map,
+                                        p->cont->base_dir);
     if(!rebuilt)
     {
         std::fprintf(stderr, "[page] 事件改了 DOM 但重建失败，保留旧渲染树\n");
@@ -4734,7 +4739,8 @@ int page_rebuild_bench(page_t *p, int n)
     for(int i = 0; i < n; ++i)
     {
         litehtml::document::ptr d =
-            mini_ele::lexbor_build_document(p->lex, p->cont, litehtml::master_css, {}, &p->map);
+            mini_ele::lexbor_build_document(p->lex, p->cont, litehtml::master_css, {}, &p->map,
+                                            p->cont->base_dir);
         if(!d) return i;
         p->doc = d; /* 旧的在这里掉 refcount */
         p->doc->render((pixel_t) p->width);
@@ -4749,7 +4755,8 @@ int page_build_only_bench(page_t *p, int n)
     for(int i = 0; i < n; ++i)
     {
         litehtml::document::ptr d =
-            mini_ele::lexbor_build_document(p->lex, p->cont, litehtml::master_css, {}, &p->map);
+            mini_ele::lexbor_build_document(p->lex, p->cont, litehtml::master_css, {}, &p->map,
+                                            p->cont->base_dir);
         if(!d) return i;
         p->doc = d;
     }

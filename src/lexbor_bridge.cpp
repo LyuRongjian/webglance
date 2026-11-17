@@ -430,8 +430,10 @@ void append_text_node(lxb_dom_node_t* node, const document::ptr& doc, element::p
         [&](const char* space) { parent->appendChild(std::make_shared<el_space>(space, doc)); });
 }
 
-/* 递归构建：把 Lexbor 的 parent 节点的子节点翻成 litehtml 子元素，挂到 lite_parent 上 */void build_children(lxb_dom_node_t* lex_parent, const document::ptr& doc, element::ptr lite_parent,
-                    document_container* container, bool split, element_node_map* map)
+/* 递归构建：把 Lexbor 的 parent 节点的子节点翻成 litehtml 子元素，挂到 lite_parent 上 */
+void build_children(lxb_dom_node_t* lex_parent, const document::ptr& doc, element::ptr lite_parent,
+                    document_container* container, bool split, element_node_map* map,
+                    const std::string& base_url)
 {
     for(lxb_dom_node_t* child = lex_parent->first_child; child; child = child->next)
     {
@@ -466,7 +468,7 @@ void append_text_node(lxb_dom_node_t* node, const document::ptr& doc, element::p
                     collect_text(child, css);
                     /* 阶段25：先按原文扫 @font-face（内联 data URI 字体）。必须赶在
                      * 下面两条改写之前——它们只认选择器与声明，对 at-rule 没有保证。 */
-                    if(!css.empty()) font_face_scan_css(css.c_str(), css.size());
+                    if(!css.empty()) font_face_scan_css_with_base(css.c_str(), css.size(), base_url.c_str());
                     css = strip_contentless_pseudo_css(expand_inset_shorthand(css));
                     if(!css.empty()) created->appendChild(std::make_shared<el_text>(css.c_str(), doc));
                     if(lite_parent) lite_parent->appendChild(created);
@@ -475,7 +477,7 @@ void append_text_node(lxb_dom_node_t* node, const document::ptr& doc, element::p
 
                 /* <script> 里的文本不参与分词（create_node 里显式置 parseTextNode=false） */
                 bool child_split = split && tag != "script";
-                build_children(child, doc, created, container, child_split, map);
+                build_children(child, doc, created, container, child_split, map, base_url);
 
                 if(lite_parent) lite_parent->appendChild(created);
             }
@@ -521,7 +523,7 @@ void append_text_node(lxb_dom_node_t* node, const document::ptr& doc, element::p
 
 litehtml::document::ptr lexbor_build_document(lxb_html_document_t* lex_doc, litehtml::document_container* container,
                                               const std::string& master_styles, const std::string& user_styles,
-                                              element_node_map* map)
+                                              element_node_map* map, const std::string& base_url)
 {
     if(!lex_doc || !container) return nullptr;
     if(map) map->clear();
@@ -550,7 +552,7 @@ litehtml::document::ptr lexbor_build_document(lxb_html_document_t* lex_doc, lite
         if(created)
         {
             if(map) map->emplace_back(created.get(), child);
-            build_children(child, doc, created, container, true, map);
+            build_children(child, doc, created, container, true, map, base_url);
             root = created; /* 后出现的覆盖先出现的，与 gumbo 取 back() 一致 */
         }
     }

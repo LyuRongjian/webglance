@@ -42,12 +42,14 @@ void lexbor_free_document(lxb_html_document_t* document);
 
 /* 把 Lexbor DOM 翻成 litehtml 文档（含 finalize）。失败返回 nullptr。
  * 不销毁 Lexbor 文档——调用方可能还要继续改 DOM 再重建。
- * map 可传 nullptr；传了就把每个建出来的元素记进对照表。 */
+ * map 可传 nullptr；传了就把每个建出来的元素记进对照表。
+ * base_url 用于解析 <style> 里 @font-face 的相对字体 URL；传空则只认绝对 URL。 */
 litehtml::document::ptr lexbor_build_document(lxb_html_document_t*  document,
                                               litehtml::document_container* container,
                                               const std::string&    master_styles = litehtml::master_css,
                                               const std::string&    user_styles   = {},
-                                              element_node_map*     map           = nullptr);
+                                              element_node_map*     map           = nullptr,
+                                              const std::string&    base_url      = {});
 
 /* 在对照表里查元素对应的 Lexbor 节点；查不到（匿名盒、文本片段）就顺着 parent 往上找。 */
 lxb_dom_node_t* lexbor_node_for_element(const element_node_map& map, const litehtml::element* element);

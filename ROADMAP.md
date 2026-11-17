@@ -65,7 +65,7 @@
 
 ## 阶段 3：主流前端高频缺口
 
-- 外部 `@font-face` 加载（内联 woff2 解码已完成）；
+- ~~外部 `@font-face` 加载~~（已完成：内联/外部、ttf/otf/woff1/woff2、相对路径与 HTTP、按 URL 缓存）；
 - `position: sticky`；
 - `box-shadow` / `filter` / 基础 transition/animation；
 - iframe 渲染与嵌入；

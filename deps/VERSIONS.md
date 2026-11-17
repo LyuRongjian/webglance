@@ -1484,3 +1484,31 @@ woff2 提前返回 -1，新增 `woff2_to_sfnt()`，用 `WOFF2StringOut` 限 64 M
 `deps/woff2` 裁剪后 49 文件、898,415 字节。
 
 边界：仍只处理内联 `data:` URI；外部 `url()` 字体没有接网络加载与缓存。
+
+## 阶段45（外部 @font-face）：相对路径、HTTP 与按 URL 缓存
+
+`src/font_face.cpp` 新增 `font_face_scan_css_with_base(css, len, base_url)`，旧
+`font_face_scan_css` 保留为空 base 包装。外部 `url(...)` 支持 http(s)、`file:///`
+与相对路径：http(s) 复用 `mini_ele_http_request`（GET、5000 ms、8 MB 上限），
+本地复用 `mini_ele_file_request`；格式按字节头判断（`wOF2`/`wOFF`/sfnt），不依赖
+URL 后缀。成功结果按 `base|url` 缓存在进程内存，失败也缓存，`font_face_clear()` 一并清空。
+
+base URL 已接进两条入口：
+- `lexbor_build_document(...)` 新增 `base_url` 参数，`build_children` 逐层透传，
+  处理 `<style>` 里的相对字体 URL；
+- `page_litehtml.cpp` 的 `import_css` 在拿到外部 CSS 文本后以 CSS 自身 URL 为 base 扫描。
+
+验收（均 exit 0，stderr 均出现 `[font-face] 登记 ...（external woff2 ...）`）：
+- `webglance_embed_host --capture _s45_ext.html`：同目录相对 `_roboto.woff2`；
+- `--capture _s45_ext_file.html`：`file:///C:/.../_roboto.woff2`；
+- `--capture-url http://127.0.0.1:18124/_s45_ext_http.html`：HTTP 相对字体；
+- `--capture-url http://127.0.0.1:18124/_s45_ext_link.html`：外部 CSS 内相对字体；
+- `--selftest-js` / `--selftest-ui` / `--selftest-tray` / `--selftest-input`；
+- HTTP 回归 `/`、`/gbk`、`/gbk-meta`、`/gzip`、`/redirect`、`/cookie-page`、
+  `/cookie-read-page`，异步/取消/进度/两条 cookie 自检全部 exit 0。
+
+体积：`webglance.dll` 11,949,070 → **11,970,062** 字节（+10,992）；
+`webglance.exe` 12,965,390 → **12,987,406** 字节（+22,016）。
+
+边界：`unicode-range`、可变字体轴、外部字体的磁盘缓存/TTL 仍未做；外部字体
+暂时只缓存在进程内存，页面销毁即释放。

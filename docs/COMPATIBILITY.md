@@ -35,7 +35,7 @@
 
 | 缺口 | 影响 | 当前状态 |
 | --- | --- | --- |
-| 外部 `@font-face` / woff2 | 使用在线字体的站点字体回退，字形和排版偏差 | 内联 `data:` 的 ttf/otf/woff1/woff2 已支持；外部 URL 字体未接 |
+| `unicode-range` / 变体字体 | 多语言分区字体、可变字重/字宽的精细排版 | 内联与外部 ttf/otf/woff1/woff2 已支持；`unicode-range` 与可变字体轴未接 |
 | 阿拉伯/希伯来等 RTL 文本 | 字形有回退字体但按 LTR 顺序逐字绘制，连写和 RTL 重排不正确 | 字体回退到 Tahoma；没有 bidi/shaping |
 | cookie 的 SameSite / PSL / 多进程并发 | 跨站请求的 cookie 发送策略、二级域名边界、多个实例同时写 jar 不精确 | 基础 cookie 已统一并持久化；SameSite/Public Suffix List 未做，最后写入者胜 |
 | 宿主 API 的 HTTP 导航已有同步/异步两种 | 异步有 `LOAD_PROGRESS` 和协作式取消，但连接/发送/接收阻塞时进度不能推进、取消要等超时；同步仍会占住 UI 线程 | 已支持 HTTP/302/charset/gzip；进度只统计网络层已收字节 |
@@ -68,7 +68,6 @@
 
 ### B 层：现代内容页 / 常见站点（尽快补齐）
 
-- 外部字体、woff2；
 - WebSocket 推送；
 - 跨域 API（预检、凭证）；
 - iframe 嵌入；
