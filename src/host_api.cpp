@@ -53,6 +53,7 @@ struct nav_job
     std::string error;
 
     std::atomic<bool> done{false};
+    std::atomic<int>  cancel{0};
 };
 
 struct webglance_impl
@@ -389,6 +390,11 @@ static std::string url_dir(const std::string &url)
 }
 
 /* 后台线程只做抓取和 charset 解码；不碰 HWND、page、回调。 */
+static int nav_is_canceled(void *ctx)
+{
+    return static_cast<nav_job *>(ctx)->cancel.load() ? 1 : 0;
+}
+
 static void perform_nav_job(std::shared_ptr<nav_job> job)
 {
     char *body = nullptr;
@@ -398,9 +404,10 @@ static void perform_nav_job(std::shared_ptr<nav_job> job)
     int   status = 0;
     char  request_error[256] = {0};
 
-    int rc = mini_ele_http_request(job->request.c_str(), "GET", nullptr, nullptr, 0,
-                                   job->timeout_ms, &body, &len, &status, &headers,
-                                   &final_raw, request_error, (int) sizeof(request_error));
+    int rc = mini_ele_http_request_cancelable(job->request.c_str(), "GET", nullptr, nullptr, 0,
+                                              job->timeout_ms, &body, &len, &status, &headers,
+                                              &final_raw, request_error, (int) sizeof(request_error),
+                                              nav_is_canceled, job.get());
 
     std::string html;
     std::string final_url;
@@ -410,8 +417,11 @@ static void perform_nav_job(std::shared_ptr<nav_job> job)
     if(rc != 0 || status < 200 || status >= 300 || !body || len < 0)
     {
         char buf[512];
-        std::snprintf(buf, sizeof(buf), "navigate: %s (HTTP %d, %s)", job->source.c_str(),
-                      status, request_error[0] ? request_error : "request failed");
+        if(rc == -2)
+            std::snprintf(buf, sizeof(buf), "navigate: canceled (%s)", job->source.c_str());
+        else
+            std::snprintf(buf, sizeof(buf), "navigate: %s (HTTP %d, %s)", job->source.c_str(),
+                          status, request_error[0] ? request_error : "request failed");
         error = buf;
     }
     else
@@ -925,6 +935,14 @@ WEBGLANCE_API int webglance_is_loading(webglance_t *handle)
 {
     webglance_impl *h = reinterpret_cast<webglance_impl *>(handle);
     return (h && h->nav) ? 1 : 0;
+}
+
+WEBGLANCE_API int webglance_cancel_navigation(webglance_t *handle)
+{
+    webglance_impl *h = reinterpret_cast<webglance_impl *>(handle);
+    if(!h || !h->nav) return -1;
+    h->nav->cancel.store(1);
+    return 0;
 }
 
 WEBGLANCE_API int webglance_navigate(webglance_t *handle, const char *url)

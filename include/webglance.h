@@ -90,6 +90,11 @@ WEBGLANCE_API int webglance_navigate_async(webglance_t *handle, const char *url)
 /* 是否有异步导航在途（含已抓完、等待 UI 线程处理结果的短暂窗口）。 */
 WEBGLANCE_API int webglance_is_loading(webglance_t *handle);
 
+/* 请求取消当前异步导航。返回 0 表示已标记取消，-1 表示没有在途导航。
+ * 取消是协作式的：已经阻塞在连接/发送/接收时不会立刻打断，最长等一个
+ * http_timeout_ms；取消结果仍通过 LOAD_FINISHED(-1) 回到创建线程。 */
+WEBGLANCE_API int webglance_cancel_navigation(webglance_t *handle);
+
 /* 调整子窗口和页面视口。返回 0 成功。 */
 WEBGLANCE_API int webglance_resize(webglance_t *handle, int width, int height);
 

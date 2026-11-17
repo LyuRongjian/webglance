@@ -5,6 +5,7 @@
  * --selftest：不显示窗口，加载页面、跑一小段消息循环、读标题并执行 document.title，成功退出 0。
  * --selftest-url：同上，但走 webglance_navigate 抓 HTTP 文档。
  * --selftest-url-async：走 webglance_navigate_async，等到 is_loading 清零再检查。
+ * --selftest-url-cancel：对慢响应启动异步导航后立刻取消，验证错误回到 UI 线程。
  * --capture：不显示窗口，把子窗口当前帧保存为 BMP；--capture-url 走 HTTP。
  *
  * 这个文件只依赖 include/webglance.h 的 C ABI；它证明“外部宿主 + DLL + 子 HWND”这条路径，
@@ -336,6 +337,53 @@ static int run_selftest(const char *path)
     return ok;
 }
 
+static int run_selftest_url_cancel(const char *url)
+{
+    HWND parent = make_parent(1000, 700, 0);
+    if(!parent) return 2;
+
+    webglance_options opts;
+    std::memset(&opts, 0, sizeof(opts));
+    opts.width  = 1000;
+    opts.height = 700;
+    opts.background = 0xFFFFFFFFu;
+
+    g_page = webglance_create(parent, &opts, on_event, nullptr);
+    if(!g_page)
+    {
+        DestroyWindow(parent);
+        return 3;
+    }
+
+    if(webglance_navigate_async(g_page, url) != 0)
+    {
+        std::fprintf(stderr, "[host] cancel-selftest: start failed: %s\n", webglance_last_error(g_page));
+        webglance_destroy(g_page);
+        g_page = nullptr;
+        DestroyWindow(parent);
+        return 4;
+    }
+    int cancel_rc = webglance_cancel_navigation(g_page);
+    DWORD started = GetTickCount();
+    while(webglance_is_loading(g_page) && GetTickCount() - started < 5000)
+        pump_for(50);
+
+    const char *err = webglance_last_error(g_page);
+    int still_loading = webglance_is_loading(g_page);
+    int canceled_ok = cancel_rc == 0 && !still_loading && err && std::strstr(err, "cancel") != nullptr;
+
+    std::printf("url=%s\n", url);
+    std::printf("cancel-return=%d\n", cancel_rc);
+    std::printf("is-loading-after=%d\n", still_loading);
+    std::printf("last-error=%s\n", err[0] ? err : "(empty)");
+    std::printf("check url-cancel=%s\n", canceled_ok ? "ok" : "FAIL");
+
+    webglance_destroy(g_page);
+    g_page = nullptr;
+    DestroyWindow(parent);
+    return canceled_ok ? 0 : 5;
+}
+
 static int run_selftest_url(const char *url, const char *expect_href,
                             const char *expect_title, const char *expect_body,
                             bool async_nav)
@@ -502,6 +550,11 @@ int main(int, char **)
                                 args.size() >= 5 ? args[4].c_str() : "",
                                 args.size() >= 6 ? args[5].c_str() : "",
                                 true);
+    }
+
+    if(args.size() >= 3 && args[1] == "--selftest-url-cancel")
+    {
+        return run_selftest_url_cancel(args[2].c_str());
     }
 
     if(args.size() >= 3 && args[1] == "--selftest")

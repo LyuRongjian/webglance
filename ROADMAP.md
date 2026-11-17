@@ -25,16 +25,16 @@
 - 子 HWND 嵌入模式，内部 DIB + `BitBlt`，16ms 定时器驱动 `page_tick`；
 - `load_html` / `load_file` / `navigate` / `navigate_async` / `resize` / `eval` / `title` / `last_error` / `repaint`；
 - `navigate` 已接 HTTP/HTTPS、302 最终 URL、响应头/`<meta>` charset、gzip、相对资源基准；
-- `navigate_async` 后台线程抓取，结果回 UI 线程建页；`is_loading` 查询在途状态；
+- `navigate_async` 后台线程抓取，结果回 UI 线程建页；`is_loading` 查询在途状态，`cancel_navigation` 做协作式取消；
 - 加载、标题、console、导航意图、新标签、错误事件回调；
-- 示例宿主 `samples/embed_host`，带 `--selftest`、`--selftest-url`、`--selftest-url-async` 与 `--capture`；
+- 示例宿主 `samples/embed_host`，带 `--selftest`、`--selftest-url`、`--selftest-url-async`、`--selftest-url-cancel` 与 `--capture`；
 - 自检：正文 775 字符、`1+1=2`、异常返回 -1、缩放 800x600、内存 HTML 标题/正文；
-- HTTP fixture 自检：同步/异步 200、302、GBK 响应头、GBK meta、gzip、相对 fetch；
+- HTTP fixture 自检：同步/异步 200、302、GBK 响应头、GBK meta、gzip、相对 fetch、`/slow` 取消；
 - 抓图 `docs/evidence/embed-host.png` 证明 DLL 子窗口真的绘制了页面。
 
 仍未完成：
 
-- 异步导航没有取消、进度和加载中状态；销毁句柄会等待抓取结束；
+- 异步导航没有进度和加载中状态；取消在连接/发送/接收阻塞时需要等超时；
 - 输入/焦点只做了消息映射，没有宿主级自动化验收；
 - 没有 MSVC `.lib`；
 - 没有多实例/压力测试，没有进程隔离。

@@ -417,7 +417,8 @@ HINTERNET http_session()
 
 int do_http(const char *url, const char *method, const char *headers, const char *body, int body_len,
             int timeout_ms, char **out_body, int *out_len, int *out_status, char **out_headers,
-            char **out_final_url, char *err, int errcap)
+            char **out_final_url, char *err, int errcap,
+            int (*is_canceled)(void *ctx), void *cancel_ctx)
 {
     *out_body = nullptr;
     *out_len = 0;
@@ -428,6 +429,11 @@ int do_http(const char *url, const char *method, const char *headers, const char
     {
         set_err(err, errcap, "fetch：URL 为空");
         return -1;
+    }
+    if(is_canceled && is_canceled(cancel_ctx))
+    {
+        set_err(err, errcap, "fetch：已取消");
+        return -2;
     }
     if(timeout_ms <= 0) timeout_ms = 10000;
 
@@ -475,6 +481,12 @@ int do_http(const char *url, const char *method, const char *headers, const char
         set_err(err, errcap, http_error_text("WinHttpConnect", GetLastError()));
         return -1;
     }
+    if(is_canceled && is_canceled(cancel_ctx))
+    {
+        set_err(err, errcap, "fetch：已取消");
+        WinHttpCloseHandle(connect);
+        return -2;
+    }
 
     DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
     std::wstring wmethod = widen(method && method[0] ? method : "GET");
@@ -512,6 +524,13 @@ int do_http(const char *url, const char *method, const char *headers, const char
     /* 请求体按**字节**发出去（UTF-8 原样），不转宽字符：WinHTTP 发的是原始字节，
      * 转成 UTF-16 只会把内容发错。头是另一回事——WinHTTP 的头确实要宽字符。 */
     bool        has_body = body && body_len > 0 && method_upper != "GET" && method_upper != "HEAD";
+    if(is_canceled && is_canceled(cancel_ctx))
+    {
+        set_err(err, errcap, "fetch：已取消");
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connect);
+        return -2;
+    }
     BOOL        ok       = WinHttpSendRequest(request,
                                               wheaders.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : wheaders.c_str(),
                                               wheaders.empty() ? 0 : (DWORD) wheaders.size(),
@@ -532,6 +551,13 @@ int do_http(const char *url, const char *method, const char *headers, const char
         WinHttpCloseHandle(request);
         WinHttpCloseHandle(connect);
         return -1;
+    }
+    if(is_canceled && is_canceled(cancel_ctx))
+    {
+        set_err(err, errcap, "fetch：已取消");
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connect);
+        return -2;
     }
 
     DWORD status = 0;
@@ -561,6 +587,15 @@ int do_http(const char *url, const char *method, const char *headers, const char
         chunk.resize(64 * 1024);
         while(true)
         {
+            if(is_canceled && is_canceled(cancel_ctx))
+            {
+                set_err(err, errcap, "fetch：已取消");
+                WinHttpCloseHandle(request);
+                WinHttpCloseHandle(connect);
+                std::free(*out_headers);
+                *out_headers = nullptr;
+                return -2;
+            }
             DWORD read = 0;
             if(!WinHttpReadData(request, chunk.data(), (DWORD) chunk.size(), &read))
             {
@@ -932,10 +967,30 @@ extern "C" int mini_ele_http_request(const char *url, const char *method, const 
     if(err && errcap > 0) err[0] = '\0';
 #ifdef _WIN32
     return do_http(url, method, headers, body, body_len, timeout_ms, out_body, out_len, out_status, out_headers,
-                   out_final_url, err, errcap);
+                   out_final_url, err, errcap, nullptr, nullptr);
 #else
     (void) url; (void) method; (void) headers; (void) body; (void) body_len; (void) timeout_ms;
     (void) out_body; (void) out_len; (void) out_status; (void) out_headers; (void) out_final_url;
+    if(err && errcap > 0) std::snprintf(err, (size_t) errcap, "HTTP 只支持 Windows");
+    return -1;
+#endif
+}
+
+extern "C" int mini_ele_http_request_cancelable(const char *url, const char *method, const char *headers,
+                                                const char *body, int body_len, int timeout_ms,
+                                                char **out_body, int *out_len, int *out_status,
+                                                char **out_headers, char **out_final_url,
+                                                char *err, int errcap,
+                                                int (*is_canceled)(void *ctx), void *cancel_ctx)
+{
+    if(err && errcap > 0) err[0] = '\0';
+#ifdef _WIN32
+    return do_http(url, method, headers, body, body_len, timeout_ms, out_body, out_len, out_status, out_headers,
+                   out_final_url, err, errcap, is_canceled, cancel_ctx);
+#else
+    (void) url; (void) method; (void) headers; (void) body; (void) body_len; (void) timeout_ms;
+    (void) out_body; (void) out_len; (void) out_status; (void) out_headers; (void) out_final_url;
+    (void) is_canceled; (void) cancel_ctx;
     if(err && errcap > 0) std::snprintf(err, (size_t) errcap, "HTTP 只支持 Windows");
     return -1;
 #endif

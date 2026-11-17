@@ -10,11 +10,13 @@
   /final        重定向目标，title=redirect-title
   /gbk          Content-Type: text/html; charset=gbk
   /gbk-meta     无 charset 响应头，文档内 <meta charset="gbk">
+  /slow         延迟 1 秒返回，用于验证异步导航取消
 """
 
 import argparse
 import gzip
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = (
@@ -79,6 +81,12 @@ class Handler(BaseHTTPRequestHandler):
             packed = gzip.compress(ROOT)
             self.send_bytes(packed, "text/html; charset=utf-8",
                             extra={"Content-Encoding": "gzip"})
+        elif path == "/slow":
+            time.sleep(1.0)
+            self.send_bytes(
+                b"<!doctype html><html><head><title>slow-title</title></head>"
+                b"<body><p>slow-body</p></body></html>",
+                "text/html; charset=utf-8")
         else:
             self.send_bytes(b"<h1>not found</h1>", "text/html; charset=utf-8", status=404)
 
