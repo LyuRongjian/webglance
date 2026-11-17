@@ -15,6 +15,7 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 - 首次构建：`build\webglance.exe`，约 11.99 MB。
 - 宿主嵌入：`build\webglance.dll` + `include\webglance.h` + `webglance_embed_host.exe` 最小闭环已落地；子 HWND 渲染、加载、求值、缩放、事件回调都有自检与抓图证据。
 - 宿主导航：`webglance_navigate` 支持同步 HTTP/HTTPS、302 最终 URL、响应头/`<meta>` charset、gzip 和相对资源基准；`webglance_navigate_async` 把抓取放到后台线程，`webglance_is_loading` 查在途状态，`webglance_cancel_navigation` 做协作式取消。
+- 登录态：网络层与 `document.cookie` 共用一份 cookie jar，支持 `Domain` / `Path` / `Expires` / `Max-Age` / `Secure` / `HttpOnly`；302 逐跳写入并带出 cookie；服务端 Set-Cookie 与页面 JS 写入落盘到 `%LOCALAPPDATA%\webglance\cookies.dat`，重启进程仍保持。
 - 三套自检：`--selftest-js`、`--selftest-ui`、`--selftest-tray`。
 - 已继承：HTML/CSS 布局与绘制、ESM、fetch/XHR、302/charset、gzip、CSS 变量/grid/flex、SVG 基础、Canvas 2D、WASM SIMD/GC、多标签、托盘、Eruda 面板、便携打包。
 
@@ -22,8 +23,8 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 
 “现代 Web 的主流网页能跑”按三层解释，避免把目标误读成“和 Chromium 一样”：
 
-- **A 层，必须可用**：现代管理后台/SPA 的常见栈。ES2020、ESM、fetch/XHR、表单、history/hash 路由、CSS 变量/flex/grid、SVG、Canvas 2D、localStorage/sessionStorage、外部样式与脚本、gzip、UTF-8/GBK 页面。
-- **B 层，尽快补齐**：外部 `@font-face`（尤其 woff2）、统一且可持久化的 cookie jar、WebSocket、CORS 预检、缓存、iframe、`position: sticky`、阴影/滤镜/动画过渡、窗口消息桥。
+- **A 层，必须可用**：现代管理后台/SPA 的常见栈。ES2020、ESM、fetch/XHR、表单、history/hash 路由、CSS 变量/flex/grid、SVG、Canvas 2D、localStorage/sessionStorage、统一且可持久化的 cookie jar、外部样式与脚本、gzip、UTF-8/GBK 页面。
+- **B 层，尽快补齐**：外部 `@font-face`（尤其 woff2）、WebSocket、CORS 预检、缓存、iframe、`position: sticky`、阴影/滤镜/动画过渡、窗口消息桥。
 - **C 层，明确后置**：WebGL、WebAudio、WebRTC、IndexedDB、Workers/Service Worker、成熟音视频、完整 CDP 调试。
 
 不在范围内：像素级复刻 Chromium、DRM/受保护媒体、依赖 Chromium 私有 API 的页面、完整 DevTools 协议。详细清单见 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)。
@@ -79,6 +80,8 @@ python tests\http_fixture.py --port 18123
 .\webglance_embed_host.exe --selftest-url-cancel http://127.0.0.1:18123/slow
 .\webglance_embed_host.exe --selftest-url-progress http://127.0.0.1:18123/big
 .\webglance_embed_host.exe --selftest-input
+.\webglance_embed_host.exe --selftest-cookie http://127.0.0.1:18123/cookie-page
+.\webglance_embed_host.exe --selftest-cookie-read http://127.0.0.1:18123/cookie-read-page
 ```
 
 宿主只需要 `webglance.dll`、`webglance.lib`（MSVC）或 `webglance.dll.a`（MinGW）和 `include\webglance.h`；C ABI、线程约束、事件和当前边界见 [docs/EMBEDDING.md](docs/EMBEDDING.md)。
@@ -97,7 +100,7 @@ python tests\http_fixture.py --port 18123
 webglance/
   src/                引擎与 Win32 外壳，以及 host_api.cpp（嵌入 DLL）
   include/            webglance.h（公开 C ABI）
-  samples/embed_host/ 最小宿主示例，带 --selftest / --selftest-url / --selftest-url-async / --selftest-url-cancel / --selftest-url-progress / --selftest-input / --capture / --capture-url
+  samples/embed_host/ 最小宿主示例，带 --selftest / --selftest-url / --selftest-url-async / --selftest-url-cancel / --selftest-url-progress / --selftest-input / --selftest-cookie / --selftest-cookie-read / --capture / --capture-url
   deps/               vendored 第三方源码（litehtml/lexbor/quickjs/SDL3/...）
   tests/              页面夹具、验收脚本、三套自检入口、http_fixture.py
   tools/              打包、安装、崩溃符号化
@@ -116,7 +119,7 @@ webglance/
 当前最重要的不是继续补零散 CSS，而是把“能替代 WebView”这件事补成产品能力：
 
 1. 嵌入 API 第二阶段已落地：HTTP/异步导航、协作式取消、`LOAD_PROGRESS`、宿主输入/焦点自检、MSVC `.lib`；
-2. HTTP cookie 与 `document.cookie` 统一，并跨进程持久化；
+2. cookie 已统一并落盘：网络请求、`document.cookie`、302 跳转共用一份 jar，HttpOnly 不暴露给脚本；
 3. woff2 / 外部字体、WebSocket、CORS 等主流站点高频缺口；
 4. `window.open` / `postMessage` 的窗口与消息桥；
 5. 以真实站点和管理后台组成固定验收集。

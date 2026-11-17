@@ -170,8 +170,7 @@ struct js_engine
     std::map<std::string, std::string> storage;
     JSValue                           storage_obj = JS_UNDEFINED;
     /* 阶段17 第二十三片：document.cookie 的会话 cookie。js-cookie / pure-admin 的登录态
-     * 走这里；先做会话级（同一次页面运行内有效），落盘跨进程下一片再说。 */
-    std::map<std::string, std::string> cookies;
+     * 曾走这里；阶段43 已移到网络层共享 jar（见 net_win.h 的 mini_ele_cookie_*）。 */
     /* 同一份模块可能被两种写法 import：`/static/js/x.js`（预加载）和绝对路径（路由动态
      * import）。QuickJS 的模块缓存键是**传进来的原始名字**，两种写法会得到两份实例；
      * Vue Router 的注入 key 是 symbol，两份实例一混，`useRouter()` 就拿到 undefined。
@@ -4546,17 +4545,17 @@ JSValue document_set_title(JSContext* ctx, JSValueConst, int argc, JSValueConst*
 
 /* 阶段17 第二十三片：`document.cookie`。js-cookie（pure-admin 的登录态）只依赖这个属性：
  * `Cookies.set` 拼 `name=value; path=/; expires=...` 写进来，`Cookies.get` 读整串再自己拆。
- * 这里按浏览器语义存"名字 → 原样值"，不做 URL 编解码（编解码是 js-cookie 自己的事）。
- * expires / max-age 只处理"过期即删"，会话 cookie 的跨进程持久化留到下一片。 */
+ * 阶段43：读写改走网络层共享 cookie jar，服务器 Set-Cookie 与 JS 写入同一份。 */
 JSValue document_get_cookie(JSContext* ctx, JSValueConst, int, JSValueConst*, int)
 {
     std::string text;
-    if(g_engine)
+    if(g_engine && !g_engine->page_href.empty())
     {
-        for(const auto& kv : g_engine->cookies)
+        char* head = mini_ele_cookie_header_for(g_engine->page_href.c_str(), 0);
+        if(head)
         {
-            if(!text.empty()) text += "; ";
-            text += kv.first + "=" + kv.second;
+            text.assign(head);
+            mini_ele_bytes_free(head);
         }
     }
     return JS_NewStringLen(ctx, text.c_str(), (int) text.size());
@@ -4564,28 +4563,9 @@ JSValue document_get_cookie(JSContext* ctx, JSValueConst, int, JSValueConst*, in
 
 JSValue document_set_cookie(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int)
 {
-    if(argc < 1 || !g_engine) return JS_UNDEFINED;
-
+    if(argc < 1 || !g_engine || g_engine->page_href.empty()) return JS_UNDEFINED;
     std::string raw = js_to_string(ctx, argv[0]);
-    std::string first = raw.substr(0, raw.find(';'));
-    trim_ws(first);
-    size_t eq = first.find('=');
-    if(eq == std::string::npos) return JS_UNDEFINED;
-    std::string name = first.substr(0, eq);
-    std::string value = first.substr(eq + 1);
-    trim_ws(name);
-    if(name.empty()) return JS_UNDEFINED;
-
-    bool expired = false;
-    std::string lower = raw;
-    for(auto& c : lower) c = (char) std::tolower((unsigned char) c);
-    if(lower.find("max-age=0") != std::string::npos ||
-       lower.find("max-age=-") != std::string::npos ||
-       lower.find("expires=thu, 01 jan 1970") != std::string::npos)
-        expired = true;
-
-    if(expired) g_engine->cookies.erase(name);
-    else g_engine->cookies[name] = value;
+    mini_ele_cookie_store(g_engine->page_href.c_str(), raw.c_str(), 1);
     return JS_UNDEFINED;
 }
 

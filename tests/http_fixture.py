@@ -12,7 +12,30 @@
   /gbk-meta     无 charset 响应头，文档内 <meta charset="gbk">
   /slow         延迟 1 秒返回，用于验证异步导航取消
   /big          256 KB 响应，用于验证 LOAD_PROGRESS
+  /cookie-page  JS 写 document.cookie，再经 /cookie-server、/cookie-redirect 验证共享 jar
+  /cookie-read-page 只读回显，用于验证重启进程后 cookie 仍在
+  /cookie-server 响应带 HttpOnly Set-Cookie
+  /cookie-redirect 302 + Set-Cookie -> /final-cookie
+  /echo-cookie  回显请求里的 Cookie 头
 """
+
+COOKIE_PAGE = (
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>cookie-title</title></head>"
+    "<body><p id=\"p\">cookie-body</p><script>"
+    "document.cookie='client=js; Path=/';"
+    "fetch('/cookie-server').then(r=>r.text())"
+    ".then(()=>fetch('/cookie-redirect')).then(r=>r.text())"
+    ".then(()=>fetch('/echo-cookie')).then(r=>r.text())"
+    ".then(t=>{window.__cookie=t});"
+    "</script></body></html>"
+).encode("utf-8")
+
+COOKIE_READ_PAGE = (
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>cookie-read-title</title></head>"
+    "<body><p id=\"p\">cookie-read-body</p><script>"
+    "fetch('/echo-cookie').then(r=>r.text()).then(t=>{window.__cookie=t});"
+    "</script></body></html>"
+).encode("utf-8")
 
 import argparse
 import gzip
@@ -69,6 +92,23 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def send_cookie_server(self):
+        body = b"<html><body>server-cookie</body></html>"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Set-Cookie", "auth=server; Path=/; HttpOnly")
+        self.send_header("Set-Cookie", "theme=dark; Path=/")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_cookie_redirect(self):
+        self.send_response(302)
+        self.send_header("Location", "/final-cookie")
+        self.send_header("Set-Cookie", "hop=one; Path=/")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         if path == "/":
@@ -88,6 +128,19 @@ class Handler(BaseHTTPRequestHandler):
             packed = gzip.compress(ROOT)
             self.send_bytes(packed, "text/html; charset=utf-8",
                             extra={"Content-Encoding": "gzip"})
+        elif path == "/cookie-page":
+            self.send_bytes(COOKIE_PAGE, "text/html; charset=utf-8")
+        elif path == "/cookie-read-page":
+            self.send_bytes(COOKIE_READ_PAGE, "text/html; charset=utf-8")
+        elif path == "/cookie-server":
+            self.send_cookie_server()
+        elif path == "/cookie-redirect":
+            self.send_cookie_redirect()
+        elif path == "/final-cookie":
+            self.send_bytes(b"final-cookie", "text/plain; charset=utf-8")
+        elif path == "/echo-cookie":
+            text = "cookie=" + self.headers.get("Cookie", "") + "\n"
+            self.send_bytes(text.encode("utf-8"), "text/plain; charset=utf-8")
         elif path == "/slow":
             time.sleep(1.0)
             self.send_bytes(

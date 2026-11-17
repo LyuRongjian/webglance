@@ -8,6 +8,8 @@
  * --selftest-url-cancel：对慢响应启动异步导航后立刻取消，验证错误回到 UI 线程。
  * --selftest-url-progress：抓 256 KB 响应，验证 LOAD_PROGRESS 收到 100%。
  * --selftest-input：向子窗口发鼠标/字符消息，验证点选聚焦、输入和按钮点击。
+ * --selftest-cookie：验证 document.cookie 与网络层共享 jar、HttpOnly、302 跳转和删除。
+ * --selftest-cookie-read：另起进程只读回显，验证 cookie 跨进程落盘。
  * --capture：不显示窗口，把子窗口当前帧保存为 BMP；--capture-url 走 HTTP。
  *
  * 这个文件只依赖 include/webglance.h 的 C ABI；它证明“外部宿主 + DLL + 子 HWND”这条路径，
@@ -562,7 +564,156 @@ static int run_selftest_url_progress(const char *url)
     return progress_ok ? 0 : 5;
 }
 
+static int run_selftest_cookie(const char *url)
+{
+    HWND parent = make_parent(1000, 700, 0);
+    if(!parent) return 2;
+
+    webglance_options opts;
+    std::memset(&opts, 0, sizeof(opts));
+    opts.width  = 1000;
+    opts.height = 700;
+    opts.background = 0xFFFFFFFFu;
+
+    g_page = webglance_create(parent, &opts, on_event, nullptr);
+    if(!g_page) return 3;
+    if(webglance_navigate_async(g_page, url) != 0) return 4;
+
+    DWORD started = GetTickCount();
+    while(webglance_is_loading(g_page) && GetTickCount() - started < 6000) pump_for(50);
+
+    /* 页面脚本里串了三次 fetch：Set-Cookie -> 302 Set-Cookie -> 回显。给 Promise 链留时间。 */
+    pump_for(3000);
+
+    char doc[2048] = {0};
+    char echo[4096] = {0};
+    char derr[512] = {0};
+    int  doc_rc  = webglance_eval(g_page, "document.cookie", doc, (int) sizeof(doc),
+                                  derr, (int) sizeof(derr));
+    int  echo_rc = webglance_eval(g_page, "window.__cookie||''", echo, (int) sizeof(echo),
+                                  derr, (int) sizeof(derr));
+
+    int doc_js    = doc_rc == 0 && std::strstr(doc, "client=js") != nullptr;
+    int doc_auth  = doc_rc == 0 && std::strstr(doc, "auth=server") != nullptr; /* HttpOnly 不该暴露 */
+    int echo_js   = echo_rc == 0 && std::strstr(echo, "client=js") != nullptr;
+    int echo_auth = echo_rc == 0 && std::strstr(echo, "auth=server") != nullptr;
+    int echo_hop  = echo_rc == 0 && std::strstr(echo, "hop=one") != nullptr;
+
+    std::printf("cookie-doc=%s\n", doc);
+    std::printf("cookie-echo=%s\n", echo);
+    std::printf("check cookie-doc-js=%s\n", doc_js ? "ok" : "FAIL");
+    std::printf("check cookie-doc-httponly-hidden=%s\n", (!doc_auth) ? "ok" : "FAIL");
+    std::printf("check cookie-echo-js=%s\n", echo_js ? "ok" : "FAIL");
+    std::printf("check cookie-echo-httponly-sent=%s\n", echo_auth ? "ok" : "FAIL");
+    std::printf("check cookie-echo-redirect=%s\n", echo_hop ? "ok" : "FAIL");
+
+    int ok = doc_js && !doc_auth && echo_js && echo_auth && echo_hop;
+
+    /* HttpOnly cookie 不能被 document.cookie 覆盖；脚本写同名应被拒绝。 */
+    char protect_err[512] = {0};
+    webglance_eval(g_page, "document.cookie='auth=evil; Path=/'", nullptr, 0,
+                   protect_err, (int) sizeof(protect_err));
+    char protect_echo[4096] = {0};
+    webglance_eval(g_page, "window.__protect='';fetch('/echo-cookie').then(r=>r.text())"
+                           ".then(t=>{window.__protect=t})", nullptr, 0,
+                   protect_err, (int) sizeof(protect_err));
+    pump_for(800);
+    webglance_eval(g_page, "window.__protect||''", protect_echo, (int) sizeof(protect_echo),
+                   protect_err, (int) sizeof(protect_err));
+    int protected_ok = std::strstr(protect_echo, "auth=server") != nullptr &&
+                       std::strstr(protect_echo, "auth=evil") == nullptr;
+    std::printf("check cookie-httponly-protect=%s\n", protected_ok ? "ok" : "FAIL");
+    if(!protected_ok) ok = 0;
+
+    /* 普通 cookie 的同 key 覆盖应当生效（theme dark -> light）。 */
+    char theme_err[512] = {0};
+    webglance_eval(g_page, "document.cookie='theme=light; Path=/'", nullptr, 0,
+                   theme_err, (int) sizeof(theme_err));
+    char theme_echo[4096] = {0};
+    webglance_eval(g_page, "window.__theme='';fetch('/echo-cookie').then(r=>r.text())"
+                           ".then(t=>{window.__theme=t})", nullptr, 0,
+                   theme_err, (int) sizeof(theme_err));
+    pump_for(800);
+    webglance_eval(g_page, "window.__theme||''", theme_echo, (int) sizeof(theme_echo),
+                   theme_err, (int) sizeof(theme_err));
+    int theme_ok = std::strstr(theme_echo, "theme=light") != nullptr &&
+                   std::strstr(theme_echo, "theme=dark") == nullptr;
+    std::printf("check cookie-replace=%s\n", theme_ok ? "ok" : "FAIL");
+    if(!theme_ok) ok = 0;
+
+    /* 删除路径也验一次：document.cookie 写 Max-Age=0 后，读与后续请求都不该再有 client。 */
+    char delerr[512] = {0};
+    webglance_eval(g_page, "document.cookie='client=; Max-Age=0; Path=/'", nullptr, 0,
+                   delerr, (int) sizeof(delerr));
+    pump_for(1000);
+    char doc2[2048] = {0};
+    char echo2[4096] = {0};
+    int  d2 = webglance_eval(g_page, "document.cookie", doc2, (int) sizeof(doc2),
+                             delerr, (int) sizeof(delerr));
+    int  e2 = webglance_eval(g_page, "window.__cookie2='';fetch('/echo-cookie').then(r=>r.text())"
+                                      ".then(t=>{window.__cookie2=t})", nullptr, 0,
+                             delerr, (int) sizeof(delerr));
+    (void) e2;
+    pump_for(800);
+    webglance_eval(g_page, "window.__cookie2||''", echo2, (int) sizeof(echo2),
+                   delerr, (int) sizeof(delerr));
+    int deleted = d2 == 0 && std::strstr(doc2, "client=") == nullptr &&
+                  std::strstr(echo2, "client=") == nullptr;
+    std::printf("check cookie-delete=%s\n", deleted ? "ok" : "FAIL");
+    if(!deleted) ok = 0;
+
+    webglance_destroy(g_page);
+    g_page = nullptr;
+    DestroyWindow(parent);
+    return ok ? 0 : 5;
+}
+
+static int run_selftest_cookie_read(const char *url)
+{
+    HWND parent = make_parent(1000, 700, 0);
+    if(!parent) return 2;
+
+    webglance_options opts;
+    std::memset(&opts, 0, sizeof(opts));
+    opts.width  = 1000;
+    opts.height = 700;
+    opts.background = 0xFFFFFFFFu;
+
+    g_page = webglance_create(parent, &opts, on_event, nullptr);
+    if(!g_page) return 3;
+    if(webglance_navigate_async(g_page, url) != 0) return 4;
+
+    DWORD started = GetTickCount();
+    while(webglance_is_loading(g_page) && GetTickCount() - started < 6000) pump_for(50);
+    pump_for(1500);
+
+    char doc[2048] = {0};
+    char echo[4096] = {0};
+    char err[512] = {0};
+    int  doc_rc  = webglance_eval(g_page, "document.cookie", doc, (int) sizeof(doc),
+                                  err, (int) sizeof(err));
+    int  echo_rc = webglance_eval(g_page, "window.__cookie||''", echo, (int) sizeof(echo),
+                                  err, (int) sizeof(err));
+
+    int auth_kept  = echo_rc == 0 && std::strstr(echo, "auth=server") != nullptr;
+    int hop_kept   = echo_rc == 0 && std::strstr(echo, "hop=one") != nullptr;
+    int hidden     = doc_rc == 0 && std::strstr(doc, "auth=server") == nullptr;
+
+    std::printf("cookie-read-doc=%s\n", doc);
+    std::printf("cookie-read-echo=%s\n", echo);
+    std::printf("check cookie-persist-auth=%s\n", auth_kept ? "ok" : "FAIL");
+    std::printf("check cookie-persist-hop=%s\n", hop_kept ? "ok" : "FAIL");
+    std::printf("check cookie-persist-httponly=%s\n", hidden ? "ok" : "FAIL");
+
+    int ok = auth_kept && hop_kept && hidden;
+    webglance_destroy(g_page);
+    g_page = nullptr;
+    DestroyWindow(parent);
+    return ok ? 0 : 5;
+}
+
 static int run_selftest_url(const char *url, const char *expect_href,
+
                             const char *expect_title, const char *expect_body,
                             bool async_nav)
 {
@@ -729,6 +880,16 @@ int main(int, char **)
                                 args.size() >= 5 ? args[4].c_str() : "",
                                 args.size() >= 6 ? args[5].c_str() : "",
                                 true);
+    }
+
+    if(args.size() >= 3 && args[1] == "--selftest-cookie")
+    {
+        return run_selftest_cookie(args[2].c_str());
+    }
+
+    if(args.size() >= 3 && args[1] == "--selftest-cookie-read")
+    {
+        return run_selftest_cookie_read(args[2].c_str());
     }
 
     if(args.size() >= 3 && args[1] == "--selftest-url-cancel")

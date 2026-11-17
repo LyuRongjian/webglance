@@ -24,6 +24,7 @@
 | ES2020、ESM、动态 import | 可用 |
 | fetch / XHR、302、charset（含 GBK） | 可用 |
 | gzip 响应解压 | 可用 |
+| cookie（网络层与 `document.cookie` 共用 jar、持久化） | 可用（Domain/Path/Expires/Max-Age/Secure/HttpOnly；无 SameSite/PSL） |
 | localStorage / sessionStorage | 可用（页面级落盘） |
 | 多标签、托盘、Eruda 面板 | 可用 |
 | WASM（含 SIMD/GC） | 可用 |
@@ -36,7 +37,7 @@
 | --- | --- | --- |
 | 外部 `@font-face` / woff2 | 使用在线字体的站点字体回退，字形和排版偏差 | 只支持内联 `data:` 的 ttf/otf/woff1 |
 | 阿拉伯/希伯来等 RTL 文本 | 字形有回退字体但按 LTR 顺序逐字绘制，连写和 RTL 重排不正确 | 字体回退到 Tahoma；没有 bidi/shaping |
-| cookie 不统一 | `document.cookie` 与 WinHTTP cookie jar 各自为政，登录态/接口鉴权不可靠 | 页面 JS 独立内存表，不跨进程持久化 |
+| cookie 的 SameSite / PSL / 多进程并发 | 跨站请求的 cookie 发送策略、二级域名边界、多个实例同时写 jar 不精确 | 基础 cookie 已统一并持久化；SameSite/Public Suffix List 未做，最后写入者胜 |
 | 宿主 API 的 HTTP 导航已有同步/异步两种 | 异步有 `LOAD_PROGRESS` 和协作式取消，但连接/发送/接收阻塞时进度不能推进、取消要等超时；同步仍会占住 UI 线程 | 已支持 HTTP/302/charset/gzip；进度只统计网络层已收字节 |
 | 无 WebSocket | 实时通知、协作、IM、部分后台推送不可用 | 未实现 |
 | 无 CORS 预检 / SRI / br / HTTP2 显式协商 | 跨域 API、现代 CDN、部分资源加载失败 | 未实现或只覆盖最简路径 |
@@ -51,7 +52,7 @@
 ### A 层：主流后台 / SPA（必须通过）
 
 - Vue 3 / React 18 管理后台的登录、列表、表单、弹窗、路由；
-- ESM 构建产物、动态 import、fetch/XHR、302 跳转；
+- ESM 构建产物、动态 import、fetch/XHR、302 跳转、cookie 登录态；
 - CSS 变量、flex/grid、常见表单控件、SVG 图标、Canvas 2D；
 - localStorage/sessionStorage 的读写和刷新后保持；
 - UTF-8 与 GBK 页面、gzip 响应；
@@ -68,7 +69,6 @@
 ### B 层：现代内容页 / 常见站点（尽快补齐）
 
 - 外部字体、woff2；
-- 登录态 cookie、跨请求保持；
 - WebSocket 推送；
 - 跨域 API（预检、凭证）；
 - iframe 嵌入；

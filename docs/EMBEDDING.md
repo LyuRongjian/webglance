@@ -70,7 +70,7 @@ MSVC 用 `build\dist\embed\webglance.lib`（由 `tools\make_msvc_lib.ps1` 从 DL
 | `webglance_hwnd` | 取内部子窗口，用于焦点/可见性控制 |
 | `webglance_load_html(html, base_dir, document_url)` | 加载内存 HTML；`base_dir` 解析相对资源，`document_url` 作为 `location.href` |
 | `webglance_load_file(path)` | 加载 UTF-8 本地文件；路径本身也按 UTF-8 解释，内部用 `_wfopen`，支持中文/非 ASCII 路径；自动取文件目录做 `base_dir`，生成 `file:///` URL |
-| `webglance_navigate(url)` | 同步导航 http(s) 文档；WinHTTP 抓取、跟随 302、按响应头/`<meta>` charset 解码、最终 URL 作为 `location.href` 与相对资源基准 |
+| `webglance_navigate(url)` | 同步导航 http(s) 文档；WinHTTP 抓取、手动跟随最多 10 跳重定向、按响应头/`<meta>` charset 解码、最终 URL 作为 `location.href` 与相对资源基准；逐跳读写共享 cookie jar |
 | `webglance_navigate_async(url)` | 异步导航；立即返回，后台线程抓取，结果通过 `LOAD_FINISHED` 回到创建线程建页；抓取过程发 `LOAD_PROGRESS`，可用 `cancel_navigation` 协作式取消 |
 | `webglance_is_loading(handle)` | 是否有异步导航在途；抓取完成但结果尚未回 UI 线程时仍返回 1 |
 | `webglance_cancel_navigation(handle)` | 标记取消当前异步导航；协作式，读响应体时尽快退出，阻塞在连接/发送/接收时最长等一个超时 |
@@ -95,6 +95,14 @@ MSVC 用 `build\dist\embed\webglance.lib`（由 `tools\make_msvc_lib.ps1` 从 DL
 | `LOAD_PROGRESS` | 百分比 0–100；总长度未知时 -1 | `received/total` 字节数 |
 
 `NAVIGATION` / `NEW_TAB` 只是**页面意图**，不会自动跳转；宿主收到后自己决定是重建页面、开新窗口还是忽略。这是阶段 1 的刻意选择，避免把浏览器导航策略塞进 DLL。
+
+## Cookie
+
+- 网络层与 `document.cookie` 共用一份进程级 jar；导航、`fetch`、`XHR`、图片/脚本等请求都走同一套。
+- 重定向由网络层手动逐跳跟随（最多 10 跳）；每跳 `Set-Cookie` 立即写入 jar，下一跳自动带 `Cookie`。303 与 301/302 的 POST 降成 GET，307/308 保留方法和请求体。
+- `document.cookie` 读不到 HttpOnly；脚本写同名 HttpOnly 会被拒绝。普通同名 cookie 覆盖、`Max-Age=0` 删除按浏览器语义生效。
+- 落盘 `%LOCALAPPDATA%\webglance\cookies.dat`，格式版本 `webglance-cookies 1`；默认跨进程保持。多实例同时写是最后写入者胜，没有文件锁。
+- 未实现 SameSite、Public Suffix List、分区 cookie、跨进程合并。
 
 ## 线程与生命周期
 
@@ -142,9 +150,13 @@ python tests\http_fixture.py --port 18123
 .\webglance_embed_host.exe --selftest-url-cancel http://127.0.0.1:18123/slow
 .\webglance_embed_host.exe --selftest-url-progress http://127.0.0.1:18123/big
 .\webglance_embed_host.exe --selftest-input
+.\webglance_embed_host.exe --selftest-cookie http://127.0.0.1:18123/cookie-page
+.\webglance_embed_host.exe --selftest-cookie-read http://127.0.0.1:18123/cookie-read-page
 ```
 
 当前通过项：同步和异步的 200 文档、302 最终 URL、响应头 GBK、`<meta>` GBK、gzip 响应、相对 `fetch('pixel.png')`（base_dir 生效）、`img.src` 绝对 URL、`/slow` 取消（`is-loading-after=0`、`last-error=navigate: canceled`）、`/big` 进度（`percent=100 bytes=262237/262237`），以及宿主输入/焦点（点选输入框、`WM_CHAR` 输入、按钮内联 `onclick`）。
+
+cookie 验收：`/cookie-page` 里脚本写 `document.cookie`，再依次请求 `/cookie-server`（返回 HttpOnly `auth`）、`/cookie-redirect`（302 + `hop`）、`/echo-cookie`。通过项包括 `document.cookie` 能看到 `client=js` 与 `theme`/`hop`，但看不到 HttpOnly `auth`；回显请求里 `auth=server`、`client=js`、`hop=one` 都在；脚本写同名 `auth=evil` 被拒绝；普通 `theme` 同 key 覆盖生效；`Max-Age=0` 删除后读与请求都不再有 `client`。`/cookie-read-page` 在另一个进程里只读回显，仍能带出 `auth=server`、`hop=one`，证明 cookie 落盘 `%LOCALAPPDATA%\webglance\cookies.dat` 后跨进程保持。
 
 抓图：
 
@@ -159,5 +171,5 @@ python tests\http_fixture.py --port 18123
 - 异步导航有 `LOAD_PROGRESS`，但连接/发送/接收阻塞时回调无法推进；同步导航不发进度事件；阻塞时取消要等一个超时周期。
 - MSVC `.lib` 已生成，但本机没有 MSVC 工具链，真实链接/运行验收未做；没有多实例压力测试。
 - 没有进程隔离/沙箱；内容按可信或半可信处理。
-- `window.open`、`postMessage`、cookie 统一 jar 等仍是后续阶段。
+- `window.open`、`postMessage` 仍是后续阶段；cookie 已统一，但 SameSite/Public Suffix List/多进程并发写未做。
 - 宿主没有拿到滚动条/光标形状之外的可访问性信息；需要更多宿主控制时再加 API，而不是把内部结构暴露出去。

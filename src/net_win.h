@@ -56,6 +56,16 @@ int mini_ele_http_download(const char *url, const char *base_dir, const char *de
 /* 释放上面两个函数交回的 buffer（传 NULL 是合法的空操作）。 */
 void mini_ele_bytes_free(char *p);
 
+/* ---------------- cookie jar ----------------
+ * 网络层与 document.cookie 共用同一份进程级 jar（按 host/path 匹配）。
+ * mini_ele_cookie_header_for：返回某 URL 可见的 "a=1; b=2"（malloc，调用方用
+ * mini_ele_bytes_free 释放）；include_http_only=1 用于发请求，0 用于 document.cookie。
+ * mini_ele_cookie_store：写入一行 Set-Cookie 或 document.cookie；from_script=1 时
+ * 忽略 HttpOnly 属性。返回 0 成功，-1 URL/格式不接受。 */
+char *mini_ele_cookie_header_for(const char *url, int include_http_only);
+int   mini_ele_cookie_store(const char *url, const char *set_cookie, int from_script);
+void  mini_ele_cookie_clear(void);
+
 #ifdef __cplusplus
 }
 #endif

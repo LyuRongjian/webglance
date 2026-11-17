@@ -27,7 +27,7 @@
 - `navigate` 已接 HTTP/HTTPS、302 最终 URL、响应头/`<meta>` charset、gzip、相对资源基准；
 - `navigate_async` 后台线程抓取，结果回 UI 线程建页；`is_loading` 查询在途状态，`cancel_navigation` 做协作式取消；
 - 加载、标题、console、导航意图、新标签、错误事件回调；
-- 示例宿主 `samples/embed_host`，带 `--selftest`、`--selftest-url`、`--selftest-url-async`、`--selftest-url-cancel`、`--selftest-url-progress`、`--selftest-input` 与 `--capture`；
+- 示例宿主 `samples/embed_host`，带 `--selftest`、`--selftest-url`、`--selftest-url-async`、`--selftest-url-cancel`、`--selftest-url-progress`、`--selftest-input`、`--selftest-cookie`、`--selftest-cookie-read` 与 `--capture`；
 - 自检：正文 775 字符、`1+1=2`、异常返回 -1、缩放 800x600、内存 HTML 标题/正文；
 - HTTP fixture 自检：同步/异步 200、302、GBK 响应头、GBK meta、gzip、相对 fetch、`/slow` 取消、`/big` 进度；
 - `LOAD_PROGRESS` 事件：`code` 为百分比（总长度未知时 -1），`text` 为 `received/total`；
@@ -47,13 +47,21 @@
 
 为什么先做：后台页面跑不跑得起来，第一道坎是登录和接口。
 
-- HTTP cookie jar 与 `document.cookie` 统一；
-- cookie 跨进程持久化，基本 SameSite/Domain/Path 语义；
-- CORS 预检、凭证模式；
-- br/deflate 响应；
-- 下载、鉴权头、缓存策略的最小实现。
+已落地：
 
-验收：本地登录页写 cookie，后续 fetch 自动带；重启进程后仍保持；跨域预检通过；gzip/br 页面都能读。
+- 网络层与 `document.cookie` 共用一份进程级 cookie jar；
+- 支持 host-only / `Domain` / `Path` / `Expires` / `Max-Age` / `Secure` / `HttpOnly`；
+- 302 改为手动逐跳：每跳写 `Set-Cookie`，下一跳按 jar 带 `Cookie`，303 与 301/302 的 POST 降成 GET，307/308 保留方法和体；
+- 落盘 `%LOCALAPPDATA%\webglance\cookies.dat`，重启进程仍保持；脚本不能覆盖/删除同 key 的 HttpOnly cookie；
+- 本地夹具 `/cookie-page` 覆盖 JS 写入、HttpOnly 隐藏但网络发送、302 跳转 cookie、同 key 覆盖、删除和跨进程读回。
+
+仍未完成：
+
+- SameSite 策略、Public Suffix List、分区 cookie 未做；
+- 多进程同时写 `cookies.dat` 是最后写入者胜，没有文件锁/合并；
+- CORS 预检、凭证模式、br/deflate、下载、鉴权头、缓存策略尚未接。
+
+验收：本地登录页写 cookie，后续 fetch 自动带；重启进程后仍保持；跨域预检通过；gzip/br 页面都能读。cookie 部分已通过，CORS/br 未完成。
 
 ## 阶段 3：主流前端高频缺口
 

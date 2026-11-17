@@ -102,6 +102,7 @@ set(WEBGLANCE_ENGINE_SOURCES
     src/font_face.cpp
     src/storage_win.cpp
     src/net_win.cpp
+    src/cookie_jar.cpp
     src/wasm_host.cpp
     src/tray.c
     src/tray_icon.c

@@ -415,7 +415,7 @@ HINTERNET http_session()
     return session;
 }
 
-int do_http(const char *url, const char *method, const char *headers, const char *body, int body_len,
+int do_http_once(const char *url, const char *method, const char *headers, const char *body, int body_len,
             int timeout_ms, char **out_body, int *out_len, int *out_status, char **out_headers,
             char **out_final_url, char *err, int errcap,
             int (*is_canceled)(void *ctx), void *cancel_ctx,
@@ -500,9 +500,11 @@ int do_http(const char *url, const char *method, const char *headers, const char
         return -1;
     }
 
-    /* 跟随重定向（默认是拒绝的，页面里 301/302 很常见）。10 跳上限由系统管。 */
-    DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-    WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirect_policy, sizeof redirect_policy);
+    /* 阶段43：cookie 由本工程的 cookie_jar.cpp 统一管理，WinHTTP 的自动 jar 关掉，
+     * 避免“服务端 Set-Cookie 与 document.cookie 两套”。重定向也由 do_http 外层手动
+     * 跟随，才能在每一跳正确带上新 cookie。 */
+    DWORD disable_features = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS;
+    WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &disable_features, sizeof disable_features);
 
     std::wstring wheaders;
     if(headers && headers[0])
@@ -510,6 +512,16 @@ int do_http(const char *url, const char *method, const char *headers, const char
         std::string h = headers;
         if(h.size() < 2 || h.compare(h.size() - 2, 2, "\r\n") != 0) h += "\r\n";
         wheaders = widen(h.c_str());
+    }
+    if(!request_has_header(headers ? headers : "", "Cookie"))
+    {
+        char* jar_cookie = mini_ele_cookie_header_for(url, 1);
+        if(jar_cookie && jar_cookie[0])
+        {
+            if(!wheaders.empty() && wheaders.compare(wheaders.size() - 2, 2, L"\r\n") != 0) wheaders += L"\r\n";
+            wheaders += L"Cookie: " + widen(jar_cookie) + L"\r\n";
+        }
+        if(jar_cookie) mini_ele_bytes_free(jar_cookie);
     }
     /* 阶段42：没有显式要求编码时向服务器声明 gzip。只影响 do_http（文档 / 脚本 /
      * fetch）；流式下载仍用 identity，避免把 .zip 之类当文本解压。 */
@@ -687,7 +699,185 @@ int do_http(const char *url, const char *method, const char *headers, const char
     return 0;
 }
 
-/* --------------------------------------------------------------- 流式下载 */
+/* ------------------------------------------------------------------ 重定向 + cookie 外层 */
+
+static std::string normalize_url_path(const std::string &path)
+{
+    size_t suffix = path.find_first_of("?#");
+    std::string p = suffix == std::string::npos ? path : path.substr(0, suffix);
+    std::string tail = suffix == std::string::npos ? std::string() : path.substr(suffix);
+
+    std::vector<std::string> segs;
+    std::string cur;
+    for(size_t i = 0; i <= p.size(); ++i)
+    {
+        char c = i < p.size() ? p[i] : '/';
+        if(c == '/')
+        {
+            if(cur.empty() || cur == ".")
+            {
+                /* 跳过 */
+            } else if(cur == "..")
+            {
+                if(!segs.empty()) segs.pop_back();
+            } else segs.push_back(cur);
+            cur.clear();
+        } else cur += c;
+    }
+    std::string out = "/";
+    for(size_t i = 0; i < segs.size(); ++i)
+    {
+        if(i) out += "/";
+        out += segs[i];
+    }
+    if(!p.empty() && p.back() == '/' && (out.empty() || out.back() != '/')) out += "/";
+    return out + tail;
+}
+
+static std::string resolve_redirect(const std::string &base, const std::string &location)
+{
+    std::string loc = trim_http_space(location);
+    if(loc.empty()) return {};
+    if(starts_with_ci(loc, "http://") || starts_with_ci(loc, "https://")) return loc;
+
+    size_t scheme = base.find("://");
+    if(scheme == std::string::npos) return loc;
+    size_t origin_end = base.find_first_of("/?#", scheme + 3);
+    std::string origin = base.substr(0, origin_end == std::string::npos ? base.size() : origin_end);
+
+    std::string path = "/";
+    if(origin_end != std::string::npos && base[origin_end] == '/')
+    {
+        size_t end = base.find_first_of("?#", origin_end);
+        path = base.substr(origin_end, end == std::string::npos ? std::string::npos : end - origin_end);
+    }
+
+    if(loc.size() >= 2 && loc[0] == '/' && loc[1] == '/') return base.substr(0, scheme) + ":" + loc;
+    if(loc[0] == '/') return origin + normalize_url_path(loc);
+    if(loc[0] == '?') return origin + path + loc;
+    if(loc[0] == '#')
+    {
+        size_t hash = base.find('#');
+        return (hash == std::string::npos ? base : base.substr(0, hash)) + loc;
+    }
+
+    size_t slash = path.rfind('/');
+    std::string dir = slash == std::string::npos ? "/" : path.substr(0, slash + 1);
+    return origin + normalize_url_path(dir + loc);
+}
+
+static void store_response_cookies(const std::string &url, const std::string &raw_headers)
+{
+    size_t pos = 0;
+    while(pos < raw_headers.size())
+    {
+        size_t eol = raw_headers.find("\r\n", pos);
+        if(eol == std::string::npos) eol = raw_headers.size();
+        std::string line = raw_headers.substr(pos, eol - pos);
+        size_t colon = line.find(':');
+        if(colon != std::string::npos && ascii_lower(trim_http_space(line.substr(0, colon))) == "set-cookie")
+        {
+            std::string value = trim_http_space(line.substr(colon + 1));
+            mini_ele_cookie_store(url.c_str(), value.c_str(), 0);
+        }
+        pos = eol + 2;
+    }
+}
+
+static bool is_redirect_status(int status)
+{
+    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+}
+
+int do_http(const char *url, const char *method, const char *headers, const char *body, int body_len,
+            int timeout_ms, char **out_body, int *out_len, int *out_status, char **out_headers,
+            char **out_final_url, char *err, int errcap,
+            int (*is_canceled)(void *ctx), void *cancel_ctx,
+            void (*on_progress)(void *ctx, long long received, long long total), void *progress_ctx)
+{
+    if(!url || !url[0])
+    {
+        if(out_body) *out_body = nullptr;
+        if(out_len) *out_len = 0;
+        if(out_status) *out_status = 0;
+        if(out_headers) *out_headers = nullptr;
+        if(out_final_url) *out_final_url = nullptr;
+        set_err(err, errcap, "fetch：URL 为空");
+        return -1;
+    }
+
+    std::string current = url;
+    std::string method_cur = method && method[0] ? method : "GET";
+    const char* body_cur = body;
+    int         body_len_cur = body_len;
+
+    for(int hop = 0; hop < 10; ++hop)
+    {
+        char* body_out = nullptr;
+        int   len_out  = 0;
+        int   status   = 0;
+        char* head_out = nullptr;
+        char* final_out = nullptr;
+        int rc = do_http_once(current.c_str(), method_cur.c_str(), headers, body_cur, body_len_cur, timeout_ms,
+                              &body_out, &len_out, &status, &head_out, &final_out, err, errcap, is_canceled,
+                              cancel_ctx, on_progress, progress_ctx);
+        if(final_out) std::free(final_out);
+        if(rc != 0)
+        {
+            std::free(body_out);
+            std::free(head_out);
+            return rc;
+        }
+
+        if(head_out) store_response_cookies(current, head_out);
+
+        std::string location = head_out ? http_header_value(head_out, "Location") : std::string();
+        bool        redirect = is_redirect_status(status) && !location.empty();
+        if(redirect && hop < 9)
+        {
+            std::string next = resolve_redirect(current, location);
+            std::free(body_out);
+            std::free(head_out);
+            if(next.empty())
+            {
+                set_err(err, errcap, "fetch：重定向 Location 解析失败");
+                return -1;
+            }
+            /* 303 与 301/302 的 POST 按浏览器语义降成 GET；307/308 保留方法和请求体。 */
+            std::string m = method_cur;
+            for(auto& c : m) c = (char) ::toupper((unsigned char) c);
+            if(status == 303 || ((status == 301 || status == 302) && m != "GET" && m != "HEAD"))
+            {
+                method_cur = "GET";
+                body_cur = nullptr;
+                body_len_cur = 0;
+            }
+            current = next;
+            continue;
+        }
+
+        if(redirect && hop >= 9)
+        {
+            std::free(body_out);
+            std::free(head_out);
+            set_err(err, errcap, "fetch：重定向超过 10 跳");
+            return -1;
+        }
+
+        *out_body = body_out;
+        *out_len = len_out;
+        *out_status = status;
+        *out_headers = head_out;
+        if(out_final_url)
+        {
+            *out_final_url = dup_bytes(current);
+        }
+        return 0;
+    }
+
+    set_err(err, errcap, "fetch：重定向超过 10 跳");
+    return -1;
+}
 std::string test_download_dir()
 {
     wchar_t env[2048];

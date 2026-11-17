@@ -128,6 +128,8 @@ webglance $version（Windows x64 便携版 / 未签名）
   embed\webglance_embed_host.exe --selftest-url http://127.0.0.1:18123/ http://127.0.0.1:18123/ http-title http-body
   embed\webglance_embed_host.exe --selftest-url-async http://127.0.0.1:18123/ http://127.0.0.1:18123/ http-title http-body
   embed\webglance_embed_host.exe --selftest-url-cancel http://127.0.0.1:18123/slow
+  embed\webglance_embed_host.exe --selftest-cookie http://127.0.0.1:18123/cookie-page
+  embed\webglance_embed_host.exe --selftest-cookie-read http://127.0.0.1:18123/cookie-read-page
   embed\webglance_embed_host.exe ..\index.html
   embed\webglance_embed_host.exe http://127.0.0.1:18123/
 详细约定见包外 README/ARCHITECTURE 或项目 docs\EMBEDDING.md。DLL 已静态收掉
@@ -141,7 +143,8 @@ MinGW 运行库，不需要额外分发 libwinpthread-1.dll / libstdc++-6.dll。
   - 安装目录带 .webglance-install 标记，安装器不会清空无标记的非空目录。
 
 已支持子集：Vue/React + 常见组件库后台页的布局/样式/图标/表单/XHR/图片（PNG/JPEG/
-SVG/WebP、data URI、http(s)）；WebAssembly（WAMR 解释器，validate/compile/instantiate、
+SVG/WebP、data URI、http(s)）；cookie jar 与 document.cookie 统一（含 HttpOnly、302 逐跳、落盘）；
+WebAssembly（WAMR 解释器，validate/compile/instantiate、
 导出函数/内存、函数导入、SIMD、GC）；原生桥 webglance（兼容 miniEle 别名；openFile/saveFile/readFile/
 download/notify/openExternal/platform/version、窗口控制、window.open 一窗一进程）。
 
@@ -152,7 +155,7 @@ sources / info / snippets / settings）。面板随页面一起跑，可看 DOM 
 webglance.exe --html page.html --dump out.png --dump-log
 （打印 [console:级别] 文本）。离屏直开面板：加 --devtools。日志只在内存，进程退出即丢。
 
-明确不支持：真正的 HTTP 服务器、CORS/Cookie 安全模型、单进程多窗口与 WindowProxy、
+明确不支持：真正的 HTTP 服务器、CORS/SameSite/PSL 等完整安全模型、单进程多窗口与 WindowProxy、
 完整 WebGL/音视频、PDF、扩展。细节见 README/ARCHITECTURE。
 "@
 $readme | Set-Content -LiteralPath (Join-Path $stage "README.txt") -Encoding $utf8BomEnc

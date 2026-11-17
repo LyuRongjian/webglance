@@ -75,8 +75,10 @@ int          webglance_eval(webglance_t*, const char* js,
 ## 5. 存储与网络
 
 - localStorage 落盘在 `%LOCALAPPDATA%\webglance\storage\<hash>.dat`，格式头 `webglance-storage 1`；页面实例创建时读、变更时整份写。
-- WinHTTP 会话是进程级共享的；cookie 由 WinHTTP 管理。
-- `document.cookie` 仍是页面 JS 的独立内存表，尚未和 WinHTTP jar 合并，也不跨进程持久化。这是替代 WebView 的第一优先缺口之一，因为登录后台、接口鉴权都依赖它。
+- WinHTTP 会话是进程级共享的；cookie 不再交给 WinHTTP 自动管理，而是由 `src/cookie_jar.cpp` 统一。
+- 网络层关闭 `WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS`，`do_http` 手写最多 10 跳重定向；每跳解析 `Set-Cookie` 写 jar，下一跳按 jar 发 `Cookie`。
+- `document.cookie` 与网络请求读同一份 jar：getter 排除 HttpOnly，setter 以 `from_script=1` 写入并拒绝覆盖同 key 的 HttpOnly cookie。
+- jar 支持 host-only / `Domain` / `Path` / `Expires` / `Max-Age` / `Secure` / `HttpOnly`，落盘 `%LOCALAPPDATA%\webglance\cookies.dat`（格式头 `webglance-cookies 1`，字段百分号转义）；不做 SameSite、Public Suffix List、分区 cookie，多进程并发写为最后写入者胜。
 - gzip 只作用于普通 `do_http`，流式下载保持 identity；br/deflate 未接。
 
 ## 6. 安全边界
