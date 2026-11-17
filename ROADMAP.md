@@ -59,9 +59,9 @@
 
 - SameSite 策略、Public Suffix List、分区 cookie 未做；
 - 多进程同时写 `cookies.dat` 是最后写入者胜，没有文件锁/合并；
-- CORS 预检、凭证模式、br/deflate、下载、鉴权头、缓存策略尚未接。
+- ~~CORS 预检、br/deflate、HTTP 缓存~~（已完成：跨域 OPTIONS + ACAO/ACAM/ACAH、gzip/deflate/br、ETag/Last-Modified/304 进程内 LRU）；凭证模式、SRI、HTTP/2 显式协商未接。
 
-验收：本地登录页写 cookie，后续 fetch 自动带；重启进程后仍保持；跨域预检通过；gzip/br 页面都能读。cookie 部分已通过，CORS/br 未完成。
+验收：本地登录页写 cookie，后续 fetch 自动带；重启进程后仍保持；跨域预检通过；gzip/br 页面都能读。cookie、CORS、br/deflate、缓存均已通过。
 
 ## 阶段 3：主流前端高频缺口
 
@@ -69,7 +69,7 @@
 - `position: sticky`；
 - `box-shadow` / `filter` / 基础 transition/animation；
 - iframe 渲染与嵌入；
-- WebSocket 客户端；
+- ~~WebSocket 客户端~~（已完成：ws/wss、文本/二进制/close、独立接收线程）；
 - 常用 DOM/几何 API 补齐（`createElementNS`、NodeList、getBoundingClientRect 边角）。
 
 验收：三套语料逐字节回归一致；新增本地夹具覆盖每项；至少两个使用外部字体的真实页面可读。

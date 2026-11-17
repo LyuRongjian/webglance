@@ -18,9 +18,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
+#include <chrono>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
+
+#include <brotli/decode.h>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -160,6 +166,251 @@ bool gunzip_body(const std::string &in, std::string &out, std::string &why)
     }
     out.assign((const char *) dest.data(), (size_t) dest_len);
     return true;
+}
+
+/* deflate：先按 zlib 头（CMF/FLG）剥 2 字节；没有合法头就按裸 deflate 解。
+ * FDICT 需要预置字典，puff 不支持，直接报错。 */
+bool inflate_body(const std::string &in, std::string &out, std::string &why)
+{
+    if(in.size() < 2)
+    {
+        why = "deflate 数据太短";
+        return false;
+    }
+
+    size_t offset = 0;
+    bool   zlib   = false;
+    unsigned char cmf = (unsigned char) in[0];
+    unsigned char flg = (unsigned char) in[1];
+    if((cmf & 0x0Fu) == 8 && ((cmf << 8) | flg) % 31 == 0)
+    {
+        if(flg & 0x20)
+        {
+            why = "deflate 带预置字典（puff 不支持）";
+            return false;
+        }
+        zlib   = true;
+        offset = 2;
+    }
+
+    for(int attempt = 0; attempt < (zlib ? 1 : 2); ++attempt)
+    {
+        size_t src_offset = attempt == 0 ? offset : 0;
+        if(in.size() <= src_offset) break;
+
+        std::vector<unsigned char> dest(kMaxResponseBytes);
+        unsigned long              dest_len = (unsigned long) dest.size();
+        unsigned long              src_len  = (unsigned long) (in.size() - src_offset);
+        const unsigned char       *src      = (const unsigned char *) in.data() + src_offset;
+        int                        rc       = puff(dest.data(), &dest_len, src, &src_len);
+        if(rc == 0 && dest_len > 0 && dest_len < (unsigned long) kMaxResponseBytes)
+        {
+            out.assign((const char *) dest.data(), (size_t) dest_len);
+            return true;
+        }
+    }
+    why = "puff 解压失败或输出超过 8 MB";
+    return false;
+}
+
+bool brotli_body(const std::string &in, std::string &out, std::string &why)
+{
+    size_t out_size = kMaxResponseBytes;
+    std::vector<unsigned char> dest(out_size);
+    BrotliDecoderResult r = BrotliDecoderDecompress(
+        in.size(), reinterpret_cast<const uint8_t *>(in.data()), &out_size, dest.data());
+    if(r != BROTLI_DECODER_RESULT_SUCCESS)
+    {
+        why = "Brotli 解码失败";
+        return false;
+    }
+    out.assign((const char *) dest.data(), out_size);
+    return true;
+}
+
+/* Content-Encoding 可能是逗号分隔的多层（按从后往前解）。 */
+bool decode_content_encoding(const std::string &encoding, const std::string &in, std::string &out,
+                             std::string &why)
+{
+    std::vector<std::string> layers;
+    size_t                   pos = 0;
+    while(pos < encoding.size())
+    {
+        size_t comma = encoding.find(',', pos);
+        std::string layer = trim_http_space(encoding.substr(pos, comma == std::string::npos
+                                                                      ? std::string::npos
+                                                                      : comma - pos));
+        if(!layer.empty()) layers.push_back(ascii_lower(layer));
+        if(comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    if(layers.empty()) layers.push_back(ascii_lower(encoding));
+
+    std::string current = in;
+    for(size_t i = layers.size(); i > 0; --i)
+    {
+        const std::string &layer = layers[i - 1];
+        std::string        decoded;
+        if(layer == "identity") continue;
+        if(layer == "gzip" || layer == "x-gzip")
+        {
+            if(!gunzip_body(current, decoded, why)) return false;
+        } else if(layer == "deflate")
+        {
+            if(!inflate_body(current, decoded, why)) return false;
+        } else if(layer == "br")
+        {
+            if(!brotli_body(current, decoded, why)) return false;
+        } else
+        {
+            why = "不认识的 Content-Encoding：" + layer;
+            return false;
+        }
+        current.swap(decoded);
+    }
+    out.swap(current);
+    return true;
+}
+
+/* ---------------- HTTP 内存缓存 ----------------
+ * 只缓存 GET 200、可公开缓存且不带 Set-Cookie 的响应。带 ETag / Last-Modified
+ * 的资源过期后先发条件请求，304 时复用缓存正文。正文是解压后的字节，所以缓存
+ * 头里的 Content-Encoding / Content-Length 必须剥掉。 */
+struct http_cache_entry
+{
+    std::string body;
+    std::string headers;
+    std::string etag;
+    std::string last_modified;
+    int         max_age_seconds = 0;
+    uint64_t    stored_ms       = 0;
+    uint64_t    last_used       = 0;
+    size_t      size            = 0;
+};
+
+std::mutex                              g_cache_mutex;
+std::map<std::string, http_cache_entry> g_cache;
+uint64_t                                g_cache_clock = 0;
+const size_t                            kMaxCacheEntries = 64;
+const size_t                            kMaxCacheBytes   = 32u * 1024u * 1024u;
+
+uint64_t steady_ms()
+{
+    using namespace std::chrono;
+    return (uint64_t) duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+std::string strip_repr_headers(const std::string &raw)
+{
+    std::string out;
+    size_t      pos = 0;
+    while(pos < raw.size())
+    {
+        size_t eol = raw.find("\r\n", pos);
+        if(eol == std::string::npos) eol = raw.size();
+        std::string line = raw.substr(pos, eol - pos);
+        size_t      colon = line.find(':');
+        if(colon == std::string::npos)
+        {
+            out += line + "\r\n";
+        } else
+        {
+            std::string key = ascii_lower(trim_http_space(line.substr(0, colon)));
+            bool drop = key == "content-encoding" || key == "content-length" || key == "transfer-encoding" ||
+                        key == "connection" || key == "keep-alive" || key == "set-cookie" ||
+                        key == "content-range" || key == "proxy-connection";
+            if(!drop) out += line + "\r\n";
+        }
+        if(eol == std::string::npos) break;
+        pos = eol + 2;
+    }
+    return out;
+}
+
+int cache_max_age(const std::string &cache_control)
+{
+    std::string lower = ascii_lower(cache_control);
+    size_t      pos   = 0;
+    while(pos < lower.size())
+    {
+        size_t comma = lower.find(',', pos);
+        std::string token = trim_http_space(lower.substr(pos, comma == std::string::npos
+                                                                   ? std::string::npos
+                                                                   : comma - pos));
+        if(token.compare(0, 8, "max-age=") == 0) return atoi(token.c_str() + 8);
+        if(comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return 0;
+}
+
+bool cacheable_response(const std::string &headers, int status, size_t body_size)
+{
+    if(status != 200 || body_size == 0 || body_size > (size_t) kMaxResponseBytes) return false;
+    std::string cc = ascii_lower(http_header_value(headers, "Cache-Control"));
+    if(cc.find("no-store") != std::string::npos || cc.find("private") != std::string::npos) return false;
+    if(!http_header_value(headers, "Set-Cookie").empty()) return false;
+    std::string vary = ascii_lower(http_header_value(headers, "Vary"));
+    if(vary == "*" || vary.find("cookie") != std::string::npos) return false;
+    /* 缓存键只有 URL；带 Accept-Encoding 之外的 Vary 维度时宁可放弃缓存，
+     * 避免把按语言/UA 变体的正文发给另一个上下文。 */
+    if(!vary.empty() && vary != "accept-encoding") return false;
+    if(!http_header_value(headers, "Content-Range").empty()) return false;
+    std::string etag = http_header_value(headers, "ETag");
+    std::string lm   = http_header_value(headers, "Last-Modified");
+    return cache_max_age(cc) > 0 || !etag.empty() || !lm.empty();
+}
+
+bool cache_lookup(const std::string &url, http_cache_entry &out, bool &fresh)
+{
+    std::lock_guard<std::mutex> lock(g_cache_mutex);
+    auto it = g_cache.find(url);
+    if(it == g_cache.end()) return false;
+    out       = it->second;
+    out.last_used = ++g_cache_clock;
+    it->second.last_used = out.last_used;
+    fresh = out.max_age_seconds > 0 &&
+            steady_ms() - out.stored_ms < (uint64_t) out.max_age_seconds * 1000u;
+    return true;
+}
+
+void cache_store(const std::string &url, const std::string &headers, const std::string &body, int status)
+{
+    if(!cacheable_response(headers, status, body.size())) return;
+    http_cache_entry e;
+    e.body            = body;
+    e.headers         = strip_repr_headers(headers);
+    e.etag            = http_header_value(headers, "ETag");
+    e.last_modified   = http_header_value(headers, "Last-Modified");
+    e.max_age_seconds = cache_max_age(ascii_lower(http_header_value(headers, "Cache-Control")));
+    e.stored_ms       = steady_ms();
+    e.size            = body.size();
+
+    std::lock_guard<std::mutex> lock(g_cache_mutex);
+    g_cache[url] = std::move(e);
+    while(g_cache.size() > kMaxCacheEntries)
+    {
+        auto oldest = g_cache.begin();
+        for(auto it = g_cache.begin(); it != g_cache.end(); ++it)
+            if(it->second.last_used < oldest->second.last_used) oldest = it;
+        g_cache.erase(oldest);
+    }
+    size_t total = 0;
+    for(auto &kv : g_cache) total += kv.second.size;
+    while(total > kMaxCacheBytes && !g_cache.empty())
+    {
+        auto oldest = g_cache.begin();
+        for(auto it = g_cache.begin(); it != g_cache.end(); ++it)
+            if(it->second.last_used < oldest->second.last_used) oldest = it;
+        total -= oldest->second.size;
+        g_cache.erase(oldest);
+    }
+}
+
+void cache_drop(const std::string &url)
+{
+    std::lock_guard<std::mutex> lock(g_cache_mutex);
+    g_cache.erase(url);
 }
 
 
@@ -528,7 +779,7 @@ int do_http_once(const char *url, const char *method, const char *headers, const
     if(!request_has_header(headers ? headers : "", "Accept-Encoding"))
     {
         if(!wheaders.empty() && wheaders.compare(wheaders.size() - 2, 2, L"\r\n") != 0) wheaders += L"\r\n";
-        wheaders += L"Accept-Encoding: gzip\r\n";
+        wheaders += L"Accept-Encoding: gzip, deflate, br\r\n";
     }
 
     std::string method_upper = method ? method : "GET";
@@ -647,18 +898,17 @@ int do_http_once(const char *url, const char *method, const char *headers, const
         }
     }
 
-    /* 阶段42：Content-Encoding 是 gzip 时先解压，再交给页面层按 charset 解码。
-     * 只认 exact gzip / x-gzip；br、多编码叠加不在这一片。 */
+    /* Content-Encoding 可能是 gzip / deflate / br 或多层；先解压，再交给页面层按 charset 解码。 */
     if(!body_text.empty())
     {
         std::string encoding = ascii_lower(http_header_value(*out_headers ? *out_headers : "", "Content-Encoding"));
-        if(encoding == "gzip" || encoding == "x-gzip")
+        if(!encoding.empty() && encoding != "identity")
         {
             std::string decoded;
             std::string why;
-            if(!gunzip_body(body_text, decoded, why))
+            if(!decode_content_encoding(encoding, body_text, decoded, why))
             {
-                std::string msg = "fetch：gzip 解压失败：" + why;
+                std::string msg = "fetch：Content-Encoding 解压失败：" + why;
                 set_err(err, errcap, msg.c_str());
                 WinHttpCloseHandle(request);
                 WinHttpCloseHandle(connect);
@@ -813,14 +1063,45 @@ int do_http(const char *url, const char *method, const char *headers, const char
 
     for(int hop = 0; hop < 10; ++hop)
     {
+        std::string m_upper = method_cur;
+        for(auto &c : m_upper) c = (char) ::toupper((unsigned char) c);
+        bool cache_method = m_upper == "GET" && body_len_cur == 0 &&
+                            !request_has_header(headers ? headers : "", "Authorization") &&
+                            !request_has_header(headers ? headers : "", "Cookie");
+        http_cache_entry cached;
+        bool has_cached = false;
+        bool fresh      = false;
+        if(cache_method) has_cached = cache_lookup(current, cached, fresh);
+
+        if(has_cached && fresh)
+        {
+            *out_body = dup_bytes(cached.body);
+            *out_len  = (int) cached.body.size();
+            *out_status = 200;
+            *out_headers = dup_bytes(cached.headers);
+            if(out_final_url) *out_final_url = dup_bytes(current);
+            if(on_progress) on_progress(progress_ctx, (long long) cached.body.size(),
+                                        (long long) cached.body.size());
+            return 0;
+        }
+
+        std::string headers_cur = headers ? headers : "";
+        if(has_cached)
+        {
+            if(!cached.etag.empty() && !request_has_header(headers_cur, "If-None-Match"))
+                headers_cur += "If-None-Match: " + cached.etag + "\r\n";
+            if(!cached.last_modified.empty() && !request_has_header(headers_cur, "If-Modified-Since"))
+                headers_cur += "If-Modified-Since: " + cached.last_modified + "\r\n";
+        }
+
         char* body_out = nullptr;
         int   len_out  = 0;
         int   status   = 0;
         char* head_out = nullptr;
         char* final_out = nullptr;
-        int rc = do_http_once(current.c_str(), method_cur.c_str(), headers, body_cur, body_len_cur, timeout_ms,
-                              &body_out, &len_out, &status, &head_out, &final_out, err, errcap, is_canceled,
-                              cancel_ctx, on_progress, progress_ctx);
+        int rc = do_http_once(current.c_str(), method_cur.c_str(), headers_cur.c_str(), body_cur, body_len_cur,
+                              timeout_ms, &body_out, &len_out, &status, &head_out, &final_out, err, errcap,
+                              is_canceled, cancel_ctx, on_progress, progress_ctx);
         if(final_out) std::free(final_out);
         if(rc != 0)
         {
@@ -829,7 +1110,24 @@ int do_http(const char *url, const char *method, const char *headers, const char
             return rc;
         }
 
+        if(status == 304 && has_cached)
+        {
+            /* 304 也可以带 Set-Cookie（例如续期），先按原始头写 jar，再换回缓存正文。 */
+            if(head_out) store_response_cookies(current, head_out);
+            std::free(body_out);
+            std::free(head_out);
+            body_out = dup_bytes(cached.body);
+            len_out  = (int) cached.body.size();
+            head_out = dup_bytes(cached.headers);
+            status   = 200;
+        }
+
         if(head_out) store_response_cookies(current, head_out);
+
+        if(cache_method && status == 200 && body_out && len_out > 0 && head_out)
+            cache_store(current, head_out, std::string(body_out, (size_t) len_out), status);
+        else if(!cache_method && status >= 200 && status < 300)
+            cache_drop(current);
 
         std::string location = head_out ? http_header_value(head_out, "Location") : std::string();
         bool        redirect = is_redirect_status(status) && !location.empty();

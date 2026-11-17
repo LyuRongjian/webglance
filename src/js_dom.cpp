@@ -25,6 +25,7 @@
 #include "canvas_host.h"   /* 阶段14：<canvas> 的位图所有者（这里只拿 opaque 句柄） */
 #include "lexbor_bridge.h" /* 阶段8 收尾修：零分配的 lexbor_node_text() */
 #include "net_win.h"       /* 阶段17：<script src> 读本地文件（与 fetch 同一条读取路径） */
+#include "ws_win.h"        /* 阶段46：WebSocket 客户端（WinHTTP 系统组件） */
 #include "native_win.h"    /* 阶段17 第三十三片：原生桥 */
 #include "page.h"          /* 阶段17 第四十片：图片原始尺寸（自然宽度/高度） */
 #include "wasm_host.h"     /* 阶段19 第一片：WAMR + WebAssembly 全局 */
@@ -4330,6 +4331,100 @@ JSValue window_get_scroll_y(JSContext* ctx, JSValueConst, int, JSValueConst*)
     return JS_NewInt32(ctx, page_scroll_now());
 }
 
+/* 阶段46：WebSocket 宿主胶水。句柄用十六进制字符串暴露给 JS，避免 64 位指针
+ * 在 Number 里丢精度，也避免依赖 QuickJS 的 BigInt 配置。 */
+static void* ws_handle_from_js(JSContext* ctx, JSValueConst v)
+{
+    std::string s = js_to_string(ctx, v);
+    return (void*) (uintptr_t) strtoull(s.c_str(), nullptr, 16);
+}
+
+JSValue js_ws_open_host(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    std::string url = argc > 0 ? js_to_string(ctx, argv[0]) : std::string();
+    std::string protocols = argc > 1 ? js_to_string(ctx, argv[1]) : std::string();
+    std::string origin = argc > 2 ? js_to_string(ctx, argv[2]) : std::string();
+    char err[512] = {0};
+    void* handle = mini_ele_ws_open(url.c_str(), protocols.c_str(), origin.c_str(), err, (int) sizeof err);
+    if(!handle) return JS_ThrowInternalError(ctx, "%s", err[0] ? err : "WebSocket 连接失败");
+    char hex[32];
+    snprintf(hex, sizeof hex, "%p", handle);
+    return JS_NewString(ctx, hex);
+}
+
+JSValue js_ws_send_host(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 2) return JS_FALSE;
+    void* handle = ws_handle_from_js(ctx, argv[0]);
+    std::string data = js_to_string(ctx, argv[1]);
+    return JS_NewBool(ctx, mini_ele_ws_send(handle, data.data(), (int) data.size(), 0) == 0);
+}
+
+JSValue js_ws_send_buf_host(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 2) return JS_FALSE;
+    void* handle = ws_handle_from_js(ctx, argv[0]);
+    size_t len = 0;
+    void* data = JS_GetArrayBuffer(ctx, &len, argv[1]);
+    if(!data) return JS_FALSE;
+    return JS_NewBool(ctx, mini_ele_ws_send(handle, (const char*) data, (int) len, 1) == 0);
+}
+
+JSValue js_ws_poll_host(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 1) return JS_UNDEFINED;
+    void* handle = ws_handle_from_js(ctx, argv[0]);
+    if(!handle) return JS_UNDEFINED;
+    char* data = nullptr;
+    int len = 0, type = 0;
+    char err[256] = {0};
+    int rc = mini_ele_ws_poll(handle, 0, &data, &len, &type, err, (int) sizeof err);
+    if(rc == 1)
+    {
+        if(data) mini_ele_ws_free(data);
+        return JS_UNDEFINED;
+    }
+    JSValue obj = JS_NewObject(ctx);
+    if(rc < 0)
+    {
+        JS_SetPropertyStr(ctx, obj, "t", JS_NewInt32(ctx, -1));
+        JS_SetPropertyStr(ctx, obj, "err", JS_NewString(ctx, err[0] ? err : "连接已关闭"));
+        return obj;
+    }
+    JS_SetPropertyStr(ctx, obj, "t", JS_NewInt32(ctx, type));
+    if(type == 1)
+    {
+        JS_SetPropertyStr(ctx, obj, "d", JS_NewString(ctx, data ? data : ""));
+    } else if(type == 2)
+    {
+        JS_SetPropertyStr(ctx, obj, "ab", JS_NewArrayBufferCopy(ctx, (const uint8_t*) data, (size_t) len));
+    } else if(type == 3)
+    {
+        int code = 1000;
+        std::string reason;
+        if(data && len >= 2)
+        {
+            code = ((unsigned char) data[0] << 8) | (unsigned char) data[1];
+            if(len > 2) reason.assign(data + 2, (size_t) len - 2);
+        }
+        JS_SetPropertyStr(ctx, obj, "code", JS_NewInt32(ctx, code));
+        JS_SetPropertyStr(ctx, obj, "reason", JS_NewString(ctx, reason.c_str()));
+    }
+    if(data) mini_ele_ws_free(data);
+    return obj;
+}
+
+JSValue js_ws_close_host(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 1) return JS_UNDEFINED;
+    void* handle = ws_handle_from_js(ctx, argv[0]);
+    int code = 1000;
+    if(argc > 1) JS_ToInt32(ctx, &code, argv[1]);
+    std::string reason = argc > 2 ? js_to_string(ctx, argv[2]) : std::string();
+    if(handle) mini_ele_ws_close(handle, code, reason.c_str());
+    return JS_UNDEFINED;
+}
+
 /* 阶段17 第四十九片：window.open。子窗口是独立进程；不返回可操作的
  * WindowProxy（没有跨进程句柄），成功返回 null，调用方靠页面自身状态判断。 */
 JSValue window_open(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
@@ -7003,6 +7098,222 @@ static std::string js_to_bytes(JSContext* ctx, JSValueConst value)
     return out;
 }
 
+/* 阶段46：CORS。只对“页面 origin 与请求 origin 不同”的请求加 Origin / 预检；
+ * file:// 页面（origin 为空或 null）保持旧的宽松口径，避免本地演示页全挂。
+ * 同源请求不加头、不检查响应头，管理后台的常规 fetch 不受影响。 */
+static std::string local_lower(std::string s)
+{
+    for(char& c : s) c = (char) std::tolower((unsigned char) c);
+    return s;
+}
+
+static std::string local_trim(const std::string& s)
+{
+    size_t a = s.find_first_not_of(" \t\r\n");
+    size_t b = s.find_last_not_of(" \t\r\n");
+    return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+}
+
+static std::string origin_of_url(const std::string& url)
+{
+    size_t scheme = url.find("://");
+    if(scheme == std::string::npos) return std::string();
+    size_t end = url.find_first_of("/?#", scheme + 3);
+    return local_lower(url.substr(0, end == std::string::npos ? url.size() : end));
+}
+
+static std::string local_header_value(const std::string& raw, const std::string& name)
+{
+    std::string want = local_lower(name);
+    size_t pos = 0;
+    while(pos < raw.size())
+    {
+        size_t eol = raw.find("\r\n", pos);
+        if(eol == std::string::npos) eol = raw.size();
+        std::string line = raw.substr(pos, eol - pos);
+        size_t colon = line.find(':');
+        if(colon != std::string::npos && local_lower(local_trim(line.substr(0, colon))) == want)
+            return local_trim(line.substr(colon + 1));
+        pos = eol + 2;
+    }
+    return std::string();
+}
+
+static bool local_header_has(const std::string& raw, const std::string& name)
+{
+    return !local_header_value(raw, name).empty();
+}
+
+static bool header_token_has(const std::string& raw, const std::string& token)
+{
+    std::string lower = local_lower(raw);
+    std::string want = local_lower(token);
+    size_t pos = 0;
+    while(pos < lower.size())
+    {
+        size_t comma = lower.find(',', pos);
+        std::string item = local_trim(lower.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
+        if(item == want) return true;
+        if(comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return false;
+}
+
+static bool header_list_has_all(const std::string& allowed, const std::string& asked)
+{
+    size_t pos = 0;
+    while(pos < asked.size())
+    {
+        size_t comma = asked.find(',', pos);
+        std::string item = local_trim(asked.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
+        if(!item.empty() && !header_token_has(allowed, item)) return false;
+        if(comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return true;
+}
+
+static bool cors_needs_preflight(const std::string& method, const std::string& headers)
+{
+    std::string m = local_lower(method);
+    if(m != "get" && m != "head" && m != "post") return true;
+    size_t pos = 0;
+    while(pos < headers.size())
+    {
+        size_t eol = headers.find("\r\n", pos);
+        if(eol == std::string::npos) eol = headers.size();
+        std::string line = headers.substr(pos, eol - pos);
+        size_t colon = line.find(':');
+        if(colon != std::string::npos)
+        {
+            std::string name = local_lower(local_trim(line.substr(0, colon)));
+            std::string value = local_lower(local_trim(line.substr(colon + 1)));
+            if(name != "accept" && name != "accept-language" && name != "content-language")
+            {
+                if(name == "content-type")
+                {
+                    if(value.find("application/x-www-form-urlencoded") != 0 &&
+                       value.find("multipart/form-data") != 0 && value.find("text/plain") != 0)
+                        return true;
+                } else return true;
+            }
+        }
+        pos = eol + 2;
+    }
+    return false;
+}
+
+static std::string cors_requested_headers(const std::string& headers)
+{
+    std::string out;
+    size_t pos = 0;
+    while(pos < headers.size())
+    {
+        size_t eol = headers.find("\r\n", pos);
+        if(eol == std::string::npos) eol = headers.size();
+        std::string line = headers.substr(pos, eol - pos);
+        size_t colon = line.find(':');
+        if(colon != std::string::npos)
+        {
+            std::string name = local_lower(local_trim(line.substr(0, colon)));
+            if(name != "accept" && name != "accept-language" && name != "content-language" &&
+               name != "origin")
+            {
+                if(!out.empty()) out += ", ";
+                out += name;
+            }
+        }
+        pos = eol + 2;
+    }
+    return out;
+}
+
+/* 统一的 fetch 执行器：跨域时先 OPTIONS 预检，再发真实请求，并校验
+ * Access-Control-Allow-Origin / -Methods / -Headers。返回口径与 net_fetch 一致。 */
+static int fetch_with_cors(const std::string& url, const std::string& method, std::string headers,
+                           const std::string& body, int body_len, int timeout_ms, const std::string& page_origin,
+                           char** out_body, int* out_len, int* out_status, char** out_headers,
+                           char* err, int errcap)
+{
+    std::string origin = local_lower(page_origin);
+    std::string req_origin = origin_of_url(url);
+    bool cross = !origin.empty() && origin != "null" && origin != "file://" &&
+                 !req_origin.empty() && origin != req_origin;
+    bool needs_preflight = cross && cors_needs_preflight(method, headers);
+    if(cross && !local_header_has(headers, "Origin")) headers += "Origin: " + origin + "\r\n";
+
+    if(needs_preflight)
+    {
+        std::string pre = "Origin: " + origin + "\r\nAccess-Control-Request-Method: " + method + "\r\n";
+        std::string asked = cors_requested_headers(headers);
+        if(!asked.empty()) pre += "Access-Control-Request-Headers: " + asked + "\r\n";
+
+        char* pf_body = nullptr;
+        char* pf_headers = nullptr;
+        int   pf_len = 0, pf_status = 0;
+        int rc = g_engine->host->net_fetch(g_engine->host->user, url.c_str(), "OPTIONS", pre.c_str(), "",
+                                           0, timeout_ms, &pf_body, &pf_len, &pf_status, &pf_headers, err, errcap);
+        if(rc != 0)
+        {
+            if(pf_body) g_engine->host->net_free(g_engine->host->user, pf_body);
+            if(pf_headers) g_engine->host->net_free(g_engine->host->user, pf_headers);
+            return rc;
+        }
+        std::string allow_origin = pf_headers ? local_header_value(pf_headers, "Access-Control-Allow-Origin") : "";
+        std::string allow_methods = pf_headers ? local_header_value(pf_headers, "Access-Control-Allow-Methods") : "";
+        std::string allow_headers = pf_headers ? local_header_value(pf_headers, "Access-Control-Allow-Headers") : "";
+        if(pf_body) g_engine->host->net_free(g_engine->host->user, pf_body);
+        if(pf_headers) g_engine->host->net_free(g_engine->host->user, pf_headers);
+
+        if(pf_status < 200 || pf_status >= 300)
+        {
+            snprintf(err, (size_t) errcap, "CORS 预检失败（HTTP %d）", pf_status);
+            return -1;
+        }
+        if(!(allow_origin == "*" || local_lower(allow_origin) == origin))
+        {
+            snprintf(err, (size_t) errcap, "CORS 预检失败：Access-Control-Allow-Origin 不匹配");
+            return -1;
+        }
+        if(!allow_methods.empty() && !header_token_has(allow_methods, method))
+        {
+            snprintf(err, (size_t) errcap, "CORS 预检失败：不允许方法 %s", method.c_str());
+            return -1;
+        }
+        if(!asked.empty() && !allow_headers.empty() && allow_headers != "*")
+        {
+            if(!header_list_has_all(allow_headers, asked))
+            {
+                snprintf(err, (size_t) errcap, "CORS 预检失败：不允许请求头 %s", asked.c_str());
+                return -1;
+            }
+        }
+    }
+
+    int rc = g_engine->host->net_fetch(g_engine->host->user, url.c_str(), method.c_str(), headers.c_str(),
+                                       body.c_str(), body_len, timeout_ms, out_body, out_len, out_status,
+                                       out_headers, err, errcap);
+    if(rc != 0) return rc;
+
+    if(cross)
+    {
+        std::string allow_origin = *out_headers ? local_header_value(*out_headers, "Access-Control-Allow-Origin") : "";
+        if(!(allow_origin == "*" || local_lower(allow_origin) == origin))
+        {
+            if(*out_body) g_engine->host->net_free(g_engine->host->user, *out_body);
+            if(*out_headers) g_engine->host->net_free(g_engine->host->user, *out_headers);
+            *out_body = nullptr;
+            *out_headers = nullptr;
+            *out_len = 0;
+            *out_status = 0;
+            snprintf(err, (size_t) errcap, "CORS 失败：响应缺少匹配的 Access-Control-Allow-Origin");
+            return -1;
+        }
+    }
+    return 0;
+}
+
 JSValue js_mini_request(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     if(argc < 5) return JS_ThrowTypeError(ctx, "__miniRequest 需要 5 个参数");
@@ -7041,9 +7352,9 @@ JSValue js_mini_request(JSContext* ctx, JSValueConst, int argc, JSValueConst* ar
     char* rheaders = nullptr;
     int   rlen = 0, rstatus = 0;
     char  err[600] = {0};
-    int rc = g_engine->host->net_fetch(g_engine->host->user, url.c_str(), method.c_str(), headers.c_str(),
-                                       body.c_str(), (int) body.size(), timeout_ms, &rbody, &rlen, &rstatus,
-                                       &rheaders, err, (int) sizeof err);
+    int rc = fetch_with_cors(url, method, headers, body, (int) body.size(), timeout_ms,
+                             g_engine ? origin_of_url(g_engine->page_href) : std::string(),
+                             &rbody, &rlen, &rstatus, &rheaders, err, (int) sizeof err);
     if(rc != 0)
     {
         std::string msg = err[0] ? err : "请求失败";
@@ -7613,9 +7924,9 @@ JSValue js_fetch(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
         return p;
     }
 
-    int rc = g_engine->host->net_fetch(g_engine->host->user, url.c_str(), method.c_str(), headers.c_str(),
-                                       body.c_str(), (int) body.size(), timeout_ms, &rbody, &rlen, &rstatus,
-                                       &rheaders, err, (int) sizeof err);
+    int rc = fetch_with_cors(url, method, headers, body, (int) body.size(), timeout_ms,
+                             g_engine ? origin_of_url(g_engine->page_href) : std::string(),
+                             &rbody, &rlen, &rstatus, &rheaders, err, (int) sizeof err);
 
     if(rc != 0)
     {
@@ -10373,13 +10684,8 @@ static void install_web_api_shim(JSContext* ctx)
 
   if (!g.XMLHttpRequest) g.XMLHttpRequest = XMLHttpRequest;
 
-  /* 阶段24 第一片：WebSocket 占位。
-   * 宿主还没做 WebSocket 握手（在差距清单②里），但 `typeof WebSocket` 必须存在：
-   * Eruda 的 Network 面板会 `WebSocket.prototype` 取常量并包一层，
-   * 构造器缺失时它整个 bundle 在模块初始化阶段就抛
-   * `cannot read property 'prototype' of undefined`，连 Console 都进不去。
-   * 这里给一个"连上就失败"的最小实现：状态机、常量、on<type> 与
-   * addEventListener 都在，连接时异步派发 error + close，页面能照常降级。 */
+  /* 阶段46：真实 WebSocket。握手在宿主里同步完成，消息靠 30 ms 轮询取回；
+   * 支持文本、ArrayBuffer、close；不做 permessage-deflate、子协议回读。 */
   function ws_fire(self, type, extra) {
     var ev = { type: type, target: self, currentTarget: self, timeStamp: 0 };
     if (extra) { for (var k in extra) ev[k] = extra[k]; }
@@ -10396,21 +10702,75 @@ static void install_web_api_shim(JSContext* ctx)
     }
   }
 
+  function ws_cleanup(self) {
+    if (self.__ws_timer) { clearInterval(self.__ws_timer); self.__ws_timer = 0; }
+    self.__ws_id = '';
+  }
+
+  function ws_poll(self) {
+    if (!self.__ws_id) return;
+    var m;
+    try { m = __miniWsPoll(self.__ws_id); }
+    catch (e) {
+      ws_cleanup(self); self.readyState = 3;
+      ws_fire(self, 'error', { message: String(e && e.message ? e.message : e) });
+      ws_fire(self, 'close', { code: 1006, reason: '', wasClean: false });
+      return;
+    }
+    if (!m) return;
+    if (m.t === 1) {
+      ws_fire(self, 'message', { data: m.d });
+    } else if (m.t === 2) {
+      var data = m.ab;
+      if (self.binaryType !== 'arraybuffer') {
+        try { data = new Blob([m.ab], { type: 'application/octet-stream' }); } catch (e) { data = m.ab; }
+      }
+      ws_fire(self, 'message', { data: data });
+    } else if (m.t === 3) {
+      ws_cleanup(self); self.readyState = 3;
+      ws_fire(self, 'close', { code: m.code || 1000, reason: m.reason || '', wasClean: true });
+    } else if (m.t === -1) {
+      ws_cleanup(self); self.readyState = 3;
+      ws_fire(self, 'error', { message: m.err || 'WebSocket 连接已关闭' });
+      ws_fire(self, 'close', { code: 1006, reason: '', wasClean: false });
+    }
+  }
+
   function WebSocket(url, protocols) {
+    if (!(this instanceof WebSocket)) return new WebSocket(url, protocols);
     var self = this;
     self.url = String(url == null ? '' : url);
     self.protocol = '';
     self.extensions = '';
     self.bufferedAmount = 0;
-    self.binaryType = 'blob';
+    self.binaryType = 'arraybuffer';
     self.readyState = 0;
     self.onopen = null; self.onmessage = null; self.onerror = null; self.onclose = null;
     self.__ws_listeners = {};
-    if (protocols !== undefined) self.protocol = String(protocols && protocols.length ? protocols[0] : protocols);
+    self.__ws_id = '';
+    self.__ws_timer = 0;
+    var proto = '';
+    if (protocols !== undefined) {
+      proto = protocols && protocols.length ? String(protocols[0]) : String(protocols);
+      self.protocol = proto;
+    }
+    var origin = (typeof location !== 'undefined' && location.origin) ? location.origin : '';
+    try {
+      self.__ws_id = __miniWsOpen(self.url, proto, origin);
+    } catch (e) {
+      var msg = String(e && e.message ? e.message : e);
+      setTimeout(function () {
+        self.readyState = 3;
+        ws_fire(self, 'error', { message: msg });
+        ws_fire(self, 'close', { code: 1006, reason: msg, wasClean: false });
+      }, 0);
+      return;
+    }
     setTimeout(function () {
-      self.readyState = 3;
-      ws_fire(self, 'error', { message: 'WebSocket 暂不支持（宿主未实现握手）' });
-      ws_fire(self, 'close', { code: 1006, reason: 'WebSocket 暂不支持（宿主未实现握手）', wasClean: false });
+      if (self.readyState !== 0 || !self.__ws_id) return;
+      self.readyState = 1;
+      ws_fire(self, 'open', {});
+      self.__ws_timer = setInterval(function () { ws_poll(self); }, 30);
     }, 0);
   }
   def(WebSocket.prototype, 'addEventListener', function (type, fn) {
@@ -10426,18 +10786,117 @@ static void install_web_api_shim(JSContext* ctx)
     ws_fire(this, ev && ev.type ? ev.type : '', ev);
     return true;
   });
-  def(WebSocket.prototype, 'send', function () {
-    throw new Error('WebSocket.send: 连接未建立（宿主未实现 WebSocket）');
+  def(WebSocket.prototype, 'send', function (data) {
+    if (this.readyState !== 1 || !this.__ws_id) throw new Error('WebSocket.send: 连接未建立');
+    if (typeof data === 'string') {
+      if (!__miniWsSend(this.__ws_id, data)) throw new Error('WebSocket.send 失败');
+    } else if (typeof ArrayBuffer !== 'undefined' && data instanceof ArrayBuffer) {
+      if (!__miniWsSendBuf(this.__ws_id, data)) throw new Error('WebSocket.send 失败');
+    } else if (data && data.buffer) {
+      var bytes = new Uint8Array(data.buffer, data.byteOffset || 0, data.byteLength || data.length);
+      var copy = new Uint8Array(bytes.length); copy.set(bytes);
+      if (!__miniWsSendBuf(this.__ws_id, copy.buffer)) throw new Error('WebSocket.send 失败');
+    } else {
+      if (!__miniWsSend(this.__ws_id, String(data == null ? '' : data))) throw new Error('WebSocket.send 失败');
+    }
   });
-  def(WebSocket.prototype, 'close', function () {
-    if (this.readyState === 3) return;
+  def(WebSocket.prototype, 'close', function (code, reason) {
+    if (this.readyState === 2 || this.readyState === 3) return;
+    this.readyState = 2;
+    var id = this.__ws_id;
+    ws_cleanup(this);
+    if (id) { try { __miniWsClose(id, code || 1000, reason == null ? '' : String(reason)); } catch (e) {} }
     this.readyState = 3;
-    ws_fire(this, 'close', { code: 1000, reason: '', wasClean: true });
+    ws_fire(this, 'close', { code: code || 1000, reason: reason == null ? '' : String(reason), wasClean: true });
   });
   WebSocket.CONNECTING = 0; WebSocket.OPEN = 1; WebSocket.CLOSING = 2; WebSocket.CLOSED = 3;
   WebSocket.prototype.CONNECTING = 0; WebSocket.prototype.OPEN = 1;
   WebSocket.prototype.CLOSING = 2; WebSocket.prototype.CLOSED = 3;
   if (!g.WebSocket) g.WebSocket = WebSocket;
+
+  /* 阶段46：postMessage / MessageEvent。iframe 还没有独立的子文档渲染，
+   * 这里先把同窗口与宿主页面最常用的消息 API 补上：异步派发 message，
+   * source 指向 window，origin 取当前页面 origin。 */
+  function MessageEvent(type, init) {
+    init = init || {};
+    this.type = String(type == null ? '' : type);
+    this.data = init.data === undefined ? null : init.data;
+    this.origin = init.origin === undefined ? '' : String(init.origin);
+    this.lastEventId = init.lastEventId === undefined ? '' : String(init.lastEventId);
+    this.source = init.source === undefined ? null : init.source;
+    this.ports = init.ports || [];
+  }
+  def(MessageEvent.prototype, 'initMessageEvent', function (type, bubbles, cancelable, data, origin, lastEventId, source, ports) {
+    this.type = String(type == null ? '' : type);
+    this.data = data;
+    this.origin = origin == undefined ? '' : String(origin);
+    this.lastEventId = lastEventId == undefined ? '' : String(lastEventId);
+    this.source = source == undefined ? null : source;
+    this.ports = ports || [];
+  });
+  if (!g.MessageEvent) g.MessageEvent = MessageEvent;
+
+  if (!g.postMessage) {
+    g.postMessage = function (data, targetOrigin) {
+      var selfOrigin = (typeof location !== 'undefined' && location.origin) ? location.origin : '';
+      var target = targetOrigin == null ? '*' : String(targetOrigin);
+      if (target !== '*' && target !== selfOrigin) return;
+      setTimeout(function () {
+        var ev = new MessageEvent('message', {
+          data: data, origin: selfOrigin, source: g, lastEventId: ''
+        });
+        if (typeof g.dispatchEvent === 'function') g.dispatchEvent(ev);
+      }, 0);
+    };
+  }
+
+  /* 现代页面常做的几个小探测：crypto、requestIdleCallback、structuredClone、
+   * document.fonts.ready、visualViewport。都做成轻量 shim，避免直接 TypeError。 */
+  if (!g.crypto) {
+    g.crypto = {
+      getRandomValues: function (arr) {
+        if (!arr || !arr.length) return arr;
+        for (var i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 256);
+        return arr;
+      },
+      randomUUID: function () {
+        var s = '';
+        for (var i = 0; i < 32; i++) {
+          s += Math.floor(Math.random() * 16).toString(16);
+          if (i === 7 || i === 11 || i === 15 || i === 19) s += '-';
+        }
+        return s;
+      }
+    };
+  }
+  if (!g.requestIdleCallback) {
+    g.requestIdleCallback = function (cb) {
+      return setTimeout(function () { cb({ didTimeout: false, timeRemaining: function () { return 50; } }); }, 1);
+    };
+    g.cancelIdleCallback = function (id) { clearTimeout(id); };
+  }
+  if (!g.structuredClone) {
+    g.structuredClone = function (value) {
+      if (value === null || typeof value !== 'object') return value;
+      try { return JSON.parse(JSON.stringify(value)); } catch (e) { return null; }
+    };
+  }
+  if (g.document && !g.document.fonts) {
+    g.document.fonts = {
+      ready: Promise.resolve(),
+      status: 'loaded',
+      add: function () {}, delete: function () {}, clear: function () {},
+      has: function () { return false; }, check: function () { return true; },
+      load: function () { return Promise.resolve([]); },
+      addEventListener: function () {}, removeEventListener: function () {}
+    };
+  }
+  if (!g.visualViewport) {
+    g.visualViewport = {
+      width: g.innerWidth || 0, height: g.innerHeight || 0, scale: 1, offsetLeft: 0, offsetTop: 0,
+      addEventListener: function () {}, removeEventListener: function () {}
+    };
+  }
 
   if (g.navigator && !g.navigator.clipboard) {
     g.navigator.clipboard = {
@@ -11343,6 +11802,14 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
                       JS_NewCFunction(ctx, timer_request_frame, "requestAnimationFrame", 1));
     JS_SetPropertyStr(ctx, global, "cancelAnimationFrame",
                       JS_NewCFunction(ctx, timer_cancel_frame, "cancelAnimationFrame", 1));
+
+    /* 阶段46：WebSocket 的低层入口（真实握手在 ws_win.cpp）。 */
+    JS_SetPropertyStr(ctx, global, "__miniWsOpen", JS_NewCFunction(ctx, js_ws_open_host, "__miniWsOpen", 3));
+    JS_SetPropertyStr(ctx, global, "__miniWsSend", JS_NewCFunction(ctx, js_ws_send_host, "__miniWsSend", 2));
+    JS_SetPropertyStr(ctx, global, "__miniWsSendBuf",
+                      JS_NewCFunction(ctx, js_ws_send_buf_host, "__miniWsSendBuf", 2));
+    JS_SetPropertyStr(ctx, global, "__miniWsPoll", JS_NewCFunction(ctx, js_ws_poll_host, "__miniWsPoll", 1));
+    JS_SetPropertyStr(ctx, global, "__miniWsClose", JS_NewCFunction(ctx, js_ws_close_host, "__miniWsClose", 3));
 
     /* 阶段17 第十片：getComputedStyle（元素的计算样式快照；只给宿主真有的字段） */
     JS_SetPropertyStr(ctx, global, "getComputedStyle",

@@ -14,8 +14,10 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 - 基线：`mini-ele` 阶段 42（gzip 响应解压），源提交 `754895b`。
 - 首次构建：`build\webglance.exe`，约 11.99 MB。
 - 宿主嵌入：`build\webglance.dll` + `include\webglance.h` + `webglance_embed_host.exe` 最小闭环已落地；子 HWND 渲染、加载、求值、缩放、事件回调都有自检与抓图证据。
-- 宿主导航：`webglance_navigate` 支持同步 HTTP/HTTPS、302 最终 URL、响应头/`<meta>` charset、gzip 和相对资源基准；`webglance_navigate_async` 把抓取放到后台线程，`webglance_is_loading` 查在途状态，`webglance_cancel_navigation` 做协作式取消。
+- 宿主导航：`webglance_navigate` 支持同步 HTTP/HTTPS、302 最终 URL、响应头/`<meta>` charset、gzip/deflate/br 和相对资源基准；`webglance_navigate_async` 把抓取放到后台线程，`webglance_is_loading` 查在途状态，`webglance_cancel_navigation` 做协作式取消。
 - 登录态：网络层与 `document.cookie` 共用一份 cookie jar，支持 `Domain` / `Path` / `Expires` / `Max-Age` / `Secure` / `HttpOnly`；302 逐跳写入并带出 cookie；服务端 Set-Cookie 与页面 JS 写入落盘到 `%LOCALAPPDATA%\webglance\cookies.dat`，重启进程仍保持。
+- 网络：GET 200 公开响应按 `Cache-Control: max-age` 做进程内 LRU 缓存；过期后发 `If-None-Match` / `If-Modified-Since`，304 复用正文；跨域 fetch/XHR 自动 OPTIONS 预检并校验 `Access-Control-Allow-Origin` / `-Methods` / `-Headers`。
+- WebSocket：`ws://` / `wss://`、文本/二进制/close，接收在独立线程阻塞等待，JS 侧 30 ms 取队列；不做 permessage-deflate 和子协议回读。
 - 三套自检：`--selftest-js`、`--selftest-ui`、`--selftest-tray`。
 - 已继承：HTML/CSS 布局与绘制、ESM、fetch/XHR、302/charset、gzip、CSS 变量/grid/flex、SVG 基础、Canvas 2D、WASM SIMD/GC、多标签、托盘、Eruda 面板、便携打包。
 
@@ -23,8 +25,8 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 
 “现代 Web 的主流网页能跑”按三层解释，避免把目标误读成“和 Chromium 一样”：
 
-- **A 层，必须可用**：现代管理后台/SPA 的常见栈。ES2020、ESM、fetch/XHR、表单、history/hash 路由、CSS 变量/flex/grid、SVG、Canvas 2D、localStorage/sessionStorage、统一且可持久化的 cookie jar、外部样式与脚本、gzip、UTF-8/GBK 页面、内联与外部 `@font-face`（ttf/otf/woff1/woff2）。
-- **B 层，尽快补齐**：WebSocket、CORS 预检、缓存、iframe、`position: sticky`、阴影/滤镜/动画过渡、窗口消息桥。
+- **A 层，必须可用**：现代管理后台/SPA 的常见栈。ES2020、ESM、fetch/XHR、表单、history/hash 路由、CSS 变量/flex/grid、SVG、Canvas 2D、localStorage/sessionStorage、统一且可持久化的 cookie jar、外部样式与脚本、gzip/deflate/br、HTTP 内存缓存（ETag/Last-Modified/304）、UTF-8/GBK 页面、内联与外部 `@font-face`（ttf/otf/woff1/woff2）、WebSocket（ws/wss 文本/二进制/close）。
+- **B 层，尽快补齐**：CORS 预检已在 fetch/XHR 共用路径落地（跨域 OPTIONS + ACAO/ACAM/ACAH 校验）；iframe 独立子文档、`position: sticky`、阴影/滤镜/动画过渡、窗口消息桥（`postMessage` 已支持同窗口异步派发）。
 - **C 层，明确后置**：WebGL、WebAudio、WebRTC、IndexedDB、Workers/Service Worker、成熟音视频、完整 CDP 调试。
 
 不在范围内：像素级复刻 Chromium、DRM/受保护媒体、依赖 Chromium 私有 API 的页面、完整 DevTools 协议。详细清单见 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)。
@@ -120,8 +122,8 @@ webglance/
 
 1. 嵌入 API 第二阶段已落地：HTTP/异步导航、协作式取消、`LOAD_PROGRESS`、宿主输入/焦点自检、MSVC `.lib`；
 2. cookie 已统一并落盘：网络请求、`document.cookie`、302 跳转共用一份 jar，HttpOnly 不暴露给脚本；
-3. WebSocket、CORS 等主流站点高频缺口（外部字体 URL 已接，内联与外部 woff2 均支持）；
-4. `window.open` / `postMessage` 的窗口与消息桥；
+3. WebSocket、CORS、deflate/br、HTTP 缓存已落地（外部字体 URL 已接，内联与外部 woff2 均支持）；
+4. `window.open` 的跨窗口消息桥；iframe 独立子文档；`position: sticky` 与阴影/滤镜；
 5. 以真实站点和管理后台组成固定验收集。
 
 详见 [ROADMAP.md](ROADMAP.md)。

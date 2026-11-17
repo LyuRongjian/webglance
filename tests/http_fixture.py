@@ -19,6 +19,34 @@
   /echo-cookie  回显请求里的 Cookie 头
 """
 
+CODEC_PAGE = (
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>codec-wait</title></head>"
+    "<body><p id=\"p\">codec-body</p><script>"
+    "Promise.all([fetch('/deflate').then(r=>r.text()),fetch('/br').then(r=>r.text())])"
+    ".then(v=>{document.title='codec-'+v[0].length+'-'+v[1].length;"
+    "document.getElementById('p').textContent='codec-'+v[0].length+'-'+v[1].length;})"
+    ".catch(e=>{document.title='codec-fail';document.getElementById('p').textContent='codec-fail:'+e.message;});"
+    "</script></body></html>"
+).encode("utf-8")
+
+CACHE_PAGE = (
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>cache-wait</title></head>"
+    "<body><p id=\"p\">cache-body</p><script>"
+    "fetch('/cache').then(r=>r.text()).then(t=>fetch('/cache').then(r=>r.text()).then(t2=>{"
+    "document.title='cache-'+t+'-'+t2;document.getElementById('p').textContent='cache-'+t+'-'+t2;}))"
+    ".catch(e=>{document.title='cache-fail';document.getElementById('p').textContent='cache-fail:'+e.message;});"
+    "</script></body></html>"
+).encode("utf-8")
+
+CORS_PAGE = (
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>cors-wait</title></head>"
+    "<body><p id=\"p\">cors-body</p><script>"
+    "fetch('http://127.0.0.1:18124/cors-data',{headers:{'X-Test':'1'}})"
+    ".then(r=>r.text()).then(t=>{document.title='cors-'+t;document.getElementById('p').textContent='cors-'+t;})"
+    ".catch(e=>{document.title='cors-fail';document.getElementById('p').textContent='cors-fail:'+e.message;});"
+    "</script></body></html>"
+).encode("utf-8")
+
 COOKIE_PAGE = (
     "<!doctype html><html><head><meta charset=\"utf-8\"><title>cookie-title</title></head>"
     "<body><p id=\"p\">cookie-body</p><script>"
@@ -39,8 +67,10 @@ COOKIE_READ_PAGE = (
 
 import argparse
 import gzip
+import os
 import sys
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = (
@@ -78,6 +108,7 @@ PIXEL = bytes.fromhex(
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    cache_hits = 0
 
     def log_message(self, fmt, *args):
         sys.stderr.write("[fixture] " + (fmt % args) + "\n")
@@ -109,10 +140,49 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin", "*"))
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Test, Authorization")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         if path == "/":
             self.send_bytes(ROOT, "text/html; charset=utf-8")
+        elif path == "/cors-page":
+            self.send_bytes(CORS_PAGE, "text/html; charset=utf-8")
+        elif path == "/cache-page":
+            self.send_bytes(CACHE_PAGE, "text/html; charset=utf-8")
+        elif path == "/codec-page":
+            self.send_bytes(CODEC_PAGE, "text/html; charset=utf-8")
+        elif path == "/deflate":
+            packed = zlib.compress(ROOT)
+            self.send_bytes(packed, "text/html; charset=utf-8",
+                            extra={"Content-Encoding": "deflate"})
+        elif path == "/br":
+            sample = os.path.join(os.path.dirname(__file__), "br_sample.bin")
+            with open(sample, "rb") as fh:
+                packed = fh.read()
+            self.send_bytes(packed, "application/json",
+                            extra={"Content-Encoding": "br"})
+        elif path == "/cache":
+            Handler.cache_hits += 1
+            if self.headers.get("If-None-Match") == '"v1"':
+                self.send_response(304)
+                self.send_header("ETag", '"v1"')
+                self.send_header("Cache-Control", "max-age=60")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self.send_bytes(("cache-%d" % Handler.cache_hits).encode(), "text/plain; charset=utf-8",
+                                extra={"ETag": '"v1"', "Cache-Control": "max-age=60"})
+        elif path == "/cors-data":
+            self.send_bytes(b"cors-ok", "text/plain; charset=utf-8",
+                            extra={"Access-Control-Allow-Origin": self.headers.get("Origin", "*")})
         elif path == "/redirect":
             self.send_bytes(b"", "text/plain", status=302,
                             extra={"Location": "/final"})

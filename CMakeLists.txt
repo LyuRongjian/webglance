@@ -141,6 +141,7 @@ set(WEBGLANCE_ENGINE_SOURCES
     src/storage_win.cpp
     src/net_win.cpp
     src/cookie_jar.cpp
+    src/ws_win.cpp
     src/wasm_host.cpp
     src/tray.c
     src/tray_icon.c
