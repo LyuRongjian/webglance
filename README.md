@@ -14,7 +14,7 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 - 基线：`mini-ele` 阶段 42（gzip 响应解压），源提交 `754895b`。
 - 首次构建：`build\webglance.exe`，约 11.99 MB。
 - 宿主嵌入：`build\webglance.dll` + `include\webglance.h` + `webglance_embed_host.exe` 最小闭环已落地；子 HWND 渲染、加载、求值、缩放、事件回调都有自检与抓图证据。
-- 宿主导航：`webglance_navigate` 已接 HTTP/HTTPS、302 最终 URL、响应头/`<meta>` charset、gzip 和相对资源基准；当前是 UI 线程同步抓取。
+- 宿主导航：`webglance_navigate` 支持同步 HTTP/HTTPS、302 最终 URL、响应头/`<meta>` charset、gzip 和相对资源基准；`webglance_navigate_async` 把抓取放到后台线程，用 `webglance_is_loading` 判断在途状态。
 - 三套自检：`--selftest-js`、`--selftest-ui`、`--selftest-tray`。
 - 已继承：HTML/CSS 布局与绘制、ESM、fetch/XHR、302/charset、gzip、CSS 变量/grid/flex、SVG 基础、Canvas 2D、WASM SIMD/GC、多标签、托盘、Eruda 面板、便携打包。
 
@@ -74,6 +74,8 @@ python tests\http_fixture.py --port 18123
     http://127.0.0.1:18123/final redirect-title redirect-body
 .\webglance_embed_host.exe --selftest-url http://127.0.0.1:18123/gbk `
     http://127.0.0.1:18123/gbk 中文标题 中文正文
+.\webglance_embed_host.exe --selftest-url-async http://127.0.0.1:18123/ `
+    http://127.0.0.1:18123/ http-title http-body
 ```
 
 宿主只需要 `webglance.dll`、`webglance.dll.a` 和 `include\webglance.h`；C ABI、线程约束、事件和当前边界见 [docs/EMBEDDING.md](docs/EMBEDDING.md)。
@@ -92,7 +94,7 @@ python tests\http_fixture.py --port 18123
 webglance/
   src/                引擎与 Win32 外壳，以及 host_api.cpp（嵌入 DLL）
   include/            webglance.h（公开 C ABI）
-  samples/embed_host/ 最小宿主示例，带 --selftest / --selftest-url / --capture / --capture-url
+  samples/embed_host/ 最小宿主示例，带 --selftest / --selftest-url / --selftest-url-async / --capture / --capture-url
   deps/               vendored 第三方源码（litehtml/lexbor/quickjs/SDL3/...）
   tests/              页面夹具、验收脚本、三套自检入口、http_fixture.py
   tools/              打包、安装、崩溃符号化
@@ -110,7 +112,7 @@ webglance/
 
 当前最重要的不是继续补零散 CSS，而是把“能替代 WebView”这件事补成产品能力：
 
-1. 嵌入 API 第二阶段：把 `webglance_navigate` 改成异步加载/可取消、补输入/焦点验收和 MSVC `.lib`；
+1. 嵌入 API 第二阶段：给异步导航补取消/进度/加载中状态，补输入/焦点验收和 MSVC `.lib`；
 2. HTTP cookie 与 `document.cookie` 统一，并跨进程持久化；
 3. woff2 / 外部字体、WebSocket、CORS 等主流站点高频缺口；
 4. `window.open` / `postMessage` 的窗口与消息桥；

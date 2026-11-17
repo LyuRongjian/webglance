@@ -3,6 +3,8 @@
  *
  * 边界：
  *   - 单进程、单 UI 线程；页面渲染到父窗口里的一个子 HWND。
+ *   - 异步导航会临时起一个网络线程，抓完后把结果 PostMessage 回子窗口；
+ *     页面、DIB、回调和事件仍然只在 UI 线程。
  *   - 子窗口自带 16 ms 定时器，负责 JS 定时器/绘制脏区；宿主消息循环不需要知道页面。
  *   - 目前不做进程隔离、沙箱、跨进程 IPC。
  */
@@ -17,9 +19,13 @@
 #include "net_win.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 
 #ifndef WEBGLANCE_EMBED_EXPORTS
 /* 在 DLL 自身编译时由 CMake 定义；宿主侧走 dllimport。 */
@@ -28,7 +34,26 @@
 namespace
 {
 const wchar_t *kChildClass = L"WebGlance.Embed.Child";
-ATOM           g_child_class = 0;
+const UINT      kNavDone   = WM_APP + 1;
+ATOM            g_child_class = 0;
+
+/* 异步导航的抓取结果；后台线程写，UI 线程读。 */
+struct nav_job
+{
+    HWND        hwnd = nullptr;
+    std::string source;
+    std::string request;
+    int         timeout_ms = 15000;
+
+    std::mutex  mu;
+    bool        ok = false;
+    int         status = 0;
+    std::string html;
+    std::string final_url;
+    std::string error;
+
+    std::atomic<bool> done{false};
+};
 
 struct webglance_impl
 {
@@ -63,6 +88,9 @@ struct webglance_impl
     uint32_t   background = 0;
     int        default_font_size = 16;
     int        http_timeout_ms = 15000;
+
+    std::shared_ptr<nav_job> nav;
+    std::thread              nav_thread;
 };
 
 static webglance_impl *handle_of(HWND hwnd)
@@ -360,6 +388,110 @@ static std::string url_dir(const std::string &url)
     return url.substr(0, end);
 }
 
+/* 后台线程只做抓取和 charset 解码；不碰 HWND、page、回调。 */
+static void perform_nav_job(std::shared_ptr<nav_job> job)
+{
+    char *body = nullptr;
+    char *headers = nullptr;
+    char *final_raw = nullptr;
+    int   len = 0;
+    int   status = 0;
+    char  request_error[256] = {0};
+
+    int rc = mini_ele_http_request(job->request.c_str(), "GET", nullptr, nullptr, 0,
+                                   job->timeout_ms, &body, &len, &status, &headers,
+                                   &final_raw, request_error, (int) sizeof(request_error));
+
+    std::string html;
+    std::string final_url;
+    std::string error;
+    bool ok = false;
+
+    if(rc != 0 || status < 200 || status >= 300 || !body || len < 0)
+    {
+        char buf[512];
+        std::snprintf(buf, sizeof(buf), "navigate: %s (HTTP %d, %s)", job->source.c_str(),
+                      status, request_error[0] ? request_error : "request failed");
+        error = buf;
+    }
+    else
+    {
+        final_url = (final_raw && final_raw[0]) ? final_raw : job->request;
+        size_t fragment_at = job->source.find('#');
+        if(fragment_at != std::string::npos && final_url.find('#') == std::string::npos)
+            final_url += job->source.substr(fragment_at);
+
+        std::string charset;
+        int codepage = 0;
+        if(find_charset(headers, headers ? (int) std::strlen(headers) : 0, &charset))
+            codepage = charset_codepage(charset);
+        if(codepage == 0)
+        {
+            int scan = len < 4096 ? len : 4096;
+            if(find_charset(body, scan, &charset))
+                codepage = charset_codepage(charset);
+        }
+
+        if(codepage > 0 && codepage != 65001)
+        {
+            std::string decoded = decode_document_charset(body, len, codepage, charset);
+            if(!decoded.empty()) html.swap(decoded);
+        }
+        if(html.empty()) html.assign(body, (size_t) len);
+        ok = true;
+    }
+
+    if(body) mini_ele_bytes_free(body);
+    if(headers) mini_ele_bytes_free(headers);
+    if(final_raw) mini_ele_bytes_free(final_raw);
+
+    {
+        std::lock_guard<std::mutex> lock(job->mu);
+        job->ok        = ok;
+        job->status    = status;
+        job->html      = std::move(html);
+        job->final_url = std::move(final_url);
+        job->error     = std::move(error);
+    }
+    job->done.store(true);
+    PostMessageW(job->hwnd, kNavDone, 0, 0);
+}
+
+/* UI 线程处理抓取结果。此时 nav_thread 已经结束或已接近结束。 */
+static void apply_nav_job(webglance_impl *h, const std::shared_ptr<nav_job> &job)
+{
+    std::string html;
+    std::string final_url;
+    std::string error;
+    bool ok = false;
+    int  status = 0;
+    {
+        std::lock_guard<std::mutex> lock(job->mu);
+        ok        = job->ok;
+        status    = job->status;
+        html      = job->html;
+        final_url = job->final_url;
+        error     = job->error;
+    }
+
+    if(!ok)
+    {
+        if(error.empty())
+        {
+            char buf[512];
+            std::snprintf(buf, sizeof(buf), "navigate: %s (HTTP %d)", job->source.c_str(), status);
+            error = buf;
+        }
+        set_error(h, error.c_str());
+        emit_load_finished(h, false, h->last_error);
+        return;
+    }
+
+    if(html.empty()) html = "<html><body></body></html>";
+    std::fprintf(stderr, "[host] 异步 HTTP 文档最终 URL：%s\n", final_url.c_str());
+    load_html_internal(h, html, url_dir(final_url), final_url, false);
+}
+
 static std::string file_url_of(const std::string &path)
 {
     if(path.size() >= 7 && _strnicmp(path.c_str(), "file://", 7) == 0) return path;
@@ -493,6 +625,16 @@ static LRESULT CALLBACK child_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
     {
     case WM_ERASEBKGND:
         return 1;
+
+    case kNavDone:
+        if(h && h->nav && h->nav->done.load())
+        {
+            if(h->nav_thread.joinable()) h->nav_thread.join();
+            std::shared_ptr<nav_job> job = h->nav;
+            h->nav.reset();
+            apply_nav_job(h, job);
+        }
+        return 0;
 
     case WM_PAINT:
     {
@@ -676,6 +818,9 @@ WEBGLANCE_API void webglance_destroy(webglance_t *handle)
     if(!h) return;
     h->destroying = true;
     if(h->timer && h->hwnd) KillTimer(h->hwnd, h->timer);
+    /* 后台抓取不能碰已释放的 impl；最多等一个 http_timeout_ms。 */
+    if(h->nav_thread.joinable()) h->nav_thread.join();
+    h->nav.reset();
     if(h->hwnd) DestroyWindow(h->hwnd);
     if(h->page) page_destroy(h->page);
     h->page = nullptr;
@@ -731,12 +876,68 @@ WEBGLANCE_API int webglance_load_file(webglance_t *handle, const char *path)
                                base.empty() ? nullptr : base.c_str(), url.c_str());
 }
 
+WEBGLANCE_API int webglance_navigate_async(webglance_t *handle, const char *url)
+{
+    webglance_impl *h = reinterpret_cast<webglance_impl *>(handle);
+    if(!h || !url || !url[0])
+    {
+        set_error(h, "navigate_async: null handle or url");
+        return -1;
+    }
+    if(h->nav)
+    {
+        set_error(h, "navigate_async: an async navigation is already in flight");
+        return -1;
+    }
+    if(!is_http_url(url))
+    {
+        char err[512];
+        std::snprintf(err, sizeof(err), "navigate_async: only http(s), got %s", url);
+        set_error(h, err);
+        return -1;
+    }
+
+    std::string source(url);
+    size_t fragment_at = source.find('#');
+    std::shared_ptr<nav_job> job = std::make_shared<nav_job>();
+    job->hwnd       = h->hwnd;
+    job->source     = source;
+    job->request    = fragment_at == std::string::npos ? source : source.substr(0, fragment_at);
+    job->timeout_ms = h->http_timeout_ms;
+
+    try
+    {
+        h->nav = job;
+        h->nav_thread = std::thread(perform_nav_job, job);
+    }
+    catch(...)
+    {
+        h->nav.reset();
+        set_error(h, "navigate_async: cannot start network thread");
+        return -1;
+    }
+
+    emit(h, WEBGLANCE_EVENT_LOAD_STARTED, 0, source.c_str());
+    return 0;
+}
+
+WEBGLANCE_API int webglance_is_loading(webglance_t *handle)
+{
+    webglance_impl *h = reinterpret_cast<webglance_impl *>(handle);
+    return (h && h->nav) ? 1 : 0;
+}
+
 WEBGLANCE_API int webglance_navigate(webglance_t *handle, const char *url)
 {
     webglance_impl *h = reinterpret_cast<webglance_impl *>(handle);
     if(!h || !url || !url[0])
     {
         set_error(h, "navigate: null handle or url");
+        return -1;
+    }
+    if(h->nav)
+    {
+        set_error(h, "navigate: an async navigation is already in flight");
         return -1;
     }
     if(!is_http_url(url))

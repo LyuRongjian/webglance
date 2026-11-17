@@ -61,6 +61,7 @@ int          webglance_eval(webglance_t*, const char* js,
 - 鼠标 move/drag/leave/down/up/wheel、键盘、字符输入、Tab 焦点、光标形状都在 DLL 内映射到 `page_*`。
 - 回调上报加载、标题、console、导航意图、新标签、错误；`NAVIGATION` 不自动跳转，由宿主决策。
 - `webglance_navigate` 直接走 WinHTTP：跟随 302、按响应头/`<meta>` charset 解码、最终 URL 作为 `location.href` 和相对资源基准；gzip 由网络层处理。
+- `webglance_navigate_async` 把同一套抓取放到后台线程，完成后 `PostMessage` 回子窗口，在 UI 线程建页；没有取消，销毁会等待抓取线程结束。
 - `webglance_eval` 走新增的 `js_eval_global_capture` / `page_eval`，返回字符串结果；对象只得到 `[object Object]`。
 
 边界：
@@ -68,7 +69,7 @@ int          webglance_eval(webglance_t*, const char* js,
 - 所有 API 必须和父窗口在同一个 UI 线程调用；
 - 先做进程内嵌入，进程外隔离后续再评估；
 - ABI 只用 C 结构和不透明指针，不暴露 C++ 类型；
-- `load_file` 只读 UTF-8；`navigate` 已接 HTTP/charset/重定向，但当前同步抓取，异步与取消是下一片。
+- `load_file` 只读 UTF-8；`navigate` 已接 HTTP/charset/重定向，`navigate_async` 提供后台抓取；取消与进度仍缺。
 
 
 ## 5. 存储与网络

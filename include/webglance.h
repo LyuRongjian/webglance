@@ -81,6 +81,15 @@ WEBGLANCE_API int webglance_load_file(webglance_t *handle, const char *path);
  * webglance_options.http_timeout_ms 控制（默认 15 秒）。 */
 WEBGLANCE_API int webglance_navigate(webglance_t *handle, const char *url);
 
+/* 异步导航：立即返回，网络在后台线程抓取，结果通过 LOAD_FINISHED 事件回到
+ * 创建线程后重建页面。返回 0 表示已开始，-1 表示参数错误或已有导航在途；
+ * 同一句柄同一时间只允许一个异步导航（同步 navigate 在途时也会拒绝）。
+ * 当前没有取消接口；销毁句柄会等待后台抓取结束。 */
+WEBGLANCE_API int webglance_navigate_async(webglance_t *handle, const char *url);
+
+/* 是否有异步导航在途（含已抓完、等待 UI 线程处理结果的短暂窗口）。 */
+WEBGLANCE_API int webglance_is_loading(webglance_t *handle);
+
 /* 调整子窗口和页面视口。返回 0 成功。 */
 WEBGLANCE_API int webglance_resize(webglance_t *handle, int width, int height);
 

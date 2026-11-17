@@ -4,6 +4,7 @@
  * 普通运行：显示一个父窗口，把 webglance.dll 创建的子窗口铺满客户区，并加载 index.html。
  * --selftest：不显示窗口，加载页面、跑一小段消息循环、读标题并执行 document.title，成功退出 0。
  * --selftest-url：同上，但走 webglance_navigate 抓 HTTP 文档。
+ * --selftest-url-async：走 webglance_navigate_async，等到 is_loading 清零再检查。
  * --capture：不显示窗口，把子窗口当前帧保存为 BMP；--capture-url 走 HTTP。
  *
  * 这个文件只依赖 include/webglance.h 的 C ABI；它证明“外部宿主 + DLL + 子 HWND”这条路径，
@@ -336,7 +337,8 @@ static int run_selftest(const char *path)
 }
 
 static int run_selftest_url(const char *url, const char *expect_href,
-                            const char *expect_title, const char *expect_body)
+                            const char *expect_title, const char *expect_body,
+                            bool async_nav)
 {
     HWND parent = make_parent(1000, 700, 0);
     if(!parent)
@@ -359,7 +361,8 @@ static int run_selftest_url(const char *url, const char *expect_href,
         return 3;
     }
 
-    int nav = webglance_navigate(g_page, url);
+    int nav = async_nav ? webglance_navigate_async(g_page, url)
+                        : webglance_navigate(g_page, url);
     if(nav != 0)
     {
         std::fprintf(stderr, "[host] url-selftest: navigate failed: %s\n", webglance_last_error(g_page));
@@ -368,7 +371,24 @@ static int run_selftest_url(const char *url, const char *expect_href,
         DestroyWindow(parent);
         return 4;
     }
-    pump_for(1200);
+    if(async_nav)
+    {
+        DWORD started = GetTickCount();
+        while(webglance_is_loading(g_page) && GetTickCount() - started < 5000)
+            pump_for(50);
+        if(webglance_is_loading(g_page))
+        {
+            std::fprintf(stderr, "[host] url-selftest: async navigation still loading\n");
+            webglance_destroy(g_page);
+            g_page = nullptr;
+            DestroyWindow(parent);
+            return 4;
+        }
+    }
+    else
+    {
+        pump_for(1200);
+    }
 
     char title[512] = {0};
     char href[1024] = {0};
@@ -471,7 +491,17 @@ int main(int, char **)
         return run_selftest_url(args[2].c_str(),
                                 args.size() >= 4 ? args[3].c_str() : "",
                                 args.size() >= 5 ? args[4].c_str() : "",
-                                args.size() >= 6 ? args[5].c_str() : "");
+                                args.size() >= 6 ? args[5].c_str() : "",
+                                false);
+    }
+
+    if(args.size() >= 3 && args[1] == "--selftest-url-async")
+    {
+        return run_selftest_url(args[2].c_str(),
+                                args.size() >= 4 ? args[3].c_str() : "",
+                                args.size() >= 5 ? args[4].c_str() : "",
+                                args.size() >= 6 ? args[5].c_str() : "",
+                                true);
     }
 
     if(args.size() >= 3 && args[1] == "--selftest")
@@ -503,7 +533,7 @@ int main(int, char **)
     g_page = webglance_create(parent, &opts, on_event, nullptr);
     if(!g_page) return 3;
     int load_rc = is_http_url_text(path)
-        ? webglance_navigate(g_page, path.c_str())
+        ? webglance_navigate_async(g_page, path.c_str())
         : webglance_load_file(g_page, path.c_str());
     if(load_rc != 0)
         std::fprintf(stderr, "[host] load failed: %s\n", webglance_last_error(g_page));

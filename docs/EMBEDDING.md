@@ -71,6 +71,8 @@ MSVC 目前没有生成 `.lib`；可以用 `LoadLibrary` + `GetProcAddress` 动�
 | `webglance_load_html(html, base_dir, document_url)` | 加载内存 HTML；`base_dir` 解析相对资源，`document_url` 作为 `location.href` |
 | `webglance_load_file(path)` | 加载 UTF-8 本地文件；路径本身也按 UTF-8 解释，内部用 `_wfopen`，支持中文/非 ASCII 路径；自动取文件目录做 `base_dir`，生成 `file:///` URL |
 | `webglance_navigate(url)` | 同步导航 http(s) 文档；WinHTTP 抓取、跟随 302、按响应头/`<meta>` charset 解码、最终 URL 作为 `location.href` 与相对资源基准 |
+| `webglance_navigate_async(url)` | 异步导航；立即返回，后台线程抓取，结果通过 `LOAD_FINISHED` 回到创建线程建页；当前无取消 |
+| `webglance_is_loading(handle)` | 是否有异步导航在途；抓取完成但结果尚未回 UI 线程时仍返回 1 |
 | `webglance_resize(w, h)` | 改子窗口和页面视口 |
 | `webglance_tick(now_ms)` | 手动推一帧；子窗口自带 16ms 定时器，普通宿主不用调 |
 | `webglance_eval(code, out, cap, err, cap)` | 在页面全局作用域求值；成功 0、异常 -1 |
@@ -95,7 +97,8 @@ MSVC 目前没有生成 `.lib`；可以用 `LoadLibrary` + `GetProcAddress` 动�
 ## 线程与生命周期
 
 - 单进程、单 UI 线程。页面、子窗口、回调都在创建它的线程上。
-- `webglance_navigate` 目前在 UI 线程同步执行，最长等 `http_timeout_ms`（默认 15 秒）；网络慢时宿主窗口会短暂无响应。异步抓取/取消是下一片。
+- `webglance_navigate` 是同步的，最长等 `http_timeout_ms`（默认 15 秒），网络慢时宿主窗口会短暂无响应；需要不阻塞消息循环时用 `webglance_navigate_async`，并用 `webglance_is_loading` 判断在途状态。
+- 异步导航同一句柄同一时间只允许一个；同步 `navigate` 在异步在途时会返回 -1。销毁句柄会等待后台抓取结束（最多一个超时周期）。
 - 不要在回调里做阻塞等待；页面正在渲染/重建，重入容易把状态搅乱。
 - `webglance_destroy` 之后句柄不可再用；宿主父窗口销毁前应先调它。
 - `webglance_eval` 是轻量探针，不是 CDP：对象结果是 `[object Object]`，DOM 对象不能结构化返回。
@@ -131,9 +134,11 @@ python tests\http_fixture.py --port 18123
     http://127.0.0.1:18123/gbk 中文标题 中文正文
 .\webglance_embed_host.exe --selftest-url http://127.0.0.1:18123/gbk-meta `
     http://127.0.0.1:18123/gbk-meta meta标题 meta正文
+.\webglance_embed_host.exe --selftest-url-async http://127.0.0.1:18123/ `
+    http://127.0.0.1:18123/ http-title http-body
 ```
 
-当前通过项：200 文档、302 最终 URL、响应头 GBK、`<meta>` GBK、gzip 响应、相对 `fetch('pixel.png')`（base_dir 生效）。
+当前通过项：同步和异步的 200 文档、302 最终 URL、响应头 GBK、`<meta>` GBK、gzip 响应、相对 `fetch('pixel.png')`（base_dir 生效）。
 
 抓图：
 
@@ -145,7 +150,7 @@ python tests\http_fixture.py --port 18123
 
 ## 尚未做
 
-- HTTP/HTTPS 已能直接导航，但仍是 UI 线程同步抓取：没有异步加载、加载中状态、取消和进度；`http_timeout_ms` 默认 15 秒。
+- HTTP/HTTPS 已能同步或异步导航；异步模式没有取消、进度和加载中状态回调。
 - 没有 MSVC `.lib`、没有自动化输入/焦点测试、没有多实例压力测试。
 - 没有进程隔离/沙箱；内容按可信或半可信处理。
 - `window.open`、`postMessage`、cookie 统一 jar 等仍是后续阶段。

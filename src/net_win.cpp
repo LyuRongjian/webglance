@@ -400,18 +400,18 @@ using handle_ptr = std::unique_ptr<void, handle_closer>;
 /* 阶段40：进程级共享 WinHTTP session。WinHTTP 自己维护会话级 cookie jar，
  * 同一 session 内的 302 链和后续请求都会自动带上 Set-Cookie 的结果。
  * 以前每个请求 WinHttpOpen 一次，等于每次把 jar 扔掉，登录态无法跨资源保持。
- * 应用是单线程的；这个 handle 不关，随进程退出回收。 */
+ * 应用现在有异步导航线程，函数内 static 的初始化由 C++11 magic static 保证线程安全；
+ * 这个 handle 不关，随进程退出回收。 */
 HINTERNET http_session()
 {
-    static HINTERNET session = nullptr;
-    if(!session)
-    {
-        session = WinHttpOpen(L"webglance/0.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
-                              WINHTTP_NO_PROXY_BYPASS, 0);
-        if(!session)
-            session = WinHttpOpen(L"webglance/0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
-                                  WINHTTP_NO_PROXY_BYPASS, 0);
-    }
+    static HINTERNET session = []() {
+        HINTERNET s = WinHttpOpen(L"webglance/0.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if(!s)
+            s = WinHttpOpen(L"webglance/0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        return s;
+    }();
     return session;
 }
 
