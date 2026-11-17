@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段17 第四片：查询与几何（CSS 选择器 / getBoundingClientRect）</title>
+<style>
+  body { margin: 0; font-family: "Microsoft YaHei"; background: #fbfbfb; }
+  #bar { background: #1f2937; color: #ffffff; padding: 10px 14px; font-size: 14px; }
+  #page { padding: 12px 14px; }
+  h2 { font-size: 15px; margin: 0 0 6px 0; color: #1f2937; }
+  li { font-size: 14px; margin: 3px 0; }
+  li button { font-size: 11px; padding: 0px 5px; margin-left: 4px; }
+  #pick { margin: 8px 0; padding: 6px 10px; background: #e8f0fe; font-size: 13px; color: #1f2937; }
+  section.outer { margin: 8px 0; padding: 8px; background: #f2e8ff; }
+  div.inner { padding: 6px 8px; background: #ffffff; font-size: 13px; }
+  #go { font-size: 12px; padding: 1px 8px; margin-left: 8px; }
+  #sc { height: 90px; overflow: auto; margin: 8px 0; border: 1px solid #cbd5e1; background: #ffffff; }
+  #sc div { height: 40px; font-size: 12px; padding: 4px 6px; }
+  .spacer { height: 520px; margin-top: 10px; background: #f7f7f7; font-size: 12px; color: #94a3b8; padding: 6px; }
+  .box { margin: 6px 14px 0 14px; padding: 7px 10px; background: #efefef; font-size: 12px;
+         color: #1f2937; line-height: 1.55; }
+</style>
+</head>
+<body>
+<div id="bar">阶段17 第四片：querySelectorAll / matches / closest / getBoundingClientRect / scrollIntoView</div>
+
+<div class="box" id="out1">（选择器读数）</div>
+<div class="box" id="out2">（几何读数）</div>
+<div class="box" id="out3">（失败路径 / 已知偏差）</div>
+
+<div id="page">
+  <h2>被查的树</h2>
+  <ul id="list">
+    <li class="item">甲<button class="mini">删</button></li>
+    <li class="item">乙<button class="mini">删</button></li>
+    <li class="item">丙<button class="mini">删</button></li>
+  </ul>
+  <div id="pick" class="tag" data-k="v">带属性的一格（div[data-k="v"]）</div>
+  <section class="outer"><div class="inner"><span id="deep">深</span><button id="go" class="mini">scrollIntoView</button></div></section>
+
+  <div id="sc">
+    <div>容器第 1 行</div>
+    <div id="scChild">容器第 2 行（要测容器滚动的偏差）</div>
+    <div>容器第 3 行</div>
+    <div>容器第 4 行</div>
+  </div>
+
+  <div class="spacer">（占位区：把文档撑到视口外，用来验 scrollIntoView 与 rect 随页面滚动一起动）</div>
+</div>
+
+<script>
+  var ok = 0, bad = 0, fails = [];
+  function t(name, cond, extra) {
+    if (cond) { ok++; }
+    else { bad++; fails.push(name); }
+    return cond;
+  }
+  function q(s) { return document.querySelector(s); }
+  function qa(s) { return document.querySelectorAll(s); }
+
+  /* ---- 一、选择器 ---- */
+  var list = document.getElementById('list');
+  t('T1 document.querySelectorAll("li") = 3', qa('li').length === 3, qa('li').length);
+  t('T2 "#list > li.item" = 3', qa('#list > li.item').length === 3, qa('#list > li.item').length);
+  t('T3 ".item, .tag" 分组 = 4', qa('.item, .tag').length === 4, qa('.item, .tag').length);
+  t('T4 属性选择器 div[data-k="v"] = 1', qa('div[data-k="v"]').length === 1,
+    qa('div[data-k="v"]').length);
+  t('T5 "ul li:nth-child(2)" = 1', qa('ul li:nth-child(2)').length === 1,
+    qa('ul li:nth-child(2)').length);
+  t('T6 "#list li:last-child" = 1', qa('#list li:last-child').length === 1,
+    qa('#list li:last-child').length);
+  t('T7 "section .inner span" 后代 = 1', qa('section .inner span').length === 1,
+    qa('section .inner span').length);
+  t('T8 "li + li" 相邻 = 2', qa('li + li').length === 2, qa('li + li').length);
+
+  /* 元素上查询：不含自己 */
+  t('T9 list.querySelectorAll(".mini") = 3', list.querySelectorAll('.mini').length === 3,
+    list.querySelectorAll('.mini').length);
+  var firstLi = list.querySelector('li');
+  t('T10 list.querySelector("li") 是 LI 而不是 list 自己', firstLi && firstLi.nodeName === 'LI',
+    firstLi ? firstLi.nodeName : 'null');
+
+  /* matches / closest */
+  var pick = document.getElementById('pick');
+  t('T11 pick.matches("div.tag[data-k=v]")', pick.matches('div.tag[data-k="v"]') === true, pick.matches('div.tag[data-k="v"]'));
+  t('T12 pick.matches("span") = false', pick.matches('span') === false, pick.matches('span'));
+  var deep = document.getElementById('deep');
+  var upSec = deep.closest('section');
+  t('T13 deep.closest("section") 是 SECTION', upSec && upSec.nodeName === 'SECTION',
+    upSec ? upSec.nodeName : 'null');
+  var upInner = deep.closest('.inner, .nope');
+  t('T14 deep.closest(".inner, .nope") 是 DIV', upInner && upInner.nodeName === 'DIV',
+    upInner ? upInner.nodeName : 'null');
+
+  /* 老口径还认（#id / .class / tag 走的是同一套引擎） */
+  t('T15 document.querySelector("#list") 与 getElementById 同一个', q('#list') === list,
+    q('#list') === list);
+  t('T16 getElementsByClassName("item") = 3',
+    document.getElementsByClassName('item').length === 3,
+    document.getElementsByClassName('item').length);
+  t('T17 getElementsByTagName("li") = 3', document.getElementsByTagName('li').length === 3,
+    document.getElementsByTagName('li').length);
+
+  var line1 = '选择器 ' + (ok + ' 项通过，' + bad + ' 项失败') +
+              (bad ? '：' + fails.join(' / ') : '');
+  document.getElementById('out1').textContent = line1;
+  console.log('[qg] ' + line1);
+
+  /* ---- 二、几何 ---- */
+  var sc = document.getElementById('sc');
+  var rect = pick.getBoundingClientRect();
+  var scroll0 = document.documentElement.scrollTop;
+  var dTop = rect.top - (pick.offsetTop - scroll0);
+  var dSize = (rect.width - pick.offsetWidth) + (rect.height - pick.offsetHeight);
+  t('G1 rect 与 offset 一致（top/width/height）', dTop === 0 && dSize === 0, dTop + '/' + dSize);
+  var geo1 = 'pick rect: left=' + rect.left + ' top=' + rect.top + ' w=' + rect.width +
+             ' h=' + rect.height + ' right=' + rect.right + ' bottom=' + rect.bottom;
+  console.log('[qg] ' + geo1);
+
+  /* 页面滚动 200 后：rect.top 必须整体上移 200，offsetTop 不变 */
+  document.documentElement.scrollTop = 200;
+  var rect2 = pick.getBoundingClientRect();
+  t('G2 页面滚动 200 后 rect.top 减少 200', (rect.top - rect2.top) === 200,
+    (rect.top - rect2.top));
+  var geo2 = '滚动 200 后 pick rect.top = ' + rect2.top + '（offsetTop 仍 ' + pick.offsetTop + '）';
+  console.log('[qg] ' + geo2);
+
+  /* 行内小按钮的 rect：这就是"小尺寸行内元素能不能命中"要用的坐标 */
+  var mini0 = list.querySelector('.mini');
+  var mrect = mini0.getBoundingClientRect();
+  var geo3 = '第一个行内小按钮 rect: left=' + mrect.left + ' top=' + mrect.top +
+             ' w=' + mrect.width + ' h=' + mrect.height;
+  console.log('[qg] ' + geo3);
+
+  /* scrollIntoView：把 #go 滚到顶部 */
+  var before = document.documentElement.scrollTop;
+  document.getElementById('go').scrollIntoView();
+  var after = document.documentElement.scrollTop;
+  t('G3 scrollIntoView 让 scrollTop 变化', after !== before, before + ' -> ' + after);
+
+  var geo4 = 'scrollIntoView: scrollTop ' + before + ' -> ' + after +
+             '（#go.offsetTop = ' + document.getElementById('go').offsetTop + '）';
+  console.log('[qg] ' + geo4);
+  document.getElementById('out2').textContent = geo1 + '｜' + geo2 + '｜' + geo4;
+
+  /* ---- 三、失败路径 / 已知偏差 ---- */
+  var badSel = qa(':::');
+  var badOne = document.querySelector('>>>');
+  t('F1 非法选择器 querySelectorAll 返回空', badSel.length === 0, badSel.length);
+  t('F2 非法选择器 querySelector 返回 null', badOne === null, badOne === null);
+  t('F3 找不到时 querySelectorAll 是空数组', qa('.nope').length === 0, qa('.nope').length);
+
+  /* 容器自己的滚动：rect 跟着容器滚动一起走（实测 -60，与浏览器一致）；
+   * 但 offsetTop 也跟着变了——浏览器里 offsetTop 是布局位置，不随容器滚动改变。
+   * 也就是说本工程的 offsetTop 是"当前视觉位置"，口径与浏览器不同，rect 反而因此是对的。 */
+  var child = document.getElementById('scChild');
+  var c0 = child.getBoundingClientRect().top;
+  var o0 = child.offsetTop;
+  sc.scrollTop = 60;
+  var c1 = child.getBoundingClientRect().top;
+  var o1 = child.offsetTop;
+  t('D1 容器滚动 60 后 rect.top 跟着变 -60', (c1 - c0) === -60, c1 - c0);
+  var dev = '容器滚动 60 px：子元素 rect.top ' + c0 + ' -> ' + c1 + '（对），' +
+            'offsetTop ' + o0 + ' -> ' + o1 + '（浏览器应不变，本工程跟随）';
+  console.log('[qg] ' + dev);
+  document.getElementById('out3').textContent =
+      '失败路径：' + (badSel.length === 0 && badOne === null ? '两条都按空结果返回' : '异常') +
+      '｜' + dev;
+  console.log('[qg] 汇总：' + ok + ' 项断言通过，' + bad + ' 项失败' +
+              (bad ? '（' + fails.join(' / ') + '）' : ''));
+
+  /* 断言都取完，回到页顶，免得离屏截图只拍到"滚过头"的那一屏 */
+  document.documentElement.scrollTop = 0;
+</script>
+</body>
+</html>

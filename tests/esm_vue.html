@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>阶段17 第三片：ESM 模块（classic 先跑 / module 后跑）</title>
+<style>
+  body { margin: 0; font-family: "Microsoft YaHei"; background: #fff; }
+  #bar { background: #33291f; color: #fff; padding: 8px 12px; font-size: 13px; }
+  #app { padding: 10px 14px 0 14px; }
+  #app h2 { font-size: 17px; margin: 4px 0 8px 0; }
+  #app ul { margin: 0; padding-left: 22px; font-size: 14px; }
+  #app li { margin: 2px 0; }
+  .rd { font-size: 13px; color: #333; background: #f1f4f8; padding: 6px 8px; margin: 8px 14px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<div id="bar">阶段17 第三片：type="module" + 静态 import（classic 先跑、module 后跑）</div>
+<div id="app"></div>
+<div class="rd" id="r1">（等模块）</div>
+<div class="rd" id="r2">（等模块）</div>
+<div class="rd" id="r3">（等模块）</div>
+
+<script>
+  window.__classic = '经典脚本先跑';
+  console.log('[esm] classic 脚本执行完毕');
+</script>
+
+<script type="module">
+  import { createApp, nextTick } from './vendor/vue.esm-browser.prod.js';
+  import { sum, tag, deep } from './vendor/esm_lib.js';
+
+  console.log('[esm] module 脚本开始（classic 的全局 = ' + window.__classic + '）');
+  console.log('[esm] sum(2,3) = ' + sum(2, 3) + '｜tag = ' + tag + '｜deep = ' + deep);
+
+  const app = createApp({
+    data() {
+      return { items: ['一', '二'] };
+    },
+    template: '<div><h2>ESM 版 Vue 3</h2><ul><li v-for="(x, i) in items" :key="i">{{ x }}</li></ul></div>'
+  });
+  const vm = app.mount('#app');
+
+  document.getElementById('r1').textContent = 'classic 全局 = ' + window.__classic + '｜module 已执行';
+  document.getElementById('r2').textContent = 'sum(2,3) = ' + sum(2, 3) + '｜tag = ' + tag + '｜deep = ' + deep;
+
+  vm.items.push('三');
+  nextTick(function () {
+    const html = document.getElementById('app').innerHTML;
+    const n = (html.match(/<li/g) || []).length;
+    document.getElementById('r3').textContent = 'patch 后 li 数 = ' + n + '（state 3 项）';
+    console.log('[esm] patch 后 li 数 = ' + n);
+  });
+</script>
+</body>
+</html>

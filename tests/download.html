@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段22：文件下载</title>
+<style>
+  body { margin: 0; font-family: "Microsoft YaHei"; background: #f4f6fa; color: #2b3038; }
+  #bar  { background: #1F2329; color: #e6e8ec; padding: 10px 16px; font-size: 15px; }
+  #wrap { padding: 16px; }
+  #results { background: #fff; border: 1px solid #d5dbe5; padding: 12px 14px;
+             font-size: 14px; line-height: 24px; white-space: pre-line; }
+  a { color: #1f6feb; }
+</style>
+</head>
+<body>
+<div id="bar">阶段22 第一片：流式下载（miniEle.download + &lt;a download&gt;）</div>
+<div id="wrap">
+  <div id="results">（脚本未执行）</div>
+  <p><a id="anchor" href="http://127.0.0.1:8765/plain.bin" download="anchor.bin">下载 anchor.bin</a></p>
+</div>
+<script>
+var out = document.getElementById('results');
+var lines = [];
+var pass = 0, fail = 0;
+var base = 'http://127.0.0.1:8765';
+
+function say(s) { lines.push(s); out.textContent = lines.join('\n'); }
+function check(name, ok, detail) {
+  if (ok) { pass++; say('PASS ' + name + (detail ? '：' + detail : '')); }
+  else { fail++; say('FAIL ' + name + (detail ? '：' + detail : '')); }
+}
+function tail(p) {
+  p = String(p || '').replace(/\\/g, '/');
+  return p.substring(p.lastIndexOf('/') + 1);
+}
+function chain() {
+  var p = Promise.resolve();
+  for (var i = 0; i < arguments.length; i++) p = p.then(arguments[i]);
+  return p;
+}
+
+function tPlain() {
+  return miniEle.download(base + '/plain.bin', 'plain-test.bin').then(function (p) {
+    check('plain', tail(p) === 'plain-test.bin', p);
+  }, function (e) {
+    check('plain', false, String(e));
+  });
+}
+
+function tHeader() {
+  return miniEle.download(base + '/named.bin', '').then(function (p) {
+    check('header-name', tail(p) === 'server-name-2026.bin', p);
+  }, function (e) {
+    check('header-name', false, String(e));
+  });
+}
+
+function tHeaderStar() {
+  return miniEle.download(base + '/named-star.bin', '').then(function (p) {
+    check('header-star', tail(p) === 'server-star.bin', p);
+  }, function (e) {
+    check('header-star', false, String(e));
+  });
+}
+
+function tLocal() {
+  return miniEle.download('download_server.py', 'local-copy.py').then(function (p) {
+    check('local-copy', tail(p) === 'local-copy.py', p);
+  }, function (e) {
+    check('local-copy', false, String(e));
+  });
+}
+
+function tBig() {
+  return miniEle.download(base + '/big.bin', 'big-stream.bin').then(function (p) {
+    check('big-stream', tail(p) === 'big-stream.bin', p);
+  }, function (e) {
+    check('big-stream', false, String(e));
+  });
+}
+
+function tMissing() {
+  return miniEle.download(base + '/missing.bin', 'missing.bin').then(function (p) {
+    check('missing-404', false, '竟然成功：' + p);
+  }, function (e) {
+    check('missing-404', String(e).indexOf('404') >= 0, String(e));
+  });
+}
+
+function tRedirect() {
+  return miniEle.download(base + '/redirect.bin', 'redirect.bin').then(function (p) {
+    check('redirect', tail(p) === 'redirect.bin', p);
+  }, function (e) {
+    check('redirect', false, String(e));
+  });
+}
+
+function tAnchor() {
+  return new Promise(function (resolve) {
+    var done = false;
+    var timer = setTimeout(function () {
+      if (done) return;
+      done = true;
+      document.removeEventListener('miniele-download', onDone);
+      check('anchor-download', false, '5 秒内没有收到下载结果');
+      resolve();
+    }, 5000);
+    function onDone(e) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      document.removeEventListener('miniele-download', onDone);
+      var d = e.detail || {};
+      check('anchor-download', !!d.ok && tail(d.path) === 'anchor.bin',
+            d.ok ? d.path : String(d.error || ''));
+      resolve();
+    }
+    document.addEventListener('miniele-download', onDone, false);
+    document.getElementById('anchor').click();
+  });
+}
+
+chain(tPlain, tHeader, tHeaderStar, tLocal, tBig, tMissing, tRedirect, tAnchor).then(function () {
+  check('summary', fail === 0, pass + ' pass / ' + fail + ' fail');
+  say('TOTAL ' + pass + '/' + fail);
+});
+</script>
+</body>
+</html>

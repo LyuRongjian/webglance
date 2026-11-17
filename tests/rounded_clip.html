@@ -1,0 +1,56 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; background: #eeeeee; font-family: "Microsoft YaHei"; }
+  .box { width: 200px; height: 100px; overflow: hidden; position: relative; }
+  .r40 { border-radius: 40px; }
+  .r24 { border-radius: 24px; }
+  .r8  { border-radius: 8px; }
+  .imgbox { background: #ffffff; }
+  .imgbox img { width: 200px; height: 100px; display: block; }
+  .redbox { background: #ffffff; }
+  .redbox .fill { width: 200px; height: 100px; background: #e53935; }
+  .textbox { background: #ffffff; border-radius: 20px; overflow: hidden; width: 200px; height: 60px; }
+  .textbox p { margin: 0; padding: 4px 6px; font-size: 18px; color: #111111; white-space: nowrap; }
+  .outer { background: #1565c0; }
+  .inner { position: absolute; left: 20px; top: 20px; width: 160px; height: 60px; border-radius: 16px; overflow: hidden; }
+  .inner img { width: 160px; height: 60px; display: block; }
+  .label { font-size: 12px; color: #555555; margin: 6px 0 0 2px; }
+</style>
+</head>
+<body>
+  <div id="b1" class="box r40 imgbox" style="margin:20px 0 0 20px"><img src="assets/wide.png" alt="wide"></div>
+  <div class="label" style="margin-left:20px">图片被父容器 40px 圆角裁切</div>
+
+  <div id="b2" class="box r24 redbox" style="margin:20px 0 0 20px"><div class="fill"></div></div>
+  <div class="label" style="margin-left:20px">红色子块被父容器 24px 圆角裁切</div>
+
+  <div id="b3" class="textbox" style="margin:20px 0 0 20px"><p>这是一段很长的文字，应该被父容器的圆角裁切掉左上角和右上角。</p></div>
+  <div class="label" style="margin-left:20px">文字被 20px 圆角裁切</div>
+
+  <div id="b4" class="box outer r24" style="margin:20px 0 0 20px; width:200px; height:100px;">
+    <div class="inner r8"><img src="assets/wide.png" alt="wide"></div>
+  </div>
+  <div class="label" style="margin-left:20px">父 24px + 子 8px 两层圆角</div>
+<script>
+(function(){
+  var boxes = [['b1',200,100],['b2',200,100],['b3',200,60],['b4',200,100]];
+  var pass = 0, fail = 0;
+  for (var i = 0; i < boxes.length; i++) {
+    var id = boxes[i][0], w = boxes[i][1], h = boxes[i][2];
+    var el = document.getElementById(id);
+    var r = el.getBoundingClientRect();
+    console.log('[clip] ' + id + ' x=' + Math.round(r.left) + ' y=' + Math.round(r.top) + ' w=' + Math.round(r.width) + ' h=' + Math.round(r.height));
+    if (Math.abs(r.width - w) <= 1 && Math.abs(r.height - h) <= 1) pass++; else fail++;
+    var cs = getComputedStyle(el);
+    if (cs.overflow === 'hidden') pass++; else { fail++; console.log('[clip] FAIL overflow ' + id + '=' + cs.overflow); }
+  }
+  var out = document.createElement('pre');
+  out.textContent = '[clip] 汇总：通过 ' + pass + ' 项，失败 ' + fail + ' 项';
+  document.body.appendChild(out);
+  console.log(out.textContent);
+})();
+</script></body>
+</html>

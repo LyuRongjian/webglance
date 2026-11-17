@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>webglance 阶段17 第十一片：Range / Selection</title>
+<style>
+  body { margin: 16px; font-size: 14px; color: #222; }
+  .title { font-size: 18px; font-weight: bold; margin-bottom: 6px; }
+  #summary { font-size: 16px; font-weight: bold; color: #0a6; margin: 8px 0; }
+  .row { margin: 2px 0; }
+  .fail { color: #c00; }
+</style>
+</head>
+<body>
+<div class="title">阶段17 第十一片：Range / Selection</div>
+<div id="summary">运行中…</div>
+<div id="t">abcXYZ</div>
+<div id="multi"><span>Hello</span><span>World</span></div>
+<div id="del">abcdef</div>
+<div id="ins">ab</div>
+<div id="ext">12345</div>
+<div id="out"></div>
+
+<script>
+let pass = 0, fail = 0;
+const rows = [];
+function ok(name, cond, extra) {
+  if (cond) { pass++; rows.push(['ok', name, '']); }
+  else { fail++; rows.push(['fail', name, extra || '']); }
+}
+function textOf(el) { return el.textContent; }
+
+/* A：基本边界 */
+const t = document.getElementById('t');
+const tn = t.firstChild;
+const r = document.createRange();
+r.setStart(tn, 1);
+r.setEnd(tn, 4);
+ok('A1 toString = bcX', r.toString() === 'bcX', r.toString());
+ok('A2 startContainer 是文本节点', r.startContainer === tn, r.startContainer && r.startContainer.nodeType);
+ok('A3 startOffset = 1', r.startOffset === 1, r.startOffset);
+ok('A4 endOffset = 4', r.endOffset === 4, r.endOffset);
+ok('A5 collapsed = false', r.collapsed === false, r.collapsed);
+
+/* B：折叠 */
+r.collapse(true);
+ok('B1 collapse(true) → collapsed', r.collapsed === true, r.collapsed);
+ok('B2 折叠后 toString = 空', r.toString() === '', JSON.stringify(r.toString()));
+r.setStart(tn, 3); r.setEnd(tn, 6); r.collapse(false);
+ok('B3 collapse(false) 落在 end（3）', r.startOffset === 6 && r.endOffset === 6, r.startOffset + '/' + r.endOffset);
+
+/* C：跨元素 selectNodeContents */
+const multi = document.getElementById('multi');
+const rc = document.createRange();
+rc.selectNodeContents(multi);
+ok('C1 跨 span 文本 = HelloWorld', rc.toString() === 'HelloWorld', rc.toString());
+ok('C2 commonAncestorContainer = #multi', rc.commonAncestorContainer === multi, rc.commonAncestorContainer && rc.commonAncestorContainer.id);
+ok('C3 startOffset = 0 / endOffset = 2', rc.startOffset === 0 && rc.endOffset === 2, rc.startOffset + '/' + rc.endOffset);
+
+/* D：cloneRange 独立 */
+const clone = rc.cloneRange();
+clone.setEnd(multi, 1);
+ok('D1 clone 截短不影响原 Range', clone.toString() === 'Hello' && rc.toString() === 'HelloWorld', clone.toString() + ' / ' + rc.toString());
+
+/* E：compareBoundaryPoints */
+const e1 = document.createRange();
+e1.setStart(tn, 1); e1.setEnd(tn, 3);
+const e2 = document.createRange();
+e2.setStart(tn, 3); e2.setEnd(tn, 5);
+ok('E1 START_TO_START = -1', e1.compareBoundaryPoints(0, e2) === -1, e1.compareBoundaryPoints(0, e2));
+ok('E2 END_TO_END = -1', e1.compareBoundaryPoints(2, e2) === -1, e1.compareBoundaryPoints(2, e2));
+
+/* F：deleteContents */
+const del = document.getElementById('del');
+const dn = del.firstChild;
+const rf = document.createRange();
+rf.setStart(dn, 2); rf.setEnd(dn, 5);
+rf.deleteContents();
+ok('F1 删掉 cde → abf', textOf(del) === 'abf', textOf(del));
+ok('F2 删完折叠到起点（2）', rf.collapsed === true && rf.startOffset === 2, rf.startOffset);
+
+/* G：insertNode（文本中间劈开） */
+const ins = document.getElementById('ins');
+const inn = ins.firstChild;
+const rg = document.createRange();
+rg.setStart(inn, 1); rg.setEnd(inn, 1);
+const bold = document.createElement('b');
+bold.textContent = 'X';
+rg.insertNode(bold);
+ok('G1 文本变成 a + X + b', textOf(ins) === 'aXb', textOf(ins));
+ok('G2 X 是元素孩子（不是文本）', ins.children.length === 1 && ins.children[0].tagName === 'B' && ins.children[0].textContent === 'X', ins.children.length + ' / ' + (ins.children[0] && ins.children[0].tagName));
+ok('G3 Range 落在插入节点之后', rg.startContainer === ins && rg.startOffset === 2, rg.startOffset);
+
+/* H：extractContents */
+const ext = document.getElementById('ext');
+const extn = ext.firstChild;
+const rh = document.createRange();
+rh.setStart(extn, 1); rh.setEnd(extn, 4);
+const frag = rh.extractContents();
+ok('H1 提取片段文本 = 234', frag.textContent === '234', frag.textContent);
+ok('H2 原容器剩 15', textOf(ext) === '15', textOf(ext));
+
+/* I：cloneContents 不删原内容 */
+const ext2 = document.getElementById('out');
+ext2.textContent = 'KEEP';
+const ri = document.createRange();
+ri.selectNodeContents(ext2);
+const frag2 = ri.cloneContents();
+ok('I1 cloneContents 文本', frag2.textContent === 'KEEP', frag2.textContent);
+ok('I2 原内容未被删', textOf(ext2) === 'KEEP', textOf(ext2));
+
+/* J：Selection */
+const sel = window.getSelection();
+sel.removeAllRanges();
+ok('J1 rangeCount = 0', sel.rangeCount === 0, sel.rangeCount);
+ok('J2 type = None', sel.type === 'None', sel.type);
+const rsel = document.createRange();
+rsel.setStart(tn, 0); rsel.setEnd(tn, 3);
+sel.addRange(rsel);
+ok('J3 addRange → rangeCount 1', sel.rangeCount === 1, sel.rangeCount);
+ok('J4 type = Range', sel.type === 'Range', sel.type);
+ok('J5 toString = abc', sel.toString() === 'abc', sel.toString());
+ok('J6 getRangeAt(0) 文本一致', sel.getRangeAt(0).toString() === 'abc', sel.getRangeAt(0).toString());
+ok('J7 anchorNode/Offset', sel.anchorNode === tn && sel.anchorOffset === 0, sel.anchorOffset);
+sel.collapseToStart();
+ok('J8 collapseToStart → Caret', sel.type === 'Caret' && sel.isCollapsed === true, sel.type);
+sel.selectAllChildren(t);
+ok('J9 selectAllChildren → abcXYZ', sel.toString() === 'abcXYZ', sel.toString());
+ok('J10 document.getSelection 同一对象', document.getSelection() === window.getSelection(), document.getSelection() === window.getSelection());
+ok('J11 containsNode 命中', sel.containsNode(t, true) === true, sel.containsNode(t, true));
+
+for (const rr of rows) {
+  const div = document.createElement('div');
+  div.className = 'row' + (rr[0] === 'fail' ? ' fail' : '');
+  div.textContent = (rr[0] === 'fail' ? 'FAIL ' : 'ok   ') + rr[1] + (rr[2] ? '  → ' + rr[2] : '');
+  document.getElementById('out').appendChild(div);
+}
+document.getElementById('summary').textContent = '通过 ' + pass + ' 项，失败 ' + fail + ' 项';
+console.log('[range] 汇总：通过 ' + pass + ' 项，失败 ' + fail + ' 项');
+</script>
+</body>
+</html>

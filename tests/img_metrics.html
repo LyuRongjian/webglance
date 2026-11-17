@@ -1,0 +1,60 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Image metrics</title>
+<style>
+body{font-family:"Microsoft YaHei";font-size:15px;padding:16px;background:#f6f7f9}
+#out{white-space:pre-wrap;line-height:1.6}
+img{width:48px;height:48px}
+</style>
+</head>
+<body>
+<h1>img.naturalWidth / naturalHeight / complete</h1>
+<img id="logo" src="corpus/pure-admin-thin/dist/logo.svg" alt="logo">
+<div id="out">running…</div>
+<script>
+var pass = 0, fail = 0, lines = [];
+function ok(name, cond, detail) {
+  if (cond) { pass++; lines.push("[OK] " + name); }
+  else { fail++; lines.push("[FAIL] " + name + " :: " + (detail || "")); }
+}
+var img = document.getElementById("logo");
+ok("naturalWidth = 32", img.naturalWidth === 32, img.naturalWidth);
+ok("naturalHeight = 32", img.naturalHeight === 32, img.naturalHeight);
+ok("complete = true", img.complete === true, img.complete);
+ok("width 是布局值 48", img.width === 48, img.width);
+ok("height 是布局值 48", img.height === 48, img.height);
+var sized = new Image(120, 60);
+ok("new Image(120,60).width = 120", sized.width === 120, sized.width);
+ok("new Image(120,60).height = 60", sized.height === 60, sized.height);
+var propImg = new Image();
+propImg.width = 72;
+propImg.height = 36;
+ok("写 width 反射到属性", propImg.getAttribute("width") === "72", propImg.getAttribute("width"));
+ok("写 height 反射到属性", propImg.getAttribute("height") === "36", propImg.getAttribute("height"));
+var missing = new Image();
+missing.src = "corpus/pure-admin-thin/dist/not-exist.png";
+ok("缺图 naturalWidth = 0", missing.naturalWidth === 0, missing.naturalWidth);
+ok("缺图 complete = false", missing.complete === false, missing.complete);
+var dot = new Image(1, 1);
+dot.src = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+ok("data URI naturalWidth = 1", dot.naturalWidth === 1, dot.naturalWidth);
+ok("data URI naturalHeight = 1", dot.naturalHeight === 1, dot.naturalHeight);
+ok("new Image 是 img", dot.tagName === "IMG", dot.tagName);
+
+var evImg = new Image();
+var loaded = false;
+evImg.onload = function () { loaded = true; };
+evImg.src = "corpus/pure-admin-thin/dist/logo.svg";
+ok("onload 已触发", loaded === true, loaded);
+ok("onload 后尺寸就绪", evImg.naturalWidth === 32, evImg.naturalWidth);
+
+var badImg = new Image();
+var errored = false;
+badImg.onerror = function () { errored = true; };
+badImg.src = "corpus/pure-admin-thin/dist/not-exist-2.png";
+ok("onerror 已触发", errored === true, errored);
+document.getElementById("out").textContent = lines.join("\n") +
+  "\n\n[img-metrics] 汇总：通过 " + pass + " 项，失败 " + fail + " 项";
+</script>
+</body>
+</html>

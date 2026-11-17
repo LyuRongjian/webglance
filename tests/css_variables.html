@@ -1,0 +1,45 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>css variables</title>
+<style>
+:root{--fg:#000;--accent:#ecf5ff;--brand:#409eff;--fixed:#409eff}
+html.dark{--fg:#fff;--accent:#18222b;--brand:#18222b}
+body{margin:0;padding:20px;font-family:"Microsoft YaHei";font-size:14px;background-color:var(--accent);color:var(--fg)}
+.box{background-color:var(--accent);color:var(--fg);padding:10px;margin-top:10px}
+.nested{--accent:var(--fixed);background-color:var(--accent);color:#fff;padding:10px;margin-top:10px}
+.scope{--accent:var(--brand)}
+.deep{background-color:var(--accent);color:#fff;padding:10px;margin-top:10px}
+#out{white-space:pre-wrap;line-height:1.7;margin-top:14px;color:var(--fg)}
+</style>
+</head>
+<body>
+<div class="box" id="box">根变量覆盖</div>
+<div class="nested" id="nested">嵌套变量</div>
+<div class="scope"><div class="deep" id="deep">局部变量引用根变量</div></div>
+<div id="out">running…</div>
+<script>
+var pass=0, fail=0, lines=[];
+function ok(n,c,d){ if(c){pass++;lines.push("[OK] "+n);} else {fail++;lines.push("[FAIL] "+n+" :: "+(d||""));} }
+setTimeout(function(){
+  var body=getComputedStyle(document.body);
+  var box=getComputedStyle(document.getElementById('box'));
+  var nested=getComputedStyle(document.getElementById('nested'));
+  ok("初始取 :root 浅色值", body.backgroundColor === "rgb(236, 245, 255)", body.backgroundColor);
+  document.documentElement.className = "dark";
+  setTimeout(function(){
+    body=getComputedStyle(document.body);
+    box=getComputedStyle(document.getElementById('box'));
+    nested=getComputedStyle(document.getElementById('nested'));
+    var deep=getComputedStyle(document.getElementById('deep'));
+    ok("切换 class 后 html.dark 覆盖 :root", body.color === "rgb(255, 255, 255)", body.color);
+    ok("切换后背景变量取深色值", body.backgroundColor === "rgb(24, 34, 43)", body.backgroundColor);
+    ok("切换后子元素继承变量", box.backgroundColor === "rgb(24, 34, 43)", box.backgroundColor);
+    ok("局部变量覆盖", nested.backgroundColor === "rgb(64, 158, 255)", nested.backgroundColor);
+    ok("局部变量引用根变量后随主题更新", deep.backgroundColor === "rgb(24, 34, 43)", deep.backgroundColor);
+    lines.push("汇总：通过 "+pass+" 项，失败 "+fail+" 项");
+    document.getElementById('out').textContent = lines.join("\n");
+  }, 80);
+}, 40);
+</script>
+</body>
+</html>

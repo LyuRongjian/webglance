@@ -1,0 +1,510 @@
+/* 阶段25：@font-face（内联 data URI 字体）的最小实现。
+ *
+ * 为什么需要它：eruda 的九个图标字体（luna-dom-viewer-icon、luna-icon 等）都是
+ * `<style>` 里的 `@font-face { src: url(data:application/x-font-woff;base64,...) }`。
+ * 引擎不认 @font-face 时，带 `font-family:luna-dom-viewer-icon` 的箭头就退化成
+ * 系统字体的豆腐块（实测宽 6px），既不好看、命中区也只剩 6px，点不动树。
+ *
+ * 范围：只做"页面内联的 data URI"，格式支持 ttf/otf（sfnt 原样）与 woff（zlib 表）。
+ * 不做：外部 url（要网络栈与缓存）、woff2（要 Brotli）、unicode-range、变体字体。
+ * 遇到不支持的来源一律打一条 stderr 后跳过，绝不把坏字节塞给 stb_truetype。 */
+
+#include "font_face.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <map>
+#include <string>
+#include <vector>
+
+/* puff.h 没有 extern "C" 守卫，但 puff.c 是按 C 编的，这里补上 */
+extern "C" {
+#include "puff.h"
+}
+
+namespace {
+
+struct face_entry
+{
+    std::string                family;   /* 已归一化：小写、去引号、压空白 */
+    std::string                source;   /* 人看的来源标记：ttf/otf/woff + 字节数 */
+    std::vector<unsigned char> bytes;    /* 可直接喂 stb_truetype 的 sfnt */
+};
+
+std::map<std::string, face_entry> g_faces;
+int                               g_generation = 0;
+int                               g_registered = 0;
+int                               g_skipped    = 0;
+
+std::string lower_ascii(const std::string &in)
+{
+    std::string out = in;
+    for(char &c : out)
+    {
+        if(c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
+    }
+    return out;
+}
+
+std::string trim(const std::string &in)
+{
+    size_t b = 0, e = in.size();
+    while(b < e && (in[b] == ' ' || in[b] == '\t' || in[b] == '\n' || in[b] == '\r' || in[b] == '\f')) b++;
+    while(e > b && (in[e - 1] == ' ' || in[e - 1] == '\t' || in[e - 1] == '\n' || in[e - 1] == '\r' || in[e - 1] == '\f')) e--;
+    return in.substr(b, e - b);
+}
+
+/* family 归一化：去引号、小写、把连续空白压成一个空格 */
+std::string normalize_family(const std::string &raw)
+{
+    std::string s = trim(raw);
+    std::string out;
+    out.reserve(s.size());
+    bool in_quote = false;
+    char quote    = 0;
+    bool last_space = false;
+    for(size_t i = 0; i < s.size(); ++i)
+    {
+        char c = s[i];
+        if(in_quote)
+        {
+            if(c == quote)
+            {
+                in_quote = false;
+            } else
+            {
+                out.push_back(c);
+            }
+            continue;
+        }
+        if(c == '"' || c == '\'')
+        {
+            in_quote = true;
+            quote    = c;
+            continue;
+        }
+        if(c == ' ' || c == '\t' || c == '\n' || c == '\r')
+        {
+            if(!out.empty() && !last_space)
+            {
+                out.push_back(' ');
+                last_space = true;
+            }
+            continue;
+        }
+        last_space = false;
+        out.push_back(c);
+    }
+    return lower_ascii(trim(out));
+}
+
+/* base64 → 字节（忽略空白；遇非法字符即失败） */
+bool base64_decode(const std::string &in, std::vector<unsigned char> &out)
+{
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    signed char       rev[256];
+    for(int i = 0; i < 256; ++i) rev[i] = -1;
+    for(int i = 0; i < 64; ++i) rev[(unsigned char) tbl[i]] = (signed char) i;
+
+    out.clear();
+    out.reserve(in.size() / 4 * 3 + 3);
+
+    int      bits = 0;
+    uint32_t acc  = 0;
+    for(size_t i = 0; i < in.size(); ++i)
+    {
+        unsigned char c = (unsigned char) in[i];
+        if(c == '=') break;
+        if(c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f') continue;
+        signed char v = rev[c];
+        if(v < 0) return false;
+        acc = (acc << 6) | (uint32_t) v;
+        bits += 6;
+        if(bits >= 8)
+        {
+            bits -= 8;
+            out.push_back((unsigned char) ((acc >> bits) & 0xFF));
+        }
+    }
+    return true;
+}
+
+uint16_t be16(const unsigned char *p) { return (uint16_t) ((p[0] << 8) | p[1]); }
+uint32_t be32(const unsigned char *p)
+{
+    return ((uint32_t) p[0] << 24) | ((uint32_t) p[1] << 16) | ((uint32_t) p[2] << 8) | (uint32_t) p[3];
+}
+
+/* WOFF 1.0 → sfnt（把每张表的 zlib 流用 puff 解出来，再按 sfnt 目录重排）。
+ * WOFF 结构：44 字节头 + numTables × 20 字节目录；compLength < origLength 的表是压缩的。 */
+bool woff_to_sfnt(const unsigned char *woff, size_t len, std::vector<unsigned char> &out)
+{
+    if(len < 44 || memcmp(woff, "wOFF", 4) != 0) return false;
+
+    uint32_t flavor     = be32(woff + 4);
+    uint16_t num_tables = be16(woff + 12);
+    if(num_tables == 0 || num_tables > 4096) return false;
+
+    const unsigned char *dir = woff + 44;
+    if(len < 44 + (size_t) num_tables * 20) return false;
+
+    /* 每张表的解压结果与目录项 */
+    struct tbl
+    {
+        uint32_t tag, checksum, offset, length;
+    };
+    std::vector<tbl>                   tables(num_tables);
+    std::vector<std::vector<unsigned char>> data(num_tables);
+
+    for(uint16_t i = 0; i < num_tables; ++i)
+    {
+        const unsigned char *e = dir + (size_t) i * 20;
+        tables[i].tag      = be32(e + 0);
+        uint32_t off       = be32(e + 4);
+        uint32_t comp_len  = be32(e + 8);
+        uint32_t orig_len  = be32(e + 12);
+        tables[i].checksum = be32(e + 16);
+        tables[i].length   = orig_len;
+
+        if(off > len || comp_len > len - off) return false;
+
+        data[i].resize(orig_len);
+        if(comp_len < orig_len)
+        {
+            /* puff 只吃裸 deflate，zlib 的两字节头得自己剥掉。
+             * 剥之前先校验：CM 必须 8（deflate）、(CMF<<8|FLG) % 31 == 0、不许带预置字典。 */
+            const unsigned char *src     = woff + off;
+            size_t               src_len = comp_len;
+            if(src_len < 2 || (src[0] & 0x0F) != 8 || (((unsigned) src[0] << 8) + src[1]) % 31 != 0 ||
+               (src[1] & 0x20) != 0)
+            {
+                fprintf(stderr, "[font-face] woff 表 %08X 的 zlib 头不合法（%02X %02X）\n", tables[i].tag, src[0],
+                        src_len > 1 ? src[1] : 0);
+                return false;
+            }
+            src += 2;
+            src_len -= 2;
+
+            unsigned long dest_len = orig_len;
+            unsigned long in_len   = (unsigned long) src_len;
+            int           rc       = puff(data[i].data(), &dest_len, src, &in_len);
+            if(rc < 0 || dest_len != orig_len)
+            {
+                fprintf(stderr, "[font-face] woff 表 %08X 解压失败（puff rc=%d，%lu/%u 字节）\n",
+                        tables[i].tag, rc, dest_len, (unsigned) orig_len);
+                return false;
+            }
+        } else
+        {
+            if(comp_len != orig_len) return false; /* 存原始又长度不等：坏文件 */
+            memcpy(data[i].data(), woff + off, orig_len);
+        }
+    }
+
+    /* 组 sfnt：12 字节头 + n×16 目录 + 4 字节对齐的表数据 */
+    uint16_t entry_selector = 0;
+    while((1u << (entry_selector + 1)) <= num_tables) entry_selector++;
+    uint16_t search_range = (uint16_t) ((1u << entry_selector) * 16u);
+    uint16_t range_shift  = (uint16_t) (num_tables * 16u - search_range);
+
+    size_t header_size = 12 + (size_t) num_tables * 16;
+    size_t total       = header_size;
+    for(uint16_t i = 0; i < num_tables; ++i) total += (tables[i].length + 3u) & ~3u;
+
+    out.assign(total, 0);
+    unsigned char *p = out.data();
+    p[0] = (unsigned char) (flavor >> 24);
+    p[1] = (unsigned char) (flavor >> 16);
+    p[2] = (unsigned char) (flavor >> 8);
+    p[3] = (unsigned char) (flavor);
+    /* numTables / searchRange / entrySelector / rangeShift */
+    p[4]  = (unsigned char) (num_tables >> 8);
+    p[5]  = (unsigned char) (num_tables);
+    p[6]  = (unsigned char) (search_range >> 8);
+    p[7]  = (unsigned char) (search_range);
+    p[8]  = (unsigned char) (entry_selector >> 8);
+    p[9]  = (unsigned char) (entry_selector);
+    p[10] = (unsigned char) (range_shift >> 8);
+    p[11] = (unsigned char) (range_shift);
+
+    size_t cursor = header_size;
+    for(uint16_t i = 0; i < num_tables; ++i)
+    {
+        unsigned char *rec = p + 12 + (size_t) i * 16;
+        rec[0] = (unsigned char) (tables[i].tag >> 24);
+        rec[1] = (unsigned char) (tables[i].tag >> 16);
+        rec[2] = (unsigned char) (tables[i].tag >> 8);
+        rec[3] = (unsigned char) (tables[i].tag);
+        rec[4] = (unsigned char) (tables[i].checksum >> 24);
+        rec[5] = (unsigned char) (tables[i].checksum >> 16);
+        rec[6] = (unsigned char) (tables[i].checksum >> 8);
+        rec[7] = (unsigned char) (tables[i].checksum);
+        rec[8]  = (unsigned char) (cursor >> 24);
+        rec[9]  = (unsigned char) (cursor >> 16);
+        rec[10] = (unsigned char) (cursor >> 8);
+        rec[11] = (unsigned char) (cursor);
+        rec[12] = (unsigned char) (tables[i].length >> 24);
+        rec[13] = (unsigned char) (tables[i].length >> 16);
+        rec[14] = (unsigned char) (tables[i].length >> 8);
+        rec[15] = (unsigned char) (tables[i].length);
+
+        memcpy(p + cursor, data[i].data(), tables[i].length);
+        cursor += (tables[i].length + 3u) & ~3u;
+    }
+    return true;
+}
+
+/* 从 `url(...)` 的值里取 data URI 的字节；返回 0=不是内联、1=成功、-1=不支持 */
+int data_uri_to_bytes(const std::string &url_value, std::vector<unsigned char> &bytes, std::string &kind)
+{
+    std::string v = trim(url_value);
+    /* 去掉包裹的引号 */
+    if(v.size() >= 2 && (v.front() == '"' || v.front() == '\'') && v.back() == v.front()) v = v.substr(1, v.size() - 2);
+    if(v.size() < 5 || lower_ascii(v.substr(0, 5)) != "data:") return 0;
+
+    size_t comma = v.find(',');
+    if(comma == std::string::npos) return -1;
+    std::string meta = lower_ascii(v.substr(5, comma - 5));
+    if(meta.find(";base64") == std::string::npos) return -1;
+
+    size_t slash = meta.find('/');
+    std::string subtype = slash == std::string::npos ? std::string() : meta.substr(slash + 1);
+    size_t semi = subtype.find(';');
+    if(semi != std::string::npos) subtype = subtype.substr(0, semi);
+
+    if(subtype.find("woff2") != std::string::npos)
+    {
+        kind = "woff2";
+        return -1;
+    }
+    if(subtype.find("woff") != std::string::npos)
+        kind = "woff";
+    else if(subtype.find("ttf") != std::string::npos || subtype.find("truetype") != std::string::npos)
+        kind = "ttf";
+    else if(subtype.find("otf") != std::string::npos || subtype.find("opentype") != std::string::npos)
+        kind = "otf";
+    else
+        kind = "sfnt";
+
+    std::vector<unsigned char> raw;
+    if(!base64_decode(v.substr(comma + 1), raw) || raw.empty()) return -1;
+    bytes.swap(raw);
+    return 1;
+}
+
+bool looks_like_sfnt(const std::vector<unsigned char> &b)
+{
+    if(b.size() < 12) return false;
+    uint32_t tag = be32(b.data());
+    return tag == 0x00010000u || tag == 0x4F54544Fu /* OTTO */ || tag == 0x74727565u /* true */ ||
+           tag == 0x74797031u /* typ1 */;
+}
+
+void report_skip(const std::string &family, const std::string &why)
+{
+    g_skipped++;
+    fprintf(stderr, "[font-face] 跳过 %s：%s\n", family.empty() ? "(无 family)" : family.c_str(), why.c_str());
+}
+
+} // namespace
+
+extern "C" {
+
+int font_face_scan_css(const char *css, size_t len)
+{
+    if(!css || len == 0) return 0;
+    std::string text(css, len);
+
+    int added = 0;
+    size_t pos = 0;
+    while(true)
+    {
+        size_t at = lower_ascii(text.substr(pos)).find("@font-face");
+        if(at == std::string::npos) break;
+        pos = pos + at + 10; /* "@font-face" 是 10 个字符 */
+
+        /* 到 '{' 与配对的 '}'（@font-face 的块里不会有嵌套花括号） */
+        size_t open = text.find('{', pos);
+        if(open == std::string::npos) break;
+        size_t close = text.find('}', open + 1);
+        if(close == std::string::npos) break;
+
+        std::string block = text.substr(open + 1, close - open - 1);
+        pos               = close + 1;
+
+        /* 逐条声明取 font-family / src。
+         * 注意不能按裸 ';' 切：data URI 里就带分号（`data:...;charset=utf-8;base64,`），
+         * 一刀切下去 src 只剩半截，url() 根本没进去。按括号深度切。 */
+        std::string family_raw, src_raw;
+        size_t      d = 0;
+        while(d < block.size())
+        {
+            size_t end      = d;
+            int    depth    = 0;
+            bool   in_quote = false;
+            char   quote    = 0;
+            while(end < block.size())
+            {
+                char c = block[end];
+                if(in_quote)
+                {
+                    if(c == quote) in_quote = false;
+                } else if(c == '"' || c == '\'')
+                {
+                    in_quote = true;
+                    quote    = c;
+                } else if(c == '(')
+                {
+                    depth++;
+                } else if(c == ')')
+                {
+                    if(depth > 0) depth--;
+                } else if(c == ';' && depth == 0)
+                {
+                    break;
+                }
+                end++;
+            }
+            std::string decl = block.substr(d, end - d);
+            d = end < block.size() ? end + 1 : block.size();
+
+            size_t colon = decl.find(':');
+            if(colon == std::string::npos) continue;
+            std::string key = lower_ascii(trim(decl.substr(0, colon)));
+            std::string val = trim(decl.substr(colon + 1));
+            if(key == "font-family")
+            {
+                family_raw = val;
+                /* `font-family:xxx!important` 也会出现在样式表里，去掉 */
+                size_t bang = lower_ascii(family_raw).find("!important");
+                if(bang != std::string::npos) family_raw = family_raw.substr(0, bang);
+                family_raw = trim(family_raw);
+            } else if(key == "src")
+            {
+                src_raw = val;
+            }
+        }
+        if(family_raw.empty())
+        {
+            report_skip("", "@font-face 没有 font-family");
+            continue;
+        }
+
+        std::string family = normalize_family(family_raw);
+        /* family 可能是列表，取第一个 */
+        size_t comma = family.find(',');
+        if(comma != std::string::npos) family = normalize_family(family.substr(0, comma));
+
+        if(src_raw.empty())
+        {
+            report_skip(family, "@font-face 没有 src");
+            continue;
+        }
+
+        /* src 可能有多个 url(...) 候选（woff2 在前、woff 在后很常见），逐个试 */
+        bool ok = false;
+        size_t u = 0;
+        while(!ok)
+        {
+            size_t u_at = lower_ascii(src_raw.substr(u)).find("url(");
+            if(u_at == std::string::npos) break;
+            size_t start = u + u_at + 4;
+            size_t close_paren = src_raw.find(')', start);
+            if(close_paren == std::string::npos) break;
+            std::string url_value = src_raw.substr(start, close_paren - start);
+            u = close_paren + 1;
+
+            std::vector<unsigned char> bytes;
+            std::string                kind;
+            int                        rc = data_uri_to_bytes(url_value, bytes, kind);
+            if(rc == 0)
+            {
+                report_skip(family, "src 不是 data: 内联字体（外部 url 未支持）");
+                continue;
+            }
+            if(rc < 0)
+            {
+                report_skip(family, kind == "woff2" ? "woff2 需要 Brotli，未支持" : "data URI 解不开");
+                continue;
+            }
+
+            std::vector<unsigned char> sfnt;
+            if(kind == "woff")
+            {
+                if(!woff_to_sfnt(bytes.data(), bytes.size(), sfnt))
+                {
+                    report_skip(family, "woff 解包失败");
+                    continue;
+                }
+            } else
+            {
+                sfnt.swap(bytes);
+            }
+
+            if(!looks_like_sfnt(sfnt))
+            {
+                report_skip(family, "字节不是 sfnt（缺 TrueType/OTTO 头）");
+                continue;
+            }
+
+            face_entry e;
+            e.family = family;
+            e.source = kind + " " + std::to_string((unsigned long long) sfnt.size()) + " 字节 → sfnt";
+            e.bytes.swap(sfnt);
+
+            /* 同一份 CSS 每次重建都会再扫一遍：字节一样就别动注册表，
+             * 否则 generation 每重建一次就跳一格，字体缓存全被作废。 */
+            auto prev = g_faces.find(family);
+            if(prev != g_faces.end() && prev->second.bytes == e.bytes)
+            {
+                ok = true;
+                break;
+            }
+
+            g_faces[family] = std::move(e);
+            g_generation++;
+            g_registered++;
+            added++;
+            fprintf(stderr, "[font-face] 登记 %s（%s）\n", family.c_str(), g_faces[family].source.c_str());
+            ok = true;
+        }
+        if(!ok && src_raw.find("url(") == std::string::npos) report_skip(family, "src 里没有 url()");
+    }
+    return added;
+}
+
+int font_face_lookup(const char *family, const unsigned char **bytes, int *len)
+{
+    if(!family || !family[0]) return 0;
+    std::string key = normalize_family(family);
+    auto        it  = g_faces.find(key);
+    if(it == g_faces.end()) return 0;
+    if(bytes) *bytes = it->second.bytes.data();
+    if(len) *len = (int) it->second.bytes.size();
+    return 1;
+}
+
+int font_face_generation(void) { return g_generation; }
+
+void font_face_clear(void)
+{
+    g_faces.clear();
+    g_generation++;
+    g_registered = 0;
+    g_skipped    = 0;
+}
+
+void font_face_stats(int *registered, int *skipped)
+{
+    if(registered) *registered = g_registered;
+    if(skipped) *skipped = g_skipped;
+}
+
+} /* extern "C" */
+
+
+
+

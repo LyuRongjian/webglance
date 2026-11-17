@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>点击探针</title>
+<style>
+  body { margin: 0; font-family: "Microsoft YaHei"; background: #fff; }
+  #bar { background: #37291f; color: #fff; padding: 8px 12px; font-size: 13px; }
+  button { font-size: 15px; padding: 6px 14px; margin: 16px; }
+  #out { font-size: 13px; margin: 8px 16px; }
+</style>
+</head>
+<body>
+<div id="bar">点击探针：看 mousedown / mouseup / click 到底落在哪个节点</div>
+<button id="b">点我</button>
+<div id="out">（等点击）</div>
+<script>
+  var n = 0;
+  function tag(node) {
+    if (!node) return 'null';
+    return (node.nodeName || '?') + (node.id ? '#' + node.id : '');
+  }
+  document.addEventListener('mousedown', function (e) { console.log('[probe] mousedown target=' + tag(e.target)); });
+  document.addEventListener('mouseup', function (e) { console.log('[probe] mouseup target=' + tag(e.target)); });
+  document.addEventListener('click', function (e) { console.log('[probe] document click target=' + tag(e.target)); });
+  var b = document.getElementById('b');
+  b.addEventListener('click', function (e) {
+    n++;
+    console.log('[probe] 按钮 click #' + n);
+    document.getElementById('out').textContent = '按钮被点了 ' + n + ' 次';
+  });
+  console.log('[probe] 探针就绪，按钮 = ' + tag(b) + '，childNodes=' + b.childNodes.length);
+</script>
+</body>
+</html>

@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段17 第四片：行内小按钮命中探针</title>
+<style>
+  body { margin: 0; font-family: "Microsoft YaHei"; background: #ffffff; }
+  #bar { background: #1f2937; color: #ffffff; padding: 8px 12px; font-size: 13px; }
+  /* 校准块：一块纯品红（#ff00ff）的方块，屏幕截图里只会有它一处这种颜色，
+   * 用它的实际像素位置把"页面坐标 → 屏幕坐标"的偏移算出来，不靠窗口矩形的估算。 */
+  #cal { width: 20px; height: 20px; background: #ff00ff; margin-left: 10px; margin-top: 30px; }
+  li { font-size: 14px; margin: 4px 0; }
+  li button { font-size: 11px; padding: 0px 5px; margin-left: 4px; }
+  .box { margin: 12px; padding: 7px 10px; background: #efefef; font-size: 12px; color: #1f2937; }
+</style>
+</head>
+<body>
+<div id="bar">行内小按钮命中探针（&lt;li&gt; 里的行内 &lt;button&gt;）</div>
+<div id="cal"></div>
+<ul id="list">
+  <li>甲<button class="mini">删</button></li>
+  <li>乙<button class="mini">删</button></li>
+  <li>丙<button class="mini">删</button></li>
+</ul>
+<div class="box" id="out">（等读数）</div>
+
+<script>
+  var list = document.getElementById('list');
+  var btns = list.querySelectorAll('button.mini');
+  var lines = [];
+  for (var i = 0; i < btns.length; i++) {
+    var r = btns[i].getBoundingClientRect();
+    lines.push('#' + (i + 1) + ' left=' + r.left + ' top=' + r.top +
+               ' w=' + r.width + ' h=' + r.height);
+    (function (idx) {
+      btns[idx].addEventListener('click', function () {
+        console.log('[hit] 行内小按钮 #' + (idx + 1) + ' 被点中');
+      });
+    })(i);
+  }
+  var cal = document.getElementById('cal').getBoundingClientRect();
+  console.log('[hit] 校准块 rect: left=' + cal.left + ' top=' + cal.top +
+              ' w=' + cal.width + ' h=' + cal.height);
+  console.log('[hit] 按钮 rect: ' + lines.join(' | '));
+  document.getElementById('out').textContent = '校准块 ' + cal.left + ',' + cal.top +
+      '｜按钮 ' + lines.join('｜');
+</script>
+</body>
+</html>

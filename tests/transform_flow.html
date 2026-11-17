@@ -1,0 +1,65 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>flow transform</title>
+<style>
+body{font-family:"Microsoft YaHei";font-size:14px;padding:16px;margin:0}
+#stage{position:relative;width:320px;height:140px;background:#f3f6fb;box-sizing:border-box}
+.block{position:static;width:100px;height:36px;margin:8px 0 0 16px;background:#e8f0ff;border:1px solid #9db8e0;box-sizing:border-box}
+.block .txt{display:inline-block;margin:7px 0 0 8px}
+.tx{transform:translateX(50px)}
+.ty{transform:translateY(24px)}
+.pct{transform:translateX(25%)}
+#out{white-space:pre-wrap;line-height:1.7;margin-top:12px}
+</style>
+</head>
+<body>
+<h1>非定位元素 translate</h1>
+<div id="stage">
+  <div class="block" id="base"><span class="txt" id="baseTxt">基准</span></div>
+  <div class="block tx" id="tx"><span class="txt" id="txTxt">平移</span></div>
+  <div class="block" id="tyBase"><span class="txt" id="tyBaseTxt">下移基准</span></div>
+  <div class="block ty" id="ty"><span class="txt" id="tyTxt">下移</span></div>
+  <div class="block" id="pctBase"><span class="txt" id="pctBaseTxt">百分比基准</span></div>
+  <div class="block pct" id="pct"><span class="txt" id="pctTxt">百分比</span></div>
+</div>
+<div id="out">running…</div>
+<script>
+var pass = 0, fail = 0, lines = [];
+function ok(name, cond, detail) {
+  if (cond) { pass++; lines.push("[OK] " + name); }
+  else { fail++; lines.push("[FAIL] " + name + " :: " + (detail || "")); }
+}
+setTimeout(function () {
+  var st = document.getElementById("stage").getBoundingClientRect();
+  var base = document.getElementById("base").getBoundingClientRect();
+  var tx = document.getElementById("tx").getBoundingClientRect();
+  var ty = document.getElementById("ty").getBoundingClientRect();
+  var tyBase = document.getElementById("tyBase").getBoundingClientRect();
+  var pct = document.getElementById("pct").getBoundingClientRect();
+  var pctBase = document.getElementById("pctBase").getBoundingClientRect();
+  var baseTxt = document.getElementById("baseTxt").getBoundingClientRect();
+  var txTxt = document.getElementById("txTxt").getBoundingClientRect();
+  var tyTxt = document.getElementById("tyTxt").getBoundingClientRect();
+  var tyBaseTxt = document.getElementById("tyBaseTxt").getBoundingClientRect();
+
+  ok("基准块在 16px", Math.round(base.left - st.left) === 16, "x=" + (base.left - st.left));
+  ok("translateX(50px) 生效", Math.round(tx.left - base.left) === 50, "dx=" + (tx.left - base.left));
+  ok("translateY(24px) 生效", Math.round(ty.top - tyBase.top) === Math.round(tyBase.height) + 8 + 24,
+     "dy=" + (ty.top - tyBase.top));
+  ok("translateX(25%) 按自身宽 100px", Math.round(pct.left - pctBase.left) === 25,
+     "dx=" + (pct.left - pctBase.left) + " baseW=" + base.width);
+  ok("子文字跟着父块平移", Math.round(txTxt.left - baseTxt.left) === 50, "dx=" + (txTxt.left - baseTxt.left));
+  ok("子文字跟着父块下移", Math.round(tyTxt.top - tyBaseTxt.top) === Math.round(tyBase.height) + 8 + 24,
+     "dy=" + (tyTxt.top - tyBaseTxt.top) + " baseH=" + tyBase.height);
+  ok("transform 不改宽高", tx.width === base.width && tx.height === base.height,
+     "tx=" + tx.width + "x" + tx.height + " base=" + base.width + "x" + base.height);
+  ok("offsetLeft 不受 transform 影响", document.getElementById("tx").offsetLeft === 16,
+     "offsetLeft=" + document.getElementById("tx").offsetLeft);
+  var mt = getComputedStyle(document.getElementById("tx")).transform;
+  ok("computed transform 是 matrix", mt === "matrix(1, 0, 0, 1, 50, 0)", mt);
+  lines.push("[transform_flow] 汇总：通过 " + pass + " 项，失败 " + fail + " 项");
+  document.getElementById("out").textContent = lines.join("\n");
+}, 1200);
+</script>
+</body>
+</html>

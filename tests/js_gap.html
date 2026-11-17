@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段7 JS 能力验收</title>
+<style>
+body  { margin: 0; background: #F5F6F8; font-family: "Microsoft YaHei"; font-size: 16px; color: #1D2129; }
+.card { margin: 20px 24px; padding: 18px 20px; background: #FFFFFF; border-radius: 10px; }
+h1    { font-size: 24px; margin: 0 0 10px 0; }
+h2    { font-size: 18px; margin: 0 0 8px 0; }
+.btn  { display: inline-block; margin: 8px 8px 8px 0; padding: 10px 18px; background: #165DFF; color: #FFFFFF; border-radius: 8px; cursor: pointer; }
+.btn:hover { background: #00B42A; }
+.hint { color: #86909C; font-size: 14px; }
+.val  { color: #165DFF; font-size: 18px; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>阶段7：JS 能力补齐</h1>
+    <p class="hint">滚动 / 滚轮投 JS / setTimeout / requestAnimationFrame / removeEventListener 的可见验收页。</p>
+  </div>
+
+  <div class="card">
+    <h2>1. 定时器</h2>
+    <p>setTimeout 累计次数：<span class="val" id="timer">0</span>（每 250ms 一次，主循环每帧推进）</p>
+    <p>requestAnimationFrame 帧数：<span class="val" id="raf">0</span>（每帧 +1，说明挂了帧回调在跑）</p>
+  </div>
+
+  <div class="card">
+    <h2>2. 滚动位置（scrollTop 读写）</h2>
+    <p>当前 scrollTop：<span class="val" id="scroll">0</span>（scroll 事件里回读）</p>
+    <div class="btn" id="jump">跳到 600</div>
+    <div class="btn" id="top">回到顶部</div>
+  </div>
+
+  <div class="card">
+    <h2>3. 滚轮投 JS</h2>
+    <p>wheel 事件次数：<span class="val" id="wheel">0</span>，最后一次 deltaY：<span class="val" id="delta">-</span></p>
+    <p class="hint">本页对"向下滚"调用了 preventDefault：向下滚时上面这个次数会涨、但页面不动；向上滚放行，页面会滚。</p>
+  </div>
+
+  <div class="card">
+    <h2>4. removeEventListener</h2>
+    <div class="btn" id="once">点我（3 次后自动摘掉监听）</div>
+    <p>点击次数：<span class="val" id="clicks">0</span>　状态：<span class="val" id="state">监听中</span></p>
+    <p class="hint">第 3 次点击后 removeEventListener 生效，再点数字不再变化。</p>
+  </div>
+
+  <div class="card"><p>第 1 段占位内容，用来把文档撑长</p></div>
+  <div class="card"><p>第 2 段占位内容</p></div>
+  <div class="card"><p>第 3 段占位内容</p></div>
+  <div class="card"><p>第 4 段占位内容</p></div>
+  <div class="card"><p>第 5 段占位内容</p></div>
+  <div class="card"><p>第 6 段占位内容</p></div>
+  <div class="card"><p>第 7 段占位内容</p></div>
+  <div class="card"><p>第 8 段占位内容</p></div>
+  <div class="card"><p>第 9 段占位内容</p></div>
+  <div class="card"><p>第 10 段占位内容</p></div>
+  <div class="card"><p>第 11 段占位内容</p></div>
+  <div class="card"><p>第 12 段占位内容</p></div>
+  <div class="card"><p>第 13 段占位内容</p></div>
+  <div class="card"><p>第 14 段占位内容</p></div>
+  <div class="card"><p>第 15 段占位内容</p></div>
+
+  <script>
+    console.log("阶段7 验收页脚本开始");
+
+    /* 1. setTimeout：每 250ms 自己再排一次，计数可见地往上涨 */
+    var timerCount = 0;
+    var timerEl = document.getElementById("timer");
+    function tickTimer() {
+      timerCount = timerCount + 1;
+      timerEl.textContent = "" + timerCount;
+      setTimeout(tickTimer, 250);
+    }
+    setTimeout(tickTimer, 250);
+
+    /* 2. requestAnimationFrame：每帧 +1，但每 8 帧才改一次 DOM。
+     *    （改 DOM 会触发整棵重建渲染树，每帧都改会把主循环拖慢——这是本工程的已知代价） */
+    var rafCount = 0;
+    var rafEl = document.getElementById("raf");
+    function onFrame(ts) {
+      rafCount = rafCount + 1;
+      if (rafCount % 8 == 0) rafEl.textContent = "" + rafCount;
+      requestAnimationFrame(onFrame);
+    }
+    requestAnimationFrame(onFrame);
+
+    /* 3. scrollTop：scroll 事件里回读，证明滚动事件也能到 document */
+    var scrollEl = document.getElementById("scroll");
+    document.addEventListener("scroll", function (ev) {
+      scrollEl.textContent = "" + document.documentElement.scrollTop;
+    });
+
+    document.getElementById("jump").addEventListener("click", function (ev) {
+      document.documentElement.scrollTop = 600;
+    });
+    document.getElementById("top").addEventListener("click", function (ev) {
+      document.documentElement.scrollTop = 0;
+    });
+
+    /* 4. wheel：计数 + 向下滚阻止默认（页面不动） */
+    var wheelCount = 0;
+    var wheelEl = document.getElementById("wheel");
+    var deltaEl = document.getElementById("delta");
+    document.addEventListener("wheel", function (ev) {
+      wheelCount = wheelCount + 1;
+      wheelEl.textContent = "" + wheelCount;
+      deltaEl.textContent = "" + ev.deltaY;
+      if (ev.deltaY > 0) ev.preventDefault();
+    });
+
+    /* 5. removeEventListener：点 3 次后自己摘掉 */
+    var clicks = 0;
+    var clickEl = document.getElementById("clicks");
+    var stateEl = document.getElementById("state");
+    var onceEl = document.getElementById("once");
+    function onOnceClick(ev) {
+      clicks = clicks + 1;
+      clickEl.textContent = "" + clicks;
+      if (clicks >= 3) {
+        onceEl.removeEventListener("click", onOnceClick);
+        stateEl.textContent = "监听已移除";
+        console.log("removeEventListener 已摘掉 click 监听");
+      }
+    }
+    onceEl.addEventListener("click", onOnceClick);
+
+    console.log("阶段7 验收页脚本结束");
+  </script>
+</body>
+</html>

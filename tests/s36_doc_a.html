@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>阶段36 A</title>
+<style>
+  body { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 16px; margin: 24px; }
+  h1 { font-size: 22px; margin: 0 0 16px; }
+  a, button { font-size: 16px; }
+  #out { margin-top: 16px; padding: 10px; background: #f4f6f8; border: 1px solid #ccc; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>阶段36 A：target=_blank 探针</h1>
+<p><a id="blank" href="s36_doc_b.html?from=blank" target="_blank">target=_blank → B（应开新标签）</a></p>
+<p><a id="self" href="s36_doc_b.html?from=self">target=_self → B（当前标签）</a></p>
+<div id="out"></div>
+<script>
+function paint() {
+  document.getElementById('out').textContent =
+    'href=' + location.href + '\nsearch=' + location.search + '\nlength=' + history.length;
+}
+paint();
+setInterval(paint, 300);
+</script>
+</body>
+</html>

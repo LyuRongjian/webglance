@@ -1,0 +1,89 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>layout flex baseline</title>
+<style>
+  html,body{margin:0;padding:0;background:#fff;font-family:"Microsoft YaHei";font-size:14px}
+  #wrap{width:360px;padding:12px}
+  .card{display:flex;flex-direction:column;width:320px;background:#fff;border:1px solid #ccc}
+  .card-header{height:32px;padding:8px 12px;border-bottom:1px solid #eee}
+  .card-body{padding:12px}
+  .row{display:flex;flex-direction:row;width:320px;height:40px;background:#eef}
+  .row .fixed{width:80px;height:40px;background:#dde}
+  .row .grow{flex:1;height:40px;background:#ccd}
+  .pct{width:320px;height:24px;background:#efe}
+  .pct > div{width:50%;height:24px;background:#cfc}
+  table{width:320px;border-collapse:collapse;table-layout:fixed}
+  td{border:1px solid #999;height:20px;padding:0}
+  .td30{width:30%}
+  .td70{width:70%}
+  .colgap{display:flex;flex-direction:column;gap:8px;width:320px}
+  .colgap > div{height:20px;background:#fee}
+  .rowgap{display:flex;flex-direction:row;gap:8px;width:320px;height:28px;background:#fff7e6}
+  .rowgap > .a{width:60px;height:28px;background:#ffd8a8}
+  .rowgap > .b{flex:1;height:28px;background:#ffec99}
+  .wrapgap{display:flex;flex-wrap:wrap;gap:8px;width:320px;background:#eef7ff}
+  .wrapgap > div{width:100px;height:20px;background:#d0ebff}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div class="card" id="card">
+    <div class="card-header" id="cardHeader">卡片标题</div>
+    <div class="card-body" id="cardBody">卡片正文，用来量自动高度。</div>
+  </div>
+
+  <div class="row" id="row">
+    <div class="fixed" id="rowFixed">固定</div>
+    <div class="grow" id="rowGrow">伸展</div>
+  </div>
+
+  <div class="pct" id="pct"><div id="pctChild">50%</div></div>
+
+  <table id="table"><tr><td class="td30" id="td30">30%</td><td class="td70" id="td70">70%</td></tr></table>
+
+  <div class="colgap" id="colgap"><div id="gap1">a</div><div id="gap2">b</div></div>
+
+  <div class="rowgap" id="rowgap"><div class="a" id="rowgapA">a</div><div class="b" id="rowgapB">b</div></div>
+
+  <div class="wrapgap" id="wrapgap"><div id="wpA">1</div><div id="wpB">2</div><div id="wpC">3</div><div id="wpD">4</div></div>
+</div>
+<pre id="out">running</pre>
+<script>
+function box(id) {
+  var el = document.getElementById(id);
+  var r = el.getBoundingClientRect();
+  return id + " x=" + Math.round(r.left) + " y=" + Math.round(r.top) +
+         " w=" + Math.round(r.width) + " h=" + Math.round(r.height) +
+         " display=" + getComputedStyle(el).display;
+}
+function run() {
+  var lines = [];
+  lines.push(box("card"));
+  lines.push(box("cardHeader"));
+  lines.push(box("cardBody"));
+  lines.push(box("row"));
+  lines.push(box("rowFixed"));
+  lines.push(box("rowGrow"));
+  lines.push(box("pct"));
+  lines.push(box("pctChild"));
+  lines.push(box("table"));
+  lines.push(box("td30"));
+  lines.push(box("td70"));
+  lines.push(box("colgap"));
+  lines.push(box("gap1"));
+  lines.push(box("gap2"));
+  lines.push(box("rowgap"));
+  lines.push(box("rowgapA"));
+  lines.push(box("rowgapB"));
+  lines.push(box("wrapgap"));
+  lines.push(box("wpA"));
+  lines.push(box("wpB"));
+  lines.push(box("wpC"));
+  lines.push(box("wpD"));
+  document.getElementById("out").textContent = lines.join("\n") +
+    "\n[w/h 基线] 只是记录，不做断言";
+}
+setTimeout(run, 300);
+</script>
+</body>
+</html>

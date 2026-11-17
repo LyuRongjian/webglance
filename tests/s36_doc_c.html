@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>阶段36 C</title>
+<style>
+  body { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 16px; margin: 24px; }
+  h1 { font-size: 22px; margin: 0 0 16px; }
+  a, button { font-size: 16px; }
+  #out { margin-top: 16px; padding: 10px; background: #f4f6f8; border: 1px solid #ccc; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>阶段36 C：新标签的第二份文档</h1>
+<p><a id="toB" href="s36_doc_b.html?from=c">replace → B</a></p>
+<p><button id="back">history.back()</button> <button id="back2">history.go(-2)</button></p>
+<div id="out"></div>
+<script>
+document.getElementById('toB').onclick = function (e) {
+  e.preventDefault();
+  location.replace('s36_doc_b.html?from=c');
+};
+function paint() {
+  document.getElementById('out').textContent =
+    'href=' + location.href + '\nsearch=' + location.search + '\nlength=' + history.length;
+}
+document.getElementById('back').onclick = function () { history.back(); };
+document.getElementById('back2').onclick = function () { history.go(-2); };
+paint();
+setInterval(paint, 300);
+</script>
+</body>
+</html>

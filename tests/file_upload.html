@@ -1,0 +1,69 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>File upload</title>
+<style>
+body{font-family:"Microsoft YaHei";font-size:15px;padding:16px;background:#f6f7f9}
+#out{white-space:pre-wrap;line-height:1.6}
+</style>
+</head>
+<body>
+<h1>FormData + 二进制 multipart</h1>
+<input id="f" type="file">
+<div id="out">running…</div>
+<script>
+var pass = 0, fail = 0, lines = [];
+function ok(name, cond, detail) {
+  if (cond) { pass++; lines.push("[OK] " + name); }
+  else { fail++; lines.push("[FAIL] " + name + " :: " + (detail || "")); }
+}
+function finish(tag) {
+  document.getElementById("out").textContent = lines.join("\n") +
+    "\n\n[" + tag + "] 汇总：通过 " + pass + " 项，失败 " + fail + " 项";
+}
+var input = document.getElementById("f");
+input.addEventListener("change", function () {
+  var f = input.files[0];
+
+  var fd = new FormData();
+  fd.append("file", f);
+  var xhr = new XMLHttpRequest();
+  xhr.open("POST", "http://127.0.0.1:8124/upload");
+  var progressSeen = 0, progressLoaded = 0, uploadDone = 0;
+  xhr.upload.addEventListener("progress", function (e) {
+    progressSeen++;
+    progressLoaded = e.loaded;
+  });
+  xhr.upload.onload = function () { uploadDone = 1; };
+  xhr.onload = function () {
+    ok("XHR HTTP 200", xhr.status === 200, xhr.status);
+    ok("XHR 服务端收到", String(xhr.responseText).indexOf('"ok":true') >= 0, xhr.responseText);
+    ok("XHR 文件字节数一致", String(xhr.responseText).indexOf('"fileLen":' + f.size) >= 0,
+       xhr.responseText + " size=" + f.size);
+    ok("upload progress 触发", progressSeen >= 1, progressSeen);
+    ok("upload progress 有字节", progressLoaded > 0, progressLoaded);
+    ok("upload load 触发", uploadDone === 1, uploadDone);
+
+    var fd2 = new FormData();
+    fd2.append("file", f);
+    fetch("http://127.0.0.1:8124/upload", { method: "POST", body: fd2 }).then(function (res) {
+      ok("fetch HTTP 200", res.status === 200, res.status);
+      return res.text();
+    }).then(function (text) {
+      ok("fetch 服务端收到", text.indexOf('"ok":true') >= 0, text);
+      ok("fetch 文件字节数一致", text.indexOf('"fileLen":' + f.size) >= 0, text);
+      finish("upload");
+    }).catch(function (e) {
+      ok("fetch 完成", false, String(e));
+      finish("upload");
+    });
+  };
+  xhr.onerror = function () {
+    ok("XHR 上传请求", false, "error");
+    finish("upload");
+  };
+  xhr.send(fd);
+});
+input.click();
+</script>
+</body>
+</html>

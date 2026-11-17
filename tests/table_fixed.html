@@ -1,0 +1,44 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; padding: 16px; background: #ffffff; font-family: "Microsoft YaHei"; font-size: 13px; }
+  table { border-collapse: collapse; width: 300px; table-layout: fixed; }
+  th, td { border: 1px solid #cccccc; padding: 4px; overflow: hidden; white-space: nowrap; }
+  .c1 { width: 80px; background: #ffe0e0; }
+  .c3 { width: 120px; background: #e0e8ff; }
+  .auto { background: #e8ffe8; }
+  #out { margin-top: 12px; white-space: pre; }
+</style>
+</head>
+<body>
+  <table id="t">
+    <tr><th class="c1">固定80</th><th class="auto">自动</th><th class="c3">固定120</th></tr>
+    <tr><td class="c1">很长很长很长的内容不会撑宽</td><td class="auto">中间</td><td class="c3">右侧固定</td></tr>
+    <tr><td class="c1">第二行</td><td class="auto">A</td><td class="c3">B</td></tr>
+  </table>
+  <pre id="out"></pre>
+<script>
+(function(){
+  var pass = 0, fail = 0;
+  function ok(c, m){ if(c) pass++; else { fail++; console.log('[table] FAIL ' + m); } }
+  var t = document.getElementById('t');
+  var tr = t.getElementsByTagName('tr')[0];
+  var ths = tr.getElementsByTagName('th');
+  var rt = t.getBoundingClientRect();
+  var w1 = ths[0].getBoundingClientRect().width;
+  var w2 = ths[1].getBoundingClientRect().width;
+  var w3 = ths[2].getBoundingClientRect().width;
+  console.log('[table] table=' + Math.round(rt.width) + ' cols=' + Math.round(w1) + '/' + Math.round(w2) + '/' + Math.round(w3));
+  ok(Math.abs(rt.width - 300) <= 2, 'table width 300');
+  ok(Math.abs(w1 - 80) <= 2, 'column 1 = 80');
+  ok(Math.abs(w3 - 120) <= 2, 'column 3 = 120');
+  ok(Math.abs(w2 - 100) <= 3, 'auto column fills remainder');
+  ok(getComputedStyle(t).tableLayout === 'fixed', 'computed table-layout');
+  document.getElementById('out').textContent = '[table] 汇总：通过 ' + pass + ' 项，失败 ' + fail + ' 项';
+  console.log('[table] 汇总：通过 ' + pass + ' 项，失败 ' + fail + ' 项');
+})();
+</script>
+</body>
+</html>

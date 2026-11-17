@@ -1,0 +1,53 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>label activation</title>
+<style>
+body{font-family:"Microsoft YaHei";font-size:14px;padding:20px}
+label{display:block;margin:8px 0}
+input{width:16px;height:16px}
+#out{white-space:pre-wrap;line-height:1.7;margin-top:14px}
+</style>
+</head>
+<body>
+<h1>label 点击激活 input</h1>
+<label id="la"><input type="radio" name="r" id="ra" checked> 甲</label>
+<label id="lb"><input type="radio" name="r" id="rb"> 乙</label>
+<label id="lc"><input type="checkbox" id="cb"> 复选</label>
+<div id="out">running…</div>
+<script>
+var pass=0, fail=0, lines=[];
+function ok(n,c,d){ if(c){pass++;lines.push("[OK] "+n);} else {fail++;lines.push("[FAIL] "+n+" :: "+(d||""));} }
+var changed=0;
+document.getElementById('rb').addEventListener('change', function(){ changed++; });
+document.getElementById('cb').addEventListener('change', function(){ changed++; });
+setTimeout(function(){
+  ok("checked 初值来自属性", document.getElementById('ra').checked === true &&
+     document.getElementById('rb').checked === false,
+     "ra="+document.getElementById('ra').checked+" rb="+document.getElementById('rb').checked);
+  document.getElementById('rb').checked = true;
+  ok("checked 赋值切换 radio", document.getElementById('rb').checked === true &&
+     document.getElementById('ra').checked === false,
+     "ra="+document.getElementById('ra').checked+" rb="+document.getElementById('rb').checked);
+  ok("checked 赋值不派发 change", changed === 0, "changed="+changed);
+  document.getElementById('rb').checked = false;
+  document.getElementById('lb').click();
+  ok("label.click() 选中 radio", document.getElementById('rb').checked && !document.getElementById('ra').checked,
+     "ra="+document.getElementById('ra').checked+" rb="+document.getElementById('rb').checked);
+  ok("label.click() 派发 change", changed >= 1, "changed="+changed);
+  document.getElementById('lc').click();
+  ok("label.click() 勾选 checkbox", document.getElementById('cb').checked, "cb="+document.getElementById('cb').checked);
+  ok("checkbox 派发 change", changed >= 2, "changed="+changed);
+  document.getElementById('cb').checked = false;
+  ok("checked 赋值取消 checkbox", document.getElementById('cb').checked === false, "cb="+document.getElementById('cb').checked);
+  document.getElementById('cb').click();
+  ok("input.click() 切换 checkbox", document.getElementById('cb').checked === true && changed >= 3,
+     "cb="+document.getElementById('cb').checked+" changed="+changed);
+  document.getElementById('cb').click();
+  ok("input.click() 再点取消", document.getElementById('cb').checked === false && changed >= 4,
+     "cb="+document.getElementById('cb').checked+" changed="+changed);
+  lines.push("汇总：通过 "+pass+" 项，失败 "+fail+" 项");
+  document.getElementById('out').textContent = lines.join("\n");
+}, 40);
+</script>
+</body>
+</html>

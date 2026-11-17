@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段10 容器滚动的 JS 侧验收</title>
+</head>
+<body style="margin:0; background:#f5f6f8;">
+
+<div style="background:#1f2329; color:#ffffff; padding:10px 20px;">
+  <div style="font-size:18px; font-weight:bold;">阶段10：容器滚动的 JS 侧</div>
+  <div id="st" style="font-size:13px; color:#9aa4b2;">容器 scrollTop = 0 px，收到 scroll 事件 0 次</div>
+  <div id="doc" style="font-size:13px; color:#9aa4b2;">document 收到 scroll 0 次（容器滚动不该冒泡到这里）</div>
+</div>
+
+<p style="margin:12px 20px; color:#333333;">
+  滚轮压在下面这个 overflow:auto 盒子里：盒子自己滚，上面的读数跟着变，页面不动。
+  读数变化会触发重建，重建后盒子应该停在原地——回弹就是 bug。
+</p>
+
+<div id="box" style="margin:12px 20px; width:420px; height:220px; overflow:auto; background:#ffffff; border:1px solid #cccccc; padding:8px;">
+  <div style="height:40px; background:#e8f0fe; color:#1a73e8; padding:8px;">第 1 行（容器内容）</div>
+  <div style="height:40px; background:#fde8e8; color:#c5221f; padding:8px;">第 2 行（容器内容）</div>
+  <div style="height:40px; background:#e6f4ea; color:#137333; padding:8px;">第 3 行（容器内容）</div>
+  <div style="height:40px; background:#fef7e0; color:#b06000; padding:8px;">第 4 行（容器内容）</div>
+  <div style="height:40px; background:#f3e8fd; color:#8430ce; padding:8px;">第 5 行（容器内容）</div>
+  <div style="height:40px; background:#e8f0fe; color:#1a73e8; padding:8px;">第 6 行（容器内容）</div>
+  <div style="height:40px; background:#fde8e8; color:#c5221f; padding:8px;">第 7 行（容器内容）</div>
+  <div style="height:40px; background:#e6f4ea; color:#137333; padding:8px;">第 8 行（容器内容）</div>
+  <div style="height:40px; background:#fef7e0; color:#b06000; padding:8px;">第 9 行（容器内容）</div>
+  <div style="height:40px; background:#f3e8fd; color:#8430ce; padding:8px;">第 10 行（容器内容）</div>
+  <div style="height:40px; background:#e8f0fe; color:#1a73e8; padding:8px;">第 11 行（容器内容）</div>
+  <div style="height:40px; background:#fde8e8; color:#c5221f; padding:8px;">第 12 行（容器内容）</div>
+  <div style="height:40px; background:#e6f4ea; color:#137333; padding:8px;">第 13 行（容器内容）</div>
+  <div style="height:40px; background:#fef7e0; color:#b06000; padding:8px;">第 14 行（容器内容）</div>
+  <div style="height:40px; background:#f3e8fd; color:#8430ce; padding:8px;">第 15 行（容器内容）</div>
+  <div style="height:40px; background:#e8f0fe; color:#1a73e8; padding:8px;">第 16 行（容器内容）</div>
+  <div style="height:40px; background:#fde8e8; color:#c5221f; padding:8px;">第 17 行（容器内容）</div>
+  <div style="height:40px; background:#e6f4ea; color:#137333; padding:8px;">第 18 行（容器内容）</div>
+  <div style="height:40px; background:#fef7e0; color:#b06000; padding:8px;">第 19 行（容器内容）</div>
+  <div style="height:40px; background:#f3e8fd; color:#8430ce; padding:8px;">第 20 行（容器内容）</div>
+</div>
+
+<div style="margin:0 20px;">
+  <div id="btn" style="display:inline-block; padding:8px 16px; background:#4a90e2; color:#ffffff; border-radius:6px; font-size:14px;">滚到 300</div>
+  <span id="after" style="margin-left:12px; font-size:13px; color:#4e5969;">（点按钮后这里显示 JS 写 scrollTop 的结果）</span>
+</div>
+
+<p style="margin:12px 20px;">下面是页面自己的长内容，用来区分"滚容器"和"滚整页"。</p>
+
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 1</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 2</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 3</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 4</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 5</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 6</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 7</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 8</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 9</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 10</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 11</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 12</div>
+
+<script>
+var box = document.getElementById('box');
+var st  = document.getElementById('st');
+var docLine = document.getElementById('doc');
+var after = document.getElementById('after');
+var n = 0, dn = 0;
+
+box.addEventListener('scroll', function(){
+  n = n + 1;
+  st.textContent = '容器 scrollTop = ' + box.scrollTop + ' px，收到 scroll 事件 ' + n + ' 次';
+});
+
+document.addEventListener('scroll', function(){
+  dn = dn + 1;
+  docLine.textContent = 'document 收到 scroll ' + dn + ' 次（容器滚动不该冒泡到这里）';
+});
+
+document.getElementById('btn').addEventListener('click', function(){
+  box.scrollTop = 300;
+  after.textContent = 'JS 写 scrollTop = 300，回读 ' + box.scrollTop;
+});
+</script>
+
+</body>
+</html>

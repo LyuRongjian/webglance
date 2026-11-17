@@ -1,0 +1,35 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Image width/height</title>
+<style>
+body{font-family:"Microsoft YaHei";font-size:15px;padding:16px;background:#f6f7f9}
+#out{white-space:pre-wrap;line-height:1.6}
+</style>
+</head>
+<body>
+<h1>img.width / img.height 写入后重排</h1>
+<img id="a" src="corpus/pure-admin-thin/dist/logo.svg" alt="logo">
+<div id="out">running…</div>
+<script>
+var pass = 0, fail = 0, lines = [];
+function ok(name, cond, detail) {
+  if (cond) { pass++; lines.push("[OK] " + name); }
+  else { fail++; lines.push("[FAIL] " + name + " :: " + (detail || "")); }
+}
+var a = document.getElementById("a");
+a.width = 64;
+a.height = 32;
+setTimeout(function () {
+  var r = a.getBoundingClientRect();
+  ok("width 属性反射 64", a.getAttribute("width") === "64", a.getAttribute("width"));
+  ok("height 属性反射 32", a.getAttribute("height") === "32", a.getAttribute("height"));
+  ok("img.width = 64", a.width === 64, a.width);
+  ok("img.height = 32", a.height === 32, a.height);
+  ok("布局宽 64", Math.round(r.width) === 64, Math.round(r.width));
+  ok("布局高 32", Math.round(r.height) === 32, Math.round(r.height));
+  document.getElementById("out").textContent = lines.join("\n") +
+    "\n\n[img-wh] 汇总：通过 " + pass + " 项，失败 " + fail + " 项";
+}, 300);
+</script>
+</body>
+</html>

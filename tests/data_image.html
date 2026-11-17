@@ -1,0 +1,30 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>data URI image</title>
+<style>body{font-family:"Microsoft YaHei";font-size:15px;padding:16px}#out{white-space:pre-wrap;line-height:1.6}img{border:1px solid #ddd;margin-right:12px}</style>
+</head>
+<body>
+<h1>data:image/... 图片</h1>
+<div>
+  <img id="svgimg" width="48" height="48"
+       src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI0MCIgaGVpZ2h0PSI0MCI+PGNpcmNsZSBjeD0iMjAiIGN5PSIyMCIgcj0iMTgiIGZpbGw9IiM0MDlFRkYiLz48L3N2Zz4=">
+  <img id="pngimg" width="48" height="48"
+       src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lK3Q6wAAAABJRU5ErkJggg==">
+</div>
+<div id="out">running…</div>
+<script>
+var pass = 0, fail = 0, lines = [];
+function ok(name, cond, detail) {
+  if (cond) { pass++; lines.push("[OK] " + name); }
+  else { fail++; lines.push("[FAIL] " + name + " :: " + (detail || "")); }
+}
+setTimeout(function () {
+  var s = document.getElementById("svgimg"), p = document.getElementById("pngimg");
+  ok("data URI SVG 节点", s && String(s.getAttribute("src")).indexOf("data:image/svg+xml") === 0);
+  ok("data URI PNG 节点", p && String(p.getAttribute("src")).indexOf("data:image/png") === 0);
+  document.getElementById("out").textContent = lines.join("\n") +
+    "\n\n[img] 汇总：通过 " + pass + " 项，失败 " + fail + " 项";
+}, 1200);
+</script>
+</body>
+</html>

@@ -1,0 +1,31 @@
+<!doctype html><meta charset="utf-8">
+<div id="app"></div><pre id="log" style="font:14px monospace"></pre>
+<script type="module">
+import { createApp, h, getCurrentInstance, onMounted, ref, nextTick } from './vendor/vue.esm-browser.prod.js';
+const log = (s) => { document.getElementById('log').textContent += s + '\n'; };
+const ReText = {
+  name: 'ReText',
+  props: { tippyProps: { type: Object, default: () => ({}) } },
+  setup(props, { slots }) {
+    const textRef = ref();
+    const tippyFunc = ref();
+    const getTippyProps = () => ({ content: h(slots.content || slots.default), ...props.tippyProps });
+    onMounted(() => {
+      const vm = getCurrentInstance();
+      log('MOUNT vm=' + !!vm + ' name=' + (vm && vm.type && vm.type.name));
+      const content = getTippyProps().content;
+      log('CONTENT isVNode=' + !!(content && content.__v_isVNode) + ' type=' + typeof content.type + ' kids=' + (content.children ? String(content.children).slice(0,30) : content.children));
+      const box = document.createElement('div');
+      box.id = 'tip';
+      document.body.appendChild(box);
+      const headless = createApp({ name: 'Tippy', setup: () => () => content });
+      if (vm) Object.assign(headless._context, vm.appContext);
+      headless.mount(box);
+      nextTick(() => log('TIP HTML=' + box.innerHTML.slice(0, 160)));
+    });
+    return () => h('span', { ref: textRef }, slots.default ? slots.default() : 'no-slot');
+  }
+};
+const Side = { name: 'Side', setup(_, { slots }) { log('SIDE setup vm=' + !!getCurrentInstance()); return () => h('div', [h(ReText, null, { default: () => '菜单标题' })]); } };
+createApp(Side).mount('#app');
+</script>

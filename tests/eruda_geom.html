@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>阶段24 探针：elements 树行的几何</title>
+<style>
+  body { margin: 0; padding: 20px; font-family: "Microsoft YaHei", sans-serif; }
+</style>
+</head>
+<body>
+<h1>树行几何探针</h1>
+<div class="card" id="panel-a">
+  <h2>第一层</h2>
+  <ul><li class="row">第一行 <span>子节点</span></li><li class="row">第二行</li></ul>
+</div>
+<script>
+function rect(el) {
+  if (!el) return 'null';
+  var r = el.getBoundingClientRect();
+  return 'x=' + Math.round(r.left) + ' y=' + Math.round(r.top) +
+         ' w=' + Math.round(r.width) + ' h=' + Math.round(r.height);
+}
+
+function dumpRow(tag) {
+  var items = document.querySelectorAll('.luna-dom-viewer-tree-item');
+  console.log('[geom:' + tag + '] 树行数 = ' + items.length);
+  if (!items.length) return;
+  var it = items[0];
+  console.log('[geom:' + tag + '] 行0 = ' + rect(it));
+  console.log('[geom:' + tag + '] toggle = ' + rect(it.querySelector('.luna-dom-viewer-toggle')));
+  var toggles = it.querySelectorAll('.luna-dom-viewer-toggle');
+  console.log('[geom:' + tag + '] toggle 个数 = ' + toggles.length);
+  var icons = it.querySelectorAll('.luna-dom-viewer-icon');
+  console.log('[geom:' + tag + '] icon 个数 = ' + icons.length);
+  for (var i = 0; i < icons.length; i++) {
+    console.log('[geom:' + tag + '] icon[' + i + '] class=' + icons[i].className + ' ' + rect(icons[i]));
+  }
+  console.log('[geom:' + tag + '] tag-name = ' + rect(it.querySelector('.luna-dom-viewer-tag-name')));
+  console.log('[geom:' + tag + '] selection = ' + rect(it.querySelector('.luna-dom-viewer-selection')));
+  var sel = it.querySelector('.luna-dom-viewer-selection');
+  if (sel) {
+    var cs = window.getComputedStyle(sel);
+    console.log('[geom:' + tag + '] selection style: display=' + cs.display + ' position=' + cs.position +
+                ' zIndex=' + cs.zIndex + ' left=' + cs.left + ' right=' + cs.right);
+  }
+  var t = it.querySelector('.luna-dom-viewer-toggle');
+  if (t) {
+    var ct = window.getComputedStyle(t);
+    console.log('[geom:' + tag + '] toggle style: display=' + ct.display + ' position=' + ct.position +
+                ' marginLeft=' + ct.marginLeft + ' zIndex=' + ct.zIndex);
+  }
+}
+
+setTimeout(function () {
+  var items = document.querySelectorAll('.luna-tab-item');
+  for (var i = 0; i < items.length; i++) {
+    if ((items[i].textContent || '').trim() === 'elements') { items[i].click(); break; }
+  }
+}, 1200);
+
+setTimeout(function () { dumpRow('after-open'); }, 1800);
+</script>
+</body>
+</html>

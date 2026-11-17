@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>阶段31 探针：network 的 POST data 与响应体</title>
+<style>
+body { margin: 0; padding: 12px 14px; font-family: "Microsoft YaHei"; font-size: 13px; color: #222; }
+h1 { font-size: 17px; margin: 4px 0 10px; }
+pre { margin: 4px 0; padding: 8px 10px; background: #f6f7f9; border: 1px solid #d9dde3;
+      border-radius: 4px; font-family: Consolas, monospace; font-size: 12px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>阶段31 探针：POST data + 响应体</h1>
+<pre id="out">（还没跑）</pre>
+<script>
+var ECHO = 'http://127.0.0.1:18765/echo';
+function setText(t) { document.getElementById('out').textContent = t; }
+
+function runXhr() {
+  return new Promise(function (resolve) {
+    var x = new XMLHttpRequest();
+    x.open('POST', ECHO, true);
+    x.setRequestHeader('Content-Type', 'application/json');
+    x.setRequestHeader('X-Probe', 'xhr');
+    x.onload = function () {
+      console.log('[post] xhr status=' + x.status + ' body=' + x.responseText);
+      resolve();
+    };
+    x.onerror = function () { console.log('[post] xhr onerror'); resolve(); };
+    x.send('{"hello":"xhr"}');
+  });
+}
+
+function runFetch() {
+  return fetch(ECHO, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Probe': 'fetch' },
+    body: '{"hello":"fetch"}'
+  }).then(function (r) {
+    return r.text().then(function (t) {
+      console.log('[post] fetch status=' + r.status + ' body=' + t);
+    });
+  }).catch(function (e) { console.log('[post] fetch 失败：' + e.message); });
+}
+
+setTimeout(function () {
+  if (window.eruda && eruda.get) { eruda.get('network').show(); console.log('[post] network 已建'); }
+  else console.log('[post] 没有 eruda');
+}, 1200);
+
+setTimeout(function () {
+  console.log('[post] 开始');
+  runXhr().then(runFetch).then(function () { console.log('[post] 结束'); });
+}, 1600);
+
+setTimeout(function () {
+  try {
+    var tool = eruda.get('network'), reqs = tool._requests || {}, ids = Object.keys(reqs);
+    console.log('[post] 账本条数=' + ids.length);
+    ids.forEach(function (id, i) {
+      var r = reqs[id];
+      console.log('[post] 账本[' + i + '] method=' + r.method + ' status=' + r.status +
+                  ' data=' + JSON.stringify(r.data) + ' resTxt=' + JSON.stringify(r.resTxt) +
+                  ' req=' + JSON.stringify(r.reqHeaders) + ' res=' + JSON.stringify(r.resHeaders));
+    });
+  } catch (e) { console.log('[post] 账本失败：' + e.message); }
+}, 3600);
+
+setTimeout(function () {
+  try {
+    var tabs = document.querySelectorAll('.luna-tab-item');
+    for (var i = 0; i < tabs.length; i++) {
+      if ((tabs[i].textContent || '').replace(/\s+/g, '') === 'network') {
+        tabs[i].click();
+        console.log('[post] 已点 network tab');
+        break;
+      }
+    }
+    var tool = eruda.get('network'), reqs = tool._requests || {}, ids = Object.keys(reqs);
+    var picked = null;
+    for (var j = 0; j < ids.length; j++) if (reqs[ids[j]].method === 'POST') { picked = reqs[ids[j]]; break; }
+    if (!picked) picked = reqs[ids[0]];
+    if (!picked) { console.log('[post] 没有请求'); return; }
+    tool._selectedRequest = picked;
+    if (tool._updateButtons) tool._updateButtons();
+    if (tool._showDetail) tool._showDetail();
+    console.log('[post] 详情已展开 ' + picked.method + ' ' + picked.url);
+  } catch (e) { console.log('[post] 详情失败：' + e.message); }
+}, 4600);
+
+setTimeout(function () {
+  try {
+    var rows = document.querySelectorAll('.luna-data-grid tbody tr');
+    console.log('[post] 表格行数=' + rows.length);
+    for (var i = 0; i < rows.length && i < 4; i++)
+      console.log('[post] 行[' + i + ']=' + (rows[i].textContent || '').replace(/\s+/g, '|'));
+    var tool = eruda.get('network'), reqs = tool._requests || {};
+    Object.keys(reqs).forEach(function (id, i) {
+      var r = reqs[id];
+      console.log('[post] 字段[' + i + '] name=' + r.name + ' method=' + r.method + ' status=' + r.status +
+                  ' type=' + r.type + '/' + r.subType + ' size=' + r.size + ' done=' + r.done);
+    });
+  } catch (e) { console.log('[post] 表格读取失败：' + e.message); }
+}, 5600);
+
+/* 真实点击路径：先收起详情、清空选中，再点表格第一行，确认 DataGrid 的
+ * select 事件能把 _selectedRequest 设上（不是只有内部赋值才管用）。 */
+setTimeout(function () {
+  try {
+    var tool = eruda.get('network');
+    tool._detail.hide();
+    tool._selectedRequest = null;
+    var grid = tool._$requests.get(0);
+    var rows = grid.querySelectorAll('tr.luna-data-grid-node');
+    console.log('[post] 网格行数=' + rows.length);
+    if (rows.length) rows[0].click();
+    setTimeout(function () {
+      console.log('[post] 点行后 selected=' + (tool._selectedRequest ? tool._selectedRequest.method + ' ' + tool._selectedRequest.name : 'null'));
+      if (tool._selectedRequest) { tool._updateButtons(); tool._showDetail(); }
+    }, 250);
+  } catch (e) { console.log('[post] 点行失败：' + e.message); }
+}, 5900);
+</script>
+</body>
+</html>

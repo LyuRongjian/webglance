@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>阶段17 第三片：ESM 失败路径（三条明确报错）</title>
+<style>
+  body { margin: 0; font-family: "Microsoft YaHei"; background: #fff; }
+  #bar { background: #33291f; color: #fff; padding: 8px 12px; font-size: 13px; }
+  .rd { font-size: 13px; color: #333; background: #fdf0ef; padding: 7px 9px; margin: 8px 14px; border-left: 3px solid #b6453a; border-radius: 3px; }
+  .ok { background: #eef7ef; border-left-color: #2f7d3a; }
+</style>
+</head>
+<body>
+<div id="bar">阶段17 第三片：失败路径（裸模块名 / 文件不存在 / 网络模块）各留一条明确报错</div>
+<div class="rd">1. import ... from 'vue' —— 裸模块名，没有 import map</div>
+<div class="rd">2. import ... from './vendor/nope.js' —— 文件不存在</div>
+<div class="rd">3. import ... from 'https://...' —— 网络模块（只读本地）</div>
+<div class="rd ok">三条报错都应在控制台可见，且页面其余脚本照常执行</div>
+
+<script type="module">
+  import { createApp } from 'vue';
+  console.log('[esm-fail] 不该走到这里（裸模块名）');
+</script>
+
+<script type="module">
+  import { nope } from './vendor/nope.js';
+  console.log('[esm-fail] 不该走到这里（文件不存在）');
+</script>
+
+<script type="module">
+  import { x } from 'https://cdn.jsdelivr.net/npm/vue@3.5.13/dist/vue.esm-browser.prod.js';
+  console.log('[esm-fail] 不该走到这里（网络模块）');
+</script>
+
+<script>
+  console.log('[esm-fail] 末尾的 classic 照常执行（模块失败不牵连页面；它其实先跑——module 是 deferred）');
+  document.getElementById('bar').textContent += '｜classic 尾巴跑到了这里';
+</script>
+</body>
+</html>

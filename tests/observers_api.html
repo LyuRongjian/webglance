@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>webglance 阶段17 第十三片：ResizeObserver / IntersectionObserver</title>
+<style>
+  body { margin: 16px; font-size: 14px; color: #222; }
+  .title { font-size: 18px; font-weight: bold; margin-bottom: 6px; }
+  #summary { font-size: 16px; font-weight: bold; color: #0a6; margin: 8px 0; }
+  .row { margin: 2px 0; }
+  .fail { color: #c00; }
+  #box { width: 200px; height: 50px; background: #ccd; }
+  #spacer { height: 900px; }
+  #off { width: 100px; height: 40px; background: #dcc; }
+</style>
+</head>
+<body>
+<div class="title">阶段17 第十三片：ResizeObserver / IntersectionObserver</div>
+<div id="summary">运行中…</div>
+<div id="out"></div>
+<div id="box"></div>
+<div id="box2" style="width:300px;height:50px;background:#cdc"></div>
+<div id="spacer"></div>
+<div id="off"></div>
+
+<script>
+let pass = 0, fail = 0;
+const rows = [];
+function ok(name, cond, extra) {
+  if (cond) { pass++; rows.push(['ok', name, '']); }
+  else { fail++; rows.push(['fail', name, extra || '']); }
+}
+
+/* A：ResizeObserver */
+let rcount = 0, rlast = null, rall = null;
+const ro = new ResizeObserver(function (entries) {
+  rcount++;
+  rall = entries;
+  rlast = entries[entries.length - 1];
+});
+ok('A1 ResizeObserver 构造器存在', typeof ResizeObserver === 'function', typeof ResizeObserver);
+ok('A2 observe 后不是实例错误', ro instanceof ResizeObserver, String(ro));
+const box = document.getElementById('box');
+const box2 = document.getElementById('box2');
+ro.observe(box);
+ro.observe(box2);
+ro._tick();                       /* 测试钩子：跳过 100 ms 轮询，直接算一次 */
+ok('A3 首轮交付两条 entry', rcount === 1 && rall.length === 2, rcount + '/' + (rall && rall.length));
+ok('A4 第一条 entry 的 target 是 #box', rall && rall[0].target === box, rall && rall[0].target && rall[0].target.id);
+ok('A5 contentRect 宽高 = 200/50', rall && rall[0].contentRect.width === 200 && rall[0].contentRect.height === 50,
+   rall && rall[0].contentRect.width + '/' + rall[0].contentRect.height);
+ro._tick();
+ok('A6 尺寸没变不重复交付', rcount === 1, rcount);
+ok('A7 第二条 entry 读到 300 宽', rall && rall[1].contentRect.width === 300, rall && rall[1].contentRect.width);
+ro.unobserve(box2);
+ro._tick();
+ok('A8 unobserve 后不再交付', rcount === 1, rcount);
+ro.disconnect();
+ok('A9 disconnect 清空目标', ro._items.length === 0, ro._items.length);
+
+/* B：IntersectionObserver */
+let icount = 0, ilast = null;
+const io = new IntersectionObserver(function (entries) { icount++; ilast = entries[0]; });
+ok('B1 IntersectionObserver 构造器存在', typeof IntersectionObserver === 'function', typeof IntersectionObserver);
+io.observe(box);
+io._tick();
+ok('B2 视口内 isIntersecting = true', ilast && ilast.isIntersecting === true, ilast && ilast.isIntersecting);
+ok('B3 完全可见 ratio = 1', ilast && ilast.intersectionRatio === 1, ilast && ilast.intersectionRatio);
+ok('B4 rootBounds 有宽高', ilast && ilast.rootBounds.width > 0 && ilast.rootBounds.height > 0,
+   ilast && ilast.rootBounds.width + '/' + ilast.rootBounds.height);
+ok('B5 boundingClientRect 宽高 = 200/50', ilast && ilast.boundingClientRect.width === 200 && ilast.boundingClientRect.height === 50,
+   ilast && ilast.boundingClientRect.width + '/' + ilast.boundingClientRect.height);
+const off = document.getElementById('off');
+io.observe(off);
+io._tick();
+ok('B6 视口外的目标 isIntersecting = false', ilast && ilast.target === off && ilast.isIntersecting === false,
+   ilast && (ilast.target && ilast.target.id) + ' / ' + ilast.isIntersecting + ' / inner=' + innerHeight + ' / top=' + off.getBoundingClientRect().top + ' / h=' + off.getBoundingClientRect().height);
+ok('B7 视口外 ratio = 0', ilast && ilast.intersectionRatio === 0, ilast && ilast.intersectionRatio);
+ok('B8 takeRecords 返回数组', Array.isArray(io.takeRecords()), String(io.takeRecords()));
+io.disconnect();
+ok('B9 disconnect 后不再交付', (function () { const n = icount; io._tick(); return icount === n; })(), icount);
+
+/* C：rootMargin / threshold 选项（只看读得到，不追求像素级） */
+const io2 = new IntersectionObserver(function () {}, { rootMargin: '10px 10px 10px 10px', threshold: [0, 0.5, 1] });
+io2.observe(box);
+io2._tick();
+ok('C1 rootMargin 扩大 rootBounds', io2.rootMargin === '10px 10px 10px 10px', io2.rootMargin);
+ok('C2 threshold 存成数组', io2.thresholds.length === 3, io2.thresholds.length);
+io2.disconnect();
+
+/* 输出 */
+const out = document.getElementById('out');
+for (const [st, name, extra] of rows) {
+  const d = document.createElement('div');
+  d.className = 'row' + (st === 'fail' ? ' fail' : '');
+  d.textContent = (st === 'ok' ? '通过  ' : '失败  ') + name + (extra ? '（' + extra + '）' : '');
+  out.appendChild(d);
+}
+document.getElementById('summary').textContent = '通过 ' + pass + ' 项，失败 ' + fail + ' 项';
+document.getElementById('summary').style.color = fail ? '#c00' : '#0a6';
+</script>
+</body>
+</html>

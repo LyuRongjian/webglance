@@ -1,0 +1,32 @@
+<!doctype html>
+<html style="color-scheme:light dark">
+<head><meta charset="utf-8"><title>color-scheme light dark</title>
+<style>
+body{margin:0;padding:20px;font-family:"Microsoft YaHei";font-size:14px;background:#fff}
+h1{font-size:18px;margin:0 0 10px 0}
+#out{white-space:pre-wrap;line-height:1.7;margin-top:14px}
+</style>
+</head>
+<body>
+<h1 id="title">跟随系统明暗</h1>
+<div id="bodyText">默认文字颜色</div>
+<div id="out">running…</div>
+<script>
+var pass = 0, fail = 0, lines = [];
+function ok(name, cond, detail) {
+  if (cond) { pass++; lines.push("[OK] " + name); }
+  else { fail++; lines.push("[FAIL] " + name + " :: " + (detail || "")); }
+}
+setTimeout(function () {
+  var scheme = getComputedStyle(document.documentElement).colorScheme;
+  var color = getComputedStyle(document.getElementById("bodyText")).color;
+  ok("computed color-scheme 保留 light dark", scheme === "light dark", scheme);
+  ok("默认文字是黑或白", color === "rgb(0, 0, 0)" || color === "rgb(255, 255, 255)", color);
+  ok("显式背景不受影响", getComputedStyle(document.body).backgroundColor === "rgb(255, 255, 255)",
+     getComputedStyle(document.body).backgroundColor);
+  lines.push("[color_scheme_light_dark] 汇总：通过 " + pass + " 项，失败 " + fail + " 项");
+  document.getElementById("out").textContent = lines.join("\n");
+}, 40);
+</script>
+</body>
+</html>

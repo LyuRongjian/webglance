@@ -1,0 +1,33 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>object-position</title>
+<style>
+body{margin:0;padding:20px;font-family:"Microsoft YaHei";font-size:14px;background:#fff;color:#222}
+h1{font-size:18px;margin:0 0 6px 0}
+.box{width:120px;height:80px;border:1px solid #ddd;background:#fff;margin:0 0 16px 0;overflow:hidden}
+.box img{display:block;width:120px;height:80px;object-fit:contain}
+#out{white-space:pre-wrap;line-height:1.7}
+</style>
+</head>
+<body>
+<h1>object-position 子集</h1>
+<div class="box"><img id="tl" src="assets/wide.png" style="object-position:left top"></div>
+<div class="box"><img id="cc" src="assets/wide.png" style="object-position:center center"></div>
+<div class="box"><img id="rb" src="assets/wide.png" style="object-position:right bottom"></div>
+<div id="out">running…</div>
+<script>
+var pass=0, fail=0, lines=[];
+function ok(n,c,d){ if(c){pass++;lines.push("[OK] "+n);} else {fail++;lines.push("[FAIL] "+n+" :: "+(d||""));} }
+setTimeout(function(){
+  var a=getComputedStyle(document.getElementById('tl')).objectPosition;
+  var b=getComputedStyle(document.getElementById('cc')).objectPosition;
+  var c=getComputedStyle(document.getElementById('rb')).objectPosition;
+  ok("left top 读回", a === "left top", a);
+  ok("center center 读回", b === "center center", b);
+  ok("right bottom 读回", c === "right bottom", c);
+  lines.push("汇总：通过 "+pass+" 项，失败 "+fail+" 项");
+  document.getElementById('out').textContent = lines.join("\n");
+}, 160);
+</script>
+</body>
+</html>

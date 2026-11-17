@@ -1,0 +1,44 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>filter</title>
+<style>
+html.grey{filter:grayscale(100%)}
+html.weak{filter:invert(80%)}
+body{margin:0;padding:20px;font-family:"Microsoft YaHei";font-size:14px;background:#fff;color:#222}
+h1{font-size:18px;margin:0 0 10px 0}
+.box{width:120px;height:60px;background:#e53935;border:2px solid #1565c0;margin:6px 0}
+.green{background:#43a047}
+#out{white-space:pre-wrap;line-height:1.7;margin-top:14px}
+</style>
+</head>
+<body>
+<h1>根级 filter 子集</h1>
+<div class="box" id="red"></div>
+<div class="box green" id="green"></div>
+<div id="out">running…</div>
+<script>
+var pass=0, fail=0, lines=[];
+function ok(n,c,d){ if(c){pass++;lines.push("[OK] "+n);} else {fail++;lines.push("[FAIL] "+n+" :: "+(d||""));} }
+setTimeout(function(){
+  var root=document.documentElement;
+  var base=getComputedStyle(root).filter;
+  ok("初始 filter 为空", base === "" || base === "none", base);
+  root.classList.add('grey');
+  setTimeout(function(){
+    var gray=getComputedStyle(root).filter;
+    ok("class 切换后 filter=grayscale(100%)", gray === "grayscale(100%)", gray);
+    root.classList.remove('grey');
+    root.classList.add('weak');
+    setTimeout(function(){
+      var weak=getComputedStyle(root).filter;
+      ok("第二个 class 切换为 invert(80%)", weak === "invert(80%)", weak);
+      root.classList.remove('weak');
+      root.classList.add('grey'); /* 截图停在灰色模式，便于像素取证 */
+      lines.push("汇总：通过 "+pass+" 项，失败 "+fail+" 项");
+      document.getElementById('out').textContent = lines.join("\n");
+    }, 60);
+  }, 60);
+}, 40);
+</script>
+</body>
+</html>

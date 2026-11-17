@@ -1,0 +1,34 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Native file bridge</title>
+<style>
+body{font-family:"Microsoft YaHei";font-size:15px;padding:16px;background:#f6f7f9}
+#out{white-space:pre-wrap;line-height:1.6}
+</style>
+</head>
+<body>
+<h1>miniEle.readFile</h1>
+<div id="out">running…</div>
+<script>
+var pass = 0, fail = 0, lines = [];
+function ok(name, cond, detail) {
+  if (cond) { pass++; lines.push("[OK] " + name); }
+  else { fail++; lines.push("[FAIL] " + name + " :: " + (detail || "")); }
+}
+function finish() {
+  document.getElementById("out").textContent = lines.join("\n") +
+    "\n\n[native-file] 汇总：通过 " + pass + " 项，失败 " + fail + " 项";
+}
+miniEle.readFile("native_file.html").then(function (b64) {
+  ok("readFile 非 null", b64 !== null, b64 === null ? "null" : "ok");
+  var text = b64 === null ? "" : atob(b64);
+  ok("读回是 HTML", text.indexOf("<!doctype html>") === 0, text.substring(0, 20));
+  ok("读回含标题", text.indexOf("Native file bridge") >= 0);
+  finish();
+}).catch(function (e) {
+  ok("链路完成", false, String(e));
+  finish();
+});
+</script>
+</body>
+</html>

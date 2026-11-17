@@ -1,0 +1,42 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>opacity assets</title>
+<style>
+body{margin:0;padding:20px;font-family:"Microsoft YaHei";font-size:14px;background:#fff;color:#222}
+h1{font-size:18px;margin:0 0 8px 0}
+.asset{opacity:0.5}
+img.asset{width:80px;height:40px;display:block;margin:6px 0}
+svg.asset{display:block;width:80px;height:40px;margin:6px 0}
+canvas.asset{display:block;width:80px;height:40px;margin:6px 0}
+.bgimg.asset{width:80px;height:40px;margin:6px 0;background-image:url(assets/red.png);background-size:80px 40px}
+#out{white-space:pre-wrap;line-height:1.7;margin-top:14px}
+</style>
+</head>
+<body>
+<h1>图片 / SVG / canvas / 背景图 opacity</h1>
+<img class="asset" id="img" src="assets/red.png" alt="red">
+<div class="iconwrap"><svg class="asset" id="icon" width="80" height="40" viewBox="0 0 80 40"><rect width="80" height="40" fill="#e53935"/></svg></div>
+<canvas class="asset" id="cv" width="80" height="40"></canvas>
+<div class="bgimg asset" id="bgimg"></div>
+<div id="out">running…</div>
+<script>
+var pass=0, fail=0, lines=[];
+function ok(n,c,d){ if(c){pass++;lines.push("[OK] "+n);} else {fail++;lines.push("[FAIL] "+n+" :: "+(d||""));} }
+setTimeout(function(){
+  var ctx=document.getElementById('cv').getContext('2d');
+  ctx.fillStyle='#e53935';
+  ctx.fillRect(0,0,80,40);
+  var img=getComputedStyle(document.getElementById('img')).opacity;
+  var icon=getComputedStyle(document.getElementById('icon')).opacity;
+  var cv=getComputedStyle(document.getElementById('cv')).opacity;
+  var bg=getComputedStyle(document.getElementById('bgimg')).opacity;
+  ok("img opacity 0.5", img === "0.5", img);
+  ok("svg opacity 0.5", icon === "0.5", icon);
+  ok("canvas opacity 0.5", cv === "0.5", cv);
+  ok("背景图 opacity 0.5", bg === "0.5", bg);
+  lines.push("汇总：通过 "+pass+" 项，失败 "+fail+" 项");
+  document.getElementById('out').textContent = lines.join("\n");
+}, 120);
+</script>
+</body>
+</html>

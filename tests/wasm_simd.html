@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>wasm simd</title>
+<style>body{font:14px/1.6 Consolas,monospace;margin:12px}pre{white-space:pre-wrap}</style></head>
+<body><pre id="out">pending</pre>
+<script>
+var lines = [], pass = 0, fail = 0;
+function check(name, actual, expected) {
+  var ok = actual === expected;
+  if (ok) pass++; else fail++;
+  lines.push((ok ? 'OK   ' : 'FAIL ') + name + ' = ' + String(actual) +
+             (ok ? '' : '（期望 ' + String(expected) + '）'));
+}
+function bytes(hex) {
+  var a = [];
+  for (var i = 0; i < hex.length; i += 2) a.push(parseInt(hex.substr(i, 2), 16));
+  return new Uint8Array(a);
+}
+var CASES = [
+  ['i32x4.add + extract_lane', '0061736d010000000105016000017f030201000707010372756e00000a2e012c00fd0c01000000020000000300000004000000fd0c06000000070000000800000009000000fdae01fd1b000b', 7],
+  ['v128.store/load + extract_lane', '0061736d010000000105016000017f0302010005030100010707010372756e00000a250123004100fd0c01000000020000000300000004000000fd0b00004100fd000000fd1b020b', 3],
+  ['f32x4.add + extract_lane', '0061736d010000000105016000017d030201000707010372756e00000a2e012c00fd0c0000c03f000020400000000000000000fd0c00006040000090400000000000000000fde401fd1f000b', 5],
+  ['i32x4.shl + extract_lane', '0061736d010000000105016000017f030201000707010372756e00000a1e011c00fd0c010000000200000003000000040000004102fdab01fd1b010b', 8],
+  ['i32x4.splat + add + extract_lane', '0061736d010000000105016000017f030201000707010372756e00000a120110004107fd114103fd11fdae01fd1b030b', 10]
+];
+for (var n = 0; n < CASES.length; n++) {
+  var label = CASES[n][0], hex = CASES[n][1], expected = CASES[n][2];
+  try {
+    var b = bytes(hex);
+    check(label + ' validate', WebAssembly.validate(b), true);
+    var inst = new WebAssembly.Instance(new WebAssembly.Module(b), {});
+    check(label, inst.exports.run(), expected);
+  } catch (e) {
+    fail += 2;
+    lines.push('FAIL ' + label + ' 异常：' + String(e));
+  }
+}
+document.getElementById('out').textContent =
+  lines.join('\n') + '\n[wasm-simd] 汇总：通过 ' + pass + ' 项，失败 ' + fail + ' 项';
+</script>
+</body></html>

@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段4 事件验收</title>
+<style>
+body  { margin: 0; background: #F5F6F8; font-family: "Microsoft YaHei"; font-size: 16px; color: #1D2129; }
+.card { margin: 20px 24px; padding: 18px 20px; background: #FFFFFF; border-radius: 10px; }
+h1    { font-size: 24px; margin: 0 0 10px 0; }
+.btn  { display: inline-block; margin: 8px 0; padding: 10px 18px; background: #165DFF; color: #FFFFFF; border-radius: 8px; cursor: pointer; }
+.btn:hover { background: #00B42A; }
+#inner { display: inline-block; margin: 8px 0; padding: 10px 18px; background: #E8F3FF; color: #165DFF; border-radius: 8px; cursor: pointer; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>阶段4：鼠标事件验收</h1>
+    <p>点蓝色按钮 → addEventListener("click") 改文字和颜色；鼠标悬停 → CSS :hover 变绿；点浅蓝子元素 → 事件冒泡到外层。</p>
+  </div>
+
+  <div class="card">
+    <div class="btn" id="btn">点我</div>
+    <p id="log">等待点击…</p>
+  </div>
+
+  <div class="card" id="outer">
+    <div id="inner">点子元素，事件应冒泡到外层</div>
+    <p id="bubble">等待冒泡…</p>
+  </div>
+
+  <div class="card">
+    <p id="counter">滚轮测试：往下滚，这一页够长</p>
+  </div>
+
+  <div class="card"><p>第 1 段内容</p></div>
+  <div class="card"><p>第 2 段内容</p></div>
+  <div class="card"><p>第 3 段内容</p></div>
+  <div class="card"><p>第 4 段内容</p></div>
+  <div class="card"><p>第 5 段内容</p></div>
+  <div class="card"><p>第 6 段内容</p></div>
+  <div class="card"><p>第 7 段内容</p></div>
+  <div class="card"><p>第 8 段内容</p></div>
+  <div class="card"><p>第 9 段内容</p></div>
+  <div class="card"><p>第 10 段内容</p></div>
+  <div class="card"><p>第 11 段内容</p></div>
+  <div class="card"><p>第 12 段内容</p></div>
+  <div class="card"><p>第 13 段内容</p></div>
+  <div class="card"><p>第 14 段内容</p></div>
+  <div class="card"><p>第 15 段内容</p></div>
+
+  <script>
+    var count = 0;
+    console.log("事件页脚本开始");
+
+    var log = document.getElementById("log");
+    document.getElementById("btn").addEventListener("click", function (ev) {
+      count = count + 1;
+      log.textContent = "点击了 " + count + " 次，target.id = " + ev.target.id;
+      log.style.color = "#00B42A";
+      document.getElementById("btn").style.backgroundColor = "#FF7D00";
+      console.log("click 处理完毕，count = " + count);
+    });
+
+    document.getElementById("outer").addEventListener("click", function (ev) {
+      var line = document.getElementById("bubble");
+      line.textContent = "冒泡到了外层：target.id = " + ev.target.id + "，currentTarget.id = " + ev.currentTarget.id;
+      line.style.color = "#F53F3F";
+      console.log("外层收到 " + ev.type + "，target.id = " + ev.target.id);
+    });
+
+    console.log("事件页脚本结束，注册了 2 个监听器");
+  </script>
+</body>
+</html>

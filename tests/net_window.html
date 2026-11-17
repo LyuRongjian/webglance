@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>阶段26 窗口验收：network 面板数据源</title>
+<style>
+body { margin: 0; padding: 10px 14px; font-family: "Microsoft YaHei"; font-size: 13px; color: #222; }
+h1 { font-size: 16px; margin: 2px 0 8px; }
+button { font-size: 14px; padding: 8px 16px; margin: 4px 8px 8px 0; }
+pre { margin: 4px 0; padding: 6px 8px; background: #f6f7f9; border: 1px solid #d9dde3;
+      font-family: Consolas, monospace; font-size: 12px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>阶段26 窗口验收：network 面板数据源</h1>
+<p>面板由宿主按 F12 / --devtools 注入。按 F12 打开抽屉 → 点 network tab → 点下面按钮
+（或等自动循环）发一次 fetch + XHR，network 列表里就该出现带 URL / 状态码的行。</p>
+<button id="go">发一次 fetch + XHR</button>
+<div id="out">还没跑</div>
+<pre id="log">（日志）</pre>
+<script>
+var lines = [], count = 0;
+function say(s) { lines.push(s); if (lines.length > 8) lines.shift(); document.getElementById('log').textContent = lines.join('\n'); console.log('[win] ' + s); }
+
+function once() {
+  count++;
+  var tag = '#' + count;
+  fetch('net_panel.json').then(function (r) {
+    say(tag + ' fetch status=' + r.status + ' type=' + r.type + ' url=' + r.url);
+    return r.clone().text();
+  }).then(function (t) {
+    say(tag + ' fetch body=' + t.length + ' 字节');
+  }).catch(function (e) { say(tag + ' fetch 失败：' + e.message); });
+
+  var x = new XMLHttpRequest();
+  x.open('GET', 'net_panel.json', true);
+  x.onload = function () { say(tag + ' xhr status=' + x.status + ' readyState=' + x.readyState); };
+  x.onerror = function () { say(tag + ' xhr 失败'); };
+  x.send();
+  document.getElementById('out').textContent = '已发 ' + count + ' 轮';
+}
+
+document.getElementById('go').addEventListener('click', once);
+/* 自动循环：面板建好之前发的请求不会被记下来，所以每 4 秒补一轮。 */
+setInterval(once, 4000);
+</script>
+</body>
+</html>

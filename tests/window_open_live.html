@@ -1,0 +1,18 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>WebGlance parent window</title>
+<style>body{font-family:"Microsoft YaHei";font-size:18px;padding:24px}</style>
+</head>
+<body>
+<h1>父窗口</h1>
+<div id="out">waiting…</div>
+<script>
+setTimeout(function () {
+  var r = miniEle.openWindow("C:\\Users\\LyuRongjian\\Projects\\webglance\\tests\\window_child.html", 520, 360);
+  r.then(function (v) {
+    document.getElementById('out').textContent = 'openWindow=' + v;
+  });
+}, 900);
+</script>
+</body>
+</html>

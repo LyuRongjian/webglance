@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段12 第三片：输入框（值 / 光标 / 编辑）</title>
+<style>
+  body { margin: 0; font-family: "Microsoft YaHei"; background: #f4f6fa; }
+  #bar  { background: #1F2329; color: #e6e8ec; padding: 10px 16px; font-size: 15px; }
+  #wrap { padding: 16px; }
+  .row  { margin-bottom: 10px; font-size: 14px; color: #3a3f47; }
+  #ti, #t2 { display: inline-block; width: 260px; height: 30px; padding: 4px 8px;
+          border: 1px solid #b9c0cc; background: #ffffff; font-size: 15px; color: #1c2028; }
+  #ro   { margin-top: 14px; padding: 10px 12px; background: #ffffff; border: 1px solid #d5dbe5;
+          font-size: 14px; line-height: 26px; color: #2b3038; }
+  .hint { margin-top: 12px; font-size: 13px; color: #6b7280; }
+</style>
+</head>
+<body>
+<div id="bar">阶段12 第三片：&lt;input type=text&gt; 的值、光标、插入/删除</div>
+<div id="wrap">
+  <div class="row">输入框（点一下或按 Tab 进入）：</div>
+  <input id="ti" type="text" value="abc">
+  <div class="row" style="margin-top:12px">第二个输入框（Tab 到这里，change 在上一个框发）：</div>
+  <input id="t2" type="text" value="zzz">
+  <div id="ro">
+    <div id="l1">值：abc</div>
+    <div id="l2">光标：3 / 3</div>
+    <div id="l3">input 事件：0 次</div>
+    <div id="l4">change 事件：0 次</div>
+  </div>
+  <div class="hint">打字插入、Backspace 删前一个、Delete 删后一个、← → 移光标、Home/End 到两端；Tab 离开时值变过会发 change。</div>
+</div>
+<script>
+var ti = document.getElementById('ti');
+var l1 = document.getElementById('l1');
+var l2 = document.getElementById('l2');
+var l3 = document.getElementById('l3');
+var l4 = document.getElementById('l4');
+var nInput = 0, nChange = 0;
+
+function paint() {
+  l1.textContent = '值：' + ti.value;
+  l2.textContent = '光标：' + ti.selectionStart + ' / ' + ti.value.length;
+  l3.textContent = 'input 事件：' + nInput + ' 次';
+  l4.textContent = 'change 事件：' + nChange + ' 次';
+}
+
+ti.addEventListener('input', function () { nInput++; paint(); });
+ti.addEventListener('change', function () { nChange++; paint(); });
+ti.addEventListener('focus', function () { paint(); });
+ti.addEventListener('blur', function () { paint(); });
+
+ti.focus();
+paint();
+</script>
+</body>
+</html>

@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段13：localStorage 落盘</title>
+<style>
+  body { margin: 0; font-family: "Microsoft YaHei"; background: #f4f6fa; }
+  #bar  { background: #1F2329; color: #e6e8ec; padding: 10px 16px; font-size: 15px; }
+  #wrap { padding: 16px; }
+  #out  { background: #ffffff; border: 1px solid #d5dbe5; padding: 12px 14px;
+          font-size: 14px; line-height: 24px; color: #2b3038; white-space: pre-line; }
+  .hint { margin-top: 12px; font-size: 13px; color: #6b7280; }
+  .k { color: #1F6FEB; }
+</style>
+</head>
+<body>
+<div id="bar">阶段13 第一片：localStorage（值 + 落盘 + 上限）</div>
+<div id="wrap">
+  <div id="out">（脚本未执行）</div>
+  <div class="hint">同一目录下的页面共用一个库；库文件在 %LOCALAPPDATA%\webglance\storage\ 下。
+    这页每次打开会先报"上次留下的 persist"，再把它写回去——第二遍打开就能看到非 null。</div>
+</div>
+<script>
+var out = document.getElementById('out');
+var lines = [];
+function say(s) { lines.push(s); }
+
+/* 1. 上一轮留下的值（第一次打开是 null，第二次打开是 "yes"） */
+say('上次留下的 persist = ' + JSON.stringify(localStorage.getItem('persist')));
+
+/* 2. 清空后从零开始 */
+localStorage.clear();
+say('clear 之后 length = ' + localStorage.length);
+
+/* 3. 基本读写 + length + key */
+localStorage.setItem('alpha', '1');
+localStorage.setItem('beta', 'two');
+say('写完两条：length = ' + localStorage.length);
+say('key(0) = ' + localStorage.key(0) + ' / key(1) = ' + localStorage.key(1));
+say('getItem(alpha) = ' + localStorage.getItem('alpha'));
+
+/* 4. 覆盖写不涨 length */
+localStorage.setItem('alpha', 'one');
+say('覆盖 alpha 后：length = ' + localStorage.length + '，alpha = ' + localStorage.getItem('alpha'));
+
+/* 5. removeItem */
+localStorage.removeItem('beta');
+say('删掉 beta 后：length = ' + localStorage.length + '，beta = ' + localStorage.getItem('beta'));
+
+/* 6. 转义：换行、反斜杠都要能原样取回 */
+localStorage.setItem('esc', 'line1\nline2\\tail');
+say('转义往返 = ' + (localStorage.getItem('esc') === 'line1\nline2\\tail' ? 'OK' : '坏了'));
+
+/* 7. 非字符串值按浏览器语义转成字符串 */
+localStorage.setItem('num', 123);
+say('数字 123 存成 = ' + localStorage.getItem('num'));
+
+/* 8. window 别名 */
+say('window.localStorage 与 localStorage 同一个 = ' + (window.localStorage === localStorage));
+
+/* 9. 上限：64 KB 整条失败，不截一半 */
+var big = '';
+for (var i = 0; i < 70000; i++) big += 'x';
+localStorage.setItem('big', big);
+say('70 KB 单值：getItem = ' + JSON.stringify(localStorage.getItem('big')) + '（应为 null）');
+
+/* 10. 收尾：清空后写回 persist，留给下一次打开 */
+localStorage.clear();
+localStorage.setItem('persist', 'yes');
+say('收尾：length = ' + localStorage.length + '，persist = ' + localStorage.getItem('persist'));
+
+out.textContent = lines.join('\n');
+</script>
+</body>
+</html>

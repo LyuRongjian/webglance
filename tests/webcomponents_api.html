@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>webglance 阶段17 第十四片：Custom Elements / Shadow DOM</title>
+<style>
+  body { margin: 16px; font-size: 14px; color: #222; }
+  .title { font-size: 18px; font-weight: bold; margin-bottom: 6px; }
+  #summary { font-size: 16px; font-weight: bold; color: #0a6; margin: 8px 0; }
+  .row { margin: 2px 0; }
+  .fail { color: #c00; }
+  #host { margin-top: 10px; padding: 6px; border: 1px solid #889; }
+</style>
+</head>
+<body>
+<div class="title">阶段17 第十四片：Custom Elements / Shadow DOM</div>
+<div id="summary">运行中…</div>
+<div id="out"></div>
+
+<my-el id="x" title="a"></my-el>
+
+<div id="host"></div>
+
+<script>
+let pass = 0, fail = 0;
+const rows = [];
+function ok(name, cond, extra) {
+  if (cond) { pass++; rows.push(['ok', name, '']); }
+  else { fail++; rows.push(['fail', name, extra === undefined ? '' : String(extra)]); }
+}
+
+/* A：自定义元素（解析期已有 <my-el>，define 时升级） */
+class MyEl extends HTMLElement {
+  static get observedAttributes() { return ['title']; }
+  constructor() { super(); this.ready = 'ctor'; this.conn = 0; this.disc = 0; this.attrs = []; }
+  connectedCallback() { this.conn++; }
+  disconnectedCallback() { this.disc++; }
+  attributeChangedCallback(name, oldValue, newValue) { this.attrs.push(name + ':' + oldValue + '>' + newValue); }
+}
+const x = document.getElementById('x');
+const before = x.ready;
+customElements.define('my-el', MyEl);
+ok('A1 define 后 get 拿回同一个构造器', customElements.get('my-el') === MyEl, customElements.get('my-el') === MyEl);
+ok('A2 解析期元素被升级（instanceof MyEl）', x instanceof MyEl, String(x instanceof MyEl));
+ok('A3 升级时跑过构造器自有字段（ready=ctor）', x.ready === 'ctor', before + '/' + x.ready);
+ok('A4 已连接元素升级后 connectedCallback 一次', x.conn === 1, x.conn);
+ok('A5 元素方法仍可用（getAttribute/appendChild）', typeof x.getAttribute === 'function' && typeof x.appendChild === 'function', typeof x.getAttribute);
+ok('A6 instanceof HTMLElement 仍为 true', x instanceof HTMLElement, String(x instanceof HTMLElement));
+
+/* B：动态创建 / 连接 / 断开 / 属性回调 */
+const y = document.createElement('my-el');
+ok('B1 createElement 直接返回已升级实例', y instanceof MyEl && y.ready === 'ctor', y instanceof MyEl);
+ok('B2 未插入文档时 connectedCallback 不跑', y.conn === 0, y.conn);
+document.body.appendChild(y);
+ok('B3 插入文档触发 connectedCallback', y.conn === 1, y.conn);
+y.setAttribute('title', 'b');
+ok('B4 setAttribute 触发 attributeChangedCallback（a > b）', y.attrs.length === 1 && y.attrs[0] === 'title:null>b', y.attrs.join('|'));
+y.removeAttribute('title');
+ok('B5 removeAttribute 触发回调（b > null）', y.attrs.length === 2 && y.attrs[1] === 'title:b>null', y.attrs.join('|'));
+y.setAttribute('other', 'z');
+ok('B6 未观察的属性不触发回调', y.attrs.length === 2, y.attrs.length);
+const p = y.parentNode;
+p.removeChild(y);
+ok('B7 removeChild 触发 disconnectedCallback', y.disc === 1, y.disc);
+y.appendChild(document.createElement('span'));
+ok('B8 自定义元素仍能 appendChild 子节点', y.children.length === 1, y.children.length);
+
+/* C：注册表约束与 whenDefined */
+let dupThrew = false;
+try { customElements.define('my-el', class extends HTMLElement {}); } catch (e) { dupThrew = true; }
+ok('C1 重复 define 抛错', dupThrew, dupThrew);
+let badThrew = false;
+try { customElements.define('nohyphen', class extends HTMLElement {}); } catch (e) { badThrew = true; }
+ok('C2 没有连字符的名字抛错', badThrew, badThrew);
+let lateResolved = false;
+customElements.whenDefined('late-el').then(function () { lateResolved = true; });
+customElements.define('late-el', class extends HTMLElement {
+  constructor() { super(); this.up = 1; }
+  connectedCallback() { this.lateConn = (this.lateConn || 0) + 1; }
+});
+const late = document.createElement('late-el');
+ok('C3 后定义的元素 createElement 时升级', late instanceof HTMLElement && late.tagName === 'LATE-EL' && late.up === 1,
+   late.tagName + '/' + (late instanceof HTMLElement) + '/up=' + late.up);
+ok('C5 customElements.upgrade 能扫子树', (function () {
+  const wrap = document.createElement('div');
+  wrap.innerHTML = '<late-el></late-el>';
+  customElements.upgrade(wrap);
+  return wrap.children[0].up === 1 && wrap.children[0].lateConn === undefined;
+})(), '');
+
+/* D：Shadow DOM */
+const host = document.getElementById('host');
+const sr = host.attachShadow({ mode: 'open' });
+ok('D1 attachShadow 返回 ShadowRoot', sr instanceof ShadowRoot, String(sr instanceof ShadowRoot));
+ok('D2 host.shadowRoot 拿到同一个影子根', host.shadowRoot === sr, host.shadowRoot === sr);
+ok('D3 shadowRoot.host / mode', sr.host === host && sr.mode === 'open', sr.mode);
+sr.innerHTML = '<b id="in">shadow-text</b>';
+ok('D4 影子根 innerHTML 可写可读', sr.innerHTML.indexOf('shadow-text') >= 0, sr.innerHTML);
+ok('D5 影子根 querySelector 找得到内部元素', (function () { const e = sr.querySelector('#in'); return e && e.textContent === 'shadow-text'; })(), '');
+const box = document.createElement('div');
+box.id = 'sb';
+box.textContent = 'box';
+sr.appendChild(box);
+ok('D6 影子根 appendChild 生效', sr.querySelector('#sb') !== null, '');
+ok('D7 影子容器真的挂进了宿主（内容会参与布局）', sr._box.parentNode === host, sr._box.parentNode && sr._box.parentNode.id);
+ok('D8 影子根 children 是容器子元素', sr.children.length === 2, sr.children.length);
+let twiceThrew = false;
+try { host.attachShadow({ mode: 'open' }); } catch (e) { twiceThrew = true; }
+ok('D9 重复 attachShadow 抛错', twiceThrew, twiceThrew);
+const host2 = document.createElement('div');
+const sr2 = host2.attachShadow({ mode: 'closed' });
+ok('D10 closed 模式 shadowRoot 为 null', host2.shadowRoot === null && sr2.mode === 'closed', String(host2.shadowRoot));
+
+/* E：Slot 元素作为普通节点渲染（不做投影） */
+sr.innerHTML = '<slot></slot><i id="tail">tail</i>';
+ok('E1 slot 元素存在于影子树', sr.querySelector('slot') !== null, '');
+ok('E2 slot 不报错且可查询兄弟', sr.querySelector('#tail') !== null, '');
+
+/* F：tabIndex 写入（第十五片） */
+const ti = document.createElement('div');
+ti.tabIndex = 2;
+ok('F1 tabIndex 写入生成 tabindex 属性（2）', ti.getAttribute('tabindex') === '2' && ti.tabIndex === 2,
+   ti.getAttribute('tabindex') + '/' + ti.tabIndex);
+ti.tabIndex = -1;
+ok('F2 tabIndex 写 -1 退出 Tab 链', ti.getAttribute('tabindex') === '-1' && ti.tabIndex === -1,
+   ti.getAttribute('tabindex') + '/' + ti.tabIndex);
+const plainDiv = document.createElement('div');
+ok('F3 普通 div 默认 tabIndex = -1', plainDiv.tabIndex === -1, plainDiv.tabIndex);
+
+/* 输出（等一个微任务，让 whenDefined 的 Promise 先落） */
+function paint() {
+  ok('C4 whenDefined 返回 Promise', customElements.whenDefined('my-el') instanceof Promise, '');
+  const out = document.getElementById('out');
+  for (const [st, name, extra] of rows) {
+    const d = document.createElement('div');
+    d.className = 'row' + (st === 'fail' ? ' fail' : '');
+    d.textContent = (st === 'ok' ? '通过  ' : '失败  ') + name + (extra ? '（' + extra + '）' : '');
+    out.appendChild(d);
+  }
+  document.getElementById('summary').textContent = '通过 ' + pass + ' 项，失败 ' + fail + ' 项';
+  document.getElementById('summary').style.color = fail ? '#c00' : '#0a6';
+}
+queueMicrotask(paint);
+</script>
+</body>
+</html>

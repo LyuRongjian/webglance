@@ -1,0 +1,27 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>SVG image</title>
+<style>body{font-family:"Microsoft YaHei";font-size:15px;padding:16px}#out{white-space:pre-wrap;line-height:1.6}img{border:1px solid #ddd}</style>
+</head>
+<body>
+<h1>文件型 &lt;img src="*.svg"&gt;</h1>
+<div><img id="logo" src="corpus/pure-admin-thin/dist/logo.svg" width="64" height="64"></div>
+<div id="out">running…</div>
+<script>
+var pass = 0, fail = 0, lines = [];
+function ok(name, cond, detail) {
+  if (cond) { pass++; lines.push("[OK] " + name); }
+  else { fail++; lines.push("[FAIL] " + name + " :: " + (detail || "")); }
+}
+setTimeout(function () {
+  var img = document.getElementById("logo");
+  ok("SVG 图片节点存在", img && String(img.getAttribute("src")).indexOf("logo.svg") >= 0,
+     img && img.getAttribute("src"));
+  ok("SVG 图片有显示尺寸", img && String(img.getAttribute("width")) === "64",
+     img && img.getAttribute("width"));
+  document.getElementById("out").textContent = lines.join("\n") +
+    "\n\n[img] 汇总：通过 " + pass + " 项，失败 " + fail + " 项";
+}, 1200);
+</script>
+</body>
+</html>

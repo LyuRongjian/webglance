@@ -1,0 +1,26 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>rAF 空转</title>
+<style>
+  body { font: 16px/1.6 sans-serif; background: #fff; color: #222; padding: 24px; }
+  h1 { font-size: 20px; }
+</style>
+</head>
+<body>
+<h1>rAF 空转（不写 DOM）</h1>
+<p id="note">本页的 rAF 循环只累加一个 JS 局部变量，一次都不碰 DOM。</p>
+<p id="picked">一个字符都没变过（这句话永远是这句）。</p>
+<script>
+var frames = 0;
+var last = 0;
+function tick(ts) {
+  frames++;
+  if (ts - last > 5000) last = ts;
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

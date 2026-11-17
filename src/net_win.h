@@ -1,0 +1,50 @@
+#ifndef WEBGLANCE_NET_WIN_H
+#define WEBGLANCE_NET_WIN_H
+
+/*
+ * 阶段13 第二片：fetch 的"取字节"最小接口（纯 C，规矩 R2）。
+ *
+ * 和 storage_win 同样的理由单独一个 TU：windows.h / winhttp.h 不能进 page_litehtml.cpp
+ * （`mouse_event` 与 litehtml 同名、`far`/`near`/`interface` 是空宏，见 R39）。
+ *
+ * 这里只回答一个问题："这个 URL 的字节是什么"。http(s) 走 WinHTTP，其余按本地文件读。
+ * **不认识 JS**：状态码/响应头原样交回，怎么变成 Response 对象是 js_dom.cpp 的事。
+ *
+ * 所有字符串一律 UTF-8。返回的 buffer 由 malloc 分配，必须用 mini_ele_bytes_free 释放。
+ */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* HTTP(S) 请求。返回 0 = 拿到了响应（任何状态码都算成功），-1 = 请求本身失败。
+ * out_body/out_len：响应体（可能为空，指针仍非 NULL 或为 NULL 均可）；
+ * out_status：HTTP 状态码；out_headers：原始响应头（"K: V\r\n" 形式）。
+ * out_final_url：跟随重定向后的最终 URL（UTF-8，调用方用 mini_ele_bytes_free 释放；
+ * 不关心时传 NULL）。timeout_ms 同时用于连接/发送/接收。响应体上限 8 MB（超了返回 -1）。 */
+int mini_ele_http_request(const char *url, const char *method, const char *headers, const char *body,
+                          int body_len, int timeout_ms, char **out_body, int *out_len, int *out_status,
+                          char **out_headers, char **out_final_url, char *err, int errcap);
+
+/* 本地文件。url 可以是 "file:///C:/x/y.html"、绝对路径 "C:/x/y.html"，或相对 base_dir 的
+ * "data/a.json"。成功返回 0 并填状态码（恒 200）与一个推断出来的 content-type。
+ * 失败返回 -1，err 里写清是哪个路径、什么原因。 */
+int mini_ele_file_request(const char *base_dir, const char *url, char **out_body, int *out_len,
+                          int *out_status, char **out_headers, char *err, int errcap);
+
+/* 阶段22 第一片：流式下载。http(s) 走 WinHTTP，本地路径按 base_dir 解析后复制。
+ * 先询问保存位置，再边读边写；成功返回 0，用户取消返回 1，失败返回 -1。
+ * out_path 成功时写用户选定的绝对路径（UTF-8）。
+ * 环境变量 WEBGLANCE_TEST_DOWNLOAD_DIR 只用于自动化验收：设置后跳过保存对话框，
+ * 直接写进该目录；页面脚本无法设置进程环境变量。 */
+int mini_ele_http_download(const char *url, const char *base_dir, const char *default_name,
+                           int timeout_ms, char *out_path, int out_cap, char *err, int errcap);
+
+/* 释放上面两个函数交回的 buffer（传 NULL 是合法的空操作）。 */
+void mini_ele_bytes_free(char *p);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* WEBGLANCE_NET_WIN_H */

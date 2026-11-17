@@ -1,0 +1,39 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>阶段34 A</title>
+<style>
+body{margin:0;padding:20px;font:16px "Microsoft YaHei";background:#f5f6f8}
+h1{font-size:22px;margin:0 0 14px}
+a,button{display:block;margin:8px 0;font-size:16px}
+a{padding:10px;background:#fff;border:1px solid #bbb}
+button{padding:10px;background:#eef;border:1px solid #888}
+#log{white-space:pre-wrap;background:#fff;padding:10px;border:1px solid #ddd;min-height:80px}
+</style></head>
+<body>
+<h1 id="title">A 页</h1>
+<a id="toB" href="s34_nav_b.html">打开 B 页（锚点）</a>
+<a id="toHash" href="#/foo">同文档 hash #/foo</a>
+<button id="assign" onclick="location.assign('s34_nav_b.html?from=assign')">location.assign B 页</button>
+<button id="replace" onclick="location.replace('s34_nav_b.html?from=replace')">location.replace B 页</button>
+<button id="hashBtn" onclick="location.hash='#/btn'">location.hash='#/btn'</button>
+<button id="reload" onclick="location.reload()">location.reload()</button>
+<div id="log">等待事件…</div>
+<script>
+var log = document.getElementById('log');
+function say(s){ log.textContent += (log.textContent ? '\n' : '') + s; }
+window.addEventListener('hashchange', function(e){ say('hashchange ' + e.oldURL + ' -> ' + e.newURL); });
+window.addEventListener('popstate', function(e){ say('popstate ' + JSON.stringify(e.state)); });
+document.getElementById('assign').addEventListener('click', function(){
+  say('button assign'); location.assign('s34_nav_b.html?from=assign');
+});
+document.getElementById('reload').addEventListener('click', function(){
+  say('button reload'); location.reload();
+});
+document.getElementById('replace').addEventListener('click', function(){
+  say('button replace'); location.replace('s34_nav_b.html?from=replace');
+});
+document.getElementById('hashBtn').addEventListener('click', function(){
+  say('button hash'); location.hash = '#/btn';
+});
+say('init ' + location.href + ' hash=' + location.hash);
+</script>
+</body></html>

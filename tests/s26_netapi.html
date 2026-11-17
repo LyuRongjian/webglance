@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>阶段26 探针：chobitsu Network 依赖的浏览器接口</title>
+<style>
+body { margin: 0; padding: 12px 14px; font-family: "Microsoft YaHei"; font-size: 13px; }
+h1 { font-size: 16px; margin: 4px 0 10px; }
+pre { margin: 4px 0; padding: 8px; background: #f6f7f9; border: 1px solid #d9dde3;
+      font-family: Consolas, monospace; font-size: 12px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>阶段26 探针：chobitsu Network 依赖的接口</h1>
+<pre id="pa">A 锚点 URL 解析…</pre>
+<pre id="pb">B fetch Response 表面…</pre>
+<pre id="pc">C XHR 表面…</pre>
+
+<script>
+function out(id, text) {
+  var el = document.getElementById(id);
+  if (el) el.textContent = text;
+  console.log('[' + id + '] ' + text.replace(/\n/g, ' | '));
+}
+
+/* A: chobitsu 的 fullUrl() 用 document.createElement("a") + href 拆 URL */
+(function () {
+  var a = document.createElement('a');
+  a.href = 'net_panel.json';
+  out('pa', 'A 锚点：\n  href=' + a.href + '\n  protocol=' + a.protocol + '\n  host=' + a.host +
+      '\n  hostname=' + a.hostname + '\n  pathname=' + a.pathname + '\n  search=' + a.search +
+      '\n  hash=' + a.hash + '\n  origin=' + a.origin);
+})();
+
+/* B: chobitsu FetchRequest 用到的 Response 表面 */
+fetch('net_panel.json').then(function (r) {
+  var lines = ['B Response 表面：'];
+  lines.push('  status=' + r.status + ' statusText=' + r.statusText + ' ok=' + r.ok + ' type=' + r.type);
+  lines.push('  url=' + r.url + ' redirected=' + r.redirected);
+  lines.push('  headers typeof=' + (typeof r.headers));
+  lines.push('  headers.get=' + (typeof r.headers.get) +
+             ' get(Content-Type)=' + (r.headers && r.headers.get ? r.headers.get('Content-Type') : '(无 get)'));
+  lines.push('  headers.get(Content-Length)=' + (r.headers && r.headers.get ? r.headers.get('Content-Length') : '(无 get)'));
+  lines.push('  headers.forEach=' + (typeof (r.headers && r.headers.forEach)));
+  if (r.headers && typeof r.headers.forEach === 'function') {
+    var got = {};
+    r.headers.forEach(function (v, k) { got[k] = v; });
+    lines.push('  forEach 收到 ' + Object.keys(got).length + ' 条：' + JSON.stringify(got));
+  }
+  lines.push('  clone=' + (typeof r.clone) + ' text=' + (typeof r.text) + ' json=' + (typeof r.json) +
+             ' arrayBuffer=' + (typeof r.arrayBuffer));
+  out('pb', lines.join('\n'));
+  if (typeof r.clone === 'function') {
+    var c = r.clone();
+    console.log('[pb] clone 后：status=' + c.status + ' headers.forEach=' + (typeof (c.headers && c.headers.forEach)) +
+                ' text=' + (typeof c.text));
+  }
+}).catch(function (e) { out('pb', 'B 失败：' + e.message); });
+
+/* C: chobitsu XhrRequest 用到的 XHR 表面 */
+(function () {
+  var x = new XMLHttpRequest(), lines = ['C XHR 表面：'];
+  lines.push('  readyState(初始)=' + x.readyState + ' status=' + x.status);
+  lines.push('  addEventListener=' + (typeof x.addEventListener));
+  lines.push('  getResponseHeader=' + (typeof x.getResponseHeader) + ' getAllResponseHeaders=' + (typeof x.getAllResponseHeaders));
+  lines.push('  responseType=' + JSON.stringify(x.responseType) + ' responseText=' + (typeof x.responseText));
+  lines.push('  upload=' + (typeof x.upload) + ' upload.addEventListener=' + (typeof (x.upload && x.upload.addEventListener)));
+  var states = [];
+  x.open('GET', 'net_panel.json', true);
+  lines.push('  open 后 readyState=' + x.readyState);
+  x.addEventListener('readystatechange', function () { states.push(x.readyState); });
+  x.onload = function () {
+    lines.push('  完成：states=' + states.join(',') + ' status=' + x.status +
+               ' contentType=' + x.getResponseHeader('Content-Type'));
+    out('pc', lines.join('\n'));
+  };
+  x.send();
+})();
+</script>
+</body>
+</html>

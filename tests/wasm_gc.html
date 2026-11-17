@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>wasm gc</title>
+<style>body{font:14px/1.6 Consolas,monospace;margin:12px}pre{white-space:pre-wrap}</style></head>
+<body><pre id="out">pending</pre>
+<script>
+var lines = [], pass = 0, fail = 0;
+function check(name, actual, expected) {
+  var ok = actual === expected;
+  if (ok) pass++; else fail++;
+  lines.push((ok ? 'OK   ' : 'FAIL ') + name + ' = ' + String(actual) +
+             (ok ? '' : '（期望 ' + String(expected) + '）'));
+}
+function bytes(hex) {
+  var a = [];
+  for (var i = 0; i < hex.length; i += 2) a.push(parseInt(hex.substr(i, 2), 16));
+  return new Uint8Array(a);
+}
+var GC_HEX = '0061736d01000000010e035f027f017f005e7f016000017f030504020202020737040c7374727563745f6669656c6400000e7374727563745f7365745f67657400010961727261795f6765740002076933315f67657400030a44040d0041074109fb0000fb0200010b1c0101640041014102fb000021002000412afb0500002000fb0200000b0e0041054103fb06014101fb0b010b0800412afb1cfb1d0b0027046e616d650206010101000170040d020005706f696e7401037665630a09010002000178010179';
+try {
+  var b = bytes(GC_HEX);
+  check('GC Module validate', WebAssembly.validate(b), true);
+  var inst = new WebAssembly.Instance(new WebAssembly.Module(b), {});
+  check('struct.new + struct.get', inst.exports.struct_field(), 9);
+  check('struct.set + struct.get', inst.exports.struct_set_get(), 42);
+  check('array.new + array.get', inst.exports.array_get(), 5);
+  check('ref.i31 + i31.get_s', inst.exports.i31_get(), 42);
+} catch (e) {
+  fail++;
+  lines.push('FAIL 异常：' + String(e));
+}
+document.getElementById('out').textContent =
+  lines.join('\n') + '\n[wasm-gc] 汇总：通过 ' + pass + ' 项，失败 ' + fail + ' 项';
+</script>
+</body></html>

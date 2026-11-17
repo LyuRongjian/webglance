@@ -1,0 +1,38 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>outline</title>
+<style>
+body{margin:0;padding:20px;font-family:"Microsoft YaHei";font-size:14px;background:#fff;color:#222}
+h1{font-size:18px;margin:0 0 6px 0}
+.box{width:120px;height:56px;background:#fff;border:1px solid #ddd;margin:22px 0 36px 22px;
+     outline:3px solid #e53935;outline-offset:6px}
+.blue{width:100px;height:40px;background:#fff;border:1px solid #ddd;margin:18px 0 34px 22px;
+      outline:2px solid rgb(33,150,243)}
+.none{width:100px;height:30px;background:#fff;border:1px solid #ddd;margin:0 0 12px 22px;outline:none}
+#out{white-space:pre-wrap;line-height:1.7}
+</style>
+</head>
+<body>
+<h1>outline 子集</h1>
+<div class="box" id="box"></div>
+<div class="blue" id="blue"></div>
+<div class="none" id="none"></div>
+<div id="out">running…</div>
+<script>
+var pass=0, fail=0, lines=[];
+function ok(n,c,d){ if(c){pass++;lines.push("[OK] "+n);} else {fail++;lines.push("[FAIL] "+n+" :: "+(d||""));} }
+setTimeout(function(){
+  var bs=getComputedStyle(document.getElementById('box')).outline;
+  var bo=getComputedStyle(document.getElementById('box')).outlineOffset;
+  var ns=getComputedStyle(document.getElementById('none')).outline;
+  var us=getComputedStyle(document.getElementById('blue')).outline;
+  ok("外轮廓读回", !!bs && bs.indexOf("3px") >= 0 && bs.indexOf("#e53935") >= 0, bs);
+  ok("外轮廓偏移读回", bo === "6px", bo);
+  ok("none 原值保留", ns === "none", ns);
+  ok("rgb 外轮廓读回", !!us && us.indexOf("2px") >= 0 && us.indexOf("rgb") >= 0, us);
+  lines.push("汇总：通过 "+pass+" 项，失败 "+fail+" 项");
+  document.getElementById('out').textContent = lines.join("\n");
+}, 160);
+</script>
+</body>
+</html>

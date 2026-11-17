@@ -1,0 +1,100 @@
+# webglance 兼容性分级
+
+这份文档定义“现代 Web 的主流网页能跑”的边界。它不是 Chromium 兼容性承诺，而是产品验收口径。
+
+## 1. 判定原则
+
+一个页面进入 A 层，必须满足：
+
+- 页面按现代浏览器标准写法构建，不依赖 Chromium 私有扩展；
+- 不要求像素级还原，但不能出现布局塌陷、正文不可读、主要交互失效；
+- 首屏、路由、表单、列表、弹窗、请求这几条主路径能走通。
+
+“主流”指公开站点和常见后台框架的公共用法，不等于“所有网站”。需要 WebGL、DRM、WebRTC、复杂音视频编辑的页面不在当前目标内。
+
+## 2. 当前基线
+
+继承自 mini-ele 阶段 42，已在三套语料和本地验收页上跑过：
+
+| 能力 | 状态 |
+| --- | --- |
+| HTML 解析 / DOM / CSS 布局绘制 | 可用，litehtml + Lexbor |
+| CSS 变量、flex、grid | 可用 |
+| SVG 基础、Canvas 2D | 可用 |
+| ES2020、ESM、动态 import | 可用 |
+| fetch / XHR、302、charset（含 GBK） | 可用 |
+| gzip 响应解压 | 可用 |
+| localStorage / sessionStorage | 可用（页面级落盘） |
+| 多标签、托盘、Eruda 面板 | 可用 |
+| WASM（含 SIMD/GC） | 可用 |
+| 单文件打包 | 可用 |
+
+已知缺口按影响排序：
+
+| 缺口 | 影响 | 当前状态 |
+| --- | --- | --- |
+| 外部 `@font-face` / woff2 | 使用在线字体的站点字体回退，字形和排版偏差 | 只支持内联 `data:` 的 ttf/otf/woff1 |
+| cookie 不统一 | `document.cookie` 与 WinHTTP cookie jar 各自为政，登录态/接口鉴权不可靠 | 页面 JS 独立内存表，不跨进程持久化 |
+| 无 WebSocket | 实时通知、协作、IM、部分后台推送不可用 | 未实现 |
+| 无 CORS 预检 / SRI / br / HTTP2 显式协商 | 跨域 API、现代 CDN、部分资源加载失败 | 未实现或只覆盖最简路径 |
+| `window.open` 无 WindowProxy/opener/postMessage | OAuth 弹窗、支付回跳、父子页面通信失效 | 独立进程窗口，`window.opener` 恒为 `null` |
+| 无 WebGL / WebAudio / WebRTC / IndexedDB / Workers / Service Worker | 可视化、音视频、离线缓存、复杂前端不可用 | 未实现 |
+| iframe | 嵌入页、部分后台微前端不可用 | 未确认有实际 iframe 渲染/嵌入能力，按缺口处理 |
+| `position: sticky`、部分阴影/滤镜/动画 | 滚动吸顶、视觉细节偏差 | 未支持或仅部分支持 |
+| 无完整 CDP | 远程调试、自动化测试、断点/堆快照不可用 | Eruda 只提供页内面板 |
+
+## 3. 分层验收
+
+### A 层：主流后台 / SPA（必须通过）
+
+- Vue 3 / React 18 管理后台的登录、列表、表单、弹窗、路由；
+- ESM 构建产物、动态 import、fetch/XHR、302 跳转；
+- CSS 变量、flex/grid、常见表单控件、SVG 图标、Canvas 2D；
+- localStorage/sessionStorage 的读写和刷新后保持；
+- UTF-8 与 GBK 页面、gzip 响应；
+- 1000×700 与 1280×800 两种窗口口径。
+
+现有三套语料：
+
+- `tests/corpus/vue-admin/dist/index.html`
+- `tests/corpus/react-admin/dist/index.html`
+- `tests/corpus/pure-admin-thin/dist/index.html`
+
+语料目录不随新仓库复制；需要时从 mini-ele 复制，或按 `docs/heritage/mini-ele-ADMISSION.md` 重建。
+
+### B 层：现代内容页 / 常见站点（尽快补齐）
+
+- 外部字体、woff2；
+- 登录态 cookie、跨请求保持；
+- WebSocket 推送；
+- 跨域 API（预检、凭证）；
+- iframe 嵌入；
+- 滚动吸顶、阴影/滤镜、基础动画；
+- 父子窗口消息。
+
+### C 层：明确后置
+
+- WebGL、WebAudio、WebRTC；
+- IndexedDB、Workers、Service Worker；
+- 成熟视频播放/编解码；
+- 完整 CDP、断点、堆快照；
+- Chromium 私有 API、DRM。
+
+## 4. 验收集准入规则
+
+每个候选站点先记录：
+
+1. 页面用途与框架；
+2. 首屏是否可读、主交互是否可点；
+3. 控制台是否有阻断性异常；
+4. 关键请求是否成功、登录态是否保持；
+5. 与 Chromium 截图的差异是否属于“可接受的排版偏差”，而不是功能缺失。
+
+只有同时满足 A 层判定原则，才能把站点加入“已支持”清单。单个站点跑通不等于通用兼容；新能力必须补一条本地夹具和一条真实页面证据。
+
+## 5. 非目标
+
+- 不复刻 Chromium 的像素级排版；
+- 不追求 100% Web Platform Tests；
+- 不为兼容而伪造浏览器身份去绕过站点检测；
+- 不把“能在某个页面打开”写成“兼容 Chromium”。

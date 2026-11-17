@@ -1,0 +1,57 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Flex absolute child</title>
+<style>
+body{font-family:"Microsoft YaHei";font-size:14px;padding:20px}
+#out{white-space:pre-wrap;line-height:1.6;margin-top:14px}
+.seg{display:inline-block;box-sizing:border-box;padding:2px;background:#0000000a;border-radius:6px}
+.grp{align-items:stretch;display:flex;position:relative;width:236px}
+.item{flex:1;min-width:0;position:relative;display:block;text-align:center}
+.item>div{line-height:20px;min-height:20px;padding:0 10px}
+.item-label{align-items:center;display:flex;justify-content:center}
+.sel{background:#fff;box-sizing:border-box;display:block;height:100%;left:0;padding:4px 0;position:absolute;top:0;width:60px}
+.item>input{height:0;position:absolute;width:0}
+</style>
+</head>
+<body>
+<h1>Flex 容器内的绝对定位子项</h1>
+<div class="seg" id="seg">
+  <div class="grp" id="grp">
+    <div class="sel" id="sel"></div>
+    <div id="auto" style="position:absolute;left:0;top:0;width:40px;height:auto;background:#fdd">A</div>
+    <label class="item" id="i1"><input type="radio"><div class="item-label" id="l1"><span>浅色</span></div></label>
+    <label class="item" id="i2"><input type="radio"><div class="item-label"><span>深色</span></div></label>
+    <label class="item" id="i3"><input type="radio"><div class="item-label"><span>自动</span></div></label>
+  </div>
+</div>
+<div id="out">running…</div>
+<script>
+var pass = 0, fail = 0, lines = [];
+function ok(name, cond, detail) {
+  if (cond) { pass++; lines.push("[OK] " + name); }
+  else { fail++; lines.push("[FAIL] " + name + " :: " + (detail || "")); }
+}
+setTimeout(function () {
+  var seg = document.getElementById("seg").getBoundingClientRect();
+  var grp = document.getElementById("grp").getBoundingClientRect();
+  var sel = document.getElementById("sel").getBoundingClientRect();
+  var item = document.getElementById("i1").getBoundingClientRect();
+  var label = document.getElementById("l1").getBoundingClientRect();
+  var auto = document.getElementById("auto").getBoundingClientRect();
+  ok("容器高度不被子项撑大", grp.height < 60, "grp=" + grp.height);
+  ok("普通子项高度等于内容高度", item.height === label.height && item.height < 60,
+     "item=" + item.height + " label=" + label.height);
+  ok("普通子项被 stretch 到行高", item.height === grp.height,
+     "item=" + item.height + " grp=" + grp.height);
+  ok("绝对子项按内容高度解析 100%", sel.height === grp.height,
+     "sel=" + sel.height + " grp=" + grp.height);
+  ok("分段控件只包住内容", seg.height === grp.height + 4,
+     "seg=" + seg.height + " grp=" + grp.height);
+  ok("height:auto 的绝对子项不被拉满", auto.height > 0 && auto.height < 60,
+     "auto=" + auto.height);
+  document.getElementById("out").textContent = lines.join("\n") +
+    "\n\n[flex_abs] 汇总：通过 " + pass + " 项，失败 " + fail + " 项";
+}, 1200);
+</script>
+</body>
+</html>

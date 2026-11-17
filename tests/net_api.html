@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>webglance 阶段17 第九片：网络脚本 / 网络模块 / classList 错误 / 几何三件</title>
+<style>
+  body { margin: 16px; font-size: 14px; color: #222; }
+  .title { font-size: 18px; font-weight: bold; margin-bottom: 6px; }
+  #summary { font-size: 16px; font-weight: bold; color: #0a6; margin: 8px 0; }
+  .row { margin: 2px 0; }
+  .fail { color: #c00; }
+  #box { width: 200px; height: 40px; background: #cfe; margin-top: 12px; }
+  #probe { width: 120px; height: 30px; background: #eee; }
+</style>
+</head>
+<body>
+<div class="title">阶段17 第九片：网络脚本 / 网络模块 / classList 错误语义 / offsetParent + getClientRects</div>
+<div>本页由 <code>http://127.0.0.1:8000</code> 提供脚本与模块（页面自身是本地文件）。</div>
+<div id="summary">运行中…</div>
+<div id="box"><div id="probe">probe</div></div>
+<div id="out"></div>
+
+<script src="http://127.0.0.1:8000/net_classic.js"></script>
+
+<script type="module">
+import { v } from "http://127.0.0.1:8000/net_mod.js";
+
+let pass = 0, fail = 0;
+const rows = [];
+function ok(name, cond, extra) {
+  if (cond) { pass++; rows.push(['ok', name, '']); }
+  else { fail++; rows.push(['fail', name, extra || '']); }
+}
+function thrown(fn) {
+  try { fn(); return null; } catch (e) { return e; }
+}
+
+ok('A1 网络经典脚本已执行', window.__classic === 'classic-ok', String(window.__classic));
+ok('A2 网络模块可加载', typeof v === 'string', typeof v);
+ok('A3 模块内相对 import 按 URL 解析', v === 'dep-ok/4', v);
+
+const cl = document.getElementById('box').classList;
+const e1 = thrown(() => cl.add(''));
+ok('B1 空 token 抛 SyntaxError', e1 && e1.name === 'SyntaxError', e1 && e1.name);
+const e2 = thrown(() => cl.add('a b'));
+ok('B2 含空白 token 抛 InvalidCharacterError', e2 && e2.name === 'InvalidCharacterError', e2 && e2.name);
+const e3 = thrown(() => cl.contains(' '));
+ok('B3 contains 同样校验', e3 && e3.name === 'InvalidCharacterError', e3 && e3.name);
+const e4 = thrown(() => cl.toggle('a\tb'));
+ok('B4 toggle 同样校验', e4 && e4.name === 'InvalidCharacterError', e4 && e4.name);
+
+cl.add('x', 'y');
+ok('B5 合法多 token 仍可用', cl.contains('x') && cl.contains('y'), cl.value);
+
+const box = document.getElementById('box');
+const rects = box.getClientRects();
+ok('C1 getClientRects 返回数组', Array.isArray(rects) || (rects && typeof rects.length === 'number'), typeof rects);
+ok('C2 至少一项且有宽高', rects.length >= 1 && rects[0].width > 0 && rects[0].height > 0,
+   rects.length + ':' + (rects[0] ? rects[0].width + 'x' + rects[0].height : ''));
+ok('C3 offsetParent 是祖先元素', box.offsetParent && box.offsetParent.tagName === 'BODY',
+   box.offsetParent ? box.offsetParent.tagName : 'null');
+ok('C4 根元素的 offsetParent 为 null', document.documentElement.offsetParent === null,
+   String(document.documentElement.offsetParent));
+
+for (const r of rows) {
+  const div = document.createElement('div');
+  div.className = 'row' + (r[0] === 'fail' ? ' fail' : '');
+  div.textContent = (r[0] === 'fail' ? 'FAIL ' : 'ok   ') + r[1] + (r[2] ? '  → ' + r[2] : '');
+  document.getElementById('out').appendChild(div);
+}
+document.getElementById('summary').textContent =
+  '通过 ' + pass + ' 项，失败 ' + fail + ' 项';
+console.log('[net] 汇总：通过 ' + pass + ' 项，失败 ' + fail + ' 项');
+</script>
+</body>
+</html>

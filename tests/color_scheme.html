@@ -1,0 +1,30 @@
+<!doctype html>
+<html style="color-scheme:dark">
+<head><meta charset="utf-8"><title>color-scheme</title>
+<style>
+body{margin:0;padding:20px;font-family:"Microsoft YaHei";font-size:14px;background:#111}
+h1{font-size:18px;margin:0 0 10px 0}
+.fixed{color:#123456}
+#out{white-space:pre-wrap;line-height:1.7;margin-top:14px}
+</style>
+</head>
+<body>
+<h1 id="defaultText">默认文字颜色</h1>
+<div class="fixed" id="fixedText">显式颜色</div>
+<div id="out">running…</div>
+<script>
+var pass=0, fail=0, lines=[];
+function ok(n,c,d){ if(c){pass++;lines.push("[OK] "+n);} else {fail++;lines.push("[FAIL] "+n+" :: "+(d||""));} }
+setTimeout(function(){
+  var def = getComputedStyle(document.getElementById('defaultText')).color;
+  var fixed = getComputedStyle(document.getElementById('fixedText')).color;
+  var body = getComputedStyle(document.body).color;
+  ok("color-scheme:dark 默认文字变白", def === "rgb(255, 255, 255)", def);
+  ok("body 继承白色", body === "rgb(255, 255, 255)", body);
+  ok("显式 color 不被覆盖", fixed === "rgb(18, 52, 86)", fixed);
+  lines.push("汇总：通过 "+pass+" 项，失败 "+fail+" 项");
+  document.getElementById('out').textContent = lines.join("\n");
+}, 40);
+</script>
+</body>
+</html>

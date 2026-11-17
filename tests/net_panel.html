@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>阶段26 探针：network 面板数据源</title>
+<style>
+body { margin: 0; padding: 12px 14px; font-family: "Microsoft YaHei"; font-size: 13px; color: #222; }
+h1 { font-size: 17px; margin: 4px 0 10px; }
+h2 { font-size: 14px; margin: 14px 0 6px; }
+p  { margin: 6px 0; color: #555; }
+pre { margin: 4px 0; padding: 8px 10px; background: #f6f7f9; border: 1px solid #d9dde3;
+      border-radius: 4px; font-family: Consolas, monospace; font-size: 12px; white-space: pre-wrap; }
+ul { margin: 4px 0 0 18px; padding: 0; }
+li { margin: 2px 0; }
+</style>
+</head>
+<body>
+<h1>阶段26 探针：network 面板数据源</h1>
+<p>这一页自己“不引 eruda”——面板由宿主按 <code>--devtools</code> 注入。下面两段分别在
+<code>fetch</code> 与 <code>XMLHttpRequest</code> 上打一次本地请求，跑完把结果写到页面上，
+同时进 console，便于对齐 network 面板里的行。</p>
+
+<h2>第一段：fetch</h2>
+<pre id="out1">（还没跑）</pre>
+
+<h2>第二段：XMLHttpRequest</h2>
+<pre id="out2">（还没跑）</pre>
+
+<h2>第三段：404 / 缺文件</h2>
+<pre id="out3">（还没跑）</pre>
+
+<script>
+function setText(id, text) {
+  var el = document.getElementById(id);
+  if (el) el.textContent = text;
+}
+
+function runFetch() {
+  var url = 'net_panel.json';
+  return fetch(url).then(function (r) {
+    var info = 'fetch: status=' + r.status + ' ok=' + r.ok +
+               ' type=' + r.type + ' url=' + (r.url || '(空)');
+    var ct = '(无 headers.get)';
+    if (r.headers && typeof r.headers.get === 'function') ct = r.headers.get('Content-Type');
+    info += '\nContent-Type=' + ct;
+    var hasClone = typeof r.clone === 'function';
+    info += '\nclone=' + hasClone;
+    setText('out1', info);
+    console.log('[net] ' + info.replace(/\n/g, ' | '));
+    if (hasClone) {
+      return r.clone().text().then(function (t) {
+        setText('out1', info + '\nbody=' + t.length + ' 字节');
+        console.log('[net] clone().text() 读到 ' + t.length + ' 字节');
+      });
+    }
+    return r.text().then(function (t) { console.log('[net] text() 读到 ' + t.length + ' 字节'); });
+  }).catch(function (e) {
+    setText('out1', 'fetch 失败：' + (e && e.message));
+    console.log('[net] fetch 失败：' + (e && e.message));
+  });
+}
+
+function runXhr() {
+  return new Promise(function (resolve) {
+    var x = new XMLHttpRequest();
+    var steps = [];
+    x.open('GET', 'net_panel.json', true);
+    x.onreadystatechange = function () { steps.push('rs' + x.readyState); };
+    x.onload = function () {
+      var info = 'xhr: status=' + x.status + ' readyState=' + x.readyState +
+                 '\n步骤=' + steps.join(',') +
+                 '\nContent-Type=' + (x.getResponseHeader('Content-Type') || '(空)') +
+                 '\nbody=' + (x.responseText || '').length + ' 字节';
+      setText('out2', info);
+      console.log('[net] ' + info.replace(/\n/g, ' | '));
+      resolve();
+    };
+    x.onerror = function () {
+      setText('out2', 'xhr: onerror，status=' + x.status);
+      console.log('[net] xhr onerror');
+      resolve();
+    };
+    x.send();
+  });
+}
+
+function runMissing() {
+  var url = 'net_panel_missing.json';
+  return fetch(url).then(function (r) {
+    setText('out3', 'fetch 缺文件：status=' + r.status + ' ok=' + r.ok);
+  }).catch(function (e) {
+    setText('out3', 'fetch 缺文件抛异常：' + (e && e.message));
+    console.log('[net] 缺文件异常：' + (e && e.message));
+  });
+}
+
+/* 面板要先建（--hash 对 eruda 不生效，它不读 location.hash），之后 hook 才在。
+ * 面板建起来的那一刻 chobitsu 才 patch XMLHttpRequest/fetch；所以先 show 面板，
+ * 隔 300 毫秒再发请求，请求才会被记进 network 列表。 */
+setTimeout(function () {
+  try {
+    if (window.eruda && eruda.get) {
+      eruda.get('network').show();
+      console.log('[net] 已切到 network 面板');
+    } else {
+      console.log('[net] 没有 eruda，面板不会建');
+    }
+  } catch (e) {
+    console.log('[net] 切面板失败：' + e.message);
+  }
+}, 1200);
+
+setTimeout(function () {
+  console.log('[net] 探针开始');
+  runFetch().then(runXhr).then(runMissing).then(function () {
+    console.log('[net] 探针结束');
+  });
+}, 1600);
+
+/* 面板内部账本：chobitsu 收到 CDP 事件后写进 network 工具的 _requests。
+ * 这里把它的形状打出来，用来判断"事件到底有没有到面板"。 */
+setTimeout(function () {
+  try {
+    var tool = window.eruda && eruda.get ? eruda.get('network') : null;
+    if (!tool) { console.log('[net]代理 拿不到 network 工具'); return; }
+    var reqs = tool._requests || {};
+    var ids = Object.keys(reqs);
+    console.log('[net]账本 条数=' + ids.length);
+    for (var i = 0; i < ids.length; i++) {
+      var r = reqs[ids[i]];
+      var parts = [];
+      for (var k in r) {
+        if (!Object.prototype.hasOwnProperty.call(r, k)) continue;
+        var v = r[k];
+        var t = typeof v;
+        parts.push(k + '=' + (t === 'object' && v ? '[obj]' : String(v)).slice(0, 60));
+      }
+      console.log('[net]账本[' + i + '] ' + parts.join(' ; '));
+    }
+  } catch (e) {
+    console.log('[net]账本读取失败：' + e.message);
+  }
+}, 3600);
+
+/* 面板数据到了，再把 tab 真正切过去。eruda.get('network').show() 只是把面板显示出来，
+ * tab 条的激活态没变，画面还停在 console——所以按 tab 元素点一下。 */
+setTimeout(function () {
+  try {
+    var tabs = document.querySelectorAll('.luna-tab-item');
+    for (var i = 0; i < tabs.length; i++) {
+      var txt = (tabs[i].textContent || '').replace(/\s+/g, '');
+      if (txt === 'network') {
+        if (tabs[i].click) tabs[i].click();
+        console.log('[net] 已点 network tab（第 ' + i + ' 个）');
+        return;
+      }
+    }
+    console.log('[net] 没找到 network tab，tab 数=' + tabs.length);
+  } catch (e) {
+    console.log('[net] 点 tab 失败：' + e.message);
+  }
+}, 4000);
+
+/* 详情面板：选中第一条请求并展开，看响应头/响应体是不是真有内容
+ * （chobitsu 的 Network.getResponseBody 从它自己的 Map 里取，取不到就空）。 */
+setTimeout(function () {
+  try {
+    var tool = window.eruda && eruda.get ? eruda.get('network') : null;
+    if (!tool) { console.log('[net]详情 拿不到工具'); return; }
+    var reqs = tool._requests || {};
+    var ids = Object.keys(reqs);
+    if (!ids.length) { console.log('[net]详情 没有请求可选中'); return; }
+    tool._selectedRequest = reqs[ids[0]];
+    if (tool._updateButtons) tool._updateButtons();
+    if (tool._showDetail) tool._showDetail();
+    console.log('[net]详情 已展开第一条');
+  } catch (e) {
+    console.log('[net]详情 失败：' + e.message);
+  }
+}, 4600);
+</script>
+</body>
+</html>

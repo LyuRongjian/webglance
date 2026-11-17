@@ -1,0 +1,39 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>阶段35 A</title>
+<style>
+body{font-family:"Microsoft YaHei";margin:16px;background:#f7f7fa}
+button{font-size:18px;padding:10px 16px;margin:4px;border:2px solid #345;background:#fff;border-radius:6px}
+a{display:inline-block;padding:12px 18px;margin:4px;border:2px solid #345;background:#fff;font-size:18px}
+pre{background:#fff;border:1px solid #aaa;padding:10px;height:150px;overflow:auto;font-size:15px}
+</style></head><body>
+<h1>阶段35 · 文档级后退栈 A</h1>
+<p>href=<span id="href"></span></p>
+<p>history.length=<b id="len"></b>　state=<b id="state"></b></p>
+<p><a href="s35_doc_b.html?from=link">a 标签 → B</a>
+<button id="assignB">去 B（assign）</button>
+<button id="replaceC">去 C（replace）</button></p>
+<p><button id="hash1">同文档 #/a1</button>
+<button id="push1">pushState ?p=1</button></p>
+<p><button id="back">back</button>
+<button id="forward">forward</button>
+<button id="go-2">go(-2)</button>
+<button id="go2">go(+2)</button></p>
+<pre id="log">init</pre>
+<script>
+function log(s){ var p=document.getElementById('log'); p.textContent += "\n"+s; p.scrollTop=p.scrollHeight; }
+function show(){ document.getElementById('href').textContent=location.href;
+  document.getElementById('len').textContent=history.length;
+  document.getElementById('state').textContent=JSON.stringify(history.state); }
+show();
+addEventListener('popstate',function(e){ show(); log('popstate state='+JSON.stringify(e.state)+' url='+location.href); });
+addEventListener('hashchange',function(e){ show(); log('hashchange '+e.oldURL+' -> '+e.newURL); });
+document.getElementById('assignB').onclick=function(){ log('assign B'); location.assign('s35_doc_b.html?from=a'); };
+document.getElementById('replaceC').onclick=function(){ log('replace C'); location.replace('s35_doc_c.html?from=replace'); };
+document.getElementById('hash1').onclick=function(){ location.hash='#/a1'; };
+document.getElementById('push1').onclick=function(){ history.pushState({p:1},'','?p=1'); show(); log('pushState ?p=1'); };
+document.getElementById('back').onclick=function(){ log('back'); history.back(); };
+document.getElementById('forward').onclick=function(){ log('forward'); history.forward(); };
+document.getElementById('go-2').onclick=function(){ log('go -2'); history.go(-2); };
+document.getElementById('go2').onclick=function(){ log('go +2'); history.go(2); };
+log('ready len='+history.length);
+</script></body></html>

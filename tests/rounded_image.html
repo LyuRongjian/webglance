@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>rounded image</title>
+<style>
+body{margin:0;padding:20px;font-family:"Microsoft YaHei";font-size:14px;background:#fff;color:#222}
+h1{font-size:18px;margin:0 0 6px 0}
+.wrap{display:flex;gap:24px;margin:0 0 12px 0}
+.box{width:80px;height:40px;background:#fff}
+.box img{display:block;width:80px;height:40px}
+#ell img{border-radius:50%}
+#r8 img{border-radius:8px}
+#out{white-space:pre-wrap;line-height:1.7}
+</style>
+</head>
+<body>
+<h1>rounded image 子集</h1>
+<div class="wrap">
+  <div class="box" id="ell"><img src="assets/wide.png"></div>
+  <div class="box" id="r8"><img src="assets/wide.png"></div>
+</div>
+<div id="out">running…</div>
+<script>
+setTimeout(function(){
+  document.getElementById('out').textContent = "两张 80x40 图：左 50% 椭圆裁切，右 8px 圆角裁切；角上应为白底。";
+}, 100);
+</script>
+</body>
+</html>

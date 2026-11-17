@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+body {
+    margin: 0;
+    padding: 28px;
+    background: #f5f6f8;
+    color: #1f2329;
+    font-family: "Microsoft YaHei", sans-serif;
+    font-size: 16px;
+}
+.card {
+    background: #ffffff;
+    border-radius: 10px;
+    padding: 18px;
+    margin-bottom: 16px;
+}
+.title { font-size: 26px; font-weight: bold; color: #1f2329; }
+.sub   { font-size: 14px; color: #86909c; }
+.body  { font-size: 16px; color: #4e5969; }
+.box   { padding: 12px; border-radius: 8px; }
+.row   { display: flex; }
+</style>
+</head>
+<body>
+
+<div class="card">
+    <p class="title">webglance 渲染自检</p>
+    <p class="sub">litehtml 布局 / olive.c 光栅 / stb_truetype 文字 / SDL3 窗口</p>
+</div>
+
+<div class="card">
+    <p class="body">这是一段中文正文，用来检查换行、行高和基线位置是否正确。The quick brown fox jumps over the lazy dog. 中英文混排也应该保持同样的基线，不能上下跳动。</p>
+</div>
+
+<div class="card" style="background:#fff7e8;">
+    <p class="body" style="color:#d25f00;font-weight:bold;">圆角 + 背景色 + 无边框</p>
+    <p class="body">卡片圆角应为 10px，四角必须平滑。</p>
+</div>
+
+<div style="background:#ffffff;border-radius:14px;border:3px solid #165dff;padding:18px;margin-bottom:16px;">
+    <p class="body" style="color:#165dff;font-weight:bold;">圆角 + 3px 蓝边框（边框必须跟着圆角走）</p>
+    <p class="body">边框应沿圆角内侧走一圈，四个角是圆滑的弧线，不是直角方块。</p>
+</div>
+
+<div style="background:#ffffff;border-radius:22px;border-left:6px solid #00b42a;border-top:3px solid #f53f3f;border-right:1px solid #86909c;border-bottom:8px solid #ff7d00;padding:20px;margin-bottom:16px;">
+    <p class="body" style="font-weight:bold;">四边不同宽度 / 不同颜色 + 大圆角</p>
+    <p class="body">左 6px 绿、上 3px 红、右 1px 灰、下 8px 橙；角上按更靠外的一侧取色，形成斜接。</p>
+</div>
+
+<div style="background:linear-gradient(to right, #165dff, #00b42a 40%, #ff7d00);border-radius:10px;padding:22px;margin-bottom:16px;">
+    <p class="body" style="color:#ffffff;font-weight:bold;">linear-gradient(to right, 蓝 → 绿 40% → 橙)</p>
+    <p class="body" style="color:#ffffff;">逐像素插值：每个像素的颜色都应该不同，不能是几块纯色。</p>
+</div>
+
+<div style="background:linear-gradient(135deg, #722ed1, #eb2f96, #ff7d00);border-radius:10px;padding:22px;margin-bottom:16px;">
+    <p class="body" style="color:#ffffff;font-weight:bold;">linear-gradient(135deg, 紫 → 玫红 → 橙)</p>
+</div>
+
+<div style="background:radial-gradient(circle at center, #ffffff, #165dff);border-radius:10px;padding:22px;margin-bottom:16px;">
+    <p class="body" style="color:#ffffff;font-weight:bold;">radial-gradient（中心白 → 边缘蓝）</p>
+</div>
+
+<div style="background:conic-gradient(#165dff, #00b42a, #ff7d00, #165dff);width:260px;height:260px;border-radius:16px;margin-bottom:16px;">
+    <p class="body" style="color:#ffffff;font-weight:bold;padding:20px;">conic-gradient（色轮，方盒）</p>
+</div>
+
+<div class="card">
+    <p class="body" style="font-weight:bold;">列表项</p>
+    <ul class="body">
+        <li>第一项：圆点标记</li>
+        <li>第二项：中文文字</li>
+        <li>第三项：mixed English text</li>
+    </ul>
+</div>
+
+<div class="card">
+    <div class="row">
+        <div class="box" style="background:#e8f3ff;width:140px;margin-right:12px;">
+            <p class="body" style="color:#165dff;margin:0;">flex 左</p>
+        </div>
+        <div class="box" style="background:#e8ffea;width:140px;margin-right:12px;">
+            <p class="body" style="color:#00b42a;margin:0;">flex 中</p>
+        </div>
+        <div class="box" style="background:#ffece8;width:140px;">
+            <p class="body" style="color:#f53f3f;margin:0;">flex 右</p>
+        </div>
+    </div>
+</div>
+
+</body>
+</html>

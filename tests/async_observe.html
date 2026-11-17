@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段17 第六片：异步与观察者</title>
+<style>
+  body { margin: 0; padding: 14px 16px; background: #12161c; color: #e6edf3;
+         font-family: "Microsoft YaHei", sans-serif; font-size: 13px; }
+  h1 { font-size: 17px; margin: 0 0 6px 0; color: #ffffff; }
+  .sub { color: #8b98a8; margin-bottom: 10px; }
+  #board { background: #1b222b; border: 1px solid #2c3947; padding: 10px 12px;
+           border-radius: 6px; margin-bottom: 10px; line-height: 20px; }
+  #board b { color: #7ec8ff; }
+  #log { color: #9fe6a0; line-height: 19px; }
+  .k { color: #f0c674; }
+</style>
+</head>
+<body>
+<h1>阶段17 第六片 · queueMicrotask / MutationObserver / CustomEvent</h1>
+<div class="sub">同步脚本先跑，微任务检查点里再断言异步那半边；观察者回调必须是微任务，不能同步。</div>
+
+<div id="board">
+  <b>观察区</b> <span id="host">宿主</span><br>
+  <b>嵌套</b> <span id="nest"><span id="deep">深</span></span><br>
+  <b>读数</b> <span id="out">等待断言</span>
+</div>
+
+<div id="log"></div>
+
+<div id="p1" class="a">一是根下的段落</div>
+
+<script>
+var pass = 0, fail = 0;
+var lines = [];
+
+function t(name, cond, extra)
+{
+    if(cond) { pass++; }
+    else { fail++; }
+    var s = (cond ? "OK  " : "FAIL") + " " + name + (extra ? "  [" + extra + "]" : "");
+    if(!cond) console.log("[async] 失败：" + s);
+    lines.push(s);
+    var log = document.getElementById("log");
+    if(log) log.textContent = lines.join("\n");
+}
+
+function out(msg)
+{
+    var el = document.getElementById("out");
+    if(el) el.textContent = msg;
+}
+
+var host  = document.getElementById("host");
+var nest  = document.getElementById("nest");
+var deep  = document.getElementById("deep");
+var p1    = document.getElementById("p1");
+
+/* ---------- 0. 先备好观察者：回调里只记账，断言留到微任务阶段 ---------- */
+var moA = new MutationObserver(function(records, observer) {
+    moCalls++;
+    moLastArg = observer;
+    for(var i = 0; i < records.length; i++)
+    {
+        moTotal++;
+        moTypes.push(records[i].type);
+        if(records[i].type === "attributes" && records[i].attributeName === "data-k")
+        {
+            moAttrName  = records[i].attributeName;
+            moAttrOld   = records[i].oldValue;
+        }
+        if(records[i].type === "childList")
+        {
+            if(records[i].addedNodes.length)   moAddedFirst   = records[i].addedNodes[0];
+            if(records[i].removedNodes.length)
+            {
+                moRemovedFirst = records[i].removedNodes[0];
+                moRemovedIds.push(records[i].removedNodes[0].id);
+            }
+            if(records[i].addedNodes.length && records[i].removedNodes.length) moBothLists++;
+        }
+        if(records[i].type === "characterData") moCharOld = records[i].oldValue;
+    }
+    moBatchSizes.push(records.length);
+});
+var moB = new MutationObserver(function() {});
+
+var moCalls = 0, moTotal = 0, moTypes = [], moBatchSizes = [];
+var moLastArg = null, moAttrName = "", moAttrOld = null;
+var moAddedFirst = null, moRemovedFirst = null, moCharOld = null;
+var moRemovedIds = [], moBothLists = 0;
+
+moA.observe(host, {childList: true, attributes: true, characterData: true, subtree: true,
+                   attributeOldValue: true, characterDataOldValue: true});
+moB.observe(host, {childList: true, attributes: true, characterData: true, subtree: true,
+                   attributeOldValue: true});
+
+/* ---------- 1. 同步阶段：做一串 DOM 变更 ---------- */
+var order = [];
+order.push("sync");
+
+var timerRan = false;
+var lateText = null;
+setTimeout(function() { timerRan = true; }, 0);
+
+/* 1.1 childList：追加一个元素 */
+var n1 = document.createElement("b");
+n1.id = "n1";
+n1.textContent = "甲";
+host.appendChild(n1);
+
+/* 1.2 同步 takeRecords：此刻回调还没跑，但记录已经攒在观察者身上 */
+var syncRecs  = moB.takeRecords();
+var syncRecs2 = moB.takeRecords(); /* 紧接着再取：账已经被清空 */
+
+/* 1.3 attributes：两次写同一属性，第二次要能读到 oldValue */
+n1.setAttribute("data-k", "v1");
+n1.setAttribute("data-k", "v2");
+
+/* 1.4 innerHTML：一次赋值同时有 removed 与 added */
+host.innerHTML = "<i id='n2'>乙</i>";
+
+/* 1.5 characterData：文本节点改数据 */
+var txt = document.createTextNode("原");
+host.appendChild(txt);
+txt.nodeValue = "改";
+
+/* 1.6 removeChild：removedNodes 要有货 */
+var n2 = document.getElementById("n2");
+if(n2) host.removeChild(n2);
+
+/* 1.7 subtree：改深层的属性，观察者在 host 上也要收到 */
+deep.setAttribute("data-deep", "1");
+
+/* 1.8 非 subtree 的观察者不该收到深层的变更 */
+var moC = new MutationObserver(function() { moCNested++; });
+var moCNested = 0;
+moC.observe(nest, {attributes: true}); /* 只有 attributes、没有 subtree */
+deep.setAttribute("data-deep", "2");
+
+/* 1.8c disconnect 之后：不记账、不回调 */
+var moECalls = 0;
+var moE = new MutationObserver(function() { moECalls++; });
+moE.observe(host, {attributes: true});
+host.setAttribute("data-e", "1");
+moE.disconnect();
+host.setAttribute("data-e", "2");
+var moETake = moE.takeRecords().length;
+
+/* 1.8d 一个观察者盯两个节点：深层属性 + 浅层 childList 都得收到 */
+var moFTypes = [];
+var moF = new MutationObserver(function(records) {
+    for(var i = 0; i < records.length; i++) moFTypes.push(records[i].type);
+});
+moF.observe(deep, {attributes: true});
+moF.observe(nest, {childList: true});
+deep.setAttribute("data-multi", "1");
+var extra = document.createElement("em");
+extra.textContent = "多";
+nest.appendChild(extra);
+
+/* 1.8e Promise 的反应也属于微任务，和 queueMicrotask 同一个检查点 */
+Promise.resolve().then(function() { order.push("p"); });
+
+/* 1.9 冒泡专用：宿主里再套一层，事件从最里面出发（宿主 → 内层…的顺序才有意义） */
+var inner = document.createElement("span");
+inner.id = "inner";
+inner.textContent = "内";
+host.appendChild(inner);
+
+var pingPath = [];
+var pingDetail = null;
+var docPing = 0;
+inner.addEventListener("ping", function(ev) {
+    pingPath.push("inner");
+    pingDetail = ev.detail;
+});
+host.addEventListener("ping", function(ev) { pingPath.push("host"); });
+document.addEventListener("ping", function(ev) { pingPath.push("doc"); });
+document.addEventListener("docping", function() { docPing++; });
+
+/* 1.10 cancelable + preventDefault：同一节点两个监听器，第二个要看见 defaultPrevented */
+var cancSeen = null, cancReturn = null;
+host.addEventListener("canc", function(ev) { ev.preventDefault(); });
+host.addEventListener("canc", function(ev) { cancSeen = ev.defaultPrevented; });
+
+/* 1.11 stopPropagation：内层喊停，宿主/文档上的监听器不能再被调 */
+var stopPath = [];
+inner.addEventListener("stopme", function(ev) { stopPath.push("inner"); ev.stopPropagation(); });
+host.addEventListener("stopme", function() { stopPath.push("host"); });
+document.addEventListener("stopme", function() { stopPath.push("doc"); });
+
+/* ---------- 2. 微任务阶段：这里才验异步那半边 ---------- */
+queueMicrotask(function() {
+    order.push("m1");
+    queueMicrotask(function() { order.push("m2"); });
+
+    /* A. queueMicrotask */
+    t("A1 同步先于微任务", order[0] === "sync", order.join(">"));
+    t("A2 微任务在本检查点里跑完", order[1] === "m1", order.join(">"));
+
+    /* B. MutationObserver：回调必须是微任务，且整批一次 */
+    t("B1 回调在检查点里恰好跑了一次", moCalls === 1, "moCalls=" + moCalls);
+    t("B2 同步 takeRecords 已拿到记录", syncRecs.length === 1 && syncRecs[0].type === "childList",
+      "len=" + syncRecs.length);
+    t("B3 addedNodes 指向刚加的元素", syncRecs.length === 1 && syncRecs[0].addedNodes[0] &&
+      syncRecs[0].addedNodes[0].id === "n1", moAddedFirst ? moAddedFirst.id : "null");
+    t("B4 记录类型齐了（childList/attributes/characterData）",
+      moTypes.indexOf("childList") >= 0 && moTypes.indexOf("attributes") >= 0 &&
+      moTypes.indexOf("characterData") >= 0, moTypes.join(","));
+    t("B5 attributes 带 attributeName", moAttrName === "data-k", moAttrName);
+    t("B6 attributeOldValue 生效", moAttrOld === "v1", String(moAttrOld));
+    t("B7 characterDataOldValue 生效", moCharOld === "原", String(moCharOld));
+    t("B8 回调第二个参数是观察者自己", moLastArg === moA, String(moLastArg === moA));
+    t("B9 一批发一次回调（不是一条一次）", moCalls === 1 && moTotal >= 6,
+      "calls=" + moCalls + " total=" + moTotal);
+    t("B10 subtree 之外不报（无 subtree 的观察者没被打扰）", moCNested === 0, "moCNested=" + moCNested);
+    t("B11 一批里装多条记录（不是一条一发）", moBatchSizes.length === 1 && moBatchSizes[0] >= 8,
+      "batch=" + moBatchSizes.join(","));
+    t("B12 innerHTML 那条同时带 added 与 removed", moBothLists >= 1, "both=" + moBothLists);
+    t("B13 takeRecords 后再取是空的", syncRecs2.length === 0 && syncRecs.length === 1,
+      "第二次数=" + syncRecs2.length);
+    t("B14 disconnect 之后不记账也不回调", moECalls === 0 && moETake === 0,
+      "calls=" + moECalls + " take=" + moETake);
+    t("B15 一个观察者盯两个节点都生效", moFTypes.indexOf("attributes") >= 0 &&
+      moFTypes.indexOf("childList") >= 0, moFTypes.join(","));
+    t("B16 removedNodes 里出现过被摘掉的 n2", moRemovedIds.indexOf("n2") >= 0, moRemovedIds.join(","));
+
+    /* C. CustomEvent */
+    var ev1 = new CustomEvent("ping", {detail: {n: 7}, bubbles: true});
+    var r1 = inner.dispatchEvent(ev1);
+    t("C1 冒泡：内层 → 宿主 → 文档", pingPath.join(">") === "inner>host>doc", pingPath.join(">"));
+    t("C2 detail 原样带过去", pingDetail && pingDetail.n === 7, String(pingDetail && pingDetail.n));
+    t("C3 未取消时 dispatchEvent 返回 true", r1 === true, String(r1));
+    t("C4 target / currentTarget 是节点", ev1.target && ev1.target.id === "inner",
+      "target=" + (ev1.target && ev1.target.id));
+
+    var ev2 = new CustomEvent("ping", {detail: 1});
+    pingPath = [];
+    inner.dispatchEvent(ev2);
+    t("C5 bubbles 默认 false：只到目标自己", pingPath.join(">") === "inner", pingPath.join(">"));
+
+    var ev3 = new CustomEvent("canc", {cancelable: true, bubbles: true});
+    cancReturn = host.dispatchEvent(ev3);
+    t("C6 preventDefault 让 dispatchEvent 返回 false", cancReturn === false, String(cancReturn));
+    t("C7 后一个监听器看到 defaultPrevented", cancSeen === true, String(cancSeen));
+
+    var ev4 = new CustomEvent("stopme", {bubbles: true});
+    inner.dispatchEvent(ev4);
+    t("C8 stopPropagation 只留目标节点", stopPath.join(">") === "inner", stopPath.join(">"));
+
+    var ev5 = new Event("docping");
+    var r5 = document.dispatchEvent(ev5);
+    t("C9 document.dispatchEvent 可用", docPing === 1 && r5 === true, "hits=" + docPing);
+    t("C10 Event 的 detail 是 null、bubbles 是 false", ev5.detail === null && ev5.bubbles === false,
+      String(ev5.detail) + "/" + String(ev5.bubbles));
+
+    var ev6 = new Event("opt", {bubbles: true, cancelable: true});
+    t("C11 Event 构造的 options 生效", ev6.bubbles === true && ev6.cancelable === true,
+      String(ev6.bubbles) + "/" + String(ev6.cancelable));
+
+    /* 分离节点（没有父元素）也能派发给自己 */
+    var lone = document.createElement("div");
+    var loneHits = 0;
+    lone.addEventListener("tick", function() { loneHits++; });
+    var ev7 = new Event("tick");
+    var r7 = lone.dispatchEvent(ev7);
+    /* 分离节点（parent 为空）不在包装缓存里，所以 target 的对象身份不稳定——这是第二片就写下的
+       既有限制，不是本片引入的；这里只验"能派发、能拿到 target、返回值正确"。 */
+    t("C12 分离节点上也能派发并拿到 target", loneHits === 1 && r7 === true && ev7.target !== null,
+      "hits=" + loneHits + " ret=" + String(r7));
+
+    /* 不可取消的事件上 preventDefault 必须是空操作 */
+    var ncHits = 0;
+    inner.addEventListener("nc", function(ev) { ev.preventDefault(); ncHits++; });
+    var ev8 = new CustomEvent("nc"); /* cancelable 默认 false */
+    var r8 = inner.dispatchEvent(ev8);
+    t("C13 cancelable=false 时 preventDefault 不生效", r8 === true && ev8.defaultPrevented === false,
+      "ret=" + String(r8) + " prevented=" + String(ev8.defaultPrevented));
+
+    /* D. 微任务里再改 DOM：同一检查点里要能看到 */
+    var late = document.createElement("u");
+    late.id = "late";
+    late.textContent = "晚";
+    host.appendChild(late);
+
+    /* E. 观察者回调里排的微任务也要在同一检查点跑 */
+    var cbMicro = false;
+    var moD = new MutationObserver(function() {
+        queueMicrotask(function() { cbMicro = true; });
+    });
+    moD.observe(host, {childList: true});
+
+    var d = document.createElement("s");
+    d.id = "sd";
+    host.appendChild(d);
+
+    /* 第三个微任务：验前面那些；它再排第四个（观察者回调是"下一轮 flush"才发的，
+     * 它排进来的微任务排在更后面，所以 E1 只能从这一格往后看——浏览器里同样是按入队顺序跑）。 */
+    queueMicrotask(function() {
+        t("A3 微任务里再排的微任务同批跑完", order[2] === "m2", order.join(">"));
+        t("A4 这一步时 setTimeout 还没跑", timerRan === false, String(timerRan));
+        t("A5 Promise.then 与 queueMicrotask 同属一个检查点", order.indexOf("p") >= 0, order.join(">"));
+        t("D1 微任务里的 DOM 改动已经落地", document.getElementById("late") !== null,
+          String(document.getElementById("late") !== null));
+
+        queueMicrotask(function() {
+            t("E1 观察者回调里排的微任务同批跑完", cbMicro === true, String(cbMicro));
+            t("F1 回调期间没抛异常（走到这一行就是证明）", true, "累计 " + (pass + fail) + " 项");
+
+            out("通过 " + pass + " 项，失败 " + fail + " 项");
+            console.log("[async] 累计：" + pass + " 项通过，" + fail + " 项失败");
+            console.log("[async] 汇总：" + pass + " 项断言通过，" + fail + " 项失败");
+        });
+    });
+    order.push("m1");
+});
+</script>
+</body>
+</html>

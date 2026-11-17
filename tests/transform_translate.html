@@ -1,0 +1,76 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>translate transform</title>
+<style>
+body{font-family:"Microsoft YaHei";font-size:14px;padding:20px}
+#out{white-space:pre-wrap;line-height:1.6;margin-top:14px}
+.stage{position:relative;width:300px;height:120px;background:#f3f6fb;box-sizing:border-box}
+.chip{position:absolute;left:10px;top:10px;width:40px;height:20px;background:#e8f0ff;border:1px solid #9db8e0;box-sizing:border-box}
+.txclass{transform:translateX(30px)}
+</style>
+</head>
+<body>
+<h1>绝对定位的 translate 子集</h1>
+<div class="stage" id="stage">
+  <div class="chip" id="base">A</div>
+  <div class="chip" id="tx" style="transform:translateX(60px)">B</div>
+  <div class="chip" id="ty" style="transform:translateY(40px)">C</div>
+  <div class="chip" id="pct" style="transform:translateX(50%)">D</div>
+  <div class="chip" id="pair" style="transform:translate(-10px, 20px)">E</div>
+  <div class="chip txclass" id="cls">G</div>
+  <div class="chip" id="right" style="left:auto;right:10px;transform:translateX(-50%)">F</div>
+</div>
+<div id="out">running…</div>
+<script>
+var pass = 0, fail = 0, lines = [];
+function ok(name, cond, detail) {
+  if (cond) { pass++; lines.push("[OK] " + name); }
+  else { fail++; lines.push("[FAIL] " + name + " :: " + (detail || "")); }
+}
+setTimeout(function () {
+  var st = document.getElementById("stage").getBoundingClientRect();
+  var base = document.getElementById("base").getBoundingClientRect();
+  var tx = document.getElementById("tx").getBoundingClientRect();
+  var ty = document.getElementById("ty").getBoundingClientRect();
+  var pct = document.getElementById("pct").getBoundingClientRect();
+  var pair = document.getElementById("pair").getBoundingClientRect();
+  var cls = document.getElementById("cls").getBoundingClientRect();
+  var right = document.getElementById("right").getBoundingClientRect();
+
+  ok("基准 left/top 生效", Math.round(base.left - st.left) === 10 && Math.round(base.top - st.top) === 10,
+     "x=" + (base.left - st.left) + " y=" + (base.top - st.top));
+  ok("translateX(60px)", Math.round(tx.left - base.left) === 60,
+     "dx=" + (tx.left - base.left));
+  ok("translateY(40px)", Math.round(ty.top - base.top) === 40,
+     "dy=" + (ty.top - base.top));
+  ok("translateX(50%) 按自身宽", Math.round(pct.left - base.left) === 20,
+     "dx=" + (pct.left - base.left));
+  ok("translate(-10px,20px)", Math.round(pair.left - base.left) === -10 && Math.round(pair.top - base.top) === 20,
+     "dx=" + (pair.left - base.left) + " dy=" + (pair.top - base.top));
+  ok("class 里的 transform 也生效", Math.round(cls.left - base.left) === 30,
+     "dx=" + (cls.left - base.left));
+  ok("right + translateX(-50%)", Math.round(right.left - st.left) === 230,
+     "x=" + (right.left - st.left));
+  ok("transform 不改变布局宽高", tx.width === base.width && tx.height === base.height,
+     "tx=" + tx.width + "x" + tx.height + " base=" + base.width + "x" + base.height);
+  ok("offsetLeft 相对定位父级，且不受 transform 影响",
+     document.getElementById("base").offsetLeft === 10 &&
+     document.getElementById("tx").offsetLeft === 10 &&
+     document.getElementById("pct").offsetLeft === 10,
+     "base=" + document.getElementById("base").offsetLeft +
+     " tx=" + document.getElementById("tx").offsetLeft +
+     " pct=" + document.getElementById("pct").offsetLeft);
+  ok("offsetTop 不受 translateY 影响",
+     document.getElementById("base").offsetTop === 10 &&
+     document.getElementById("ty").offsetTop === 10,
+     "base=" + document.getElementById("base").offsetTop +
+     " ty=" + document.getElementById("ty").offsetTop);
+  var op = document.getElementById("base").offsetParent;
+  ok("offsetParent 是最近定位祖先", op && op.id === "stage", op ? op.id : "null");
+
+  document.getElementById("out").textContent = lines.join("\n") +
+    "\n\n[transform_translate] 汇总：通过 " + pass + " 项，失败 " + fail + " 项";
+}, 1200);
+</script>
+</body>
+</html>

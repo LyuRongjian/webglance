@@ -1,0 +1,97 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>XMLHttpRequest API</title>
+<style>
+body{font-family:"Microsoft YaHei";font-size:15px;padding:16px}
+h1{font-size:20px}
+#out{white-space:pre-wrap;line-height:1.6}
+</style>
+</head>
+<body>
+<h1>XMLHttpRequest API</h1>
+<div id="out">running…</div>
+<script>
+var pass = 0, fail = 0, lines = [];
+function ok(name, cond, detail) {
+  if (cond) { pass++; lines.push("[OK] " + name); }
+  else { fail++; lines.push("[FAIL] " + name + " :: " + (detail || "")); }
+}
+function out() {
+  document.getElementById("out").textContent = lines.join("\n") +
+    "\n\n[xhr] 汇总：通过 " + pass + " 项，失败 " + fail + " 项";
+}
+var base = "http://127.0.0.1:8123";
+
+ok("XMLHttpRequest 构造器存在", typeof XMLHttpRequest === "function");
+ok("DONE 常量是 4", XMLHttpRequest.DONE === 4);
+
+var x1 = new XMLHttpRequest();
+ok("初始 readyState=0", x1.readyState === 0);
+x1.open("GET", base + "/xhr?name=get", false);
+ok("open 后 readyState=1", x1.readyState === 1);
+x1.setRequestHeader("X-Test", "abc");
+x1.send();
+ok("同步 GET status=200", x1.status === 200, "status=" + x1.status);
+ok("同步 GET readyState=4", x1.readyState === 4);
+var j1 = null;
+try { j1 = JSON.parse(x1.responseText); } catch (e) {}
+ok("responseText 是 JSON", j1 && j1.method === "GET", x1.responseText);
+ok("getResponseHeader('X-Server')", x1.getResponseHeader("X-Server") === "webglance-xhr",
+   String(x1.getResponseHeader("X-Server")));
+ok("getAllResponseHeaders 含 X-Server", /x-server/i.test(x1.getAllResponseHeaders()),
+   x1.getAllResponseHeaders());
+ok("请求头透传 X-Test", j1 && j1["x-test"] === "abc", j1 && j1["x-test"]);
+
+var x2 = new XMLHttpRequest(), asyncLoaded = false, asyncEnd = false;
+x2.open("GET", base + "/xhr?name=async", true);
+x2.onload = function () { asyncLoaded = true; };
+x2.onloadend = function () { asyncEnd = true; };
+x2.send();
+ok("异步 GET onload 触发", asyncLoaded);
+ok("异步 GET onloadend 触发", asyncEnd);
+ok("异步 GET status=200", x2.status === 200, "status=" + x2.status);
+
+var x3 = new XMLHttpRequest();
+x3.open("POST", base + "/xhr", true);
+x3.setRequestHeader("Content-Type", "application/json");
+x3.send(JSON.stringify({ hello: "webglance" }));
+var j3 = null;
+try { j3 = JSON.parse(x3.responseText); } catch (e) {}
+ok("POST 回显 method", j3 && j3.method === "POST", x3.responseText);
+ok("POST 回显 body", j3 && j3.body === '{"hello":"webglance"}', j3 && j3.body);
+ok("POST 回显 Content-Type", j3 && j3["content-type"] === "application/json", j3 && j3["content-type"]);
+
+var x4 = new XMLHttpRequest();
+x4.open("GET", base + "/missing", false);
+x4.send();
+ok("404 status=404", x4.status === 404, "status=" + x4.status);
+ok("404 statusText=Not Found", x4.statusText === "Not Found", x4.statusText);
+
+var x5 = new XMLHttpRequest();
+x5.open("GET", base + "/xhr?json=1", false);
+x5.responseType = "json";
+x5.send();
+ok("responseType=json 解析对象", x5.response && x5.response.method === "GET", typeof x5.response);
+
+var x6 = new XMLHttpRequest(), errHit = false, errEnd = false;
+x6.open("GET", "http://127.0.0.1:9/nope", false);
+x6.onerror = function () { errHit = true; };
+x6.onloadend = function () { errEnd = true; };
+x6.send();
+ok("连接失败触发 onerror", errHit, "readyState=" + x6.readyState);
+ok("连接失败触发 onloadend", errEnd);
+ok("连接失败 status=0", x6.status === 0, "status=" + x6.status);
+
+var x7 = new XMLHttpRequest(), abortHit = false;
+x7.open("GET", base + "/xhr", true);
+x7.onabort = function () { abortHit = true; };
+x7.abort();
+ok("abort 触发 onabort", abortHit);
+ok("abort 后 readyState=4", x7.readyState === 4, "readyState=" + x7.readyState);
+
+out();
+</script>
+</body>
+</html>

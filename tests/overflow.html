@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段9 容器滚动验收</title>
+</head>
+<body style="margin:0; background:#f5f6f8;">
+
+<div style="height:60px; background:#1f2329; color:#ffffff; padding:10px 20px;">
+  阶段9：容器级滚动（overflow:auto）
+</div>
+
+<p style="margin:12px 20px; color:#333333;">
+  下面这个盒子是 overflow:auto，内容比盒子高 4 倍。滚轮压在盒子里时只滚盒子，页面不动。
+</p>
+
+<div id="box" style="margin:12px 20px; width:420px; height:220px; overflow:auto; background:#ffffff; border:1px solid #cccccc; padding:8px;">
+  <div style="height:40px; background:#e8f0fe; color:#1a73e8; padding:8px;">第 1 行（容器内容）</div>
+  <div style="height:40px; background:#fde8e8; color:#c5221f; padding:8px;">第 2 行（容器内容）</div>
+  <div style="height:40px; background:#e6f4ea; color:#137333; padding:8px;">第 3 行（容器内容）</div>
+  <div style="height:40px; background:#fef7e0; color:#b06000; padding:8px;">第 4 行（容器内容）</div>
+  <div style="height:40px; background:#f3e8fd; color:#8430ce; padding:8px;">第 5 行（容器内容）</div>
+  <div style="height:40px; background:#e8f0fe; color:#1a73e8; padding:8px;">第 6 行（容器内容）</div>
+  <div style="height:40px; background:#fde8e8; color:#c5221f; padding:8px;">第 7 行（容器内容）</div>
+  <div style="height:40px; background:#e6f4ea; color:#137333; padding:8px;">第 8 行（容器内容）</div>
+  <div style="height:40px; background:#fef7e0; color:#b06000; padding:8px;">第 9 行（容器内容）</div>
+  <div style="height:40px; background:#f3e8fd; color:#8430ce; padding:8px;">第 10 行（容器内容）</div>
+  <div style="height:40px; background:#e8f0fe; color:#1a73e8; padding:8px;">第 11 行（容器内容）</div>
+  <div style="height:40px; background:#fde8e8; color:#c5221f; padding:8px;">第 12 行（容器内容）</div>
+  <div style="height:40px; background:#e6f4ea; color:#137333; padding:8px;">第 13 行（容器内容）</div>
+  <div style="height:40px; background:#fef7e0; color:#b06000; padding:8px;">第 14 行（容器内容）</div>
+  <div style="height:40px; background:#f3e8fd; color:#8430ce; padding:8px;">第 15 行（容器内容）</div>
+  <div style="height:40px; background:#e8f0fe; color:#1a73e8; padding:8px;">第 16 行（容器内容）</div>
+  <div style="height:40px; background:#fde8e8; color:#c5221f; padding:8px;">第 17 行（容器内容）</div>
+  <div style="height:40px; background:#e6f4ea; color:#137333; padding:8px;">第 18 行（容器内容）</div>
+  <div style="height:40px; background:#fef7e0; color:#b06000; padding:8px;">第 19 行（容器内容）</div>
+  <div style="height:40px; background:#f3e8fd; color:#8430ce; padding:8px;">第 20 行（容器内容）</div>
+</div>
+
+<p style="margin:12px 20px;">下面是页面自己的长内容，用来区分"滚容器"和"滚整页"：容器吃了滚轮时这一段不许动。</p>
+
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 1</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 2</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 3</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 4</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 5</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 6</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 7</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 8</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 9</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 10</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 11</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 12</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 13</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 14</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 15</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 16</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 17</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 18</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 19</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 20</div>
+
+</body>
+</html>

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>阶段37 HTTP B</title>
+<style>
+body { margin: 24px; background: #fff8e8; color: #3b2a10; font-family: "Microsoft YaHei", sans-serif; }
+h1 { color: #a15c00; }
+button { font-size: 16px; padding: 8px 14px; margin: 6px 0; }
+</style>
+</head>
+<body>
+<h1>阶段37 HTTP B</h1>
+<p id="loc">location: 计算中</p>
+<p>
+<button id="back">history.back() → A</button>
+</p>
+<p>
+<button id="assign">location.assign → A</button>
+</p>
+<script>
+document.getElementById('loc').textContent =
+  'location: ' + location.href + ' | search=' + location.search + ' | length=' + history.length;
+document.getElementById('back').onclick = function () { history.back(); };
+document.getElementById('assign').onclick = function () { location.assign('s37_http.html?from=b'); };
+</script>
+</body>
+</html>

@@ -1,0 +1,33 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>window bridge</title>
+<style>body{font-family:"Microsoft YaHei";font-size:15px;padding:16px;background:#f6f7f9}#out{white-space:pre-wrap;line-height:1.7}</style>
+</head>
+<body>
+<h1>miniEle 窗口控制出口</h1>
+<div id="out">running…</div>
+<script>
+var pass = 0, fail = 0, lines = [];
+function ok(name, cond, detail) {
+  if (cond) { pass++; lines.push("[OK] " + name); }
+  else { fail++; lines.push("[FAIL] " + name + " :: " + (detail || "")); }
+}
+function finish() {
+  document.getElementById('out').textContent = lines.join("\n") +
+    "\n\n[window-api] 汇总：通过 " + pass + " 项，失败 " + fail + " 项";
+}
+ok("windowMinimize 是函数", typeof miniEle.windowMinimize === "function");
+ok("windowMaximize 是函数", typeof miniEle.windowMaximize === "function");
+ok("windowSetSize 是函数", typeof miniEle.windowSetSize === "function");
+Promise.all([miniEle.windowIsMaximized(), miniEle.windowWidth(), miniEle.windowHeight()])
+  .then(function (v) {
+    ok("isMaximized 返回布尔", typeof v[0] === "boolean", String(v[0]));
+    ok("width/height 返回数字", typeof v[1] === "number" && typeof v[2] === "number", v[1] + "/" + v[2]);
+    finish();
+  }).catch(function (e) {
+    ok("窗口出口不抛错", false, String(e));
+    finish();
+  });
+</script>
+</body>
+</html>

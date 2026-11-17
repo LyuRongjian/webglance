@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段17 第二片：DOM 核心 API（Vue 3 增删改查）</title>
+<style>
+  body { margin: 0; font-family: "Microsoft YaHei"; background: #fbfbfb; }
+  #bar { background: #37291f; color: #ffffff; padding: 10px 14px; font-size: 14px; }
+  #app { padding: 14px; }
+  h2 { font-size: 16px; margin: 0 0 8px 0; }
+  li { font-size: 14px; margin: 4px 0; }
+  button { font-size: 13px; margin-left: 6px; padding: 1px 8px; }
+  #add { display: block; width: 170px; margin: 10px 0 4px 0; padding: 6px 8px; font-size: 14px; }
+  #delLast { display: block; width: 170px; margin: 4px 0; padding: 6px 8px; font-size: 14px; }
+  .box { margin: 12px 14px 0 14px; font-size: 13px; color: #37291f; background: #efefef; padding: 8px 10px; }
+</style>
+</head>
+<body>
+<div id="bar">阶段17 第二片：createElement / appendChild / removeChild / textContent / innerHTML / &lt;template&gt;.content</div>
+
+<div id="app">
+  <h2>Vue 3 挂载后按状态增删</h2>
+  <ul id="list">
+    <li v-for="(it, i) in items" :key="it">{{ it }}<button @click="del(i)">删</button></li>
+  </ul>
+  <button id="add" @click="add">加一项</button>
+  <button id="delLast" @click="delLast">删最后一项</button>
+  <span id="cnt">（还没点过）</span>
+</div>
+
+<div class="box" id="vue-readout">（Vue 读数：等微任务）</div>
+<div class="box" id="api-readout">（DOM API 读数）</div>
+
+<!-- 第一片做出的外链脚本能力：这段 158 KB 的 UMD 走 <script src>，读本地文件 -->
+<script src="vendor/vue.global.prod.js"></script>
+<script>
+  var vueOut = document.getElementById('vue-readout');
+  try {
+    var app = Vue.createApp({
+      data: function () { return { items: ['甲', '乙', '丙'], clicks: 0 }; },
+      methods: {
+        add: function () {
+          this.clicks++;
+          this.items.push('新' + this.items.length);
+          var cnt = document.getElementById('cnt');
+          if (cnt) cnt.textContent = '已点 ' + this.clicks + ' 次';
+          console.log('[dom_core] 按钮 add 第 ' + this.clicks + ' 次');
+        },
+        del: function (i) {
+          this.clicks++;
+          console.log('[dom_core] 按钮 del(' + i + ') 第 ' + this.clicks + ' 次');
+          this.items.splice(i, 1);
+        },
+        delLast: function () {
+          this.clicks++;
+          if (this.items.length) this.items.pop();
+          var cnt = document.getElementById('cnt');
+          if (cnt) cnt.textContent = '已点 ' + this.clicks + ' 次';
+          console.log('[dom_core] 按钮 delLast 第 ' + this.clicks + ' 次');
+        }
+      }
+    });
+    var vm = app.mount('#app');
+    window.__vm = vm;
+
+    /* 不点按钮、直接改状态：Vue 把 patch 排在微任务里，
+     * 所以这几笔改动要等 $nextTick 才落到 DOM——正好一次性检验
+     * 节点移除（splice）、节点插入（push）、文本更新（nodeValue / textContent）。 */
+    vm.items.splice(0, 1);   /* 删掉第一项「甲」 */
+    vm.items.push('丁');      /* 末尾加一项 */
+    vm.items.push('戊');
+
+    vm.$nextTick(function () {
+      try {
+        var list = document.getElementById('list');
+        var n = list.childNodes.length;
+        var texts = [];
+        for (var i = 0; i < n; i++) {
+          var li = list.childNodes[i];
+          texts.push(li.firstChild ? li.firstChild.nodeValue : '?');
+        }
+        vueOut.textContent = 'patch 后 DOM：' + n + ' 个 <li> → ' + texts.join(' / ') +
+                             '　（Vue 状态 ' + vm.items.join('/') + '）';
+        console.log('[dom_core] Vue patch 后 ' + n + ' 个 <li>：' + texts.join('/'));
+      } catch (e) {
+        vueOut.textContent = '读数抛异常：' + e.message;
+      }
+    });
+
+    console.error('[dom_core] 版本 = ' + Vue.version);
+  } catch (err) {
+    vueOut.textContent = '挂载抛异常：' + err.message;
+    console.error('[dom_core] 挂载抛异常：' + (err.stack || err.message));
+  }
+</script>
+<script>
+  /* 纯 DOM API：不依赖 Vue，脚本里同步做完就能读到结果 */
+  var apiOut = document.getElementById('api-readout');
+  try {
+    var box = document.createElement('div');
+    box.className = 'probe';
+    var t1 = document.createTextNode('文本一');
+    var c1 = document.createComment('注释');
+    box.appendChild(t1);
+    box.appendChild(c1);
+
+    var span = document.createElement('span');
+    span.textContent = '克隆源';
+    box.appendChild(span);
+    var copy = span.cloneNode(true);
+    box.appendChild(copy);
+
+    var second = document.createElement('span');
+    second.textContent = '插到最前';
+    box.insertBefore(second, box.firstChild);
+
+    var html = box.innerHTML;
+    var count = box.childNodes.length;
+    var tagFirst = box.firstChild ? box.firstChild.nodeName : '?';
+
+    /* innerHTML 回写：把同一段 HTML 再塞回去，读出来长度应一模一样 */
+    box.innerHTML = '<b>粗</b><i>斜</i>';
+    var after = box.innerHTML;
+
+    /* <template>：content 是片段，innerHTML 写的是片段内容 */
+    var tpl = document.createElement('template');
+    tpl.innerHTML = '<p>模板里的</p>';
+    var tplCount = tpl.content ? tpl.content.childNodes.length : -1;
+
+    apiOut.textContent = '子节点 ' + count + ' 个（首个 ' + tagFirst + '）｜innerHTML 往返 ' +
+                         html.length + '→' + after.length + '｜template.content 子节点 ' + tplCount;
+    console.log('[dom_core] 子节点 ' + count + '｜innerHTML ' + html.length + '→' + after.length +
+                '｜template ' + tplCount);
+  } catch (err) {
+    apiOut.textContent = 'DOM API 抛异常：' + err.message;
+    console.error('[dom_core] DOM API 抛异常：' + (err.stack || err.message));
+  }
+</script>
+</body>
+</html>

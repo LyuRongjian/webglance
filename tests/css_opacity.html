@@ -1,0 +1,37 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>opacity</title>
+<style>
+body{margin:0;padding:20px;font-family:"Microsoft YaHei";font-size:14px;background:#fff;color:#000}
+h1{font-size:18px;margin:0 0 10px 0}
+.box{width:160px;height:54px;margin:8px 0;background:#ff0000}
+.half{opacity:0.5}
+.zero{opacity:0}
+.half .inner{background:#0000ff;width:80px;height:30px}
+#out{white-space:pre-wrap;line-height:1.7;margin-top:14px}
+</style>
+</head>
+<body>
+<h1>opacity 子集</h1>
+<div class="box half" id="half"><div class="inner" id="inner"></div></div>
+<div class="box" id="full"></div>
+<div class="box zero" id="zero"></div>
+<div id="out">running…</div>
+<script>
+var pass=0, fail=0, lines=[];
+function ok(n,c,d){ if(c){pass++;lines.push("[OK] "+n);} else {fail++;lines.push("[FAIL] "+n+" :: "+(d||""));} }
+setTimeout(function(){
+  var half=getComputedStyle(document.getElementById('half')).opacity;
+  var inner=getComputedStyle(document.getElementById('inner')).opacity;
+  var full=getComputedStyle(document.getElementById('full')).opacity;
+  var zero=getComputedStyle(document.getElementById('zero')).opacity;
+  ok("opacity:0.5 读回 0.5", half === "0.5", half);
+  ok("子元素自身 opacity 仍是 1", inner === "1", inner);
+  ok("未声明时 opacity 为 1", full === "1", full);
+  ok("opacity:0 读回 0", zero === "0", zero);
+  lines.push("汇总：通过 "+pass+" 项，失败 "+fail+" 项");
+  document.getElementById('out').textContent = lines.join("\n");
+}, 40);
+</script>
+</body>
+</html>

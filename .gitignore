@@ -1,0 +1,29 @@
+# 构建产物（exe / .o / .a / 取证 PNG 与日志，共约 175 MB）
+/build/
+/build_simd/
+/build_gc/
+/build_both/
+
+# 用户自带的工具链（约 1.5 GB，不入库）及其压缩包
+/codeblocks-25.03mingw-nosetup/
+/codeblocks-25.03mingw-nosetup.zip
+
+# 第三方源码压缩包（源码本体已 vendor 在 deps/<lib>/ 下）
+/deps/_download/
+
+# CMake 与编辑器残留
+CMakeCache.txt
+CMakeFiles/
+*.user
+.vscode/
+.idea/
+
+# 第三方准入语料（含 node_modules / dist / 嵌套 .git，按 tests/real-project-admission.md 重建）
+/tests/corpus/
+
+# 杂项
+*.tmp
+Thumbs.db
+
+# 调试构建（无 strip，约 500 MB）
+/build_dbg/

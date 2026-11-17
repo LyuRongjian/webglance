@@ -1,0 +1,93 @@
+# webglance
+
+webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是做另一个 Chromium，而是在**不需要 Chromium 级完整兼容**的嵌入场景里替代 WebView2 / 系统 WebView：
+
+- 管理后台、内部工具、数据看板；
+- Vue / React 等现代 SPA；
+- 以内容展示为主的现代网页；
+- 需要单文件、可控体积、可诊断的桌面外壳。
+
+它是 `mini-ele` 引擎的独立分支：litehtml + Lexbor + QuickJS + SDL3 + olive.c + Clay + WAMR。继承的是已验证的渲染、JS、网络和桌面壳能力；从这一版开始，项目目标、品牌、构建产物和路线都归 webglance。
+
+## 当前状态
+
+- 基线：`mini-ele` 阶段 42（gzip 响应解压），源提交 `754895b`。
+- 首次构建：`build\webglance.exe`，约 11.99 MB。
+- 三套自检：`--selftest-js`、`--selftest-ui`、`--selftest-tray`。
+- 已继承：HTML/CSS 布局与绘制、ESM、fetch/XHR、302/charset、gzip、CSS 变量/grid/flex、SVG 基础、Canvas 2D、WASM SIMD/GC、多标签、托盘、Eruda 面板、便携打包。
+
+## 兼容性契约
+
+“现代 Web 的主流网页能跑”按三层解释，避免把目标误读成“和 Chromium 一样”：
+
+- **A 层，必须可用**：现代管理后台/SPA 的常见栈。ES2020、ESM、fetch/XHR、表单、history/hash 路由、CSS 变量/flex/grid、SVG、Canvas 2D、localStorage/sessionStorage、外部样式与脚本、gzip、UTF-8/GBK 页面。
+- **B 层，尽快补齐**：外部 `@font-face`（尤其 woff2）、统一且可持久化的 cookie jar、WebSocket、CORS 预检、缓存、iframe、`position: sticky`、阴影/滤镜/动画过渡、窗口消息桥。
+- **C 层，明确后置**：WebGL、WebAudio、WebRTC、IndexedDB、Workers/Service Worker、成熟音视频、完整 CDP 调试。
+
+不在范围内：像素级复刻 Chromium、DRM/受保护媒体、依赖 Chromium 私有 API 的页面、完整 DevTools 协议。详细清单见 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)。
+
+## 快速开始
+
+构建期暂时复用本机 `mini-ele` 的 Code::Blocks MinGW；也可以设置 `WEBGLANCE_MINGW_BIN` 指向自己的 `MinGW\bin`。
+
+```powershell
+Set-Location C:\Users\LyuRongjian\Projects\webglance
+. .\build.ps1
+```
+
+运行：
+
+```powershell
+.\build\webglance.exe --html .\index.html
+.\build\webglance.exe --html .\index.html --dump frame.png --width 1000 --height 700
+```
+
+自检要从 `build` 目录跑，脚本里的相对路径按这个目录设计：
+
+```powershell
+Set-Location .\build
+.\webglance.exe --selftest-js --width 400 --height 300
+.\webglance.exe --selftest-ui --width 900 --height 700
+.\webglance.exe --selftest-tray
+```
+
+打包：
+
+```powershell
+.\tools\package.ps1
+```
+
+产物在 `build\webglance-0.1.0-win64.zip` 与 `build\dist\`。
+
+## 目录
+
+```text
+webglance/
+  src/                引擎与 Win32 外壳
+  deps/               vendored 第三方源码（litehtml/lexbor/quickjs/SDL3/...）
+  tests/              页面夹具、验收脚本与三套自检入口
+  tools/              打包、安装、崩溃符号化
+  docs/
+    COMPATIBILITY.md  兼容性分级与已知缺口
+    heritage/         继承自 mini-ele 的原始 README/架构/路线/准入记录
+  CMakeLists.txt      构建定义（目标 webglance）
+  build.ps1           一键构建
+```
+
+`docs/heritage/` 保留 mini-ele 的原始工程记录，用于追溯阶段实现与验收证据；它不是 webglance 当前产品的说明。两者冲突时，以根目录 README、`docs/COMPATIBILITY.md` 和 `ROADMAP.md` 为准。
+
+## 下一步
+
+当前最重要的不是继续补零散 CSS，而是把“能替代 WebView”这件事补成产品能力：
+
+1. 稳定的嵌入 API（C ABI / 子窗口 / 导航 / 尺寸 / JS 求值 / 事件回调）；
+2. HTTP cookie 与 `document.cookie` 统一，并跨进程持久化；
+3. woff2 / 外部字体、WebSocket、CORS 等主流站点高频缺口；
+4. `window.open` / `postMessage` 的窗口与消息桥；
+5. 以真实站点和管理后台组成固定验收集。
+
+详见 [ROADMAP.md](ROADMAP.md)。
+
+## 第三方与许可
+
+第三方组件及版本记录见 `deps/VERSIONS.md`。各组件按自己的许可证分发；打包脚本会生成 `licenses/`。webglance 自身源码的许可尚未单独声明，发布前需要补齐。

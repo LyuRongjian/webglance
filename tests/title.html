@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段15 · 标题与滚动位置</title>
+<style>
+body { margin:0; font-family:"Microsoft YaHei"; background:#F5F6F8; color:#1F2329; }
+.hdr { background:#1F2329; color:#FFFFFF; padding:10px 16px; font-size:18px; }
+.card { background:#FFFFFF; margin:12px 16px; padding:14px 16px; border-radius:8px; }
+h2 { margin:0 0 8px 0; font-size:16px; color:#1F2329; }
+p  { margin:6px 0; font-size:14px; color:#4E5969; }
+.k  { font-size:14px; color:#C0392B; margin:6px 0; }
+.hint { font-size:12px; color:#86909C; }
+.b  { display:inline-block; padding:6px 12px; margin-right:8px; background:#1668DC;
+      color:#FFFFFF; border-radius:4px; font-size:13px; }
+.s  { height:150px; margin:10px 16px; border-radius:8px; font-size:14px;
+      padding:10px 16px; color:#FFFFFF; }
+</style>
+</head>
+<body>
+<div class="hdr">阶段15：document.title 跟随 + 重载后滚动位置保持</div>
+
+<div class="card">
+  <h2>1. 标题跟随（窗口标题栏）</h2>
+  <p class="k" id="cur">title = 阶段15 · 标题与滚动位置</p>
+  <div class="b" id="b1">追加计数</div>
+  <div class="b" id="b2">改成固定串</div>
+  <div class="b" id="b3">清空标题</div>
+  <p class="hint">点完后看窗口标题栏：它应当跟着变。清空后回落到启动参数里的兜底标题。</p>
+</div>
+
+<div class="card">
+  <h2>2. 滚动位置保持</h2>
+  <p class="k" id="pos">scrollTop = 0</p>
+  <p>滚到中间再按 <b>F5</b>：位置应当保持。用 <b>Ctrl+O</b> 换一页则从顶上开始。</p>
+  <p class="hint">这里故意做长，下面十段每段 150px。</p>
+</div>
+
+<div class="s" style="background:#E74C3C">段 1</div>
+<div class="s" style="background:#E67E22">段 2</div>
+<div class="s" style="background:#F1C40F">段 3</div>
+<div class="s" style="background:#2ECC71">段 4</div>
+<div class="s" style="background:#1ABC9C">段 5</div>
+<div class="s" style="background:#3498DB">段 6</div>
+<div class="s" style="background:#9B59B6">段 7</div>
+<div class="s" style="background:#34495E">段 8</div>
+<div class="s" style="background:#95A5A6">段 9</div>
+<div class="s" style="background:#C0392B">段 10　（到底了）</div>
+
+<script>
+var n = 0;
+var cur = document.getElementById('cur');
+
+function show() {
+  cur.textContent = 'title = ' + (document.title === '' ? '(空)' : document.title);
+}
+
+document.getElementById('b1').addEventListener('click', function () {
+  n = n + 1;
+  document.title = '阶段15 · 标题与滚动位置 #' + n;
+  show();
+});
+
+document.getElementById('b2').addEventListener('click', function () {
+  document.title = '固定标题';
+  show();
+});
+
+document.getElementById('b3').addEventListener('click', function () {
+  document.title = '';
+  show();
+});
+
+document.getElementById('pos').addEventListener('scroll', function () {
+});
+
+document.addEventListener('scroll', function () {
+  document.getElementById('pos').textContent =
+    'scrollTop = ' + document.scrollingElement.scrollTop;
+});
+
+show();
+document.getElementById('pos').textContent =
+  'scrollTop = ' + document.scrollingElement.scrollTop;
+</script>
+</body>
+</html>

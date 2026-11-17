@@ -1,0 +1,44 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Element card flex</title>
+<style>
+body{font-family:"Microsoft YaHei";font-size:15px;padding:16px;background:#eef1f4}
+#out{white-space:pre-wrap;line-height:1.6;margin-top:12px}
+.el-card{display:flex;flex-direction:column;width:400px;background:#fff;border-radius:4px;
+  box-shadow:0 1px 2px rgba(0,0,0,.1)}
+.el-card__header{padding:10px 16px;border-bottom:1px solid #ebeef5}
+.el-card__body{display:block;padding:16px}
+.el-input__wrapper{display:block;width:160px;height:32px;line-height:30px;padding:0 10px;
+  background:#fff;box-shadow:inset 0 0 0 1px #dcdfe6}
+</style>
+</head>
+<body>
+<h1>Element Plus 卡片/输入框降级</h1>
+<div class="el-card" id="card">
+  <div class="el-card__header">当前角色：admin</div>
+  <div class="el-card__body"><div class="el-input__wrapper" id="inp">管理员角色</div></div>
+</div>
+<div id="out">running…</div>
+<script>
+var pass = 0, fail = 0, lines = [];
+function ok(name, cond, detail) {
+  if (cond) { pass++; lines.push("[OK] " + name); }
+  else { fail++; lines.push("[FAIL] " + name + " :: " + (detail || "")); }
+}
+setTimeout(function () {
+  var card = document.getElementById("card");
+  var body = card.querySelector(".el-card__body");
+  var inp = document.getElementById("inp");
+  var cr = card.getBoundingClientRect();
+  var br = body.getBoundingClientRect();
+  var st = getComputedStyle(inp);
+  ok("卡片有自动高度", cr.height > 60, "height=" + cr.height);
+  ok("卡片 body 有高度", br.height > 30, "height=" + br.height);
+  ok("输入框补 1px 实线边框", st.borderTopWidth === "1px",
+     st.borderTopWidth + " style=" + st.borderTopStyle);
+  document.getElementById("out").textContent = lines.join("\n") +
+    "\n\n[card] 汇总：通过 " + pass + " 项，失败 " + fail + " 项";
+}, 1200);
+</script>
+</body>
+</html>

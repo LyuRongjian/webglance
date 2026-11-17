@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段15 · 滚动搬像素（blit-scroll）</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #f4f6f8; font-family: "Microsoft YaHei", sans-serif; }
+  .top { background: #1f2933; color: #ffffff; padding: 16px 20px; }
+  .top h1 { margin: 0; font-size: 20px; }
+  .top p { margin: 6px 0 0 0; font-size: 13px; color: #cbd5e1; }
+  .wrap { padding: 14px 20px 24px 20px; }
+  .band { height: 150px; margin-bottom: 14px; border-radius: 8px; padding: 12px 16px; color: #ffffff; font-size: 15px; }
+  .b1 { background: #2f80ed; }
+  .b2 { background: #27ae60; }
+  .b3 { background: #9b51e0; }
+  .b4 { background: #eb5757; }
+  .b5 { background: #f2994a; }
+  .b6 { background: #56ccf2; color: #0b3b4a; }
+  .b7 { background: #6fcf97; color: #0b3b2a; }
+  .b8 { background: #828282; }
+  .b9 { background: #2d9cdb; }
+  .b10 { background: #bb6bd9; }
+  .b11 { background: #219653; }
+  .b12 { background: #f2c94c; color: #3d2e00; }
+  .band b { font-size: 17px; }
+  .end { color: #64748b; font-size: 13px; text-align: center; padding: 12px 0 20px 0; }
+</style>
+</head>
+<body>
+<div class="top">
+  <h1>阶段15 第二片：滚动搬像素（blit-scroll）</h1>
+  <p>整页滚动时先把已有像素按位移搬一次，只重画露出来的那一条；页面上没有脚本，滚动不会改动 DOM。</p>
+</div>
+<div class="wrap">
+  <div class="band b1"><b>段 1</b><br>滚动向上 → 第 y 行取原来的第 y+dy 行，底部补一条。</div>
+  <div class="band b2"><b>段 2</b><br>这一块文字是用来看"搬完之后有没有抖"的：如果搬错，字会整体偏上或偏下 dy 个像素。</div>
+  <div class="band b3"><b>段 3</b><br>三种颜色区域之间没有渐变，边界错一行都很显眼。</div>
+  <div class="band b4"><b>段 4</b><br>红块用来对照：整屏重绘时它是 #eb5757，帧缓冲里是 0x005757EB。</div>
+  <div class="band b5"><b>段 5</b><br>橙块。</div>
+  <div class="band b6"><b>段 6</b><br>浅蓝块，深色字。</div>
+  <div class="band b7"><b>段 7</b><br>浅绿块，深色字。</div>
+  <div class="band b8"><b>段 8</b><br>灰块。</div>
+  <div class="band b9"><b>段 9</b><br>深蓝块。</div>
+  <div class="band b10"><b>段 10</b><br>紫块。</div>
+  <div class="band b11"><b>段 11</b><br>深绿块。</div>
+  <div class="band b12"><b>段 12</b><br>黄块，最后一段；滚到底时它应该完整停在视口底部。</div>
+  <div class="end">文档结束 · 这一页共 12 段，总高约 2200 px</div>
+</div>
+</body>
+</html>

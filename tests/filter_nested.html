@@ -1,0 +1,43 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>filter nested</title>
+<style>
+body{margin:0;padding:16px;font-family:"Microsoft YaHei";font-size:14px;background:#fff;color:#222}
+.wrap{width:220px;height:64px;border:1px solid #bbb;background:#ffffff}
+.red{width:120px;height:24px;background:#e53935;margin:8px}
+.gray{filter:grayscale(100%)}
+.weak{filter:invert(80%)}
+#out{white-space:pre-wrap;line-height:1.7;margin-top:14px}
+</style>
+</head>
+<body>
+<h1>嵌套 filter</h1>
+<div class="wrap" id="grayWrap">
+  <div class="red gray" id="grayBox">灰化子元素</div>
+</div>
+<div class="wrap" id="weakWrap">
+  <div class="red weak" id="weakBox">反色子元素</div>
+</div>
+<div class="wrap" id="plainWrap">
+  <div class="red" id="plainBox">普通子元素</div>
+</div>
+<div id="out">running…</div>
+<script>
+var pass = 0, fail = 0, lines = [];
+function ok(name, cond, detail) {
+  if (cond) { pass++; lines.push("[OK] " + name); }
+  else { fail++; lines.push("[FAIL] " + name + " :: " + (detail || "")); }
+}
+setTimeout(function () {
+  var g = getComputedStyle(document.getElementById("grayBox")).filter;
+  var w = getComputedStyle(document.getElementById("weakBox")).filter;
+  var p = getComputedStyle(document.getElementById("plainBox")).filter;
+  ok("子元素 grayscale 计算值", g === "grayscale(100%)", g);
+  ok("子元素 invert 计算值", w === "invert(80%)", w);
+  ok("普通子元素 filter 为空", p === "" || p === "none", p);
+  lines.push("[filter_nested] 汇总：通过 " + pass + " 项，失败 " + fail + " 项");
+  document.getElementById("out").textContent = lines.join("\n");
+}, 60);
+</script>
+</body>
+</html>

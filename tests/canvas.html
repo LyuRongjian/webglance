@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段14：canvas 2D</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #F5F6F8; }
+  body { font-family: "Microsoft YaHei", sans-serif; color: #222; }
+  .bar { background: #1F2A37; color: #E8EDF3; padding: 10px 16px; font-size: 15px; }
+  .bar small { color: #A9B6C6; margin-left: 8px; }
+  .wrap { padding: 12px 16px; }
+  .card { background: #fff; border: 1px solid #DCE2E9; border-radius: 6px; padding: 10px 12px; margin-bottom: 12px; }
+  .card h3 { margin: 0 0 8px 0; font-size: 14px; color: #38495C; font-weight: 600; }
+  canvas { display: block; width: 420px; height: 200px; background: #FFFFFF; border: 1px solid #E4E9EF; }
+  .note { font-size: 12px; color: #6B7A8C; margin-top: 6px; line-height: 1.6; }
+  .read { font-size: 12px; color: #33475B; margin-top: 6px; }
+</style>
+</head>
+<body>
+<div class="bar">阶段14：canvas 2D<small>canvas_ity 位图 · 画布由本外壳贴回页面</small></div>
+<div class="wrap">
+
+  <div class="card">
+    <h3>1. 基础图形（矩形 / 路径 / 圆弧 / 线宽 / 透明度 / 文字）</h3>
+    <canvas id="cv1" width="420" height="200"></canvas>
+  </div>
+
+  <div class="card">
+    <h3>2. 动画（requestAnimationFrame 每帧清屏重画，DOM 不动）</h3>
+    <canvas id="cv4" width="420" height="200"></canvas>
+    <div id="df" class="read">df:</div>
+  </div>
+
+  <div class="card">
+    <h3>3. 变换、裁剪与拼贴（save/restore · rotate · clip · drawImage）</h3>
+    <canvas id="cv2" width="420" height="200"></canvas>
+    <div id="d2" class="read">d2:</div>
+  </div>
+
+  <div class="card">
+    <h3>4. 像素读写与文本度量（getImageData / putImageData / measureText）</h3>
+    <canvas id="cv3" width="420" height="200"></canvas>
+    <div id="d3" class="read">d3:</div>
+  </div>
+
+  <div class="note">
+    第一片只做纯色画笔：渐变（createLinearGradient 等）、阴影、globalCompositeOperation 都还没有。
+    画布尺寸取 <b>width/height 属性</b>（缺省 300×150），CSS 尺寸决定它贴在页面上多大。
+  </div>
+</div>
+
+<canvas id="src" width="64" height="64" style="display:none"></canvas>
+
+<script>
+function cv(id){ return document.getElementById(id); }
+
+/* ---------- 卡片 1：基础图形 ---------- */
+var c1 = cv('cv1');
+var x1 = c1.getContext('2d');
+
+x1.fillStyle = '#1F2A37';
+x1.fillRect(0, 0, 420, 30);
+
+x1.fillStyle = '#2E86C1';
+x1.fillRect(16, 48, 90, 56);
+
+x1.strokeStyle = '#E74C3C';
+x1.lineWidth = 3;
+x1.strokeRect(16, 48, 90, 56);
+
+x1.beginPath();
+x1.moveTo(132, 104);
+x1.lineTo(196, 48);
+x1.lineTo(196, 104);
+x1.closePath();
+x1.fillStyle = '#27AE60';
+x1.fill();
+
+x1.beginPath();
+x1.arc(250, 76, 30, 0, Math.PI * 2, false);
+x1.fillStyle = '#F1C40F';
+x1.fill();
+x1.strokeStyle = '#8E44AD';
+x1.lineWidth = 4;
+x1.stroke();
+
+x1.globalAlpha = 0.45;
+x1.fillStyle = '#34495E';
+x1.fillRect(300, 48, 100, 56);
+x1.globalAlpha = 1;
+
+x1.beginPath();
+x1.moveTo(16, 130);
+x1.quadraticCurveTo(120, 176, 210, 130);
+x1.bezierCurveTo(270, 100, 330, 176, 404, 130);
+x1.strokeStyle = '#16A085';
+x1.lineWidth = 2;
+x1.lineCap = 'round';
+x1.stroke();
+
+x1.font = '18px sans-serif';
+x1.textAlign = 'left';
+x1.textBaseline = 'middle';
+x1.fillStyle = '#FFFFFF';
+x1.fillText('canvas 2D', 12, 16);
+
+x1.font = '13px sans-serif';
+x1.fillStyle = '#33475B';
+x1.fillText('矩形 / 路径 / 圆弧 / 线宽 / 透明度', 16, 168);
+
+/* ---------- 卡片 2：逐帧动画 ---------- */
+var a4 = cv('cv4').getContext('2d');
+var fr = 0;
+function frame(){
+  fr++;
+  a4.fillStyle = '#1F2A37';
+  a4.fillRect(0, 0, 420, 200);            /* 每帧整块重涂：不做增量，最省事 */
+
+  var a = fr * 0.10;
+  a4.fillStyle = '#2E86C1';
+  a4.beginPath();
+  a4.arc(210 + 96 * Math.cos(a), 100 + 58 * Math.sin(a), 22, 0, Math.PI * 2, false);
+  a4.fill();
+
+  a4.strokeStyle = '#F1C40F';
+  a4.lineWidth = 8;
+  a4.beginPath();
+  a4.arc(210, 100, 78, a, a + 1.1, false);
+  a4.stroke();
+
+  a4.font = '15px sans-serif';
+  a4.fillStyle = '#E8EDF3';
+  a4.textBaseline = 'top';
+  a4.fillText('每帧 fillRect 整屏重涂 + 圆点绕行', 12, 12);
+
+  /* DOM 只每 30 帧动一次：文本一改就要重建渲染树，不能每帧都干 */
+  if(fr % 30 === 0) document.getElementById('df').textContent = 'df: 帧 ' + fr;
+  requestAnimationFrame(frame);
+}
+frame();
+
+/* ---------- 卡片 3：变换 + 裁剪 + 拼贴 ---------- */
+var c2 = cv('cv2');
+var x2 = c2.getContext('2d');
+
+/* 先在一个隐藏画布上画"源图"，后面用 drawImage 拼过来（只允许画布当源） */
+var csrc = cv('src');
+var xs = csrc.getContext('2d');
+xs.fillStyle = '#F4D03F';
+xs.fillRect(0, 0, 64, 64);
+xs.fillStyle = '#2E86C1';
+xs.fillRect(0, 0, 32, 32);
+xs.fillStyle = '#E74C3C';
+xs.beginPath();
+xs.arc(40, 40, 18, 0, Math.PI * 2, false);
+xs.fill();
+
+/* 左半：旋转 + restore 回滚（两块分开摆，一眼能看出后一块没被旋转） */
+x2.save();
+x2.translate(64, 74);
+x2.rotate(-0.35);
+x2.fillStyle = '#5D6D7E';
+x2.fillRect(-40, -26, 80, 52);
+x2.restore();
+
+x2.fillStyle = '#5D6D7E';
+x2.fillRect(124, 48, 80, 52);   /* 回滚后不再旋转 */
+
+/* 中右：拼贴（原尺寸 + 放大） */
+x2.drawImage(csrc, 176, 24);
+x2.drawImage(csrc, 260, 24, 96, 96);
+x2.drawImage(csrc, 260, 132, 48, 48);
+
+/* 右侧：裁剪区里画一条超出的粗线 */
+x2.save();
+x2.beginPath();
+x2.rect(372, 24, 36, 96);
+x2.clip();
+x2.strokeStyle = '#8E44AD';
+x2.lineWidth = 10;
+x2.beginPath();
+x2.moveTo(356, 60);
+x2.lineTo(424, 96);
+x2.stroke();
+x2.restore();
+
+x2.strokeStyle = '#DCE2E9';
+x2.lineWidth = 1;
+x2.strokeRect(372, 24, 36, 96);
+
+/* 裁剪的**数值**证据：框内那一点应该有紫色，框外右边那一点应该还是透明的 */
+var inClip  = x2.getImageData(390, 80, 1, 1).data;
+var outClip = x2.getImageData(412, 80, 1, 1).data;
+
+x2.font = '12px sans-serif';
+x2.fillStyle = '#33475B';
+x2.textBaseline = 'top';
+x2.fillText('rotate → restore', 34, 152);
+x2.fillText('drawImage', 176, 152);
+x2.fillText('clip', 360, 128);
+
+/* ---------- 卡片 3：像素读写 + 文本度量 ---------- */
+var c3 = cv('cv3');
+var x3 = c3.getContext('2d');
+
+x3.fillStyle = '#FFFFFF';
+x3.fillRect(0, 0, 420, 200);
+
+/* 三个色块，然后读回像素验证通道顺序 */
+x3.fillStyle = '#E74C3C';
+x3.fillRect(24, 24, 64, 64);
+x3.fillStyle = '#27AE60';
+x3.fillRect(104, 24, 64, 64);
+x3.fillStyle = '#2E86C1';
+x3.fillRect(184, 24, 64, 64);
+
+var px = x3.getImageData(40, 40, 1, 1);
+var px2 = x3.getImageData(120, 40, 1, 1);
+var px3 = x3.getImageData(200, 40, 1, 1);
+
+/* putImageData：把读回来的红块写到底下一行 */
+var blk = x3.getImageData(24, 24, 64, 64);
+x3.putImageData(blk, 24, 104);
+
+x3.font = '22px sans-serif';
+x3.textAlign = 'left';
+x3.textBaseline = 'top';
+x3.fillStyle = '#1F2A37';
+var mt = x3.measureText('measureText');
+x3.fillText('measureText', 264, 32);
+
+x3.font = '12px sans-serif';
+x3.fillStyle = '#6B7A8C';
+x3.fillText('红 64×64 写回第二行（putImageData）', 24, 180);
+
+var c1b = c1.getContext('2d');
+var same = (c1b === x1) ? 'same' : 'diff';
+
+document.getElementById('d2').textContent =
+  'd2: src=' + (csrc.getContext('2d') ? 'ok' : 'null') + ' ctx=' + same +
+  ' clip=' + inClip[0] + '/' + inClip[1] + '/' + inClip[2] + '/' + inClip[3] +
+  ' out=' + outClip[0] + '/' + outClip[1] + '/' + outClip[2] + '/' + outClip[3];
+
+document.getElementById('d3').textContent =
+  'd3: r=' + px.data[0] + '/' + px.data[1] + '/' + px.data[2] +
+  ' g=' + px2.data[0] + '/' + px2.data[1] + '/' + px2.data[2] +
+  ' b=' + px3.data[0] + '/' + px3.data[1] + '/' + px3.data[2] +
+  ' w=' + Math.round(mt.width) +
+  ' dim=' + px.width + 'x' + px.height;
+</script>
+</body>
+</html>

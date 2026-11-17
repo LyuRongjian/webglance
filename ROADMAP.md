@@ -1,0 +1,77 @@
+# webglance 路线图
+
+目标：让 webglance 在“现代主流网页 / 管理后台”范围内替代 WebView，而不是追求 Chromium 全量兼容。
+
+排序原则：先补“替代 WebView 的产品能力”，再补“页面兼容性”；先做能验收的闭环，再扩 API 数量。
+
+## 阶段 0：独立起点（本阶段）
+
+- 从 mini-ele `754895b` 复制可构建源码树；
+- 独立仓库、品牌、可执行文件、打包脚本、数据目录；
+- 首次构建；
+- 三套自检；
+- 新 README / 兼容性分级 / 架构 / 路线图。
+
+验收：`build\webglance.exe --version` 输出 `webglance 0.1.0`；三套自检全过；离屏页面截图正常。
+
+## 阶段 1：可被宿主嵌入（最高优先）
+
+为什么先做：现在只能当独立 exe 用，不能真正替 WebView。
+
+- 稳定 C ABI（不透明句柄、C 结构、回调）；
+- 子 HWND 嵌入模式；
+- navigate / resize / eval / 事件回调 / 加载状态；
+- 示例宿主程序；
+- 明确 UI 线程约束和错误码。
+
+验收：一个最小 Win32 宿主把 webglance 嵌进自己的窗口，加载本地 `index.html`，收到标题/加载/控制台事件，并能执行一段 JS 改页面文本。
+
+## 阶段 2：登录态与网络基线
+
+为什么先做：后台页面跑不跑得起来，第一道坎是登录和接口。
+
+- HTTP cookie jar 与 `document.cookie` 统一；
+- cookie 跨进程持久化，基本 SameSite/Domain/Path 语义；
+- CORS 预检、凭证模式；
+- br/deflate 响应；
+- 下载、鉴权头、缓存策略的最小实现。
+
+验收：本地登录页写 cookie，后续 fetch 自动带；重启进程后仍保持；跨域预检通过；gzip/br 页面都能读。
+
+## 阶段 3：主流前端高频缺口
+
+- 外部 `@font-face`，woff2 解压与字体加载；
+- `position: sticky`；
+- `box-shadow` / `filter` / 基础 transition/animation；
+- iframe 渲染与嵌入；
+- WebSocket 客户端；
+- 常用 DOM/几何 API 补齐（`createElementNS`、NodeList、getBoundingClientRect 边角）。
+
+验收：三套语料逐字节回归一致；新增本地夹具覆盖每项；至少两个使用外部字体的真实页面可读。
+
+## 阶段 4：窗口与消息桥
+
+- `window.open` 的 WindowProxy/opener 语义；
+- `postMessage` / `message` 事件；
+- 命名窗口、父子关闭联动；
+- 宿主原生桥（`window.webglance`）白名单能力。
+
+验收：父页面打开子页，子页 `opener.postMessage` 回到父页；关闭子页后父页收到事件；不依赖独立进程的隐式行为。
+
+## 阶段 5：真实页面验收集
+
+- 固定 5–10 个现代站点/后台页面；
+- 每页记录首屏、主交互、控制台、请求、与 Chromium 差异；
+- 区分“功能失败”和“可接受排版偏差”；
+- 把失败项收敛成阶段 3/4 的具体工作项。
+
+验收：A 层页面全部通过；B 层缺口有明确清单，不再用“应该能跑”描述。
+
+## 阶段 6：发布与诊断
+
+- 崩溃报告、日志、符号化路径适配新品牌；
+- 打包、安装、卸载、许可证；
+- 版本与发布说明；
+- 性能基线（启动、首屏、常驻内存、包体）。
+
+验收：便携包和安装包都能在干净目录运行；崩溃报告能定位到 `webglance.map`；包体不超过约定上限。

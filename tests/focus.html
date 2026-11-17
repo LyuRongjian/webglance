@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段12 焦点链验收</title>
+<style>
+  * { margin: 0; padding: 0; }
+  body { background: #FFFFFF; font-family: "Microsoft YaHei"; }
+  #hdr { background: #1F2329; color: #E8EAED; padding: 10px 18px; }
+  #hdr .t { font-size: 15px; font-weight: bold; }
+  #hdr .r { font-size: 13px; color: #9AA4B2; margin-top: 6px; }
+  #hdr .r b { color: #8AB4F8; font-weight: normal; }
+  .sec { margin: 14px 18px; }
+  .box { display: inline-block; width: 120px; height: 64px; line-height: 64px; text-align: center;
+         font-size: 16px; color: #1F2329; background: #F1F3F5; border-radius: 6px; margin-right: 10px; }
+  .row { font-size: 13px; color: #333333; margin-top: 10px; }
+  .note { font-size: 12px; color: #666666; line-height: 20px; }
+  .key { display: inline-block; background: #F1F3F5; color: #1F2329; font-size: 12px;
+         padding: 3px 8px; margin: 3px 4px 0 0; border-radius: 4px; }
+  .big { font-size: 26px; color: #4A90E2; }
+</style>
+</head>
+<body>
+<div id="hdr">
+  <div class="t">阶段12：焦点链（activeElement / focus / blur / Tab）</div>
+  <div class="r">activeElement <b id="ae">body</b> ｜ 最近事件 <b id="ev">（还没有）</b></div>
+  <div class="r">focus <b id="nf">0</b> 次 / blur <b id="nb">0</b> 次 ｜ keydown 目标 <b id="kt">document</b></div>
+  <div class="r">当前按键 <b id="key">（还没有）</b> ｜ keyCode <b id="code">-</b></div>
+</div>
+
+<div class="sec">
+  <div class="box" id="a" tabindex="0">A（tabindex=0）</div>
+  <div class="box" id="b" tabindex="0">B（tabindex=0）</div>
+  <div class="box" id="c">C（无 tabindex）</div>
+  <div class="row">按 <span class="key">Tab</span> / <span class="key">Shift+Tab</span> 在 A、B 之间走；C 没有 tabindex，进不来。
+    Esc 让当前焦元素自己 <b>blur()</b>。</div>
+</div>
+
+<div class="sec">
+  <div class="row">焦点元素会变蓝底——这是页面自己的 focus / blur 监听器改的样式，
+    引擎不画 focus 环（本阶段没做那个）。</div>
+  <div class="note" style="margin-top:8px">
+    每个盒子都挂了自己的 keydown：焦点在谁身上，键就往谁那儿投（再冒泡到 document）。
+    activeElement 里写的是 id，没有焦点时回落 body。
+  </div>
+</div>
+
+<div class="sec">
+  <div class="big" id="hint">（按 Tab 试试）</div>
+</div>
+
+<script>
+  var nF = 0, nB = 0;
+
+  function refresh() {
+    var el = document.activeElement;
+    document.getElementById('ae').textContent = (el === document.body) ? 'body' : (el.id || '?');
+    document.getElementById('nf').textContent = nF;
+    document.getElementById('nb').textContent = nB;
+  }
+
+  function bind(id) {
+    var el = document.getElementById(id);
+    el.addEventListener('focus', function () {
+      nF = nF + 1;
+      el.style.backgroundColor = '#CFE3FF';
+      document.getElementById('ev').textContent = 'focus:' + id;
+      document.getElementById('hint').textContent = '焦点在 ' + id;
+      refresh();
+    });
+    el.addEventListener('blur', function () {
+      nB = nB + 1;
+      el.style.backgroundColor = '#F1F3F5';
+      document.getElementById('ev').textContent = 'blur:' + id;
+      document.getElementById('hint').textContent = '（无焦点，按 Tab 回到 A）';
+      refresh();
+    });
+    el.addEventListener('keydown', function (e) {
+      document.getElementById('kt').textContent = id;
+      document.getElementById('key').textContent = e.type + ' "' + e.key + '"';
+      document.getElementById('code').textContent = e.keyCode;
+      if (e.key === 'Escape') { el.blur(); }
+    });
+  }
+
+  bind('a');
+  bind('b');
+
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Tab') {
+      document.getElementById('ev').textContent = 'tab:' + (e.shiftKey ? 'back' : 'fwd');
+    }
+  });
+
+  refresh();
+</script>
+</body>
+</html>

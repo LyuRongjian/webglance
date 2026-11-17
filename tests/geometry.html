@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段11 元素几何验收</title>
+</head>
+<body style="margin:0; background:#f5f6f8;">
+
+<div style="background:#1f2329; color:#ffffff; padding:10px 20px;">
+  <div style="font-size:18px; font-weight:bold;">阶段11：元素几何（JS 自己算"还能滚多远"）</div>
+  <div id="cap" style="font-size:13px; color:#9aa4b2;">scrollHeight / clientHeight 读数中…</div>
+  <div id="st"  style="font-size:13px; color:#9aa4b2;">容器 scrollTop = 0，还能滚 0</div>
+  <div id="pd"  style="font-size:13px; color:#9aa4b2;">页面 scrollTop = 0，还能滚 0</div>
+</div>
+
+<p style="margin:12px 20px; color:#333333;">
+  读数全部来自新绑定的 <b>scrollHeight / clientHeight / offsetTop</b>：下面这条进度条的宽度就是
+  <b>scrollTop / (scrollHeight - clientHeight)</b> 算出来的，滚到底应该正好 100%。
+</p>
+
+<div id="box" style="margin:12px 20px; width:420px; height:220px; overflow:auto; background:#ffffff; border:1px solid #cccccc; padding:8px;">
+  <div style="height:40px; background:#e8f0fe; color:#1a73e8; padding:8px;">第 1 行（容器内容）</div>
+  <div style="height:40px; background:#fde8e8; color:#c5221f; padding:8px;">第 2 行（容器内容）</div>
+  <div style="height:40px; background:#e6f4ea; color:#137333; padding:8px;">第 3 行（容器内容）</div>
+  <div style="height:40px; background:#fef7e0; color:#b06000; padding:8px;">第 4 行（容器内容）</div>
+  <div style="height:40px; background:#f3e8fd; color:#8430ce; padding:8px;">第 5 行（容器内容）</div>
+  <div style="height:40px; background:#e8f0fe; color:#1a73e8; padding:8px;">第 6 行（容器内容）</div>
+  <div style="height:40px; background:#fde8e8; color:#c5221f; padding:8px;">第 7 行（容器内容）</div>
+  <div style="height:40px; background:#e6f4ea; color:#137333; padding:8px;">第 8 行（容器内容）</div>
+  <div style="height:40px; background:#fef7e0; color:#b06000; padding:8px;">第 9 行（容器内容）</div>
+  <div style="height:40px; background:#f3e8fd; color:#8430ce; padding:8px;">第 10 行（容器内容）</div>
+  <div style="height:40px; background:#e8f0fe; color:#1a73e8; padding:8px;">第 11 行（容器内容）</div>
+  <div style="height:40px; background:#fde8e8; color:#c5221f; padding:8px;">第 12 行（容器内容）</div>
+  <div style="height:40px; background:#e6f4ea; color:#137333; padding:8px;">第 13 行（容器内容）</div>
+  <div style="height:40px; background:#fef7e0; color:#b06000; padding:8px;">第 14 行（容器内容）</div>
+  <div style="height:40px; background:#f3e8fd; color:#8430ce; padding:8px;">第 15 行（容器内容）</div>
+  <div style="height:40px; background:#e8f0fe; color:#1a73e8; padding:8px;">第 16 行（容器内容）</div>
+  <div style="height:40px; background:#fde8e8; color:#c5221f; padding:8px;">第 17 行（容器内容）</div>
+  <div style="height:40px; background:#e6f4ea; color:#137333; padding:8px;">第 18 行（容器内容）</div>
+  <div style="height:40px; background:#fef7e0; color:#b06000; padding:8px;">第 19 行（容器内容）</div>
+  <div style="height:40px; background:#f3e8fd; color:#8430ce; padding:8px;">第 20 行（容器内容）</div>
+</div>
+
+<div style="margin:2px 20px; width:420px; height:8px; background:#e5e6eb;">
+  <div id="thumb" style="width:0%; height:8px; background:#4a90e2;"></div>
+</div>
+
+<div style="margin:12px 20px;">
+  <div id="btn" style="display:inline-block; padding:8px 16px; background:#4a90e2; color:#ffffff; border-radius:6px; font-size:14px;">滚到一半</div>
+  <span id="after" style="margin-left:12px; font-size:13px; color:#4e5969;">（点按钮：scrollTop = (scrollHeight-clientHeight)/2）</span>
+</div>
+
+<p style="margin:12px 20px;">下面是页面自己的长内容，用来区分"滚容器"和"滚整页"。</p>
+
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 1</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 2</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 3</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 4</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 5</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 6</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 7</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 8</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 9</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 10</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 11</div>
+<div style="margin:12px 20px; height:60px; background:#ffffff; border:1px solid #dddddd; padding:8px;">页面段 12</div>
+
+<script>
+var box   = document.getElementById('box');
+var cap   = document.getElementById('cap');
+var st    = document.getElementById('st');
+var pd    = document.getElementById('pd');
+var thumb = document.getElementById('thumb');
+var after = document.getElementById('after');
+var n = 0;
+
+/* 三个数先算出来：内容多高、视口多高、还能滚多远 */
+var maxScroll = 0, pageMax = 0;
+
+function refresh(){
+  var de = document.documentElement;
+  maxScroll = box.scrollHeight - box.clientHeight;
+  pageMax   = de.scrollHeight - de.clientHeight;
+
+  var pct = (maxScroll <= 0) ? 0 : (box.scrollTop * 100 / maxScroll);
+  thumb.style.width = pct + '%';
+
+  cap.textContent = '容器：scrollHeight ' + box.scrollHeight + ' px，clientHeight ' + box.clientHeight
+                  + ' px，offsetTop ' + box.offsetTop
+                  + ' ｜ 页面：scrollHeight ' + de.scrollHeight + ' px，clientHeight ' + de.clientHeight + ' px';
+  st.textContent  = '容器 scrollTop = ' + box.scrollTop + '，还能滚 ' + (maxScroll - box.scrollTop)
+                  + ' px，收到 scroll 事件 ' + n + ' 次';
+  pd.textContent  = '页面 scrollTop = ' + de.scrollTop + '，还能滚 ' + (pageMax - de.scrollTop) + ' px';
+}
+
+box.addEventListener('scroll', function(){
+  n = n + 1;
+  refresh();
+});
+
+document.addEventListener('scroll', function(){
+  refresh();
+});
+
+document.getElementById('btn').addEventListener('click', function(){
+  var target = (box.scrollHeight - box.clientHeight) / 2;
+  box.scrollTop = target;
+  refresh();
+  after.textContent = '点按钮：目标 ' + target + '，回读 ' + box.scrollTop
+                    + '，还能滚 ' + ((box.scrollHeight - box.clientHeight) - box.scrollTop) + ' px';
+});
+
+refresh();
+</script>
+
+</body>
+</html>

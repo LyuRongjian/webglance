@@ -1,0 +1,95 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Binary / Form API</title>
+<style>
+body{font-family:"Microsoft YaHei";font-size:15px;padding:16px}
+h1{font-size:20px}
+#out{white-space:pre-wrap;line-height:1.55}
+</style>
+</head>
+<body>
+<h1>TextEncoder / Blob / FormData / FileReader</h1>
+<div id="out">running…</div>
+<script>
+var pass = 0, fail = 0, lines = [];
+function ok(name, cond, detail) {
+  if (cond) { pass++; lines.push("[OK] " + name); }
+  else { fail++; lines.push("[FAIL] " + name + " :: " + (detail || "")); }
+}
+function out() {
+  document.getElementById("out").textContent = lines.join("\n") +
+    "\n\n[data] 汇总：通过 " + pass + " 项，失败 " + fail + " 项";
+}
+
+var enc = new TextEncoder();
+var bytes = enc.encode("A中");
+ok("TextEncoder 存在", typeof TextEncoder === "function");
+ok("UTF-8 编码长度 A中=4", bytes.length === 4, "len=" + bytes.length);
+ok("UTF-8 编码中=E4B8AD", bytes[1] === 0xE4 && bytes[2] === 0xB8 && bytes[3] === 0xAD,
+   Array.prototype.join.call(bytes, ","));
+
+var dec = new TextDecoder();
+ok("TextDecoder 往返中文", dec.decode(bytes) === "A中", dec.decode(bytes));
+ok("TextDecoder 解 UTF-8 多字节", dec.decode(new Uint8Array([0xE4, 0xB8, 0xAD])) === "中",
+   dec.decode(new Uint8Array([0xE4, 0xB8, 0xAD])));
+
+var b = new Blob(["hello", " world"], { type: "Text/Plain" });
+ok("Blob.text", b.text() && typeof b.text === "function");
+ok("Blob size=11", b.size === 11, "size=" + b.size);
+ok("Blob type 小写", b.type === "text/plain", b.type);
+var bits = b.slice(0, 5);
+ok("Blob.slice 前 5 字节", bits.size === 5 && bits._text() === "hello", bits._text());
+
+var f = new File(["abc"], "a.txt", { type: "text/plain", lastModified: 123 });
+ok("File 继承 Blob", f.size === 3 && f._text() === "abc");
+ok("File name", f.name === "a.txt", f.name);
+ok("File lastModified", f.lastModified === 123, String(f.lastModified));
+
+var fd = new FormData();
+fd.append("a", "1");
+fd.append("a", "2");
+fd.append("b", "x");
+ok("FormData append/get", fd.get("a") === "1", String(fd.get("a")));
+ok("FormData getAll", fd.getAll("a").length === 2, String(fd.getAll("a")));
+ok("FormData has", fd.has("b") === true);
+fd.set("a", "9");
+ok("FormData set 去重", fd.getAll("a").length === 1 && fd.get("a") === "9", String(fd.get("a")));
+fd.delete("b");
+ok("FormData delete", fd.has("b") === false);
+var encForm = fd._encode();
+ok("FormData 编码含字段名", encForm.body.indexOf('name="a"') >= 0, encForm.body.slice(0, 80));
+ok("FormData 编码含值", encForm.body.indexOf("\r\n\r\n9") >= 0);
+ok("FormData boundary 头", /multipart\/form-data; boundary=/.test(encForm.contentType), encForm.contentType);
+
+var fr = new FileReader(), frLoad = false, frEnd = false;
+fr.onload = function () { frLoad = true; };
+fr.onloadend = function () { frEnd = true; };
+fr.readAsText(new Blob(["hello"], { type: "text/plain" }));
+ok("FileReader readAsText", fr.result === "hello", String(fr.result));
+ok("FileReader onload 触发", frLoad);
+ok("FileReader onloadend 触发", frEnd);
+
+var fr2 = new FileReader();
+fr2.readAsDataURL(new Blob(["hello"], { type: "text/plain" }));
+ok("FileReader data URL", fr2.result === "data:text/plain;base64,aGVsbG8=", String(fr2.result));
+
+ok("btoa('hello')", btoa("hello") === "aGVsbG8=", btoa("hello"));
+ok("atob 往返", atob(btoa("hello")) === "hello", atob(btoa("hello")));
+
+var xf = new XMLHttpRequest();
+xf.open("POST", "http://127.0.0.1:8123/upload", false);
+var upload = new FormData();
+upload.append("name", "webglance");
+upload.append("file", new File(["hello"], "hello.txt", { type: "text/plain" }));
+xf.send(upload);
+ok("XHR 发送 FormData status=200", xf.status === 200, "status=" + xf.status);
+ok("XHR 发送 FormData 服务端收到字段", xf.responseText.indexOf("webglance") >= 0, xf.responseText.slice(0, 160));
+ok("XHR 发送 FormData 服务端收到边界", /multipart\/form-data; boundary=/.test(xf.responseText),
+   xf.responseText.slice(0, 160));
+
+out();
+</script>
+</body>
+</html>

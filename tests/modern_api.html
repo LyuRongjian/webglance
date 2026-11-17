@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段17 第七片：现代 API 四件</title>
+<style>
+  body { margin: 0; padding: 14px 16px; background: #12161c; color: #e6edf3;
+         font-family: "Microsoft YaHei", sans-serif; font-size: 13px; }
+  h1 { font-size: 17px; margin: 0 0 6px 0; color: #ffffff; }
+  .sub { color: #8b98a8; margin-bottom: 10px; }
+  #board { background: #1b222b; border: 1px solid #2c3947; padding: 10px 12px;
+           border-radius: 6px; margin-bottom: 10px; line-height: 22px; }
+  #board b { color: #7ec8ff; }
+  #log { color: #9fe6a0; line-height: 19px; }
+  .k { color: #f0c674; }
+  #probe { position: absolute; left: 560px; top: 108px; width: 200px; height: 80px;
+           background: #2d3f56; border: 1px solid #3d5674; }
+  #probe span { position: absolute; left: 6px; top: 6px; }
+  #lower { position: absolute; left: 60px; top: 1040px; width: 200px; height: 60px;
+           background: #35503c; border: 1px solid #4b7354; }
+  #host { background: #24303c; padding: 4px 8px; display: inline-block; }
+  #box2 { background: #33283c; padding: 4px 8px; display: inline-block; }
+  #tall { height: 1200px; }
+</style>
+</head>
+<body>
+<h1>阶段17 第七片 · elementFromPoint / window 滚动 / NamedNodeMap / insertAdjacentElement / template</h1>
+<div class="sub">经典脚本断同步那半边；模块脚本（经 import map 的裸名）断静态 import 与动态 import，最后打印汇总。</div>
+
+<div id="board">
+  <b>命中区</b> <span id="probe"><span id="probeText">探针</span></span><br>
+  <b>插入区</b> <span id="host">宿主</span> | <span id="box2">另一个家</span> | <span id="outside">邻家</span><br>
+  <b>模板区</b> <span id="tplHost"></span><br>
+  <b>读数</b> <span id="out">等待断言</span>
+</div>
+
+<div id="log"></div>
+
+<div id="lower">下方的方块</div>
+<div id="tall"></div>
+
+<template id="tpl"><span class="tx">T</span><!-- c --></template>
+
+<script type="importmap">{"imports":{"mymod":"./modern_mod.js"}}</script>
+
+<script>
+var pass = 0, fail = 0;
+function t(name, cond, extra)
+{
+    if(cond) { pass++; }
+    else { fail++; }
+    var s = (cond ? "OK  " : "FAIL") + " " + name + (extra ? "  [" + extra + "]" : "");
+    var line = document.createElement("div");
+    line.textContent = s;
+    document.getElementById("log").appendChild(line);
+    if(!cond) console.log("[modern] 失败：" + s);
+}
+function containsNode(a, b) { while(b) { if(b === a) return true; b = b.parentNode; } return false; }
+window.__t = t;
+window.__counts = function() { return "通过 " + pass + " 项，失败 " + fail + " 项"; };
+
+/* ---------------- A. document.elementFromPoint ---------------- */
+var probe = document.getElementById("probe");
+var pr = probe.getBoundingClientRect();
+var at1 = document.elementFromPoint(pr.left + 20, pr.top + 20);
+t("A1 命中探针里的元素", at1 !== null && containsNode(probe, at1), at1 ? at1.tagName : "null");
+t("A2 命中点偏内层（探针的 span）", at1 !== null && at1.id === "probeText",
+  at1 ? String(at1.id) : "null");
+var atBlank = document.elementFromPoint(880, 660);
+t("A3 空白处交回元素或 null（不会抛）", atBlank === null || typeof atBlank.tagName === "string",
+  atBlank ? atBlank.tagName : "null");
+
+/* ---------------- B. window 滚动 ---------------- */
+var beforeY = window.scrollY;
+window.scrollTo(0, 300);
+t("B1 scrollTo 生效", window.scrollY === 300, "y=" + window.scrollY);
+t("B2 pageYOffset 同源", window.pageYOffset === window.scrollY, String(window.pageYOffset));
+t("B3 scrollX / pageXOffset 恒 0", window.scrollX === 0 && window.pageXOffset === 0,
+  window.scrollX + "/" + window.pageXOffset);
+window.scrollBy(0, -120);
+t("B4 scrollBy 相对累加", window.scrollY === 180, "y=" + window.scrollY);
+window.scrollTo({top: 60});
+t("B5 scrollTo({top}) 对象形态", window.scrollY === 60, "y=" + window.scrollY);
+window.scrollTo(0, -50);
+t("B6 负值夹到 0", window.scrollY === 0, "y=" + window.scrollY);
+
+/* 滚动后再命中：lower 的视口位置变了，elementFromPoint 跟着变 */
+window.scrollTo(0, 900);
+var lr = document.getElementById("lower").getBoundingClientRect();
+var at2 = document.elementFromPoint(lr.left + 20, lr.top + 20);
+t("B7 滚动后命中跟着视口走", at2 !== null && at2.id === "lower", at2 ? String(at2.id) : "null");
+window.scrollTo(0, 0);
+
+/* ---------------- C. attributes 是 NamedNodeMap ---------------- */
+var box = document.getElementById("probe");
+box.setAttribute("data-a", "1");
+var attrs = box.attributes;
+t("C1 不是数组（是 map 对象）", Array.isArray(attrs) === false, String(Array.isArray(attrs)));
+t("C2 length 是活数字", attrs.length >= 1 && attrs.length === box.attributes.length,
+  "len=" + attrs.length);
+t("C3 下标访问拿到 name/value", attrs[0] && typeof attrs[0].name === "string" &&
+  typeof attrs[0].value === "string", attrs[0] ? attrs[0].name : "none");
+t("C4 getNamedItem 按名取到值", attrs.getNamedItem("data-a") !== null &&
+  attrs.getNamedItem("data-a").value === "1",
+  attrs.getNamedItem("data-a") ? attrs.getNamedItem("data-a").value : "null");
+t("C5 item(0) 与 [0] 同口径", attrs.item(0) !== null && attrs.item(0).name === attrs[0].name,
+  attrs.item(0) ? attrs.item(0).name : "null");
+box.setAttribute("data-c", "3");
+t("C6 setAttribute 后 map 自己变长", attrs.length === box.attributes.length && attrs.length >= 2,
+  "len=" + attrs.length);
+attrs.setNamedItem({name: "data-b", value: "2"});
+t("C7 setNamedItem 真写进 DOM", box.getAttribute("data-b") === "2",
+  String(box.getAttribute("data-b")));
+t("C8 setNamedItem 后 map 也变长", attrs.length === box.attributes.length, "len=" + attrs.length);
+attrs.removeNamedItem("data-b");
+t("C9 removeNamedItem 真删属性", box.hasAttribute("data-b") === false);
+t("C10 删完 map 变短", attrs.length === box.attributes.length, "len=" + attrs.length);
+t("C11 四个方法都在", typeof attrs.item === "function" && typeof attrs.getNamedItem === "function" &&
+  typeof attrs.removeNamedItem === "function" && typeof attrs.setNamedItem === "function");
+
+/* ---------------- D. insertAdjacentElement ---------------- */
+var host = document.getElementById("host");
+var box2 = document.getElementById("box2");
+var outside = document.getElementById("outside");
+var ia = document.createElement("em");
+ia.id = "ia";
+ia.textContent = "插入";
+var ret = host.insertAdjacentElement("beforeend", ia);
+t("D1 beforeend 落成最后一个孩子", host.lastChild !== null && host.lastChild.nodeName === "EM" && ia.parentNode === host);
+t("D2 返回值就是被插入的元素", ret === ia, String(ret === ia));
+box2.insertAdjacentElement("afterbegin", ia);
+t("D3 已挂树的元素是搬家不是复制", ia.parentNode === box2 &&
+  box2.firstChild !== null && box2.firstChild.nodeName === "EM" && containsNode(host, ia) === false);
+outside.insertAdjacentElement("beforebegin", ia);
+t("D4 beforebegin 插在邻家之前", ia.parentNode === outside.parentNode && ia.nextSibling === outside,
+  "parent=" + (ia.parentNode ? ia.parentNode.tagName : "null"));
+outside.insertAdjacentElement("afterend", ia);
+t("D5 afterend 插在邻家之后", ia.parentNode === outside.parentNode &&
+  outside.nextSibling !== null && outside.nextSibling.nodeName === "EM",
+  "parent=" + (ia.parentNode ? ia.parentNode.tagName : "null"));
+var selfBad = host.insertAdjacentElement("beforeend", document.body);
+t("D6 祖先不能搬进后代（给 null）", selfBad === null, String(selfBad));
+var badWhere = host.insertAdjacentElement("middle", ia);
+t("D7 位置名不合法给 null", badWhere === null, String(badWhere));
+
+/* ---------------- E. <template> 序列化 ---------------- */
+var tpl = document.getElementById("tpl");
+var html = tpl.outerHTML;
+t("E1 outerHTML 带 template 外壳", html.indexOf("<template") === 0, html.slice(0, 24));
+t("E2 outerHTML 含模板内容", html.indexOf('<span class="tx">T</span>') >= 0, html);
+t("E3 outerHTML 含内容里的注释", html.indexOf("<!-- c -->") >= 0, html);
+t("E4 content 子节点数正确", tpl.content.childNodes.length === 2,
+  "n=" + tpl.content.childNodes.length);
+t("E5 content 首子是元素", tpl.content.firstChild !== null &&
+  String(tpl.content.firstChild.tagName).toUpperCase() === "SPAN",
+  tpl.content.firstChild ? tpl.content.firstChild.tagName : "null");
+
+document.getElementById("out").textContent = "同步部分已断完";
+</script>
+
+<script type="module">
+import { tag, twice } from "mymod";
+
+window.__t("F1 静态 import 经 import map 生效", tag === "mod-ok", tag);
+window.__t("F2 静态 import 的函数可用", twice(21) === 42, String(twice(21)));
+
+import("mymod").then(function (m) {
+    window.__t("F3 动态 import 兑现", m !== null && m !== undefined);
+    window.__t("F4 动态 import 拿到同一份导出", m.tag === "mod-ok", String(m.tag));
+    window.__t("F5 动态 import 的函数可用", m.twice(50) === 100, String(m.twice(50)));
+    window.__t("G1 汇总计数自洽", true, window.__counts());
+    console.log("[modern] 汇总：" + window.__counts());
+    document.getElementById("out").textContent = window.__counts();
+}).catch(function (e) {
+    window.__t("F3 动态 import 兑现", false, String(e));
+    console.log("[modern] 汇总：" + window.__counts());
+});
+</script>
+</body>
+</html>

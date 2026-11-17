@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段16 第二片：点选落点与选区</title>
+<style>
+  body { margin: 0; font-family: "Microsoft YaHei"; background: #f4f6fa; }
+  #bar  { background: #1F2329; color: #e6e8ec; padding: 10px 16px; font-size: 15px; }
+  #wrap { padding: 16px; }
+  .row  { margin-bottom: 10px; font-size: 14px; color: #3a3f47; }
+  #ti   { display: inline-block; width: 320px; height: 30px; padding: 4px 8px;
+          border: 1px solid #b9c0cc; background: #ffffff; font-size: 15px; color: #1c2028; }
+  #ro   { margin-top: 14px; padding: 10px 12px; background: #ffffff; border: 1px solid #d5dbe5;
+          font-size: 14px; line-height: 26px; color: #2b3038; }
+  .hint { margin-top: 12px; font-size: 13px; color: #6b7280; line-height: 24px; }
+</style>
+</head>
+<body>
+<div id="bar">阶段16 第二片：点进去按位置落光标，拖动/Shift 选字，输入替换选区</div>
+<div id="wrap">
+  <div class="row">输入框（点一下就把光标放到点的地方，别处点是失焦）：</div>
+  <input id="ti" type="text" value="你好abcdef">
+  <div id="ro">
+    <div id="l1">值：你好abcdef</div>
+    <div id="l2">选区（码点）：6-8</div>
+    <div id="l3">光标（码点）：8</div>
+    <div id="l4">input 事件：0 次</div>
+    <div id="l5">拖动次数：0</div>
+  </div>
+  <div class="hint">
+    落点：单击按 x 找最近的字符边界（不是"点在框里就跳到末尾"）。<br>
+    选区：Shift+←/→/Home/End 扩选，Ctrl+A 全选，按住左键拖过去也选——选区画浅蓝底。<br>
+    替换：有选区时打字顶掉整段，Backspace / Delete 删整段。<br>
+    JS 侧：selectionStart / selectionEnd 给码点下标，另给了 setSelectionRange() 和 select()。
+  </div>
+</div>
+<script>
+var ti = document.getElementById('ti');
+var l1 = document.getElementById('l1');
+var l2 = document.getElementById('l2');
+var l3 = document.getElementById('l3');
+var l4 = document.getElementById('l4');
+var l5 = document.getElementById('l5');
+var nInput = 0, nDrag = 0;
+
+function paint() {
+  l1.textContent = '值：' + ti.value;
+  l2.textContent = '选区（码点）：' + ti.selectionStart + '-' + ti.selectionEnd;
+  l3.textContent = '光标（码点）：' + ti.selectionEnd;
+  l4.textContent = 'input 事件：' + nInput + ' 次';
+  l5.textContent = '拖动次数：' + nDrag;
+}
+
+ti.addEventListener('input', function () { nInput++; paint(); });
+ti.addEventListener('keyup', function () { paint(); });
+ti.addEventListener('focus', function () { paint(); });
+ti.addEventListener('blur', function () { paint(); });
+/* click 在 mouseup 之后派发：点完正好刷新读数，能看见"落点定到哪了" */
+ti.addEventListener('click', function () { paint(); });
+ti.addEventListener('mousedown', function () { nDrag++; });
+
+/* 首帧就把选区亮出来：值 8 个码点，选 6-8 = 末尾的 ef（越界会被夹到 8，所以别写 9） */
+ti.focus();
+ti.setSelectionRange(6, 8);
+paint();
+</script>
+</body>
+</html>

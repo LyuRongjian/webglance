@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>devtools log</title>
+<style>body{font:14px/1.6 Consolas,monospace;margin:12px}</style></head>
+<body>
+<pre id="out">pending</pre>
+<script>
+console.log('DEVTOOLS-MARK log', 42);
+console.info('DEVTOOLS-MARK info');
+console.warn('DEVTOOLS-MARK warn');
+console.error('DEVTOOLS-MARK error');
+Promise.reject(new Error('DEVTOOLS-MARK reject'));
+setTimeout(function () { throw new Error('DEVTOOLS-MARK timer'); }, 50);
+document.getElementById('out').textContent = 'console 已写入，等待 --dump-log';
+</script>
+</body></html>

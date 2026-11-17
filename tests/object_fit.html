@@ -1,0 +1,33 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>object-fit</title>
+<style>
+body{margin:0;padding:20px;font-family:"Microsoft YaHei";font-size:14px;background:#fff;color:#222}
+h1{font-size:18px;margin:0 0 6px 0}
+.box{width:120px;height:40px;border:1px solid #ddd;background:#fff;margin:0 0 18px 0;overflow:hidden}
+.box img{display:block;width:120px;height:40px}
+#out{white-space:pre-wrap;line-height:1.7}
+</style>
+</head>
+<body>
+<h1>object-fit 子集</h1>
+<div class="box"><img id="fill" src="assets/wide.png" style="object-fit:fill"></div>
+<div class="box"><img id="contain" src="assets/wide.png" style="object-fit:contain"></div>
+<div class="box"><img id="cover" src="assets/wide.png" style="object-fit:cover"></div>
+<div id="out">running…</div>
+<script>
+var pass=0, fail=0, lines=[];
+function ok(n,c,d){ if(c){pass++;lines.push("[OK] "+n);} else {fail++;lines.push("[FAIL] "+n+" :: "+(d||""));} }
+setTimeout(function(){
+  var f=getComputedStyle(document.getElementById('fill')).objectFit;
+  var c=getComputedStyle(document.getElementById('contain')).objectFit;
+  var v=getComputedStyle(document.getElementById('cover')).objectFit;
+  ok("fill 读回", f === "fill", f);
+  ok("contain 读回", c === "contain", c);
+  ok("cover 读回", v === "cover", v);
+  lines.push("汇总：通过 "+pass+" 项，失败 "+fail+" 项");
+  document.getElementById('out').textContent = lines.join("\n");
+}, 160);
+</script>
+</body>
+</html>

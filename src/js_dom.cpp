@@ -1,0 +1,12419 @@
+/*
+ * js_dom.cpp —— 阶段3/4：QuickJS 运行时，挂在 Lexbor DOM 上的浏览器对象，以及事件分发。
+ *
+ * 覆盖范围：
+ *   document.getElementById(id) / querySelector(sel) / documentElement / body
+ *   element.id / className / tagName / textContent / innerText / style（读写）
+ *   element.getAttribute / setAttribute / removeAttribute / hasAttribute
+ *   element.addEventListener(type, fn)（阶段4）
+ *   style 的 camelCase 属性（23 项）+ setProperty / cssText
+ *   全局 console / innerWidth / innerHeight
+ *   事件：click / mousedown / mouseup / mouseover / mouseout，带冒泡，event 对象有
+ *         type / target / currentTarget / clientX / clientY / button、stopPropagation / preventDefault
+ *
+ * 明确不支持（写在这里，免得被当成 bug）：外链 <script src>、复杂选择器组合符、removeEventListener、
+ * 捕获阶段、事件委托以外的重放、setTimeout / requestAnimationFrame（阶段5+）。
+ *
+ * 规矩：
+ *  - R1：不改 lexbor / quickjs 源码，只用公开 API。
+ *  - R12：不开自己的循环；脚本同步执行，事件同步派发。
+ *  - R14：DOM 变更用脏标记汇报，事件处理完由主循环决定何时重绘。
+ */
+#include "js_dom.h"
+#include "logsink.h"
+#include "canvas_ity.hpp"  /* 阶段14：2D 上下文的绘制调用直接打到 canvas_ity 上 */
+#include "canvas_host.h"   /* 阶段14：<canvas> 的位图所有者（这里只拿 opaque 句柄） */
+#include "lexbor_bridge.h" /* 阶段8 收尾修：零分配的 lexbor_node_text() */
+#include "net_win.h"       /* 阶段17：<script src> 读本地文件（与 fetch 同一条读取路径） */
+#include "native_win.h"    /* 阶段17 第三十三片：原生桥 */
+#include "page.h"          /* 阶段17 第四十片：图片原始尺寸（自然宽度/高度） */
+#include "wasm_host.h"     /* 阶段19 第一片：WAMR + WebAssembly 全局 */
+
+extern "C"
+{
+#include <lexbor/dom/dom.h>
+#include <lexbor/html/html.h>
+#include <lexbor/css/parser.h>            /* 阶段17 第四片：CSS 选择器引擎（querySelectorAll / matches） */
+#include <lexbor/css/selectors/selectors.h>
+#include <lexbor/selectors/selectors.h>
+#include <quickjs.h>
+}
+
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace mini_ele
+{
+/* 阶段24 诊断用的脚本超时中断钩子（只排查挂死时开） */
+static bool   g_diag_on          = false;
+static double g_diag_deadline_ms = 0.0;
+
+static double diag_monotonic_ms()
+{
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+
+static int diag_interrupt_handler(JSContext*, void*)
+{
+    if(!g_diag_on) return 0;
+    return diag_monotonic_ms() > g_diag_deadline_ms ? 1 : 0;
+}
+
+void js_diag_arm(double budget_ms)
+{
+    if(!g_diag_on) return;
+    g_diag_deadline_ms = diag_monotonic_ms() + budget_ms;
+}
+
+/* 阶段24 诊断：热点计数器。挂死时最后一次打印能指出"卡在哪个 C 入口"。
+ * 只在 WEBGLANCE_DIAG=1 时打印，正常跑是空函数。 */
+enum
+{
+    DIAG_ATTR_GET = 0,
+    DIAG_WRAP,
+    DIAG_MUT_NOTE,
+    DIAG_APPEND,
+    DIAG_ATTR_SET,
+    DIAG_QS,
+    DIAG_COMPUTED,
+    DIAG_TEXT_SET,
+    DIAG_SLOT_COUNT
+};
+static unsigned long g_diag_counts[DIAG_SLOT_COUNT];
+static const char*   g_diag_names[DIAG_SLOT_COUNT] = {"getAttribute",  "wrapElement",   "mutNote", "appendChild",
+                                                      "setAttribute", "querySelector", "computedStyle", "textContent-set"};
+
+void diag_bump(int slot)
+{
+    if(!g_diag_on) return;
+    static double last_print = 0.0;
+    g_diag_counts[slot]++;
+    double now = diag_monotonic_ms();
+    if(now - last_print < 1000.0) return;
+    last_print = now;
+    std::fprintf(stderr, "[diag]");
+    for(int i = 0; i < DIAG_SLOT_COUNT; i++)
+        if(g_diag_counts[i]) std::fprintf(stderr, " %s=%lu", g_diag_names[i], g_diag_counts[i]);
+    std::fprintf(stderr, "\n");
+}
+
+/* ---------------------------------------------------------------- 引擎与状态
+ * 这两个类型必须挂在 mini_ele 命名空间里：js_dom.h 前向声明的是 mini_ele::js_engine，
+ * 放进匿名命名空间就会变成另一个类型，所有导出函数都对不上签名。 */
+struct js_listener
+{
+    std::string type;
+    JSValue     fn;
+};
+
+/* 阶段7：定时器。到期时间用"相对引擎启动的毫秒数"，由主循环每帧 js_tick 推进 */
+struct js_timer
+{
+    int    id   = 0;
+    double due  = 0.0;
+    JSValue fn   = JS_UNDEFINED;
+    bool    raf  = false; /* requestAnimationFrame：回调参数是当前时间戳 */
+    bool    dead = false; /* clearTimeout / cancelAnimationFrame 标的，下一次 tick 里回收 */
+    int     born_tick = 0; /* 在哪个 tick 里注册的：同一个 tick 内不许再跑一次（防 rAF 自激） */
+    int     period    = -1; /* 阶段13 第三片：setInterval 的周期（毫秒）；-1 = 一次性 */
+};
+
+struct mut_observer; /* 阶段17 第六片：MutationObserver 的 C 侧记账（定义见"异步与观察者"一节） */
+
+/* 阶段17 第十一片：Range / Selection 的 C 侧状态。
+ * 偏移口径与 selectionStart 一致：字符数据节点按**码点**，元素容器按**子节点下标**（0..child_count）。
+ * 浏览器按 UTF-16 码元，遇 emoji 会差 1——与既有的 selectionStart 同一条边界，文档里写清。 */
+struct js_range
+{
+    lxb_dom_node_t* start     = nullptr;
+    size_t          start_off = 0;
+    lxb_dom_node_t* end       = nullptr;
+    size_t          end_off   = 0;
+};
+
+struct js_engine
+{
+    JSRuntime* rt   = nullptr;
+    JSContext* ctx  = nullptr;
+    lxb_html_document_t* doc = nullptr;
+    int  width      = 0;
+    int  height     = 0;
+    bool stop       = false;
+    bool prevented  = false;
+    bool cancelable = true; /* 当前派发的事件是否可取消（`preventDefault` 在 false 时必须是空操作） */
+    /* 阶段15 第三片：**每台引擎各自一份"DOM 改过"标记**。
+     * 原来是全局的 g_dirty：多标签一开，后台标签定时器改自己的 DOM 会把这个全局旗子立起来，
+     * 前台标签的 js_take_dirty() 就会误报"我也改了"→ 每次都在整棵树里白跑一遍 diff。
+     * 语义上这个旗子属于"哪个文档",不属于"哪个进程"。 */
+    bool dirty      = false;
+    const js_host* host = nullptr; /* 指向页面层的钩子，生命期由 page 保证 */
+    /* 阶段19 第一片：WAMR host，跟着引擎创建/销毁；WebAssembly 全局对象挂在 ctx 上。 */
+    mini_ele::wasm_host* wasm = nullptr;
+    std::unordered_map<lxb_dom_node_t*, std::vector<js_listener>> listeners;
+    /* 阶段12 第二片：节点 → JS 包装对象（身份稳定用；持有值，重建时整批释放） */
+    std::unordered_map<lxb_dom_node_t*, JSValue> wrappers;
+    /* 阶段17 第二片：<template> 元素 → 它的 content 片段（不挂进 DOM，见"节点"一节的说明） */
+    std::unordered_map<lxb_dom_node_t*, lxb_dom_node_t*> fragments;
+    /* 阶段14：节点 → 2D 上下文对象。`getContext('2d')` 两次必须交出**同一个**对象
+     * （浏览器就是这样，页面里 `ctx === canvas.getContext('2d')` 的写法很常见）。 */
+    std::unordered_map<lxb_dom_node_t*, JSValue> canvas_ctxs;
+    /* 阶段13 第一片：localStorage。值全在内存，改一次整份落盘（页面层只管字节） */
+    std::map<std::string, std::string> storage;
+    JSValue                           storage_obj = JS_UNDEFINED;
+    /* 阶段17 第二十三片：document.cookie 的会话 cookie。js-cookie / pure-admin 的登录态
+     * 走这里；先做会话级（同一次页面运行内有效），落盘跨进程下一片再说。 */
+    std::map<std::string, std::string> cookies;
+    /* 同一份模块可能被两种写法 import：`/static/js/x.js`（预加载）和绝对路径（路由动态
+     * import）。QuickJS 的模块缓存键是**传进来的原始名字**，两种写法会得到两份实例；
+     * Vue Router 的注入 key 是 symbol，两份实例一混，`useRouter()` 就拿到 undefined。
+     * 这里按"规范化后的绝对路径"记一份已经编译好的模块，第二个名字直接复用。 */
+    std::map<std::string, JSModuleDef*> module_defs;
+    /* 入口模块（<script type=module src>）也走同一张表：否则它先用 JS_Eval 直接执行一遍，
+     * 路由 chunk 再 import 同一文件时 loader 查不到，会编译并执行第二遍，整份 vue 运行时
+     * 变成两份，createApp 跑两次、两个 app 抢同一个 #app，useRouter 注入随之丢失。
+     * 这里保留入口模块的 JSValue，保证 JSModuleDef 指针一直有效。 */
+    std::vector<JSValue> entry_modules;
+    /* 阶段17 第十六片：document 对象本身。元素的 ownerDocument 要返回**同一个**对象，
+     * Element Plus 的 scrollbar 会走 `e.ownerDocument.body`。 */
+    JSValue                           document_obj = JS_UNDEFINED;
+    /* 阶段17 第十七片：location/history 的地址状态。hash 路由需要 pushState 真的改
+     * location.hash；只写 history.state 的话 vue-router 的 hash 模式永远停在初始地址。 */
+    std::string                        page_hash;
+    std::string                        page_search;
+    std::string                        page_href; /* 当前文档的完整 URL（location.href 的真值） */
+    /* 阶段33：history 真栈。每条记 state（JS 值，引擎持有）与当时的 URL；
+     * index 指向当前条目。pushState/replaceState/back/forward/go 都动这一份。 */
+    struct js_history_entry
+    {
+        JSValue     state = JS_UNDEFINED;
+        std::string url;
+    };
+    std::vector<js_history_entry> history_entries;
+    int                          history_index = 0;
+    JSValue                           location_obj = JS_UNDEFINED;
+    /* 阶段17 第二十三片：动态插进文档的 <link>。浏览器的 stylesheet / modulepreload
+     * 链接会在 append 之后的某个时刻派发 load；Vite 的 __vitePreload 就是靠这个事件
+     * 等 CSS 就绪，再决定要不要执行 import()。引擎不派发的话，懒加载路由会永远卡在
+     * "预加载中"——首次导航整个白屏，第二次 push 因为链接已存在才侥幸通过。 */
+    std::vector<lxb_dom_node_t*>      pending_link_loads;
+
+    /* 阶段13 第三片：sessionStorage（**只活在这个引擎里**，永不落盘、不跨页面共享）
+     * + `storage` 事件需要的两样东西：库的身份（同一个 .dat 才互相通知）与库的"代"。 */
+    std::map<std::string, std::string> session;
+    JSValue                            session_obj = JS_UNDEFINED;
+    std::string                        store_ident;
+    long long                          store_stamp  = 0;
+    int                                poll_count   = 0;
+    bool                               storage_busy = false; /* 正在派发 storage：挡住重入 */
+
+    /* 阶段17 第四片：CSS 选择器引擎（Lexbor 自带，`querySelectorAll` / `matches` 都用它）。
+     * **懒建**：页面不碰选择器就不付这份内存；类型写成 void* 是为了让引擎结构不必认识 Lexbor 的 CSS 头。 */
+    void* css_parser  = nullptr;
+    void* css_matcher = nullptr; /* 选择器匹配引擎（`lxb_selectors_t`），与 parser 不是同一个东西 */
+
+    /* 阶段17 第七片：import map（裸模块名 → 实际 spec）。
+     * 键与值都按文档里的原文存，解析到绝对路径的活儿交给 `path_resolve`（base = 页面目录），
+     * 这样 `<script type="importmap">` 里的相对写法与浏览器一致。 */
+    std::map<std::string, std::string> import_map;
+
+    /* 阶段17 第八片：`scopes`（前缀作用域表）与模块归一化缓存。
+     * scopes 的键先按页面目录折成绝对路径再比前缀；cache 的键是 "引用方模块名\nspec"。 */
+    std::map<std::string, std::map<std::string, std::string>> import_scopes;
+    std::map<std::string, std::string>                        module_cache;
+
+    /* 阶段17 第八片：classList.values/keys/entries 要交出**真迭代器**（能 for-of / 展开），
+     * 迭代器用一小段固定 JS 造，按引擎缓存一份，不必每次 JS_Eval。 */
+    JSValue iter_factory = JS_UNDEFINED;
+
+    /* 定时器队列（阶段7）：没有自己的线程/循环，只被 js_tick 推 */
+    std::vector<js_timer> timers;
+    int    next_timer_id = 1;
+    double clock_base    = 0.0;
+    bool   clock_started = false;
+    double now_rel       = 0.0; /* 当前相对时间（tick 时更新，setTimeout 用它当基准） */
+    int    tick_id       = 0;   /* 每次 js_tick +1，用来挡住"同一帧内被再次调度"的 rAF/0ms 定时器 */
+
+    /* 阶段17 第六片：queueMicrotask 排进来的函数（FIFO）。靠 drain_microtasks 跑，
+     * 与 QuickJS 的 Promise job 队列**同一次检查点**处理（浏览器里两者都是 microtask）。 */
+    std::vector<JSValue> microtasks;
+    /* MutationObserver 实例表（C 侧持有，observer 自己的 JS 对象只是壳） */
+    std::vector<mut_observer*> observers;
+
+    /* 阶段17 第十一片：window.getSelection() 只有一份（浏览器 Chrome 也是单 Range），
+     * 状态放引擎里，Range 对象只是它的一个副本。 */
+    js_range selection;
+    bool     has_selection = false;
+    JSValue  selection_obj = JS_UNDEFINED;
+
+    /* 阶段23 第一片：DevTools 控制台的环形日志。console.* 与未捕获异常都进这里，
+     * 上限 600 行、每行截到 2000 字节；页面销毁时随引擎一起释放。 */
+    struct console_line
+    {
+        int         level = 0; /* 0 log/info、1 warn、2 error */
+        std::string text;
+    };
+    std::vector<console_line> console_lines;
+    unsigned                  console_version = 0;
+};
+
+/* 阶段15 第三片：DOM 变更标记统一从 g_engine 身上打（多标签 = 多引擎，旗子必须跟着引擎走） */
+static void mark_dirty(js_engine* e)
+{
+    if(e) e->dirty = true;
+}
+
+/* ======================= 阶段17 第六片：变异账本 =======================
+ * MutationObserver 的记账放在**纯 C**这一层：每次 DOM 真变了（属性、子节点、文本数据）
+ * 就往 observer 的 pending 里压一条 `mut_record`，筛不筛由 mut_note 现算。
+ * 这里绝不调 JS——回调是微任务，统一在 drain_microtasks 里发（与浏览器一致）。
+ * 记录里的节点指针都是"摘链不销毁"策略下仍然有效的节点（见第二片"移除节点只摘链"）。 */
+enum
+{
+    MUT_CHILD_LIST = 0,
+    MUT_ATTRIBUTES = 1,
+    MUT_CHAR_DATA  = 2
+};
+
+struct mut_record
+{
+    int                          kind = MUT_CHILD_LIST;
+    lxb_dom_node_t*              target = nullptr;
+    std::vector<lxb_dom_node_t*> added;
+    std::vector<lxb_dom_node_t*> removed;
+    std::string                  attr_name;
+    std::string                  old_value;
+    bool                         has_old = false; /* 观察者要了 oldValue 才置真（否则 JS 那边给 null） */
+};
+
+/* 一个 observer 可以对多个节点各带一套选项（浏览器就是这么存的）。
+ * 早先把选项记在 observer 上，第二次 observe 别的节点会把第一套冲掉——B15 撞出来的。 */
+struct mut_target
+{
+    lxb_dom_node_t* node       = nullptr;
+    bool            child_list = false;
+    bool            attributes = false;
+    bool            char_data  = false;
+    bool            subtree    = false;
+    bool            old_value  = false;
+};
+
+struct mut_observer
+{
+    js_engine*                   engine = nullptr;
+    /* 只持 self 的强引；**回调挂在 self 的属性上**（`__mocb`），由 JS 对象自己持有。
+     * 这样"谁负责释放"只有一条线：C 放掉 self → 对象 refcount 归零 → finalizer 删掉这条记录。
+     * 早先的写法是 C 同时持 callback 与 self，销毁时两边都放，直接 double free 崩在退出路径上。 */
+    JSValue                      self = JS_UNDEFINED;
+    std::vector<mut_target>      targets;
+    bool                         active = true;
+    std::vector<mut_record>      pending;
+};
+
+/* node 是不是 root 的后代（含自己）。父链万一成环，这里必须有上限——
+ * 没有上限就是整进程挂死，有了上限只是这次判断失败（成环本身已被插入口拦住）。 */
+static bool node_in_subtree(lxb_dom_node_t* root, lxb_dom_node_t* node)
+{
+    int guard = 0;
+    for(lxb_dom_node_t* p = node; p; p = p->parent)
+    {
+        if(p == root) return true;
+        if(++guard > 8192) break;
+    }
+    return false;
+}
+
+/* 阶段24：ancestor 是不是 node 的祖先（含 node 自己）。用于插入前拦成环。
+ * 父链万一已经成环，走满上限就返回 true——宁可拒绝插入，也不让遍历继续转。 */
+static bool node_is_ancestor_of(lxb_dom_node_t* ancestor, lxb_dom_node_t* node)
+{
+    int guard = 0;
+    for(lxb_dom_node_t* p = node; p; p = p->parent)
+    {
+        if(p == ancestor) return true;
+        if(++guard > 8192) return true;
+    }
+    return false;
+}
+
+/* 记一笔。观察者是否关心在这里筛：target 命中（含 subtree） + 该类型的开关 + 是否要 oldValue。
+ * 一次 DOM 操作可以同时有 added 与 removed（replaceChild、innerHTML 赋值），
+ * 规范是**一条记录带两个列表**，所以这里收的是数组，不是单节点。 */
+void mut_note_nodes(js_engine* e, lxb_dom_node_t* target, const std::vector<lxb_dom_node_t*>& added,
+                    const std::vector<lxb_dom_node_t*>& removed, const char* attr_name,
+                    const std::string* old_value, int kind = MUT_CHILD_LIST)
+{
+    diag_bump(DIAG_MUT_NOTE);
+    if(!e || e->observers.empty() || !target) return;
+
+    for(mut_observer* ob : e->observers)
+    {
+        if(!ob || !ob->active) continue;
+
+        bool hit = false, want_old = false;
+        for(const mut_target& mt : ob->targets)
+        {
+            if(!mt.node) continue;
+            if(mt.node != target && !(mt.subtree && node_in_subtree(mt.node, target))) continue;
+
+            bool type_on = (kind == MUT_CHILD_LIST)   ? mt.child_list
+                           : (kind == MUT_ATTRIBUTES) ? mt.attributes
+                                                      : mt.char_data;
+            if(!type_on) continue;
+            hit = true;
+            if(mt.old_value) want_old = true;
+        }
+        if(!hit) continue;
+
+        mut_record rec;
+        rec.kind    = kind;
+        rec.target  = target;
+        rec.added   = added;
+        rec.removed = removed;
+        if(kind == MUT_ATTRIBUTES) rec.attr_name = attr_name ? attr_name : "";
+        if(want_old && old_value)
+        {
+            rec.old_value = *old_value;
+            rec.has_old   = true;
+        }
+        ob->pending.push_back(std::move(rec));
+    }
+}
+
+void mut_note(js_engine* e, int kind, lxb_dom_node_t* target, lxb_dom_node_t* added,
+              lxb_dom_node_t* removed, const char* attr_name, const std::string* old_value)
+{
+    std::vector<lxb_dom_node_t*> adds;
+    std::vector<lxb_dom_node_t*> rems;
+    if(added) adds.push_back(added);
+    if(removed) rems.push_back(removed);
+    mut_note_nodes(e, target, adds, rems, attr_name, old_value, kind);
+}
+
+/* 阶段7 的定时器入口要在 js_engine_create 之前挂到全局，先声明 */
+JSValue timer_set_timeout(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue timer_clear_timeout(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue timer_set_interval(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue timer_request_frame(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue timer_cancel_frame(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+
+/* 事件派发定义在文件后段；前面的 DOM 变更 / job 收尾要用，先声明在匿名命名空间外。 */
+bool dispatch_event(js_engine* engine, lxb_dom_node_t* target, const char* type, int client_x, int client_y,
+                    int button, int delta_y, bool has_delta, bool bubbles, bool* prevented_out,
+                    const js_key_event* key);
+
+/* 资源读取与脚本目录：定义在"脚本 / 模块"一节，动态 <link> 的样式读取要用。 */
+static std::string page_dir_of(js_engine* engine)
+{
+    std::string dir;
+    if(engine && engine->host && engine->host->page_url)
+    {
+        char buf[2048] = {0};
+        engine->host->page_url(engine->host->user, buf, (int) sizeof buf);
+        dir = buf;
+        if(dir.compare(0, 8, "file:///") == 0) dir = dir.substr(8);
+        while(!dir.empty() && (dir.back() == '/' || dir.back() == '\\')) dir.pop_back();
+        const bool http_dir = dir.compare(0, 7, "http://") == 0 || dir.compare(0, 8, "https://") == 0;
+        const bool absolute = (dir.size() >= 2 && std::isalpha((unsigned char) dir[0]) && dir[1] == ':') ||
+                              dir[0] == '/' || dir[0] == '\\';
+        if(!absolute && !http_dir)
+        {
+            char full[2048] = {0};
+            if(_fullpath(full, dir.c_str(), (int) sizeof full) != nullptr) dir = full;
+        }
+    }
+    for(auto& c : dir)
+        if(c == '\\') c = '/';
+    return dir;
+}
+
+namespace
+{
+
+/* 阶段17 第五十五片：label / radio / checkbox 默认动作，定义在事件一节。 */
+static void default_click_action(js_engine* engine, lxb_dom_node_t* target);
+static std::string node_local_name(lxb_dom_node_t* node);
+static std::string input_type(lxb_dom_node_t* node);
+static bool input_checked(lxb_dom_node_t* node);
+static void set_input_checked(lxb_dom_node_t* node, bool checked);
+static bool set_checked_attr(lxb_dom_node_t* node, bool checked);
+
+/* 阶段17 第六片：异步与观察者。定义在"异步与观察者"一节（文件后段），
+ * 但这些名字在 define_element_class / js_engine_create 里就要用，先声明。 */
+JSValue js_queue_microtask(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue event_constructor(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue element_dispatch_event(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue element_click(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+JSValue document_dispatch_event(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+void    define_observer_class(JSContext* ctx);
+void    drain_microtasks(js_engine* engine);
+
+/* 单进程只有一个页面（阶段4），C 回调靠文件级指针拿到引擎，免得把上下文塞进每个 JS 对象 */
+js_engine*           g_engine    = nullptr;
+/* 阶段13 第三片：同一进程里可能同时有多个引擎（自检就是两个页面实例）。
+ * 这张表只为 `storage` 事件服务：写库的一方要能找到"同一个库的别的页面"。 */
+std::vector<js_engine*> g_engines;
+/* 阶段15 第三片：原来的全局 g_dirty 已移进 js_engine（每台引擎一份，见 struct）。 */
+JSClassID            g_element_class = 0;
+JSClassID            g_style_class   = 0;
+JSClassID            g_canvas_class  = 0; /* 阶段14：CanvasRenderingContext2D */
+JSClassID            g_observer_class = 0; /* 阶段17 第六片：MutationObserver */
+JSClassID            g_range_class    = 0; /* 阶段17 第十一片：Range */
+JSClassID            g_selection_class = 0; /* 阶段17 第十一片：Selection */
+
+/* ---------------------------------------------------------------- 字符串 */
+std::string to_std(const lxb_char_t* s, size_t len)
+{
+    if(!s) return std::string();
+    return std::string(reinterpret_cast<const char*>(s), len);
+}
+
+std::string js_to_string(JSContext* ctx, JSValueConst value)
+{
+    size_t      len = 0;
+    const char* s   = JS_ToCStringLen(ctx, &len, value);
+    std::string out = s ? std::string(s, len) : std::string();
+    if(s) JS_FreeCString(ctx, s);
+    return out;
+}
+
+/* 阶段17：异常文本带上 stack。
+ * 起因是探路 Vue 时只看到 "TypeError: not a function"——不知道是谁不是函数，
+ * 排查全靠猜。QuickJS 的错误对象自带 stack 属性（"    at <eval> (script:12)"），
+ * 打出来才能一眼定位到缺失的 API。stack 里通常已含消息本身，不重复拼。 */
+std::string js_exception_text(JSContext* ctx, JSValueConst exception)
+{
+    std::string msg = js_to_string(ctx, exception);
+    if(!JS_IsObject(exception)) return msg;
+
+    JSValue stack = JS_GetPropertyStr(ctx, exception, "stack");
+    if(!JS_IsUndefined(stack) && !JS_IsException(stack))
+    {
+        std::string s = js_to_string(ctx, stack);
+        if(!s.empty())
+        {
+            if(s.find(msg) == std::string::npos) msg += "\n" + s;
+            else msg = s;
+        }
+    }
+    JS_FreeValue(ctx, stack);
+    return msg;
+}
+
+/* ---------------------------------------------------------------- 元素/属性 */
+lxb_dom_element_t* as_element(lxb_dom_node_t* node)
+{
+    if(node && node->type == LXB_DOM_NODE_TYPE_ELEMENT) return lxb_dom_interface_element(node);
+    return nullptr;
+}
+
+std::string get_attr_string(lxb_dom_element_t* element, const char* name)
+{
+    diag_bump(DIAG_ATTR_GET);
+    size_t            len   = 0;
+    const lxb_char_t* value = lxb_dom_element_get_attribute(element, reinterpret_cast<const lxb_char_t*>(name),
+                                                            std::strlen(name), &len);
+    return to_std(value, len);
+}
+
+/* 阶段17 第五片：**"没有这个属性"与"属性值是空串"是两件事**。
+ * 原来 getAttribute 用 `value.empty()` 判"没有"，于是 `<div data-k="">`、`<input disabled>`
+ * 这类"有属性、值为空"的写法全被报成 null——组件库判 `hasAttribute` / 读 `data-*` 都会错。
+ * Lexbor 的 `attr_by_name` 直接问"在不在"，值另取。 */
+bool has_attr(lxb_dom_element_t* element, const char* name)
+{
+    if(!element) return false;
+    return lxb_dom_element_attr_by_name(element, reinterpret_cast<const lxb_char_t*>(name),
+                                        std::strlen(name)) != nullptr;
+}
+
+/* 阶段8：返回"真的改了没有"。值一样就不写、也不置脏——DOM 没变就不该重建渲染树（R29）。
+ * 这条最省的是"每秒把同一个值再写一遍"的页面（时钟、进度条、状态行）。 */
+std::string normalize_inline_style(lxb_dom_element_t* element, const std::string& value);
+
+bool set_attr_string(lxb_dom_element_t* element, const char* name, const std::string& value)
+{
+    diag_bump(DIAG_ATTR_SET);
+    if(!element) return false;
+    std::string normalized = (std::strcmp(name, "style") == 0) ? normalize_inline_style(element, value) : value;
+    /* "没这个属性"与"值是空串"必须分开判：写 `setAttribute('hidden','')` 时
+     * 旧代码会把"读出来是空串"当成"值没变"，属性根本加不上去（第五片 A11 撞出来的）。 */
+    bool        had = has_attr(element, name);
+    std::string old = had ? get_attr_string(element, name) : std::string();
+    if(had && old == normalized) return false;
+    lxb_dom_element_set_attribute(element, reinterpret_cast<const lxb_char_t*>(name), std::strlen(name),
+                                  reinterpret_cast<const lxb_char_t*>(normalized.c_str()), normalized.size());
+    mut_note(g_engine, MUT_ATTRIBUTES, lxb_dom_interface_node(element), nullptr, nullptr, name, &old);
+    return true;
+}
+
+void remove_attr_string(lxb_dom_element_t* element, const char* name)
+{
+    if(!element || !has_attr(element, name)) return;
+    std::string old = get_attr_string(element, name);
+    lxb_dom_element_remove_attribute(element, reinterpret_cast<const lxb_char_t*>(name), std::strlen(name));
+    mut_note(g_engine, MUT_ATTRIBUTES, lxb_dom_interface_node(element), nullptr, nullptr, name, &old);
+}
+
+/* ---------------------------------------------------------------- style 声明表 */
+std::vector<std::pair<std::string, std::string>> parse_declarations(const std::string& css)
+{
+    std::vector<std::pair<std::string, std::string>> out;
+    std::string                                      item;
+    for(size_t i = 0; i <= css.size(); i++)
+    {
+        char c = (i < css.size()) ? css[i] : ';';
+        if(c == ';')
+        {
+            size_t colon = item.find(':');
+            if(colon != std::string::npos)
+            {
+                std::string name  = item.substr(0, colon);
+                std::string value = item.substr(colon + 1);
+                auto        trim  = [](std::string s) {
+                    size_t b = s.find_first_not_of(" \t\r\n");
+                    size_t e = s.find_last_not_of(" \t\r\n");
+                    return (b == std::string::npos) ? std::string() : s.substr(b, e - b + 1);
+                };
+                name  = trim(name);
+                value = trim(value);
+                if(!name.empty()) out.emplace_back(name, value);
+            }
+            item.clear();
+        } else
+        {
+            item += c;
+        }
+    }
+    return out;
+}
+
+std::string serialize_declarations(const std::vector<std::pair<std::string, std::string>>& decls)
+{
+    std::string out;
+    for(const auto& d : decls)
+    {
+        if(!out.empty()) out += "; ";
+        out += d.first + ": " + d.second;
+    }
+    return out;
+}
+
+/* 兼容性收敛：Element Plus 的菜单项给 <li> 写内联 `display:flex`，上游 litehtml 的
+ * flex 子项在这类百分比宽度场景下会被折叠成 0 盒（文字在 DOM 里、画不出来）。
+ * 菜单项本质是一行行文，按块级布局结果与浏览器一致；菜单包裹的 <a class="outer-most">
+ * 同样归一，避免它把 <li> 再包一层 flex 子项。只改这两个标签，不碰其它元素。 */
+std::string normalize_inline_style(lxb_dom_element_t* element, const std::string& value)
+{
+    if(!element) return value;
+
+    const lxb_char_t* tag = nullptr;
+    size_t            tag_len = 0;
+    tag = lxb_dom_element_local_name(element, &tag_len);
+    bool is_list_item = tag && tag_len == 2 && tag[0] == 'l' && tag[1] == 'i';
+    bool is_anchor    = tag && tag_len == 1 && tag[0] == 'a';
+    if(!is_list_item && !is_anchor) return value;
+
+    auto decls = parse_declarations(value);
+    bool changed = false;
+    for(auto& d : decls)
+    {
+        if(d.first == "display" && d.second == "flex")
+        {
+            d.second = "block";
+            changed  = true;
+        }
+    }
+    return changed ? serialize_declarations(decls) : value;
+}
+
+void style_set_property(lxb_dom_element_t* element, const char* css_name, const std::string& value)
+{
+    auto decls = parse_declarations(get_attr_string(element, "style"));
+
+    /* 阶段24：按浏览器语义"后写覆盖先写"。
+     * 原来这里是"就地把每一处同名声明换掉"，遇到重复声明（Eruda/luna 的
+     * `el.style.cssText += 'display:none;'` 会累积成 `display: block;display:none;`）
+     * 就会留下两条同值声明，而 style_get_property 取的是第一条，读回来仍是旧值。
+     * 改成：先把同名声明全删掉，再把新值追加到末尾——这既是浏览器的最终效果，
+     * 也让 style 属性不会越写越长。 */
+    std::vector<std::pair<std::string, std::string>> next;
+    for(const auto& d : decls)
+    {
+        if(d.first != css_name) next.push_back(d);
+    }
+    if(!value.empty()) next.emplace_back(css_name, value);
+
+    if(set_attr_string(element, "style", serialize_declarations(next))) mark_dirty(g_engine);
+}
+
+std::string style_get_property(lxb_dom_element_t* element, const char* css_name)
+{
+    /* 阶段24：取**最后**一条同名声明。CSS 级联里后写的赢，
+     * 而 style.cssText += 的追加写法会让同一个属性出现多次。 */
+    std::string found;
+    for(const auto& d : parse_declarations(get_attr_string(element, "style")))
+    {
+        if(d.first == css_name) found = d.second;
+    }
+    return found;
+}
+
+struct css_prop
+{
+    const char* js_name;
+    const char* css_name;
+};
+
+const css_prop kCssProps[] = {
+    {"color", "color"},
+    {"background", "background"},
+    {"backgroundColor", "background-color"},
+    {"backgroundImage", "background-image"},
+    {"border", "border"},
+    {"borderColor", "border-color"},
+    {"borderWidth", "border-width"},
+    {"borderStyle", "border-style"},
+    {"borderRadius", "border-radius"},
+    {"fontSize", "font-size"},
+    {"fontWeight", "font-weight"},
+    {"fontFamily", "font-family"},
+    {"lineHeight", "line-height"},
+    {"letterSpacing", "letter-spacing"},
+    {"textAlign", "text-align"},
+    {"textDecoration", "text-decoration"},
+    {"width", "width"},
+    {"height", "height"},
+    {"margin", "margin"},
+    {"padding", "padding"},
+    {"display", "display"},
+    {"opacity", "opacity"},
+    {"boxShadow", "box-shadow"},
+    {"outline", "outline"},
+    {"outlineOffset", "outline-offset"},
+    {"objectFit", "object-fit"},
+    {"objectPosition", "object-position"},
+    {"textShadow", "text-shadow"},
+    {"tableLayout", "table-layout"},
+    {"colorScheme", "color-scheme"},
+    /* 阶段17 第二十五片：Vue 的 `:style` 数组按 camelCase 逐个写 `style[key]`，
+     * 缺一个键就落到普通 JS 属性上、DOM 的 style 属性仍是 null。补齐后台页常用项。 */
+    {"paddingTop", "padding-top"},
+    {"paddingRight", "padding-right"},
+    {"paddingBottom", "padding-bottom"},
+    {"paddingLeft", "padding-left"},
+    {"marginTop", "margin-top"},
+    {"marginRight", "margin-right"},
+    {"marginBottom", "margin-bottom"},
+    {"marginLeft", "margin-left"},
+    {"top", "top"},
+    {"right", "right"},
+    {"bottom", "bottom"},
+    {"left", "left"},
+    {"position", "position"},
+    {"zIndex", "z-index"},
+    {"flex", "flex"},
+    {"flexGrow", "flex-grow"},
+    {"flexShrink", "flex-shrink"},
+    {"flexBasis", "flex-basis"},
+    {"flexDirection", "flex-direction"},
+    {"flexWrap", "flex-wrap"},
+    {"alignItems", "align-items"},
+    {"alignSelf", "align-self"},
+    {"justifyContent", "justify-content"},
+    {"gap", "gap"},
+    {"rowGap", "row-gap"},
+    {"columnGap", "column-gap"},
+    {"overflow", "overflow"},
+    {"overflowX", "overflow-x"},
+    {"overflowY", "overflow-y"},
+    {"minWidth", "min-width"},
+    {"minHeight", "min-height"},
+    {"maxWidth", "max-width"},
+    {"maxHeight", "max-height"},
+    {"float", "float"},
+    {"clear", "clear"},
+    {"transform", "transform"},
+    {"transition", "transition"},
+    {"verticalAlign", "vertical-align"},
+    {"whiteSpace", "white-space"},
+    {"textOverflow", "text-overflow"},
+    {"wordBreak", "word-break"},
+    {"cursor", "cursor"},
+    {"pointerEvents", "pointer-events"},
+    {"visibility", "visibility"},
+    {"boxSizing", "box-sizing"},
+    {"borderTop", "border-top"},
+    {"borderRight", "border-right"},
+    {"borderBottom", "border-bottom"},
+    {"borderLeft", "border-left"},
+    {"outline", "outline"},
+    {"objectFit", "object-fit"},
+    {"objectPosition", "object-position"},
+    {"textShadow", "text-shadow"},
+    {"tableLayout", "table-layout"},
+    {"colorScheme", "color-scheme"},
+    {"letterSpacing", "letter-spacing"},
+    {"listStyle", "list-style"},
+};
+
+const int kCssPropCount = static_cast<int>(sizeof(kCssProps) / sizeof(kCssProps[0]));
+
+/* ---------------------------------------------------------------- DOM 查找 */
+lxb_dom_node_t* find_by_id(lxb_dom_node_t* root, const std::string& id)
+{
+    if(!root) return nullptr;
+    for(lxb_dom_node_t* child = root->first_child; child; child = child->next)
+    {
+        if(lxb_dom_element_t* element = as_element(child))
+        {
+            if(get_attr_string(element, "id") == id) return child;
+        }
+        if(lxb_dom_node_t* found = find_by_id(child, id)) return found;
+    }
+    return nullptr;
+}
+
+bool has_class(lxb_dom_element_t* element, const std::string& name)
+{
+    std::string cls = " " + get_attr_string(element, "class") + " ";
+    for(size_t i = 0; i + name.size() + 1 <= cls.size(); i++)
+    {
+        if(cls.compare(i, name.size() + 2, " " + name + " ") == 0) return true;
+    }
+    return false;
+}
+
+lxb_dom_node_t* query_by_class(lxb_dom_node_t* root, const std::string& key)
+{
+    if(!root) return nullptr;
+    for(lxb_dom_node_t* child = root->first_child; child; child = child->next)
+    {
+        if(lxb_dom_element_t* element = as_element(child))
+        {
+            if(has_class(element, key)) return child;
+        }
+        if(lxb_dom_node_t* found = query_by_class(child, key)) return found;
+    }
+    return nullptr;
+}
+
+lxb_dom_node_t* query_by_tag(lxb_dom_node_t* root, const std::string& key)
+{
+    if(!root) return nullptr;
+    for(lxb_dom_node_t* child = root->first_child; child; child = child->next)
+    {
+        if(lxb_dom_element_t* element = as_element(child))
+        {
+            size_t            len  = 0;
+            const lxb_char_t* name = lxb_dom_element_local_name(element, &len);
+            if(len == key.size() && std::strcmp(reinterpret_cast<const char*>(name), key.c_str()) == 0) return child;
+        }
+        if(lxb_dom_node_t* found = query_by_tag(child, key)) return found;
+    }
+    return nullptr;
+}
+
+lxb_dom_node_t* doc_root_node()
+{
+    return (g_engine && g_engine->doc) ? lxb_dom_interface_node(&g_engine->doc->dom_document) : nullptr;
+}
+
+lxb_dom_node_t* document_element()
+{
+    lxb_dom_node_t* root = doc_root_node();
+    if(!root) return nullptr;
+    for(lxb_dom_node_t* child = root->first_child; child; child = child->next)
+    {
+        if(child->type == LXB_DOM_NODE_TYPE_ELEMENT) return child;
+    }
+    return nullptr;
+}
+
+lxb_dom_node_t* body_element()
+{
+    lxb_dom_node_t* html = document_element();
+    return html ? query_by_tag(html, "body") : nullptr;
+}
+
+/* ---------------------------------------------------------------- JS 包装对象 */
+JSValue wrap_element(JSContext* ctx, lxb_dom_node_t* node)
+{
+    diag_bump(DIAG_WRAP);
+    if(!node) return JS_NULL;
+
+    /* 阶段12 第二片：同一个节点要交出**同一个** JS 对象，否则 `document.activeElement === el`
+     * 这类比较永远为假（浏览器里包装对象是身份稳定的）。缓存里存一份引用，
+     * 调用方拿的是它的副本，各自释放。
+     * 只缓存"还挂在树上"的节点（parent 非空）：被 removeChild 拆下来的节点指针可能失效，
+     * 缓存它等于留一个悬空指针；重建时 js_purge_wrappers 会再清一次。 */
+    if(g_engine)
+    {
+        auto it = g_engine->wrappers.find(node);
+        if(it != g_engine->wrappers.end()) return JS_DupValue(ctx, it->second);
+    }
+
+    JSValue obj = JS_NewObjectProtoClass(ctx, JS_GetClassProto(ctx, g_element_class), g_element_class);
+    if(JS_IsException(obj)) return obj;
+    JS_SetOpaque(obj, node);
+
+    if(g_engine) g_engine->wrappers.emplace(node, JS_DupValue(ctx, obj));
+    return obj;
+}
+
+JSValue wrap_style(JSContext* ctx, lxb_dom_node_t* node)
+{
+    if(!node) return JS_NULL;
+    JSValue obj = JS_NewObjectProtoClass(ctx, JS_GetClassProto(ctx, g_style_class), g_style_class);
+if(JS_IsException(obj)) return obj;
+    JS_SetOpaque(obj, node);
+    return obj;
+}
+
+lxb_dom_node_t* this_element(JSContext* ctx, JSValueConst this_val)
+{
+    /* Vue 的响应式代理会以 **Proxy** 作为 getter 的 receiver（Reflect.get(target, key, receiver)），
+     * 原生 DOM getter 在浏览器里对 Proxy receiver 也走不通；但 Vue 对 DOM 节点本不该代理。
+     * 这里直接解开一层 Proxy 拿目标，避免 `firstElementChild` 之类的 getter 抛
+     * "Element object expected" 把整个懒加载组件链打断。 */
+    if(JS_IsProxy(this_val))
+    {
+        JSValue target = JS_GetProxyTarget(ctx, this_val);
+        if(JS_IsObject(target))
+        {
+            lxb_dom_node_t* node =
+                static_cast<lxb_dom_node_t*>(JS_GetOpaque(target, g_element_class));
+            JS_FreeValue(ctx, target);
+            if(node) return node;
+        } else
+        {
+            JS_FreeValue(ctx, target);
+        }
+    }
+    return static_cast<lxb_dom_node_t*>(JS_GetOpaque2(ctx, this_val, g_element_class));
+}
+
+lxb_dom_node_t* this_style_node(JSContext* ctx, JSValueConst this_val)
+{
+    return static_cast<lxb_dom_node_t*>(JS_GetOpaque2(ctx, this_val, g_style_class));
+}
+
+/* ---------------------------------------------------------------- element 读写 */
+/* 阶段17 第二十三片：把子节点整批摘下，但保留它们之间的 next/prev 链。
+ * Lexbor 的 lxb_dom_node_remove 会把每个孩子单独摘链；VueTippy 的 tooltip 内容被
+ * `innerHTML=""` / `textContent=""` 清掉后，独立 Vue app 的卸载循环还要沿 nextSibling
+ * 从 start anchor 走到 end anchor，链一断就抛 "nextSibling of null"。这些节点已经
+ * 不在树上（parent=null），保留兄弟链只服务于这次卸载遍历，渲染看不到它们。 */
+static void detach_children_keep_chain(lxb_dom_node_t* node)
+{
+    if(!node) return;
+    lxb_dom_node_t* child = node->first_child;
+    while(child)
+    {
+        child->parent = nullptr;
+        child = child->next;
+    }
+    node->first_child = nullptr;
+    node->last_child  = nullptr;
+}
+
+JSValue element_get_text(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node) return JS_NewString(ctx, "");
+    /* 阶段8 收尾修：零分配读取；原来 text_content 会在 DOM 池里新建一份文本节点 */
+    std::string text;
+    mini_ele::lexbor_node_text(node, text);
+    return JS_NewStringLen(ctx, text.c_str(), text.size());
+}
+
+JSValue element_set_text(JSContext* ctx, JSValueConst this_val, int, JSValueConst* argv, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node) return JS_UNDEFINED;
+    std::string text = js_to_string(ctx, argv[0]);
+    /* 阶段8：文本没变就不写、不置脏。注意这是"按整棵子树文本"比：
+     * 把 <span>a</span><span>b</span> 写成 "ab" 会被判成没变——视觉确实一样，
+     * 但 DOM 结构变了。本项目的 JS 单向暴露没有 children/childNodes，所以不追求这点语义。 */
+    std::string old;
+    mini_ele::lexbor_node_text(node, old);
+    if(old == text) return JS_UNDEFINED;
+
+    /* 阶段17 第六片：按 DOM 语义这是"清掉所有孩子 + 换成一个文本节点"，两种记录都要留 */
+    std::vector<lxb_dom_node_t*> old_children;
+    for(lxb_dom_node_t* child = node->first_child; child; child = child->next) old_children.push_back(child);
+
+    /* 按 DOM 语义替换所有子节点为一段文本；litehtml 重建时会自己 split_text。
+     * 先保住兄弟链再交给 Lexbor，见 detach_children_keep_chain（第二十三片）。 */
+    detach_children_keep_chain(node);
+    lxb_dom_node_text_content_set(node, reinterpret_cast<const lxb_char_t*>(text.c_str()), text.size());
+    mark_dirty(g_engine);
+
+    std::vector<lxb_dom_node_t*> new_children;
+    if(node->first_child) new_children.push_back(node->first_child);
+    mut_note_nodes(g_engine, node, new_children, old_children, nullptr, nullptr);
+    return JS_UNDEFINED;
+}
+
+JSValue element_get_id(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    return JS_NewString(ctx, element ? get_attr_string(element, "id").c_str() : "");
+}
+
+JSValue element_set_id(JSContext* ctx, JSValueConst this_val, int, JSValueConst* argv, int)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(element)
+    {
+        if(set_attr_string(element, "id", js_to_string(ctx, argv[0]))) mark_dirty(g_engine);
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue element_get_class(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    return JS_NewString(ctx, element ? get_attr_string(element, "class").c_str() : "");
+}
+
+JSValue element_set_class(JSContext* ctx, JSValueConst this_val, int, JSValueConst* argv, int)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(element)
+    {
+        if(set_attr_string(element, "class", js_to_string(ctx, argv[0]))) mark_dirty(g_engine);
+    }
+    return JS_UNDEFINED;
+}
+
+/* `tagName` 在 HTML 文档里是**大写**（`nodeName` 也是）；本工程元素全按 HTML 命名空间处理，
+ * 所以这里把 local name 的 ASCII 小写字母抬成大写。SVG / MathML 分支（`createElementNS`）还没做，
+ * 等那条落地时再按命名空间分大小写。 */
+JSValue element_get_tag(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(!element) return JS_NewString(ctx, "");
+    size_t            len  = 0;
+    const lxb_char_t* name = lxb_dom_element_local_name(element, &len);
+    std::string       tag(reinterpret_cast<const char*>(name), len);
+    for(char& c : tag)
+        if(c >= 'a' && c <= 'z') c = (char) (c - 'a' + 'A');
+    return JS_NewStringLen(ctx, tag.c_str(), tag.size());
+}
+
+JSValue element_get_style(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    return wrap_style(ctx, this_element(ctx, this_val));
+}
+
+/* 阶段17 第十二片：contentEditable / isContentEditable。
+ * 只认元素自己的属性，不向祖先继承（浏览器 isContentEditable 会向上继承；这里写进边界）。 */
+JSValue element_get_content_editable(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* n = this_element(ctx, this_val);
+    std::string     v;
+    if(!n || !mini_ele::lexbor_node_attr(n, "contenteditable", v)) return JS_NewString(ctx, "inherit");
+    if(v.empty()) v = "true";
+    return JS_NewStringLen(ctx, v.c_str(), v.size());
+}
+
+JSValue element_is_content_editable(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* n = this_element(ctx, this_val);
+    std::string     v;
+    if(!n || !mini_ele::lexbor_node_attr(n, "contenteditable", v)) return JS_FALSE;
+    return JS_NewBool(ctx, v.empty() || v == "true" || v == "plaintext-only");
+}
+
+/* 阶段17 第十五片：tabIndex 写入。值按整数夹到 [-1, 32767]，写成 tabindex 属性；
+ * 负值让元素从 Tab 链里退出，非负值与显式属性同义。 */
+JSValue element_set_tab_index(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    lxb_dom_node_t* n = this_element(ctx, this_val);
+    if(!n || argc < 1) return JS_UNDEFINED;
+    int32_t v = -1;
+    if(JS_ToInt32(ctx, &v, argv[0])) return JS_UNDEFINED;
+    if(v < -1) v = -1;
+    if(v > 32767) v = 32767;
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%d", (int) v);
+    lxb_dom_element_t* element = lxb_dom_interface_element(n);
+    if(set_attr_string(element, "tabindex", buf)) mark_dirty(g_engine);
+    return JS_UNDEFINED;
+}
+
+/* 阶段17 第十二片：tabIndex。显式属性优先；否则可 Tab 的元素给 0、其余给 -1。
+ * 第十五片已接写入（走 tabindex 属性，Tab 链读同一个来源）。 */
+JSValue element_get_tab_index(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* n = this_element(ctx, this_val);
+    if(!n) return JS_NewInt32(ctx, -1);
+    std::string v;
+    if(mini_ele::lexbor_node_attr(n, "tabindex", v) && !v.empty()) return JS_NewInt32(ctx, std::atoi(v.c_str()));
+
+    lxb_dom_element_t* element = lxb_dom_interface_element(n);
+    size_t             len     = 0;
+    const lxb_char_t*  tag     = lxb_dom_element_local_name(element, &len);
+    std::string        name(reinterpret_cast<const char*>(tag), len);
+    if(name == "input" || name == "button" || name == "select" || name == "textarea")
+        return JS_NewInt32(ctx, mini_ele::lexbor_node_attr(n, "disabled", v) ? -1 : 0);
+    if(name == "a" && mini_ele::lexbor_node_attr(n, "href", v)) return JS_NewInt32(ctx, 0);
+    if(mini_ele::lexbor_node_attr(n, "contenteditable", v))
+        return JS_NewInt32(ctx, (v.empty() || v == "true" || v == "plaintext-only") ? 0 : -1);
+    return JS_NewInt32(ctx, -1);
+}
+
+/* ---------------------------------------------------------------- style 读写 */
+JSValue style_get(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int magic)
+{
+    lxb_dom_element_t* element = as_element(this_style_node(ctx, this_val));
+    if(!element || magic < 0 || magic >= kCssPropCount) return JS_NewString(ctx, "");
+    return JS_NewString(ctx, style_get_property(element, kCssProps[magic].css_name).c_str());
+}
+
+JSValue style_set(JSContext* ctx, JSValueConst this_val, int, JSValueConst* argv, int magic)
+{
+    lxb_dom_element_t* element = as_element(this_style_node(ctx, this_val));
+    if(element && magic >= 0 && magic < kCssPropCount)
+    {
+        style_set_property(element, kCssProps[magic].css_name, js_to_string(ctx, argv[0]));
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue style_set_property_fn(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_element_t* element = as_element(this_style_node(ctx, this_val));
+    if(element && argc >= 2)
+    {
+        style_set_property(element, js_to_string(ctx, argv[0]).c_str(), js_to_string(ctx, argv[1]));
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue style_get_css_text(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_element_t* element = as_element(this_style_node(ctx, this_val));
+    return JS_NewString(ctx, element ? get_attr_string(element, "style").c_str() : "");
+}
+
+JSValue style_set_css_text(JSContext* ctx, JSValueConst this_val, int, JSValueConst* argv, int)
+{
+    lxb_dom_element_t* element = as_element(this_style_node(ctx, this_val));
+    if(element)
+    {
+        if(set_attr_string(element, "style", js_to_string(ctx, argv[0]))) mark_dirty(g_engine);
+    }
+    return JS_UNDEFINED;
+}
+
+/* ---------------------------------------------------------------- element 方法 */
+JSValue element_get_attribute(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(!element || argc < 1) return JS_NULL;
+    std::string name = js_to_string(ctx, argv[0]);
+    if(!has_attr(element, name.c_str())) return JS_NULL; /* 真没有 → null；有但空串 → "" */
+    std::string value = get_attr_string(element, name.c_str());
+    return JS_NewString(ctx, value.c_str());
+}
+
+/* on* 属性在浏览器里是"可调用的处理器槽位"。React 初始化时会
+ * `div.setAttribute('oninput','return;')` 再判断 `typeof div.oninput === 'function'`，
+ * 探不到就把 input 事件当不支持、退回 IE 的 keyup 轮询。这里给一个空函数占位。 */
+static JSValue noop_event_handler(JSContext*, JSValueConst, int, JSValueConst*)
+{
+    return JS_UNDEFINED;
+}
+
+/* `input.type` 这类反射属性：浏览器从 content attribute 取值。React 的
+ * ChangeEventPlugin 用 `elem.type` 判断是不是文本输入框，读到 undefined 就
+ * 不给 onChange 接线（表单受控状态永远不更新）。 */
+static JSValue element_get_type_attr(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(!element) return JS_NewString(ctx, "text");
+    std::string v = get_attr_string(element, "type");
+    if(v.empty())
+    {
+        size_t len = 0;
+        const lxb_char_t* tag = lxb_dom_element_local_name(element, &len);
+        if(tag && len == 5 && std::memcmp(tag, "input", 5) == 0) v = "text";
+    }
+    if(v.empty()) return JS_UNDEFINED;
+    return JS_NewStringLen(ctx, v.c_str(), v.size());
+}
+
+static JSValue element_set_type_attr(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(element && argc >= 1)
+    {
+        set_attr_string(element, "type", js_to_string(ctx, argv[0]));
+        mark_dirty(g_engine);
+    }
+    return JS_UNDEFINED;
+}
+
+/* <input type=file> 的 files 列表。阶段17 第三十六片：C 侧只在选中后
+ * 往元素上写一个 data-mini-file 绝对路径，这里按路径现场构造 File 对象；
+ * 不做 FileList 的 mutation，Element Plus 只读 [0]/length/name/size/type。 */
+static const char* mime_for_file(const std::string& path)
+{
+    size_t dot = path.find_last_of('.');
+    if(dot == std::string::npos) return "application/octet-stream";
+    std::string ext = path.substr(dot + 1);
+    for(auto& c : ext) c = (char) std::tolower((unsigned char) c);
+    if(ext == "png") return "image/png";
+    if(ext == "jpg" || ext == "jpeg") return "image/jpeg";
+    if(ext == "gif") return "image/gif";
+    if(ext == "webp") return "image/webp";
+    if(ext == "svg") return "image/svg+xml";
+    if(ext == "pdf") return "application/pdf";
+    if(ext == "txt" || ext == "log" || ext == "md") return "text/plain";
+    if(ext == "json") return "application/json";
+    return "application/octet-stream";
+}
+
+static JSValue element_get_files(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    JSValue arr = JS_NewArray(ctx);
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(!element) return arr;
+    std::string path = get_attr_string(element, "data-mini-file");
+    if(path.empty()) return arr;
+
+    size_t pos = 0;
+    uint32_t index = 0;
+    while(pos <= path.size())
+    {
+        size_t end = path.find('\n', pos);
+        if(end == std::string::npos) end = path.size();
+        std::string one = path.substr(pos, end - pos);
+        if(!one.empty())
+        {
+            std::string base = one;
+            size_t s2 = base.find_last_of("/\\");
+            if(s2 != std::string::npos) base = base.substr(s2 + 1);
+
+            JSValue file = JS_NewObject(ctx);
+            JS_SetPropertyStr(ctx, file, "name", JS_NewStringLen(ctx, base.c_str(), base.size()));
+            JS_SetPropertyStr(ctx, file, "path", JS_NewStringLen(ctx, one.c_str(), one.size()));
+            JS_SetPropertyStr(ctx, file, "type", JS_NewString(ctx, mime_for_file(one)));
+            JS_SetPropertyStr(ctx, file, "size", JS_NewFloat64(ctx, (double) mini_ele_file_size(one.c_str())));
+            JS_SetPropertyStr(ctx, file, "lastModified", JS_NewFloat64(ctx, 0));
+            JS_SetPropertyStr(ctx, file, "webkitRelativePath", JS_NewString(ctx, ""));
+            JS_SetPropertyUint32(ctx, arr, index++, file);
+        }
+        if(end >= path.size()) break;
+        pos = end + 1;
+    }
+    return arr;
+}
+
+JSValue element_set_attribute(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(element && argc >= 2)
+    {
+        std::string name = js_to_string(ctx, argv[0]);
+        if(set_attr_string(element, name.c_str(), js_to_string(ctx, argv[1]))) mark_dirty(g_engine);
+        if(name.size() > 2 && name[0] == 'o' && name[1] == 'n')
+            JS_SetPropertyStr(ctx, this_val, name.c_str(),
+                              JS_NewCFunction(ctx, noop_event_handler, name.c_str(), 1));
+    }
+    return JS_UNDEFINED;
+}
+
+/* SVG / 命名空间属性：iconify 给 <use> 写 `xlink:href`，Vue 的 patchAttr 走
+ * `setAttributeNS`——元素上没有这个方法就直接 "not a function"，整个 icon 渲染失败。
+ * 本引擎的 Lexbor 树只按限定名存属性，命名空间参数忽略，前缀剥掉用本地名。 */
+static std::string ns_local_name(JSContext* ctx, JSValueConst v)
+{
+    std::string name = js_to_string(ctx, v);
+    size_t      colon = name.find(':');
+    return colon == std::string::npos ? name : name.substr(colon + 1);
+}
+
+JSValue element_set_attribute_ns(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(element && argc >= 3)
+    {
+        std::string name = ns_local_name(ctx, argv[1]);
+        if(set_attr_string(element, name.c_str(), js_to_string(ctx, argv[2]))) mark_dirty(g_engine);
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue element_get_attribute_ns(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(!element || argc < 2) return JS_NULL;
+    std::string       name = ns_local_name(ctx, argv[1]);
+    size_t            len  = 0;
+    const lxb_char_t* value = lxb_dom_element_get_attribute(
+        element, reinterpret_cast<const lxb_char_t*>(name.c_str()), name.size(), &len);
+    if(!value) return JS_NULL;
+    return JS_NewStringLen(ctx, reinterpret_cast<const char*>(value), len);
+}
+
+JSValue element_remove_attribute_ns(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(element && argc >= 2)
+    {
+        std::string name = ns_local_name(ctx, argv[1]);
+        if(lxb_dom_element_remove_attribute(element, reinterpret_cast<const lxb_char_t*>(name.c_str()),
+                                             name.size()) == LXB_STATUS_OK)
+            mark_dirty(g_engine);
+    }
+    return JS_UNDEFINED;
+}
+
+/* 浏览器里 <link>/<img>/<a> 的 href/rel/src 是**反射属性**：写 `link.rel = "stylesheet"`
+ * 等价于 setAttribute，append 之后读 attribute 才算数。Vite 的 __vitePreload 正是用
+ * 属性赋值建 stylesheet link；只存成 JS 自有属性的话，引擎看不到 rel，动态 CSS 永远不生效。 */
+static const char* kReflectedAttrs[] = {"href", "rel", "src"};
+
+JSValue element_get_reflected_attr(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int magic)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(!element || magic < 0 || magic > 2) return JS_NULL;
+    size_t            len   = 0;
+    const lxb_char_t* value = lxb_dom_element_get_attribute(
+        element, reinterpret_cast<const lxb_char_t*>(kReflectedAttrs[magic]),
+        std::strlen(kReflectedAttrs[magic]), &len);
+    if(!value) return JS_NULL;
+    return JS_NewString(ctx, to_std(value, len).c_str());
+}
+
+JSValue element_set_reflected_attr(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(!element || argc < 1 || magic < 0 || magic > 2) return JS_UNDEFINED;
+    if(set_attr_string(element, kReflectedAttrs[magic], js_to_string(ctx, argv[0]))) mark_dirty(g_engine);
+
+    /* 阶段17 第四十二片：img.src 写完后按能否解出原始尺寸派发 load / error。
+     * 本地文件和 data URI 是同步解码的，所以这里同步派发；http(s) 不在属性写入里
+     * 等网络，也不贸然报 error。 */
+    if(magic == 2 && g_engine)
+    {
+        size_t            nlen = 0;
+        const lxb_char_t* nm   = lxb_dom_element_local_name(element, &nlen);
+        if(nm && nlen == 3 && (nm[0] == 'i' || nm[0] == 'I') && (nm[1] == 'm' || nm[1] == 'M') &&
+           (nm[2] == 'g' || nm[2] == 'G'))
+        {
+            std::string src = js_to_string(ctx, argv[0]);
+            int         w = 0, h = 0;
+            bool        remote = src.rfind("http://", 0) == 0 || src.rfind("https://", 0) == 0;
+            if(page_active_image_size(src.c_str(), &w, &h))
+                dispatch_event(g_engine, lxb_dom_interface_node(element), "load", 0, 0, 0, 0, false, false,
+                               nullptr, nullptr);
+            else if(!remote)
+                dispatch_event(g_engine, lxb_dom_interface_node(element), "error", 0, 0, 0, 0, false, false,
+                               nullptr, nullptr);
+        }
+    }
+    return JS_UNDEFINED;
+}
+
+/* 阶段17 第四十片：img.naturalWidth / naturalHeight / complete。
+ * 只查当前页面已经解码的图片缓存；本地文件/data URI 可以当场解码，http(s) 只查缓存。 */
+static int metric_of(lxb_dom_node_t* node, int which);
+
+JSValue element_get_image_metric(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int magic)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(!element) return magic == 3 ? JS_FALSE : JS_NewInt32(ctx, 0);
+    size_t            len   = 0;
+    const lxb_char_t* value = lxb_dom_element_get_attribute(element,
+                                                             reinterpret_cast<const lxb_char_t*>("src"), 3, &len);
+    if(!value || len == 0) return magic == 3 ? JS_FALSE : JS_NewInt32(ctx, 0);
+
+    int w = 0, h = 0;
+    if(!page_active_image_size(to_std(value, len).c_str(), &w, &h))
+        return magic == 3 ? JS_FALSE : JS_NewInt32(ctx, 0);
+    if(magic == 0) return JS_NewInt32(ctx, w);
+    if(magic == 1) return JS_NewInt32(ctx, h);
+    return JS_TRUE;
+}
+
+/* 阶段17 第五十三片续：`img.width` / `img.height`。
+ * 浏览器这两个属性既反射 width/height 属性，也在没写属性时给出布局值。
+ * 之前只能通过 setAttribute 改尺寸，`img.width = 48` 只会写一个同名 JS 属性，
+ * 图片布局不动，上传缩略图/预览组件会按 0×0 排版。 */
+JSValue element_get_dimension(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int magic)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    lxb_dom_element_t* element = as_element(node);
+    if(!element) return JS_UNDEFINED;
+
+    const char* name = magic == 0 ? "width" : "height";
+    size_t      len  = 0;
+    const lxb_char_t* value = lxb_dom_element_get_attribute(
+        element, reinterpret_cast<const lxb_char_t*>(name), strlen(name), &len);
+
+    /* 没写属性时只有 <img> 有"渲染宽度"语义；其他元素保持 undefined，和浏览器一致。 */
+    size_t tag_len = 0;
+    const lxb_char_t* tag = lxb_dom_element_qualified_name(element, &tag_len);
+    bool is_img = tag && tag_len == 3 && (tag[0] == 'i' || tag[0] == 'I') &&
+                  (tag[1] == 'm' || tag[1] == 'M') && (tag[2] == 'g' || tag[2] == 'G');
+
+    /* 有布局时以布局值为准：CSS 覆盖 width/height 属性时，浏览器读到的也是渲染尺寸。 */
+    if(is_img)
+    {
+        int which = magic == 0 ? mini_ele::js_metric_offset_width : mini_ele::js_metric_offset_height;
+        int metric = metric_of(node, which);
+        if(metric > 0) return JS_NewInt32(ctx, metric);
+    }
+
+    if(value && len > 0)
+    {
+        std::string s = to_std(value, len);
+        char*       end = nullptr;
+        long        v   = std::strtol(s.c_str(), &end, 10);
+        if(end && end != s.c_str()) return JS_NewInt32(ctx, (int32_t) v);
+    }
+
+    if(is_img) return JS_NewInt32(ctx, 0);
+    return JS_UNDEFINED;
+}
+
+JSValue element_set_dimension(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(!element || argc < 1) return JS_UNDEFINED;
+
+    std::string value = js_to_string(ctx, argv[0]);
+    if(value.empty()) value = "0";
+    set_attr_string(element, magic == 0 ? "width" : "height", value.c_str());
+    mark_dirty(g_engine);
+    return JS_UNDEFINED;
+}
+
+/* 阶段17 第五十五片：input.checked / defaultChecked。Element Plus / Ant Design 的
+ * radio、checkbox、switch 都直接读 `input.checked`；之前这个属性是 undefined，
+ * `v-model` 取不到选中态，主题切换等交互永远停在初始值。 */
+JSValue element_get_checked(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || node_local_name(node) != "input") return JS_UNDEFINED;
+    return JS_NewBool(ctx, input_checked(node));
+}
+
+JSValue element_set_checked(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || node_local_name(node) != "input" || argc < 1) return JS_UNDEFINED;
+    set_input_checked(node, JS_ToBool(ctx, argv[0]) != 0);
+    return JS_UNDEFINED;
+}
+
+JSValue element_get_default_checked(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || node_local_name(node) != "input") return JS_UNDEFINED;
+    return JS_NewBool(ctx, input_checked(node));
+}
+
+JSValue element_set_default_checked(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || node_local_name(node) != "input" || argc < 1) return JS_UNDEFINED;
+    set_checked_attr(node, JS_ToBool(ctx, argv[0]) != 0);
+    mark_dirty(g_engine);
+    return JS_UNDEFINED;
+}
+
+JSValue element_remove_attribute(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(element && argc >= 1)
+    {
+        remove_attr_string(element, js_to_string(ctx, argv[0]).c_str());
+        mark_dirty(g_engine);
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue element_has_attribute(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(!element || argc < 1) return JS_FALSE;
+    return JS_NewBool(ctx, has_attr(element, js_to_string(ctx, argv[0]).c_str()));
+}
+
+/* `toggleAttribute(name, force?)`：只翻转"在不在"，不管值（浏览器语义）。
+ * 加进去时值给空串，与 `<div hidden>` 同形。 */
+JSValue element_toggle_attribute(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(!element || argc < 1) return JS_FALSE;
+
+    std::string name  = js_to_string(ctx, argv[0]);
+    bool        force = (argc >= 2) && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1]) &&
+                 JS_ToBool(ctx, argv[1]) > 0;
+    bool has_force = (argc >= 2) && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1]);
+    bool present   = has_attr(element, name.c_str());
+    bool want      = has_force ? force : !present;
+
+    if(want && !present)
+    {
+        set_attr_string(element, name.c_str(), "");
+        mark_dirty(g_engine);
+    } else if(!want && present)
+    {
+        remove_attr_string(element, name.c_str());
+        mark_dirty(g_engine);
+    }
+    return JS_NewBool(ctx, want);
+}
+
+/* `getAttributeNames()`：给 `element.attributes` 的"只要名字"版本，组件库判 `data-*` 前缀时用 */
+JSValue element_get_attribute_names(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    JSValue            arr     = JS_NewArray(ctx);
+    if(!element || JS_IsException(arr)) return arr;
+    uint32_t i = 0;
+    for(lxb_dom_attr_t* attr = lxb_dom_element_first_attribute(element); attr;
+        attr                 = lxb_dom_element_next_attribute(attr))
+    {
+        size_t            len  = 0;
+        const lxb_char_t* name = lxb_dom_attr_qualified_name(attr, &len);
+        JS_SetPropertyUint32(ctx, arr, i++, JS_NewStringLen(ctx, (const char*) name, len));
+    }
+    return arr;
+}
+
+/* ============================ 阶段17 第七片：NamedNodeMap ============================
+ * 第五片的 `element.attributes` 是**快照数组**（够 `for`/`.length`/`[i].name` 用），
+ * 但组件库里真正会写的形态是 `el.attributes.getNamedItem('x')`、`removeNamedItem`，
+ * 以及"拿到 map 之后再改 DOM，`map.length` 要跟着变"（活视图）。这一片把它补成 NamedNodeMap：
+ *
+ *   实现 = Proxy（和 dataset 同一套手法）：`func_data[0]` 是这个 map 所属的元素对象，
+ *   `get` 拦 `length` 与数字下标，另外四个 trap 维持"目标对象上的方法"，
+ *   `item / getNamedItem / removeNamedItem / setNamedItem` 是带 magic 的 C 方法。
+ *
+ * 为什么不做成真 JSClass：需要 `map[0]` 这种**索引访问**与活 `length`，
+ * 普通对象属性做不到"每次读都重算"，Proxy 可以；而且第五片的验收页就是按下标遍历的
+ * （`for (i<attrs.length) attrs[i].name`），换实现不能把那条已有的写法弄坏。 */
+static JSValue attr_item_object(JSContext* ctx, lxb_dom_attr_t* attr)
+{
+    JSValue item = JS_NewObject(ctx);
+    if(JS_IsException(item)) return item;
+    size_t            qlen = 0, llen = 0, vlen = 0;
+    const lxb_char_t* qn   = lxb_dom_attr_qualified_name(attr, &qlen);
+    const lxb_char_t* ln   = lxb_dom_attr_local_name(attr, &llen);
+    const lxb_char_t* val  = lxb_dom_attr_value(attr, &vlen);
+    JS_SetPropertyStr(ctx, item, "name", JS_NewStringLen(ctx, (const char*) qn, qlen));
+    JS_SetPropertyStr(ctx, item, "nodeName", JS_NewStringLen(ctx, (const char*) qn, qlen));
+    JS_SetPropertyStr(ctx, item, "localName", JS_NewStringLen(ctx, (const char*) ln, llen));
+    JS_SetPropertyStr(ctx, item, "value", JS_NewStringLen(ctx, (const char*) val, vlen));
+    JS_SetPropertyStr(ctx, item, "specified", JS_TRUE);
+    return item;
+}
+
+static lxb_dom_attr_t* attr_at(lxb_dom_element_t* element, int index)
+{
+    if(!element || index < 0) return nullptr;
+    int                i    = 0;
+    lxb_dom_attr_t*    attr = lxb_dom_element_first_attribute(element);
+    for(; attr && i < index; attr = lxb_dom_element_next_attribute(attr)) i++;
+    return attr;
+}
+
+static int attr_count(lxb_dom_element_t* element)
+{
+    int             n    = 0;
+    lxb_dom_attr_t* attr = element ? lxb_dom_element_first_attribute(element) : nullptr;
+    for(; attr; attr = lxb_dom_element_next_attribute(attr)) n++;
+    return n;
+}
+
+/* magic：0 get / 1 set / 2 has / 3 deleteProperty / 4 ownKeys / 5 getOwnPropertyDescriptor */
+JSValue named_map_trap(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int magic,
+                       JSValueConst* func_data)
+{
+    lxb_dom_element_t* element =
+        as_element(static_cast<lxb_dom_node_t*>(JS_GetOpaque(func_data[0], g_element_class)));
+    if(!element) return magic == 1 || magic == 3 ? JS_TRUE : JS_UNDEFINED;
+
+    const int count = attr_count(element);
+
+    if(magic == 4) /* ownKeys：下标 + length */
+    {
+        JSValue arr = JS_NewArray(ctx);
+        if(JS_IsException(arr)) return arr;
+        for(int i = 0; i < count; i++)
+            JS_SetPropertyUint32(ctx, arr, (uint32_t) i, JS_NewString(ctx, std::to_string(i).c_str()));
+        JS_SetPropertyUint32(ctx, arr, (uint32_t) count, JS_NewString(ctx, "length"));
+        return arr;
+    }
+
+    if(argc < 2) return magic == 1 || magic == 3 ? JS_TRUE : JS_UNDEFINED;
+    std::string prop = js_to_string(ctx, argv[1]);
+
+    const bool is_index = !prop.empty() &&
+                          prop.find_first_not_of("0123456789") == std::string::npos;
+    if(magic == 0) /* get */
+    {
+        if(prop == "length") return JS_NewInt32(ctx, count);
+        if(is_index)
+        {
+            lxb_dom_attr_t* attr = attr_at(element, std::atoi(prop.c_str()));
+            return attr ? attr_item_object(ctx, attr) : JS_UNDEFINED;
+        }
+        JSAtom  atom = JS_NewAtom(ctx, prop.c_str());
+        JSValue v    = JS_GetProperty(ctx, argv[0], atom);
+        JS_FreeAtom(ctx, atom);
+        return v;
+    }
+    if(magic == 1) /* set：下标只读、其它照写（方法写坏了也别拦） */
+    {
+        if(is_index || prop == "length") return JS_TRUE;
+        JS_SetPropertyStr(ctx, argv[0], prop.c_str(), JS_DupValue(ctx, argv[2]));
+        return JS_TRUE;
+    }
+    if(magic == 2) /* has */
+    {
+        if(prop == "length") return JS_TRUE;
+        if(is_index) return JS_NewBool(ctx, std::atoi(prop.c_str()) < count);
+        JSAtom  atom = JS_NewAtom(ctx, prop.c_str());
+        JSValue v    = JS_GetProperty(ctx, argv[0], atom);
+        JS_FreeAtom(ctx, atom);
+        const bool found = JS_IsObject(v);
+        JS_FreeValue(ctx, v);
+        return JS_NewBool(ctx, found);
+    }
+    if(magic == 3) /* deleteProperty：下标与 length 不许删 */
+    {
+        if(prop == "length" || is_index) return JS_FALSE;
+        return JS_TRUE;
+    }
+
+    /* 5 getOwnPropertyDescriptor */
+    if(is_index)
+    {
+        lxb_dom_attr_t* attr = attr_at(element, std::atoi(prop.c_str()));
+        if(!attr) return JS_UNDEFINED;
+        JSValue desc = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, desc, "value", attr_item_object(ctx, attr));
+        JS_SetPropertyStr(ctx, desc, "writable", JS_FALSE);
+        JS_SetPropertyStr(ctx, desc, "enumerable", JS_TRUE);
+        JS_SetPropertyStr(ctx, desc, "configurable", JS_TRUE);
+        return desc;
+    }
+    if(prop == "length")
+    {
+        JSValue desc = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, desc, "value", JS_NewInt32(ctx, count));
+        JS_SetPropertyStr(ctx, desc, "writable", JS_FALSE);
+        JS_SetPropertyStr(ctx, desc, "enumerable", JS_FALSE);
+        JS_SetPropertyStr(ctx, desc, "configurable", JS_TRUE);
+        return desc;
+    }
+    return JS_UNDEFINED;
+}
+
+/* NamedNodeMap 的方法。magic：0 item / 1 getNamedItem / 2 removeNamedItem / 3 setNamedItem */
+JSValue named_map_method(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int magic,
+                         JSValueConst* func_data)
+{
+    lxb_dom_element_t* element =
+        as_element(static_cast<lxb_dom_node_t*>(JS_GetOpaque(func_data[0], g_element_class)));
+    if(!element) return JS_NULL;
+
+    if(magic == 0)
+    {
+        int32_t index = 0;
+        if(argc >= 1) JS_ToInt32(ctx, &index, argv[0]);
+        lxb_dom_attr_t* attr = attr_at(element, index);
+        return attr ? attr_item_object(ctx, attr) : JS_NULL;
+    }
+
+    if(argc < 1) return JS_NULL;
+    std::string name = js_to_string(ctx, argv[0]);
+
+    if(magic == 1 || magic == 2)
+    {
+        lxb_dom_attr_t* attr = lxb_dom_element_attr_by_name(
+            element, reinterpret_cast<const lxb_char_t*>(name.c_str()), name.size());
+        if(!attr) return JS_NULL;
+        if(magic == 1) return attr_item_object(ctx, attr);
+
+        /* removeNamedItem：真删属性（同时是一条变异，账本照记） */
+        remove_attr_string(element, name.c_str());
+        mark_dirty(g_engine);
+        return JS_NULL;
+    }
+
+    /* setNamedItem(attr)：本工程的 Attr 是普通对象（name / value），就地读它 */
+    JSValue node = argv[0];
+    if(!JS_IsObject(node)) return JS_NULL;
+    JSValue nv = JS_GetPropertyStr(ctx, node, "name");
+    JSValue vv = JS_GetPropertyStr(ctx, node, "value");
+    std::string attr_name  = js_to_string(ctx, nv);
+    std::string attr_value = js_to_string(ctx, vv);
+    JS_FreeValue(ctx, nv);
+    JS_FreeValue(ctx, vv);
+    if(attr_name.empty()) return JS_NULL;
+
+    if(set_attr_string(element, attr_name.c_str(), attr_value)) mark_dirty(g_engine);
+    return JS_NULL;
+}
+
+JSValue element_get_attributes(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node) return JS_UNDEFINED;
+
+    JSValue target  = JS_NewObject(ctx);
+    JSValue handler = JS_NewObject(ctx);
+    if(JS_IsException(target) || JS_IsException(handler)) return JS_UNDEFINED;
+
+    JSValue element_ref = JS_DupValue(ctx, this_val);
+
+    const char* const kTraps[6] = {"get", "set", "has", "deleteProperty", "ownKeys",
+                                   "getOwnPropertyDescriptor"};
+    for(int i = 0; i < 6; i++)
+    {
+        JSValue fn = JS_NewCFunctionData2(ctx, named_map_trap, kTraps[i], 2, i, 1, &element_ref);
+        JS_SetPropertyStr(ctx, handler, kTraps[i], fn);
+    }
+    const char* const kMethods[4] = {"item", "getNamedItem", "removeNamedItem", "setNamedItem"};
+    const int         kLens[4]    = {1, 1, 1, 1};
+    for(int i = 0; i < 4; i++)
+    {
+        JSValue fn = JS_NewCFunctionData2(ctx, named_map_method, kMethods[i], kLens[i], i, 1,
+                                          &element_ref);
+        JS_SetPropertyStr(ctx, target, kMethods[i], fn);
+    }
+    JS_FreeValue(ctx, element_ref);
+
+    JSValue proxy = JS_NewProxy(ctx, target, handler);
+    JS_FreeValue(ctx, target);
+    JS_FreeValue(ctx, handler);
+    return proxy;
+}
+
+/* ---------------------------------------------------------------- 输入框（阶段12 第三片） */
+/* value / selectionStart 的真源在页面层的 DOM 文本节点里，JS 层不存副本：
+ * 读就当场问宿主，写就交给宿主（宿主负责改 DOM、置脏、夹光标）。
+ * 拿不到宿主时退回空串，与"元素不是输入框"同口径（浏览器读普通 div 的 value 也是空串）。 */
+JSValue element_get_value(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(!element) return JS_NewString(ctx, "");
+    lxb_dom_node_t* node = lxb_dom_interface_node(element);
+    if(!g_engine || !g_engine->host || !g_engine->host->get_value) return JS_NewString(ctx, "");
+
+    /* 两段式：先问长度、再按长度取——输入框的值可以很长，不设固定上限 */
+    size_t n = g_engine->host->get_value(g_engine->host->user, node, nullptr, 0);
+    if(n == 0) return JS_NewString(ctx, "");
+    std::string buf(n, '\0');
+    g_engine->host->get_value(g_engine->host->user, node, &buf[0], (int) n + 1);
+    return JS_NewString(ctx, buf.c_str());
+}
+
+JSValue element_set_value(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(!element || argc < 1) return JS_UNDEFINED;
+    if(!g_engine || !g_engine->host || !g_engine->host->set_value) return JS_UNDEFINED;
+    lxb_dom_node_t* node = lxb_dom_interface_node(element);
+    g_engine->host->set_value(g_engine->host->user, node, js_to_string(ctx, argv[0]).c_str());
+    return JS_UNDEFINED;
+}
+
+/* 光标下标。宿主返回 -1（不在编辑态）时按"值末尾"给——浏览器里未聚焦的输入框
+ * selectionStart 也是个数（通常是 0 或末尾），给末尾更贴近"点了就能接着打字"。
+ * 阶段16：口径是**码点下标**（宿主那边也换成码点了），所以这里数的是码点不是字节——
+ * 一个中文占 3 字节，直接拿 size() 会让未聚焦时的 selectionStart 偏大两三倍。 */
+static int utf8_cp_count(const std::string& s)
+{
+    int n = 0;
+    for(size_t i = 0; i < s.size();)
+    {
+        unsigned char c = (unsigned char) s[i];
+        size_t        step = 1;
+        if((c & 0xE0) == 0xC0) step = 2;
+        else if((c & 0xF0) == 0xE0) step = 3;
+        else if((c & 0xF8) == 0xF0) step = 4;
+        i += (i + step <= s.size()) ? step : 1;
+        n++;
+    }
+    return n;
+}
+
+JSValue element_get_selection_start(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(!element) return JS_NewInt32(ctx, 0);
+    lxb_dom_node_t* node = lxb_dom_interface_node(element);
+
+    /* 阶段16 第二片：有选区时 selectionStart 是选区起点，没有选区时是光标位置。
+     * 宿主用 get_sel 一次把两端都给出来（0 = 没有选区 / -1 = 不在编辑态）。 */
+    int start = -1, end = -1;
+    if(g_engine && g_engine->host && g_engine->host->get_sel)
+        g_engine->host->get_sel(g_engine->host->user, node, &start, &end);
+    if(start >= 0) return JS_NewInt32(ctx, start);
+
+    int caret = -1;
+    if(g_engine && g_engine->host && g_engine->host->get_caret)
+        caret = g_engine->host->get_caret(g_engine->host->user, node);
+    if(caret < 0)
+    {
+        JSValue v = element_get_value(ctx, this_val, 0, nullptr, 0);
+        std::string s = js_to_string(ctx, v);
+        JS_FreeValue(ctx, v);
+        caret = utf8_cp_count(s);
+    }
+    return JS_NewInt32(ctx, caret);
+}
+
+JSValue element_set_selection_start(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(!element || argc < 1) return JS_UNDEFINED;
+    if(!g_engine || !g_engine->host || !g_engine->host->set_sel) return JS_UNDEFINED;
+
+    lxb_dom_node_t* node = lxb_dom_interface_node(element);
+    int start = 0;
+    JS_ToInt32(ctx, &start, argv[0]);
+
+    /* 取舍：浏览器的 selectionStart setter 在"已有 selectionEnd"时会把选区拉出来（[start,end]），
+     * 本工程**收成光标**（start==end）。理由有两条：① 阶段16 第一片的既有语义就是"写进去=移光标"，
+     * 回归里已有断言盯着它；② 要真选区请用 setSelectionRange(start,end)，语义清楚，不靠副作用。
+     * 这条偏差记在 RULES 的已知偏差表里。 */
+    int cur_s = -1, cur_e = -1;
+    if(g_engine->host->get_sel) g_engine->host->get_sel(g_engine->host->user, node, &cur_s, &cur_e);
+    if(cur_s < 0)
+    {
+        /* 不在编辑态：按浏览器口径"先聚焦再定位"这版做不到（没有抢焦点的钩子），
+         * 退回成只标光标（与第一片的 setSelectionStart 同义）。 */
+        if(g_engine->host->set_caret) g_engine->host->set_caret(g_engine->host->user, node, start);
+        return JS_UNDEFINED;
+    }
+    g_engine->host->set_sel(g_engine->host->user, node, start, start);
+    return JS_UNDEFINED;
+}
+
+JSValue element_get_selection_end(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(!element) return JS_NewInt32(ctx, 0);
+    lxb_dom_node_t* node = lxb_dom_interface_node(element);
+
+    int start = -1, end = -1;
+    if(g_engine && g_engine->host && g_engine->host->get_sel)
+        g_engine->host->get_sel(g_engine->host->user, node, &start, &end);
+    if(end >= 0) return JS_NewInt32(ctx, end);
+    return element_get_selection_start(ctx, this_val, 0, nullptr, 0);
+}
+
+JSValue element_set_selection_end(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(!element || argc < 1) return JS_UNDEFINED;
+    if(!g_engine || !g_engine->host || !g_engine->host->set_sel) return JS_UNDEFINED;
+
+    lxb_dom_node_t* node = lxb_dom_interface_node(element);
+    int end = 0;
+    JS_ToInt32(ctx, &end, argv[0]);
+
+    int cur_s = -1, cur_e = -1;
+    if(g_engine->host->get_sel) g_engine->host->get_sel(g_engine->host->user, node, &cur_s, &cur_e);
+    if(cur_s < 0)
+    {
+        if(g_engine->host->set_caret) g_engine->host->set_caret(g_engine->host->user, node, end);
+        return JS_UNDEFINED;
+    }
+    /* 与 selectionStart 同一取舍：收成光标，不靠副作用拉出选区 */
+    g_engine->host->set_sel(g_engine->host->user, node, end, end);
+    return JS_UNDEFINED;
+}
+
+/* 阶段16 第二片：`setSelectionRange(start, end)` 与 `select()`。
+ * 两个都是"直接设区间"——JS 侧不做夹取，宿主按码点找字节边界时自己会夹。 */
+JSValue element_set_selection_range(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(!element || argc < 2) return JS_UNDEFINED;
+    if(!g_engine || !g_engine->host || !g_engine->host->set_sel) return JS_UNDEFINED;
+
+    int start = 0, end = 0;
+    JS_ToInt32(ctx, &start, argv[0]);
+    JS_ToInt32(ctx, &end, argv[1]);
+    g_engine->host->set_sel(g_engine->host->user, lxb_dom_interface_node(element), start, end);
+    return JS_UNDEFINED;
+}
+
+JSValue element_select(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    (void) argc;
+    (void) argv;
+    lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
+    if(!element) return JS_UNDEFINED;
+    if(!g_engine || !g_engine->host || !g_engine->host->set_sel) return JS_UNDEFINED;
+
+    /* 全选要的"值有多长"仍从 value 两段式读，口径是码点 */
+    JSValue v = element_get_value(ctx, this_val, 0, nullptr, 0);
+    std::string s = js_to_string(ctx, v);
+    JS_FreeValue(ctx, v);
+    g_engine->host->set_sel(g_engine->host->user, lxb_dom_interface_node(element), 0, utf8_cp_count(s));
+    return JS_UNDEFINED;
+}
+
+/* ---------------------------------------------------------------- 事件绑定 */
+/* 阶段7：removeEventListener 要认"同一个函数对象"。QuickJS 里函数是对象，
+ * 直接比 tag + 指针就够（比 JS_StrictEq 便宜，也不受 NaN 那套规则影响） */
+bool same_callable(JSValueConst a, JSValueConst b)
+{
+    if(JS_VALUE_GET_TAG(a) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(b) != JS_TAG_OBJECT) return false;
+    return JS_VALUE_GET_PTR(a) == JS_VALUE_GET_PTR(b);
+}
+
+bool remove_listener(lxb_dom_node_t* node, const std::string& type, JSValueConst fn)
+{
+    if(!g_engine || !node) return false;
+    auto found = g_engine->listeners.find(node);
+    if(found == g_engine->listeners.end()) return false;
+
+    auto& list = found->second;
+    for(auto it = list.begin(); it != list.end(); ++it)
+    {
+        if(it->type == type && same_callable(it->fn, fn))
+        {
+            JS_FreeValue(g_engine->ctx, it->fn);
+            list.erase(it);
+            if(list.empty()) g_engine->listeners.erase(found);
+            return true;
+        }
+    }
+    return false;
+}
+
+void add_listener(lxb_dom_node_t* node, const std::string& type, JSValueConst fn)
+{
+    if(!g_engine || !node) return;
+    g_engine->listeners[node].push_back(js_listener{type, JS_DupValue(g_engine->ctx, fn)});
+}
+
+JSValue element_add_event_listener(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || !g_engine) return JS_UNDEFINED;
+    if(argc < 2 || !JS_IsFunction(ctx, argv[1]))
+    {
+        std::fprintf(stderr, "[js] addEventListener 需要 (type, function)，参数被忽略\n");
+        return JS_UNDEFINED;
+    }
+
+    std::string type = js_to_string(ctx, argv[0]);
+    if(type.empty()) return JS_UNDEFINED;
+
+    add_listener(node, type, argv[1]);
+    return JS_UNDEFINED;
+}
+
+/* 阶段7：removeEventListener(type, fn)。按"类型 + 同一个函数对象"移除；
+ * 捕获阶段还不支持，第三参数（options/capture）忽略。 */
+JSValue element_remove_event_listener(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || argc < 2 || !JS_IsFunction(ctx, argv[1])) return JS_UNDEFINED;
+    remove_listener(node, js_to_string(ctx, argv[0]), argv[1]);
+    return JS_UNDEFINED;
+}
+
+/* ---------------------------------------------------------------- 阶段17 第二片：节点
+ *
+ * 这一层不新造 DOM：所有节点都是 Lexbor 真正的文档节点（`lxb_dom_document_create_element` /
+ * `create_text_node` / `create_comment`），改完只做一件事——把引擎的 dirty 立起来，
+ * 让既有的"按 DOM 重建渲染树"链路接管（阶段8 起那条链路已经能只重画变了的盒子）。
+ *
+ * 两条刻意的取舍：
+ *  ① **移除节点不销毁**（浏览器靠 GC，我们这里 `lxb_dom_node_remove` 只摘链）。
+ *     节点仍归文档所有，JS 手里的包装指针就不会悬空；代价是"反复增删"会留内存，
+ *     等真有页面证明这是问题时再做引用计数（现在没有证据，不做）。
+ *  ② **`<template>` 的 `content` 用一张旁表记账**（`engine->fragments`），不把片段挂进 DOM：
+ *     挂进去会让"模板内容"参与渲染，而不挂就得有个地方存指针。旁表按模板元素节点作键。 */
+
+lxb_dom_document_t* engine_document()
+{
+    return (g_engine && g_engine->doc) ? &g_engine->doc->dom_document : nullptr;
+}
+
+lxb_dom_node_t* template_content_of(lxb_dom_node_t* node)
+{
+    if(!g_engine || !node) return nullptr;
+    auto it = g_engine->fragments.find(node);
+    return it == g_engine->fragments.end() ? nullptr : it->second;
+}
+
+/* 阶段17 第七片：解析完文档后，把页面里**已经存在**的 `<template>` 的 content 片段登记进旁表。
+ * Lexbor 解析 `<template>` 时按 HTML 规范把它的孩子放进 `lxb_html_template_element_t::content`
+ * （不在元素下面），而本工程的旁表只给 JS `createElement('template')` 填过——不补这一步，
+ * 页面里的模板 `outerHTML` 会序列化成空壳、`.content` 也是 undefined。
+ * 只扫解析产物，不做惰性 cast：JS 创建的节点类型不同，直接 cast 会读到分配范围外的指针。 */
+static void collect_template_fragments(js_engine* engine, lxb_dom_node_t* node)
+{
+    if(!engine || !node) return;
+    for(lxb_dom_node_t* child = node->first_child; child; child = child->next)
+    {
+        if(child->type == LXB_DOM_NODE_TYPE_ELEMENT)
+        {
+            size_t            len = 0;
+            const lxb_char_t* nm  = lxb_dom_element_local_name(lxb_dom_interface_element(child), &len);
+            if(nm && len == 8 && std::memcmp(nm, "template", 8) == 0 &&
+               engine->fragments.find(child) == engine->fragments.end())
+            {
+                if(lxb_dom_document_fragment_t* content = lxb_html_interface_template(child)->content)
+                    engine->fragments[child] = lxb_dom_interface_node(content);
+            }
+        }
+        collect_template_fragments(engine, child);
+    }
+}
+
+JSValue document_create_element(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    lxb_dom_document_t* doc = engine_document();
+    if(!doc || argc < 1) return JS_NULL;
+
+    std::string tag = js_to_string(ctx, argv[0]);
+    if(tag.empty()) return JS_NULL;
+    for(char& c : tag)
+        if(c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
+
+    lxb_dom_element_t* element = lxb_dom_document_create_element(doc, (const lxb_char_t*) tag.c_str(),
+                                                                 tag.size(), nullptr);
+    if(!element) return JS_NULL;
+
+    lxb_dom_node_t* node = lxb_dom_interface_node(element);
+    if(tag == "template")
+    {
+        /* 浏览器的 <template>.content 是一个 DocumentFragment；这里同样建一个，
+         * 只是不挂进 DOM（见本段开头第 ② 条）。 */
+        if(lxb_dom_document_fragment_t* frag = lxb_dom_document_create_document_fragment(doc))
+        {
+            g_engine->fragments[node] = lxb_dom_interface_node(frag);
+        }
+    }
+    return wrap_element(ctx, node);
+}
+
+/* 阶段17 第四十一片：`new Image(w, h)`。之前缺这个构造函数，后台里用
+ * `new Image()` 预加载/预览的代码第一行就 ReferenceError。返回的就是 <img> 元素。 */
+JSValue image_constructor(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    JSValue tag = JS_NewString(ctx, "img");
+    JSValue img = document_create_element(ctx, JS_UNDEFINED, 1, &tag);
+    JS_FreeValue(ctx, tag);
+    if(JS_IsNull(img) || JS_IsUndefined(img)) return img;
+
+    lxb_dom_element_t* el = as_element(this_element(ctx, img));
+    if(el)
+    {
+        if(argc >= 1 && !JS_IsUndefined(argv[0]))
+            set_attr_string(el, "width", js_to_string(ctx, argv[0]));
+        if(argc >= 2 && !JS_IsUndefined(argv[1]))
+            set_attr_string(el, "height", js_to_string(ctx, argv[1]));
+    }
+    return img;
+}
+
+JSValue document_create_element_ns(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    /* 阶段17 第十六片：命名空间元素。litehtml 不画 SVG，但 Vue/Element Plus 的图标
+     * 会用 createElementNS 建 <svg>/<path>；没有它整个组件渲染直接抛"not a function"。
+     * 这里按普通元素建（标签名取第二个参数），保证 DOM 树、属性、class 都能用。 */
+    if(argc < 2) return JS_NULL;
+    JSValue tag = argv[1];
+    return document_create_element(ctx, JS_UNDEFINED, 1, &tag);
+}
+
+JSValue document_create_text_node(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    lxb_dom_document_t* doc = engine_document();
+    if(!doc) return JS_NULL;
+    std::string text = argc >= 1 ? js_to_string(ctx, argv[0]) : std::string();
+    lxb_dom_text_t* node = lxb_dom_document_create_text_node(doc, (const lxb_char_t*) text.c_str(),
+                                                             text.size());
+    return wrap_element(ctx, node ? lxb_dom_interface_node(node) : nullptr);
+}
+
+JSValue document_create_comment(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    lxb_dom_document_t* doc = engine_document();
+    if(!doc) return JS_NULL;
+    std::string text = argc >= 1 ? js_to_string(ctx, argv[0]) : std::string();
+    lxb_dom_comment_t* node = lxb_dom_document_create_comment(doc, (const lxb_char_t*) text.c_str(),
+                                                              text.size());
+    return wrap_element(ctx, node ? lxb_dom_interface_node(node) : nullptr);
+}
+
+/* 阶段17 第二十三片：`document.createDocumentFragment()`。VueTippy 把 tooltip 内容先挂到
+ * fragment 再 mount；没有这个方法，后台 layout 的侧栏 TextClamp 第一次渲染就 TypeError。 */
+JSValue document_create_document_fragment(JSContext* ctx, JSValueConst, int, JSValueConst*)
+{
+    lxb_dom_document_t* doc = engine_document();
+    if(!doc) return JS_NULL;
+    lxb_dom_document_fragment_t* frag = lxb_dom_document_create_document_fragment(doc);
+    return wrap_element(ctx, frag ? lxb_dom_interface_node(frag) : nullptr);
+}
+
+/* Lexbor 的插入 API 有两层，**语义不同**：
+ *  - `lxb_dom_node_insert_before` / `insert_child` 是**裸链接**：只改指针，不先把节点从旧位置摘下来；
+ *  - `lxb_dom_node_insert(parent, node, ref, false)`（以及 `append_child`）会先摘、再插，还能直接吃
+ *    一个 DocumentFragment（把它的孩子整体搬过来）。
+ * 搬"已经挂在树上或挂在 fragment 里"的节点必须用后者。用裸链接的后果是旧容器还指着它 →
+ * `while(frag->first_child)` 永远退不出去（第五片实撞：outerHTML 写入死循环）。 */
+static void dom_insert(lxb_dom_node_t* parent, lxb_dom_node_t* node, lxb_dom_node_t* ref)
+{
+    if(!parent || !node) return;
+    /* 阶段24：成环的最后一道闸。只要 node 是 parent 的自称/祖先，插进去就会让父链成环，
+     * 之后 Lexbor 的 insertion-steps 子树遍历（lxb_dom_node_shadow_including_descendants）
+     * 会沿着环一直走下去——进程表面就是"点一下卡死"，栈里只有一帧 walker。
+     * 浏览器在这里抛 HierarchyRequestError；我们不抛，直接不动。 */
+    if(parent == node || node_is_ancestor_of(node, parent))
+    {
+        if(g_diag_on) std::fprintf(stderr, "[diag] dom_insert 拒绝成环（node 是 parent 的祖先）\n");
+        return;
+    }
+    /* 阶段24：ref 必须是 parent 的孩子。浏览器对"ref 的父不是 parent"抛 NotFoundError；
+     * 我们改成退化为"追加到末尾"——因为把外面的节点当 ref 交给 Lexbor，会让它按 ref 的
+     * 兄弟链改指针，直接把整棵树的 sibling 链绕成环，之后 insertion-steps 的子树遍历
+     * 永远走不完（实撞：elements 面板一点就挂死，walker 卡在同一个文本节点上）。
+     * ref == node 的"插到自己前面"按规范是无操作，同样退化成追加。 */
+    if(ref && (ref->parent != parent || ref == node)) ref = nullptr;
+    lxb_dom_node_insert(parent, node, ref, false);
+}
+
+/* `lxb_html_document_parse_fragment` 返回的**不是** DocumentFragment，而是"上下文元素"
+ * （type = ELEMENT，孩子挂在它下面；Lexbor 自己的 inner_html_set 也是这么用的）。
+ * 所以搬孩子只能一个一个来：`dom_insert` 内部会先 adopt（把节点从旧父上摘掉）再插，
+ * `container->first_child` 自然往前走。万一某个孩子插不进去（adopt 报错），立刻停，
+ * 绝不靠"指针有没有变"这种假设去死等——这就是第五片那条死循环的教训。 */
+static void dom_move_children(lxb_dom_node_t* container, lxb_dom_node_t* parent,
+                              lxb_dom_node_t* ref)
+{
+    if(!container || !parent) return;
+    while(container->first_child)
+    {
+        lxb_dom_node_t* child = container->first_child;
+        dom_insert(parent, child, ref);
+        if(container->first_child == child) break; /* 没搬动就别循环了 */
+    }
+}
+
+/* insertBefore(node, ref)：ref 为空就是 appendChild。child 是 DocumentFragment 时
+ * 按规范搬它的**子节点**（Vue 的 insertStaticContent 就靠这条把模板内容整体插进去）。 */
+JSValue element_insert_before(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* parent = this_element(ctx, this_val);
+    if(!parent || argc < 1) return JS_NULL;
+
+    lxb_dom_node_t* node = this_element(ctx, argv[0]);
+    if(!node) return JS_NULL;
+
+    lxb_dom_node_t* ref = nullptr;
+    if(argc >= 2 && !JS_IsNull(argv[1]) && !JS_IsUndefined(argv[1]))
+        ref = this_element(ctx, argv[1]);
+
+    /* 阶段24：禁止把自己（或自己的祖先）插进自己的子树。
+     * 浏览器这里抛 HierarchyRequestError；我们已经真的撞上一次：不拦的话父链会成环，
+     * 之后任何 `for(p = node; p; p = p->parent)` 的遍历都变成死循环（进程直接挂住）。
+     * 拒绝时保持原状返回（与其余 DOM 方法的宽松口径一致，不抛异常打断调用方）。 */
+    for(lxb_dom_node_t* p = parent; p; p = p->parent)
+    {
+        if(p == node)
+        {
+            if(getenv("WEBGLANCE_DIAG"))
+                std::fprintf(stderr, "[diag] 拒绝成环插入：node 是 parent 自身或祖先\n");
+            return JS_NULL;
+        }
+    }
+
+    /* 阶段17 第六片：记账要在搬之前取两次--"被搬走的节点"与"旧父"，
+     * 搬完 `node->parent` 就变成新父了。fragment 得先把孩子列出来（搬完容器就空了）。 */
+    lxb_dom_node_t*              old_parent = node->parent;
+    std::vector<lxb_dom_node_t*> moved;
+    if(node->type == LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT)
+    {
+        for(lxb_dom_node_t* child = node->first_child; child; child = child->next)
+            moved.push_back(child);
+    }
+    else
+    {
+        moved.push_back(node);
+    }
+
+    /* 浏览器语义：插进来的是 DocumentFragment 时，搬的是它的**孩子**，容器本身不进树。
+     * Lexbor 的 lxb_dom_node_insert 只认元素/文档/片段做 parent，把片段当 child 会报
+     * "Element object expected"（VueTippy 的 content fragment、Vue 的静态内容都走这条）。 */
+    if(node->type == LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT)
+    {
+        /* 阶段24：孩子没被搬走就立刻停。早先这里是 naked `while(node->first_child)`，
+         * 一次 adopt 失败（比如父节点不接受这个孩子）就原地空转——每圈还带着一次
+         * Lexbor 的 insertion-steps 子树遍历，进程看起来就是"点一下挂死"。
+         * 与 dom_move_children 同一口径：只认"搬动成功"这一个前进条件。 */
+        while(node->first_child)
+        {
+            lxb_dom_node_t* child = node->first_child;
+            dom_insert(parent, child, ref);
+            if(node->first_child == child) break;
+        }
+    }
+    else
+    {
+        dom_insert(parent, node, ref);
+    }
+    mark_dirty(g_engine);
+    if(old_parent && old_parent != parent)
+        mut_note_nodes(g_engine, old_parent, std::vector<lxb_dom_node_t*>(), moved, nullptr, nullptr);
+    mut_note_nodes(g_engine, parent, moved, std::vector<lxb_dom_node_t*>(), nullptr, nullptr);
+
+    /* <link> 挂进文档后要像浏览器那样派发 load（见 js_engine::pending_link_loads）。
+     * 另外，`rel=stylesheet` 的样式**要真的读进来并参与布局**：Vite 的懒加载路由把
+     * 组件 CSS 放在运行时 link 里，只派 load 不应用样式，页面会有结构没排版。 */
+    for(lxb_dom_node_t* m : moved)
+    {
+        if(!m || m->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+        size_t len = 0;
+        const lxb_char_t* name = lxb_dom_element_local_name(lxb_dom_interface_element(m), &len);
+        if(!name || len != 4 || std::strncmp((const char*) name, "link", 4) != 0) continue;
+
+        lxb_dom_element_t* link_el = lxb_dom_interface_element(m);
+        std::string rel  = get_attr_string(link_el, "rel");
+        std::string href = get_attr_string(link_el, "href");
+        if(href.empty()) { g_engine->pending_link_loads.push_back(m); continue; }
+
+        std::string path = href;
+        std::string dir  = page_dir_of(g_engine);
+        if((path[0] == '/' || path[0] == '\\') && !dir.empty()) path = dir + path;
+
+        if(!rel.empty() && rel.find("stylesheet") != std::string::npos)
+        {
+            char* css      = nullptr;
+            int   css_len  = 0;
+            int   status   = 0;
+            char* headers  = nullptr;
+            char  err[256] = {0};
+            if(mini_ele_file_request(dir.c_str(), path.c_str(), &css, &css_len, &status, &headers,
+                                     err, (int) sizeof err) == 0 && css && css_len > 0)
+            {
+                lxb_dom_document_t* doc = &g_engine->doc->dom_document;
+                lxb_dom_element_t* style = lxb_dom_element_create(
+                    doc, (const lxb_char_t*) "style", 5, nullptr, 0, nullptr, 0, nullptr, 0, false);
+                if(style)
+                {
+                    lxb_dom_node_t* style_node = lxb_dom_interface_node(style);
+                    lxb_dom_node_insert_child(m->parent, style_node);
+                    lxb_dom_text_t* text = lxb_dom_text_interface_create(doc);
+                    if(text)
+                    {
+                        lxb_dom_character_data_replace(&text->char_data, (const lxb_char_t*) css,
+                                                       (size_t) css_len, 0, 0);
+                        lxb_dom_node_insert_child(style_node, lxb_dom_interface_node(text));
+                    }
+                    mark_dirty(g_engine);
+                }
+            } else
+            {
+                std::fprintf(stderr, "[css] 动态样式读取失败：%s（%s）\n", path.c_str(),
+                             err[0] ? err : "未知原因");
+            }
+            if(css) mini_ele_bytes_free(css);
+            if(headers) mini_ele_bytes_free(headers);
+        }
+        g_engine->pending_link_loads.push_back(m);
+    }
+    return JS_DupValue(ctx, argv[0]);
+}
+
+JSValue element_append_child(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    diag_bump(DIAG_APPEND);
+    return element_insert_before(ctx, this_val, argc, argv);
+}
+
+/* 相对自身插入：Element Plus 的标签页用 `textNode.before(el)` 把内容挪到前面，
+ * 没有 before/after/remove/replaceWith 就直接 "not a function"。 */
+static void insert_args_at(lxb_dom_node_t* parent, lxb_dom_node_t* ref, JSContext* ctx,
+                           int argc, JSValueConst* argv)
+{
+    if(!parent) return;
+    for(int i = 0; i < argc; i++)
+    {
+        lxb_dom_node_t* node = this_element(ctx, argv[i]);
+        if(!node || node == parent) continue;
+        if(node->type == LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT)
+        {
+            /* 阶段24：与 element_insert_before 同一口径，搬不动就停（见那里的注释）。 */
+            while(node->first_child)
+            {
+                lxb_dom_node_t* child = node->first_child;
+                dom_insert(parent, child, ref);
+                if(node->first_child == child) break;
+            }
+        }
+        else
+            dom_insert(parent, node, ref);
+    }
+}
+
+JSValue element_before(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* self = this_element(ctx, this_val);
+    if(self && self->parent)
+    {
+        insert_args_at(self->parent, self, ctx, argc, argv);
+        mark_dirty(g_engine);
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue element_after(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* self = this_element(ctx, this_val);
+    if(self && self->parent)
+    {
+        insert_args_at(self->parent, self->next, ctx, argc, argv);
+        mark_dirty(g_engine);
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue element_replace_with(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* self = this_element(ctx, this_val);
+    if(self && self->parent)
+    {
+        lxb_dom_node_t* parent = self->parent;
+        insert_args_at(parent, self, ctx, argc, argv);
+        lxb_dom_node_remove(self);
+        mark_dirty(g_engine);
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue element_remove_self(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* self = this_element(ctx, this_val);
+    if(self) lxb_dom_node_remove(self);
+    mark_dirty(g_engine);
+    return JS_UNDEFINED;
+}
+
+JSValue element_append_many(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* self = this_element(ctx, this_val);
+    insert_args_at(self, nullptr, ctx, argc, argv);
+    mark_dirty(g_engine);
+    return JS_UNDEFINED;
+}
+
+JSValue element_prepend_many(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* self = this_element(ctx, this_val);
+    insert_args_at(self, self ? self->first_child : nullptr, ctx, argc, argv);
+    mark_dirty(g_engine);
+    return JS_UNDEFINED;
+}
+
+JSValue element_remove_child(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* parent = this_element(ctx, this_val);
+    if(!parent || argc < 1) return JS_NULL;
+    lxb_dom_node_t* node = this_element(ctx, argv[0]);
+    if(!node || node->parent != parent) return JS_NULL;
+    lxb_dom_node_remove(node); /* 只摘链、不销毁，见本段开头第 ① 条 */
+    mark_dirty(g_engine);
+    mut_note(g_engine, MUT_CHILD_LIST, parent, nullptr, node, nullptr, nullptr);
+    return JS_DupValue(ctx, argv[0]);
+}
+
+JSValue element_replace_child(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* parent = this_element(ctx, this_val);
+    if(!parent || argc < 2) return JS_NULL;
+    lxb_dom_node_t* fresh = this_element(ctx, argv[0]);
+    lxb_dom_node_t* old   = this_element(ctx, argv[1]);
+    if(!fresh || !old || old->parent != parent) return JS_NULL;
+    dom_insert(parent, fresh, old); /* 先摘再插：老节点若还挂在别处，裸链接会留下两条链 */
+    lxb_dom_node_remove(old);
+    mark_dirty(g_engine);
+    std::vector<lxb_dom_node_t*> adds;
+    std::vector<lxb_dom_node_t*> rems;
+    adds.push_back(fresh);
+    rems.push_back(old);
+    mut_note_nodes(g_engine, parent, adds, rems, nullptr, nullptr);
+    return JS_DupValue(ctx, argv[1]);
+}
+
+JSValue element_clone_node(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node) return JS_NULL;
+    bool deep = false;
+    if(argc >= 1)
+    {
+        int32_t v = 0;
+        if(JS_ToInt32(ctx, &v, argv[0]) == 0) deep = v != 0;
+    }
+    return wrap_element(ctx, lxb_dom_node_clone(node, deep));
+}
+
+/* parentNode / firstChild / lastChild / nextSibling / previousSibling 一个 getter，magic 选字段。
+ * 指向"文档节点"的父节点对 JS 不可见（浏览器那边是 document，本工程不暴露 document 对象）。 */
+JSValue element_get_relation(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int magic)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node) return JS_NULL;
+    lxb_dom_node_t* target = nullptr;
+    switch(magic)
+    {
+        case 0: target = node->parent; break;
+        case 1: target = node->first_child; break;
+        case 2: target = node->last_child; break;
+        case 3: target = node->next; break;
+        default: target = node->prev; break;
+    }
+    if(target && target->type == LXB_DOM_NODE_TYPE_DOCUMENT) return JS_NULL;
+
+    /* 阶段17 第二十三片：Lexbor 的 `next` 链在"逐个搬片段孩子"之后偶尔会断（prev 链通常
+     * 还完整）。Vue 的卸载循环靠 nextSibling 一步步走到 end anchor，链一断就抛
+     * "nextSibling of null"，把已经挂上的整棵 layout 一起卸掉。
+     * 这里只做**只读**兜底：从 parent->last_child 沿 prev 反推真实孩子顺序，目标后面还有谁
+     * 就返回谁；绝不改写 first_child/next，免得把已摘下的节点复活（上一版就是那么把 React
+     * 语料弄白的）。 */
+    lxb_dom_node_t* parent = node->parent;
+    if(!target && parent && (magic == 3 || magic == 4))
+    {
+        std::vector<lxb_dom_node_t*> rev;
+        for(lxb_dom_node_t* c = parent->last_child; c && rev.size() < 4096; c = c->prev)
+            rev.push_back(c);
+        for(size_t i = 0; i < rev.size(); i++)
+        {
+            if(rev[i] != node) continue;
+            if(magic == 3) target = (i > 0) ? rev[i - 1] : nullptr;
+            else           target = (i + 1 < rev.size()) ? rev[i + 1] : nullptr;
+            break;
+        }
+    }
+    if(target && target->type == LXB_DOM_NODE_TYPE_DOCUMENT) return JS_NULL;
+    return wrap_element(ctx, target);
+}
+
+JSValue element_get_owner_document(JSContext* ctx, JSValueConst, int, JSValueConst*, int)
+{
+    if(!g_engine || JS_IsUndefined(g_engine->document_obj)) return JS_NULL;
+    return JS_DupValue(ctx, g_engine->document_obj);
+}
+
+/* 阶段17 第十六片：只算元素兄弟（Element Plus / Vue 用 firstElementChild 找容器）。
+ * magic：0=firstElementChild 1=lastElementChild 2=nextElementSibling 3=previousElementSibling */
+JSValue element_get_element_sibling(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int magic)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node) return JS_NULL;
+    lxb_dom_node_t* target = nullptr;
+    if(magic == 0)
+    {
+        for(target = node->first_child; target && target->type != LXB_DOM_NODE_TYPE_ELEMENT; target = target->next) {}
+    }
+    else if(magic == 1)
+    {
+        for(target = node->last_child; target && target->type != LXB_DOM_NODE_TYPE_ELEMENT; target = target->prev) {}
+    }
+    else if(magic == 2)
+    {
+        for(target = node->next; target && target->type != LXB_DOM_NODE_TYPE_ELEMENT; target = target->next) {}
+    }
+    else
+    {
+        for(target = node->prev; target && target->type != LXB_DOM_NODE_TYPE_ELEMENT; target = target->prev) {}
+    }
+    return wrap_element(ctx, target);
+}
+
+/* 阶段17 第十六片：节点级包含 / 同一节点 / 根节点。Floating UI（Element Plus 弹层）
+ * 的 `contains` 与 `isSameNode` 是硬依赖，缺一个整个 tooltip/dialog 定位链就抛 not a function。 */
+/* 阶段17 第十七片：`parentElement`。浏览器语义：没有父元素（或父链只剩文档）就是 null。
+ * 早期为了 Element Plus 在 Teleport 完成前写 `dialogRef.parentElement.scrollTop` 回落成
+ * body，但这个"善意"的回落骗过了 React Portal：rc-portal 用
+ * `if (!ele.parentElement) document.body.appendChild(ele)` 判断新建容器是否已挂载，
+ * 回落 body 让它以为已挂载，portal 容器永远进不了 DOM，Ant Modal / Drawer / Tooltip 全部
+ * 静默不出现。这里改回标准语义，拿不到节点也给 null。 */
+JSValue element_get_parent_element(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node)
+    {
+        /* Vue 的模板 ref 可能拿到元素的 reactive 代理，`this_element` 解不出节点。
+         * 对这类非元素对象回落到 body（Element Plus 只读 scrollTop）；真正的
+         * 新建元素仍走下面的 auto-attach，不会骗过 rc-portal。 */
+        lxb_dom_node_t* html = document_element();
+        lxb_dom_node_t* body = html ? query_by_tag(html, "body") : nullptr;
+        return body ? wrap_element(ctx, body) : JS_NULL;
+    }
+    lxb_dom_node_t* parent = node->parent;
+    /* 阶段24：回到浏览器语义——父是 null / Document 就给 null，**绝不**顺手把节点挂到 body。
+     * 早先这里有一段"自动接到 body"的兼容层（为了让 Element Plus 在 Teleport 完成前读
+     * dialogRef.parentElement.scrollTop 不炸）。实测代价太大：luna-dom-viewer 构建节点树时
+     * 大量读 parentElement，每读一次就把游离节点搬进 body，每次搬动都触发一遍整棵子树的
+     * insertion-steps 遍历 —— elements 面板一点就"挂死"（栈里永远停在同一个文本节点）。
+     * 浏览器里这些调用本来拿到的是 null，库自己会走 else 分支，所以这里给 null 才是对的。 */
+    if(!parent || parent->type == LXB_DOM_NODE_TYPE_DOCUMENT) return JS_NULL;
+    return wrap_element(ctx, parent);
+}
+
+JSValue element_contains(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* node  = this_element(ctx, this_val);
+    lxb_dom_node_t* other = argc >= 1 ? this_element(ctx, argv[0]) : nullptr;
+    if(!node || !other) return JS_FALSE;
+    for(lxb_dom_node_t* p = other; p; p = p->parent)
+        if(p == node) return JS_TRUE;
+    return JS_FALSE;
+}
+
+JSValue element_is_same_node(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* node  = this_element(ctx, this_val);
+    lxb_dom_node_t* other = argc >= 1 ? this_element(ctx, argv[0]) : nullptr;
+    return (node && other && node == other) ? JS_TRUE : JS_FALSE;
+}
+
+JSValue element_get_root_node(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node) return JS_NULL;
+    while(node->parent) node = node->parent;
+    if(node->type == LXB_DOM_NODE_TYPE_DOCUMENT && g_engine && !JS_IsUndefined(g_engine->document_obj))
+        return JS_DupValue(ctx, g_engine->document_obj);
+    return wrap_element(ctx, node);
+}
+
+JSValue element_get_child_list(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int magic)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node) return JS_NULL;
+    JSValue arr = JS_NewArray(ctx);
+    if(JS_IsException(arr)) return arr;
+    uint32_t i = 0;
+    for(lxb_dom_node_t* child = node->first_child; child; child = child->next)
+    {
+        if(magic == 1 && child->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+        JS_SetPropertyUint32(ctx, arr, i++, wrap_element(ctx, child));
+    }
+    return arr;
+}
+
+/* 阶段17 第十四片：isConnected（浏览器标准属性）。Lexbor 的节点没有这个缓存位，
+ * 沿 parent 往上走到文档节点即可；detached 子树返回 false。 */
+JSValue element_get_is_connected(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    while(node)
+    {
+        if(node->type == LXB_DOM_NODE_TYPE_DOCUMENT) return JS_TRUE;
+        node = node->parent;
+    }
+    return JS_FALSE;
+}
+
+JSValue element_get_node_type(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node) return JS_NewInt32(ctx, 0);
+    int type = 0;
+    switch(node->type)
+    {
+        case LXB_DOM_NODE_TYPE_ELEMENT: type = 1; break;
+        case LXB_DOM_NODE_TYPE_ATTRIBUTE: type = 2; break;
+        case LXB_DOM_NODE_TYPE_TEXT: type = 3; break;
+        case LXB_DOM_NODE_TYPE_CDATA_SECTION: type = 4; break;
+        case LXB_DOM_NODE_TYPE_COMMENT: type = 8; break;
+        case LXB_DOM_NODE_TYPE_DOCUMENT: type = 9; break;
+        case LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT: type = 11; break;
+        default: type = 0; break;
+    }
+    return JS_NewInt32(ctx, type);
+}
+
+JSValue element_get_node_name(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node) return JS_NewString(ctx, "");
+    size_t            len  = 0;
+    const lxb_char_t* name = lxb_dom_node_name(node, &len);
+    std::string       s    = to_std(name, len); /* 元素给大写标签名、文本给 #text、注释给 #comment */
+    if(node->type == LXB_DOM_NODE_TYPE_ELEMENT)
+        for(char& c : s)
+            if(c >= 'a' && c <= 'z') c = (char) (c - 'a' + 'A');
+    return JS_NewStringLen(ctx, s.c_str(), s.size());
+}
+
+/* nodeValue：文本/注释读原文、写换数据（Lexbor 的 text_content_set 对 TEXT/COMMENT 走
+ * character_data_replace，正是浏览器 nodeValue 的语义）。 */
+JSValue element_get_node_value(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node) return JS_NULL;
+    if(node->type != LXB_DOM_NODE_TYPE_TEXT && node->type != LXB_DOM_NODE_TYPE_COMMENT &&
+       node->type != LXB_DOM_NODE_TYPE_CDATA_SECTION)
+        return JS_NULL;
+    std::string text;
+    mini_ele::lexbor_node_text(node, text);
+    return JS_NewStringLen(ctx, text.c_str(), text.size());
+}
+
+JSValue element_set_node_value(JSContext* ctx, JSValueConst this_val, int, JSValueConst* argv, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node) return JS_UNDEFINED;
+    if(node->type != LXB_DOM_NODE_TYPE_TEXT && node->type != LXB_DOM_NODE_TYPE_COMMENT &&
+       node->type != LXB_DOM_NODE_TYPE_CDATA_SECTION)
+        return JS_UNDEFINED;
+    std::string text = js_to_string(ctx, argv[0]);
+    std::string old;
+    mini_ele::lexbor_node_text(node, old);
+    lxb_dom_node_text_content_set(node, (const lxb_char_t*) text.c_str(), text.size());
+    mark_dirty(g_engine);
+    mut_note(g_engine, MUT_CHAR_DATA, node, nullptr, nullptr, nullptr, &old);
+    return JS_UNDEFINED;
+}
+
+/* ---- innerHTML / outerHTML 的序列化 ---- */
+
+/* 自封闭元素（void）：只出开始标签，不出结束标签。少了这条，`<img>` 的 outerHTML 会写成
+ * `<img …></img>`，再喂回解析器就多出一个尾标签。 */
+static bool is_void_tag(const std::string& tag)
+{
+    static const char* const kVoid[] = {"area", "base", "br", "col", "embed", "hr", "img", "input",
+                                        "link", "meta", "param", "source", "track", "wbr"};
+    for(const char* v : kVoid)
+        if(tag == v) return true;
+    return false;
+}
+
+static void escape_attr_value(const std::string& value, std::string& out)
+{
+    for(size_t i = 0; i < value.size(); i++)
+    {
+        char c = value[i];
+        if(c == '&') out += "&amp;";
+        else if(c == '"') out += "&quot;";
+        else if(c == '<') out += "&lt;";
+        else if(c == '>') out += "&gt;";
+        else out += c;
+    }
+}
+
+static void serialize_element(lxb_dom_node_t* node, std::string& out);
+
+/* 序列化：元素带属性、文本转义、注释原样。getter 里够用就行（Vue 写模板时只读 content）。 */
+static void serialize_children(lxb_dom_node_t* node, std::string& out)
+{
+    for(lxb_dom_node_t* child = node->first_child; child; child = child->next)
+    {
+        if(child->type == LXB_DOM_NODE_TYPE_TEXT)
+        {
+            std::string text;
+            mini_ele::lexbor_node_text(child, text);
+            for(size_t i = 0; i < text.size(); i++)
+            {
+                char c = text[i];
+                if(c == '&') out += "&amp;";
+                else if(c == '<') out += "&lt;";
+                else if(c == '>') out += "&gt;";
+                else out += c;
+            }
+        } else if(child->type == LXB_DOM_NODE_TYPE_COMMENT)
+        {
+            /* 注释正文在 character_data.data 里；`lexbor_node_text` 只认文本/CDATA，
+             * 拿它读注释会得到空串（序列化成 `<!---->`）——这里直接取字段。 */
+            lxb_dom_character_data_t* data = lxb_dom_interface_character_data(child);
+            out += "<!--";
+            if(data && data->data.data)
+                out.append(reinterpret_cast<const char*>(data->data.data), data->data.length);
+            out += "-->";
+        } else if(as_element(child))
+        {
+            serialize_element(child, out);
+        }
+    }
+}
+
+/* 元素整体：开始标签（属性值转义）+ 子节点 + 结束标签。
+ * `<template>` 的内容在旁表里（不在 DOM 树上），序列化时要把 content 的子节点搬进来，
+ * 否则 `outerHTML` 会漏掉模板内容。 */
+static void serialize_element(lxb_dom_node_t* node, std::string& out)
+{
+    lxb_dom_element_t* element = as_element(node);
+    if(!element) return;
+
+    size_t            len  = 0;
+    const lxb_char_t* name = lxb_dom_element_local_name(element, &len);
+    std::string       tag  = to_std(name, len);
+    out += "<" + tag;
+
+    for(lxb_dom_attr_t* attr = lxb_dom_element_first_attribute(element); attr;
+        attr                 = lxb_dom_element_next_attribute(attr))
+    {
+        size_t            an  = 0;
+        const lxb_char_t* av  = lxb_dom_attr_qualified_name(attr, &an);
+        size_t            vl  = 0;
+        const lxb_char_t* val = lxb_dom_attr_value(attr, &vl);
+        out += " " + to_std(av, an) + "=\"";
+        escape_attr_value(to_std(val, vl), out);
+        out += "\"";
+    }
+    out += ">";
+
+    if(is_void_tag(tag)) return;
+
+    lxb_dom_node_t* content = template_content_of(node);
+    serialize_children(content ? content : node, out);
+    out += "</" + tag + ">";
+}
+
+JSValue element_get_inner_html(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node) return JS_NewString(ctx, "");
+    std::string out;
+    serialize_children(node, out);
+    return JS_NewStringLen(ctx, out.c_str(), out.size());
+}
+
+JSValue element_set_inner_html(JSContext* ctx, JSValueConst this_val, int, JSValueConst* argv, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    lxb_dom_document_t* doc = engine_document();
+    if(!node || !doc) return JS_UNDEFINED;
+
+    /* <template> 的 innerHTML 写进 content（与浏览器一致），普通元素写自己。 */
+    lxb_dom_node_t* target = template_content_of(node);
+    if(!target) target = node;
+
+    /* 阶段17 第六片：记账要在摘之前先把老孩子列出来（摘了虽然不销毁、但链断了找不回来） */
+    std::vector<lxb_dom_node_t*> old_children;
+    for(lxb_dom_node_t* child = target->first_child; child; child = child->next) old_children.push_back(child);
+
+    /* 阶段17 第二十三片：清空子节点时保留被摘下孩子之间的链，理由见
+     * detach_children_keep_chain（Tippy 内容容器的 Vue app 卸载要靠它走 nextSibling）。 */
+    detach_children_keep_chain(target);
+
+    std::string html = js_to_string(ctx, argv[0]);
+    lxb_dom_element_t* context = as_element(node);
+    if(!html.empty() && context)
+    {
+        /* 直接在**本文档**里解析片段：建出来的节点归本文档所有，
+         * 后面 appendChild 就不用跨文档导入（参考实现见 lexbor 的 inner_html_set）。 */
+        lxb_dom_node_t* fragment = lxb_html_document_parse_fragment(g_engine->doc, context,
+                                                                   (const lxb_char_t*) html.c_str(),
+                                                                   html.size());
+        if(fragment)
+        {
+            while(fragment->first_child) lxb_dom_node_append_child(target, fragment->first_child);
+            lxb_dom_node_destroy(fragment); /* 容器空了才销毁；里面的节点已经搬走 */
+        }
+    }
+    mark_dirty(g_engine);
+
+    std::vector<lxb_dom_node_t*> new_children;
+    for(lxb_dom_node_t* child = target->first_child; child; child = child->next) new_children.push_back(child);
+    mut_note_nodes(g_engine, target, new_children, old_children, nullptr, nullptr);
+    return JS_UNDEFINED;
+}JSValue element_get_content(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    lxb_dom_node_t* frag = template_content_of(node);
+    return frag ? wrap_element(ctx, frag) : JS_UNDEFINED;
+}
+
+/* ---------------------------------------------------------------- 阶段17 第五片：属性家族
+ *
+ * 第四片补完"查询与几何"之后，组件库（Element Plus / Ant Design Vue / 各类 UI 库）第二高频的
+ * 写法就是属性操作：`classList.add/remove/toggle/contains`、`dataset.xxx`、`el.attributes`、
+ * `el.outerHTML`、`insertAdjacentHTML`。这一片全落在本文件——属性本来就在 Lexbor 的 DOM 上，
+ * 页面层一行不用动（R2 的口径也不受影响）。
+ *
+ * 三处"看起来能省、其实会错"的地方：
+ *  ① `getAttribute` 不能用"值空不空"判有无（已在上面改掉）：`data-k=""`、`hidden` 都是合法空值；
+ *  ② `classList` / `dataset` 必须**当场读写 `class` / `data-*` 属性**，不能缓存一份 token 列表——
+ *     页面常常 `el.className = ...` 或 `setAttribute('class', ...)` 绕开 classList 改，
+ *     缓存一份就会两边打架（浏览器里 classList 是活的）；
+ *  ③ `dataset` 用 Proxy：键是动态的（`el.dataset.fooBar` 事先不知道有哪些），
+ *     只有 Proxy 能做到"读就查属性、写就设属性"。返回快照对象会让 `el.dataset.x = 1` 静默丢。
+ */
+
+JSClassID g_classlist_class = 0;
+
+static bool is_ws_char(char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
+}
+
+static std::vector<std::string> split_tokens(const std::string& s)
+{
+    std::vector<std::string> out;
+    size_t                   i = 0;
+    while(i < s.size())
+    {
+        while(i < s.size() && is_ws_char(s[i])) i++;
+        size_t b = i;
+        while(i < s.size() && !is_ws_char(s[i])) i++;
+        if(i > b) out.push_back(s.substr(b, i - b));
+    }
+    return out;
+}
+
+static std::string join_tokens(const std::vector<std::string>& tokens)
+{
+    std::string out;
+    for(size_t i = 0; i < tokens.size(); i++)
+    {
+        if(i) out += ' ';
+        out += tokens[i];
+    }
+    return out;
+}
+
+static std::vector<std::string> class_tokens(lxb_dom_element_t* element)
+{
+    if(!element) return {};
+    return split_tokens(get_attr_string(element, "class"));
+}
+
+static void class_store(lxb_dom_element_t* element, const std::vector<std::string>& tokens)
+{
+    if(!element) return;
+    if(set_attr_string(element, "class", join_tokens(tokens))) mark_dirty(g_engine);
+}
+
+static lxb_dom_node_t* this_class_list(JSContext* ctx, JSValueConst this_val)
+{
+    return static_cast<lxb_dom_node_t*>(JS_GetOpaque2(ctx, this_val, g_classlist_class));
+}
+
+/* 阶段17 第九片：DOMException 形状的错误（QuickJS 没有 DOMException 类，用 Error + name 拼）。
+ * 浏览器口径：空 token → SyntaxError；token 含 ASCII 空白 → InvalidCharacterError。 */
+static JSValue throw_dom_exception(JSContext* ctx, const char* name, const char* message)
+{
+    JSValue err = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, err, "name", JS_NewString(ctx, name));
+    JS_SetPropertyStr(ctx, err, "message", JS_NewString(ctx, message));
+    return JS_Throw(ctx, err);
+}
+
+static bool class_token_valid(JSContext* ctx, const std::string& token)
+{
+    if(token.empty())
+    {
+        throw_dom_exception(ctx, "SyntaxError", "The token provided must not be empty.");
+        return false;
+    }
+    for(char c : token)
+    {
+        if(c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r')
+        {
+            throw_dom_exception(ctx, "InvalidCharacterError",
+                                "The token provided contains invalid characters.");
+            return false;
+        }
+    }
+    return true;
+}
+
+JSValue wrap_class_list(JSContext* ctx, lxb_dom_node_t* node)
+{
+    if(!node) return JS_NULL;
+    JSValue obj = JS_NewObjectProtoClass(ctx, JS_GetClassProto(ctx, g_classlist_class), g_classlist_class);
+    if(JS_IsException(obj)) return obj;
+    JS_SetOpaque(obj, node);
+    return obj;
+}
+
+JSValue element_get_class_list(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    return wrap_class_list(ctx, this_element(ctx, this_val));
+}
+
+JSValue cl_get_length(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_element_t* element = as_element(this_class_list(ctx, this_val));
+    return JS_NewInt32(ctx, (int32_t) class_tokens(element).size());
+}
+
+JSValue cl_contains(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_element_t* element = as_element(this_class_list(ctx, this_val));
+    if(!element || argc < 1) return JS_FALSE;
+    std::string              name = js_to_string(ctx, argv[0]);
+    if(!class_token_valid(ctx, name)) return JS_EXCEPTION;
+    std::vector<std::string> tokens = class_tokens(element);
+    for(const std::string& t : tokens)
+        if(t == name) return JS_TRUE;
+    return JS_FALSE;
+}
+
+JSValue cl_add(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_element_t* element = as_element(this_class_list(ctx, this_val));
+    if(!element) return JS_UNDEFINED;
+    std::vector<std::string> want;
+    for(int i = 0; i < argc; i++)
+    {
+        std::string name = js_to_string(ctx, argv[i]);
+        if(!class_token_valid(ctx, name)) return JS_EXCEPTION;
+        want.push_back(name);
+    }
+    std::vector<std::string> tokens = class_tokens(element);
+    for(const std::string& w : want)
+    {
+        bool found = false;
+        for(const std::string& t : tokens)
+            if(t == w) found = true;
+        if(!found) tokens.push_back(w);
+    }
+    class_store(element, tokens);
+    return JS_UNDEFINED;
+}
+
+JSValue cl_remove(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_element_t* element = as_element(this_class_list(ctx, this_val));
+    if(!element) return JS_UNDEFINED;
+    std::vector<std::string> drop;
+    for(int i = 0; i < argc; i++)
+    {
+        std::string name = js_to_string(ctx, argv[i]);
+        if(!class_token_valid(ctx, name)) return JS_EXCEPTION;
+        drop.push_back(name);
+    }
+    std::vector<std::string> tokens = class_tokens(element);
+    for(const std::string& d : drop)
+    {
+        for(size_t k = 0; k < tokens.size();)
+        {
+            if(tokens[k] == d) tokens.erase(tokens.begin() + k);
+            else k++;
+        }
+    }
+    class_store(element, tokens);
+    return JS_UNDEFINED;
+}
+
+/* `toggle(name, force?)`：force 给了就按 force（true=加、false=删），没给就翻转。
+ * 返回值是**操作之后**在不在（浏览器语义），不是"改没改"。 */
+JSValue cl_toggle(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_element_t* element = as_element(this_class_list(ctx, this_val));
+    if(!element || argc < 1) return JS_FALSE;
+
+    std::string              name   = js_to_string(ctx, argv[0]);
+    if(!class_token_valid(ctx, name)) return JS_EXCEPTION;
+    std::vector<std::string> tokens = class_tokens(element);
+    bool                     present = false;
+    size_t                   at      = tokens.size();
+    for(size_t i = 0; i < tokens.size(); i++)
+        if(tokens[i] == name)
+        {
+            present = true;
+            at      = i;
+            break;
+        }
+
+    bool has_force = (argc >= 2) && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1]);
+    bool want      = has_force ? (JS_ToBool(ctx, argv[1]) > 0) : !present;
+
+    if(want && !present) tokens.push_back(name);
+    else if(!want && present) tokens.erase(tokens.begin() + at);
+    class_store(element, tokens);
+    return JS_NewBool(ctx, want);
+}
+
+JSValue cl_replace(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_element_t* element = as_element(this_class_list(ctx, this_val));
+    if(!element || argc < 2) return JS_FALSE;
+
+    std::string              from   = js_to_string(ctx, argv[0]);
+    std::string              to     = js_to_string(ctx, argv[1]);
+    if(!class_token_valid(ctx, from)) return JS_EXCEPTION;
+    if(!class_token_valid(ctx, to)) return JS_EXCEPTION;
+    std::vector<std::string> tokens = class_tokens(element);
+    bool                     hit    = false;
+    for(std::string& t : tokens)
+        if(t == from)
+        {
+            t   = to;
+            hit = true;
+        }
+    if(hit)
+    {
+        /* 去重（浏览器 replace 之后同名只留一个） */
+        std::vector<std::string> dedup;
+        for(const std::string& t : tokens)
+        {
+            bool dup = false;
+            for(const std::string& d : dedup)
+                if(d == t) dup = true;
+            if(!dup) dedup.push_back(t);
+        }
+        class_store(element, dedup);
+    }
+    return JS_NewBool(ctx, hit);
+}
+
+JSValue cl_item(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_element_t* element = as_element(this_class_list(ctx, this_val));
+    if(!element || argc < 1) return JS_NULL;
+    int32_t                  index  = 0;
+    JS_ToInt32(ctx, &index, argv[0]);
+    std::vector<std::string> tokens = class_tokens(element);
+    if(index < 0 || (size_t) index >= tokens.size()) return JS_NULL;
+    return JS_NewString(ctx, tokens[(size_t) index].c_str());
+}
+
+JSValue cl_get_value(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_element_t* element = as_element(this_class_list(ctx, this_val));
+    return JS_NewString(ctx, element ? get_attr_string(element, "class").c_str() : "");
+}
+
+JSValue cl_set_value(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    lxb_dom_element_t* element = as_element(this_class_list(ctx, this_val));
+    if(!element || argc < 1) return JS_UNDEFINED;
+    if(set_attr_string(element, "class", js_to_string(ctx, argv[0]))) mark_dirty(g_engine);
+    return JS_UNDEFINED;
+}
+
+JSValue cl_to_string(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    lxb_dom_element_t* element = as_element(this_class_list(ctx, this_val));
+    return JS_NewString(ctx, element ? get_attr_string(element, "class").c_str() : "");
+}
+
+/* 阶段17 第八片：把数组包成**真迭代器**（`next()` + `[Symbol.iterator]` 指向自己），
+ * 这样 `for (const v of list.values())` 与 `[...list]` 都能用。
+ * 迭代器逻辑写在 JS 里而不是 C 里：Symbol.iterator 是符号键，QuickJS 的 C 属性 API 只吃 atom。 */
+static JSValue make_array_iterator(JSContext* ctx, JSValue arr)
+{
+    if(!g_engine) return JS_UNDEFINED;
+    if(JS_IsUndefined(g_engine->iter_factory))
+    {
+        static const char kSrc[] = "(function(a){var i=0;return {"
+                                   "next:function(){return i<a.length?"
+                                   "{value:a[i++],done:false}:{value:undefined,done:true};},"
+                                   "[Symbol.iterator]:function(){return this;}};})";
+        JSValue factory = JS_Eval(ctx, kSrc, sizeof(kSrc) - 1, "<classlist-iterator>",
+                                  JS_EVAL_TYPE_GLOBAL);
+        if(JS_IsException(factory)) return factory;
+        g_engine->iter_factory = factory;
+    }
+    JSValueConst arg[1] = {arr};
+    return JS_Call(ctx, g_engine->iter_factory, JS_UNDEFINED, 1, arg);
+}
+
+JSValue cl_values(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    lxb_dom_element_t*       element = as_element(this_class_list(ctx, this_val));
+    std::vector<std::string> tokens  = element ? class_tokens(element) : std::vector<std::string>();
+    JSValue                  arr     = JS_NewArray(ctx);
+    if(JS_IsException(arr)) return arr;
+    for(size_t i = 0; i < tokens.size(); i++)
+        JS_SetPropertyUint32(ctx, arr, (uint32_t) i, JS_NewStringLen(ctx, tokens[i].c_str(), tokens[i].size()));
+    JSValue it = make_array_iterator(ctx, arr);
+    JS_FreeValue(ctx, arr);
+    return it;
+}
+
+JSValue cl_keys(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    lxb_dom_element_t*       element = as_element(this_class_list(ctx, this_val));
+    std::vector<std::string> tokens  = element ? class_tokens(element) : std::vector<std::string>();
+    JSValue                  arr     = JS_NewArray(ctx);
+    if(JS_IsException(arr)) return arr;
+    for(size_t i = 0; i < tokens.size(); i++)
+        JS_SetPropertyUint32(ctx, arr, (uint32_t) i, JS_NewInt32(ctx, (int32_t) i));
+    JSValue it = make_array_iterator(ctx, arr);
+    JS_FreeValue(ctx, arr);
+    return it;
+}
+
+JSValue cl_entries(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    lxb_dom_element_t*       element = as_element(this_class_list(ctx, this_val));
+    std::vector<std::string> tokens  = element ? class_tokens(element) : std::vector<std::string>();
+    JSValue                  arr     = JS_NewArray(ctx);
+    if(JS_IsException(arr)) return arr;
+    for(size_t i = 0; i < tokens.size(); i++)
+    {
+        JSValue pair = JS_NewArray(ctx);
+        JS_SetPropertyUint32(ctx, pair, 0, JS_NewInt32(ctx, (int32_t) i));
+        JS_SetPropertyUint32(ctx, pair, 1, JS_NewStringLen(ctx, tokens[i].c_str(), tokens[i].size()));
+        JS_SetPropertyUint32(ctx, arr, (uint32_t) i, pair);
+    }
+    JSValue it = make_array_iterator(ctx, arr);
+    JS_FreeValue(ctx, arr);
+    return it;
+}
+
+/* `forEach(cb, thisArg?)`：回调 (value, index, list)——与浏览器 DOMTokenList 一致 */
+JSValue cl_for_each(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_element_t* element = as_element(this_class_list(ctx, this_val));
+    if(!element || argc < 1 || !JS_IsFunction(ctx, argv[0])) return JS_UNDEFINED;
+
+    std::vector<std::string> tokens = class_tokens(element);
+    JSValueConst             this_arg = (argc >= 2) ? argv[1] : JS_UNDEFINED;
+    for(size_t i = 0; i < tokens.size(); i++)
+    {
+        JSValueConst args[3] = {JS_NewStringLen(ctx, tokens[i].c_str(), tokens[i].size()),
+                                JS_NewInt32(ctx, (int32_t) i), this_val};
+        JSValue ret = JS_Call(ctx, argv[0], this_arg, 3, args);
+        JS_FreeValue(ctx, args[0]);
+        JS_FreeValue(ctx, args[1]);
+        if(JS_IsException(ret)) return ret;
+        JS_FreeValue(ctx, ret);
+    }
+    return JS_UNDEFINED;
+}
+
+void define_classlist_class(JSContext* ctx)
+{
+    JSRuntime* rt = JS_GetRuntime(ctx);
+    JS_NewClassID(rt, &g_classlist_class);
+    JSClassDef def{};
+    def.class_name = "DOMTokenList";
+    JS_NewClass(rt, g_classlist_class, &def);
+
+    JSValue proto = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, proto, "contains", JS_NewCFunction(ctx, cl_contains, "contains", 1));
+    JS_SetPropertyStr(ctx, proto, "add", JS_NewCFunction(ctx, cl_add, "add", 1));
+    JS_SetPropertyStr(ctx, proto, "remove", JS_NewCFunction(ctx, cl_remove, "remove", 1));
+    JS_SetPropertyStr(ctx, proto, "toggle", JS_NewCFunction(ctx, cl_toggle, "toggle", 1));
+    JS_SetPropertyStr(ctx, proto, "replace", JS_NewCFunction(ctx, cl_replace, "replace", 2));
+    JS_SetPropertyStr(ctx, proto, "item", JS_NewCFunction(ctx, cl_item, "item", 1));
+    JS_SetPropertyStr(ctx, proto, "toString", JS_NewCFunction(ctx, cl_to_string, "toString", 0));
+    /* 阶段17 第八片：迭代协议。values 是 [Symbol.iterator] 的默认实现（下面用一段 JS 挂符号键）。 */
+    JS_SetPropertyStr(ctx, proto, "values", JS_NewCFunction(ctx, cl_values, "values", 0));
+    JS_SetPropertyStr(ctx, proto, "keys", JS_NewCFunction(ctx, cl_keys, "keys", 0));
+    JS_SetPropertyStr(ctx, proto, "entries", JS_NewCFunction(ctx, cl_entries, "entries", 0));
+    JS_SetPropertyStr(ctx, proto, "forEach", JS_NewCFunction(ctx, cl_for_each, "forEach", 1));
+    {
+        static const char kSrc[] = "(function(p){p[Symbol.iterator]=p.values;})";
+        JSValue fn = JS_Eval(ctx, kSrc, sizeof(kSrc) - 1, "<classlist-symbol>", JS_EVAL_TYPE_GLOBAL);
+        if(!JS_IsException(fn))
+        {
+            JSValueConst arg[1] = {proto};
+            JS_FreeValue(ctx, JS_Call(ctx, fn, JS_UNDEFINED, 1, arg));
+            JS_FreeValue(ctx, fn);
+        }
+    }
+
+    JSAtom atom = JS_NewAtom(ctx, "length");
+    JS_DefinePropertyGetSet(ctx, proto, atom,
+                            JS_NewCFunctionMagic(ctx, cl_get_length, "length", 0,
+                                                 JS_CFUNC_generic_magic, 0),
+                            JS_UNDEFINED, JS_PROP_CONFIGURABLE);
+    JS_FreeAtom(ctx, atom);
+
+    atom = JS_NewAtom(ctx, "value");
+    JS_DefinePropertyGetSet(ctx, proto, atom,
+                            JS_NewCFunctionMagic(ctx, cl_get_value, "value", 0,
+                                                 JS_CFUNC_generic_magic, 0),
+                            JS_NewCFunctionMagic(ctx, cl_set_value, "value", 1,
+                                                 JS_CFUNC_generic_magic, 0),
+                            JS_PROP_CONFIGURABLE);
+    JS_FreeAtom(ctx, atom);
+
+    JS_SetClassProto(ctx, g_classlist_class, proto);
+}
+
+/* ---- dataset：Proxy 做"动态键"的活属性视图 ---- */
+
+/* `fooBar` → `data-foo-bar`；已经写成 `data-foo` 的原样用（宽容，不报错）。 */
+static std::string dataset_attr_name(const std::string& key)
+{
+    if(key.compare(0, 5, "data-") == 0) return key;
+    std::string out = "data-";
+    for(size_t i = 0; i < key.size(); i++)
+    {
+        char c = key[i];
+        if(c >= 'A' && c <= 'Z')
+        {
+            out += '-';
+            out += (char) (c - 'A' + 'a');
+        } else out += c;
+    }
+    return out;
+}
+
+/* `data-foo-bar` → `fooBar`（只处理 `data-` 前缀的那些属性） */
+static std::string dataset_key_name(const std::string& attr)
+{
+    if(attr.size() <= 5 || attr.compare(0, 5, "data-") != 0) return std::string();
+    std::string out;
+    bool        upper = false;
+    for(size_t i = 5; i < attr.size(); i++)
+    {
+        char c = attr[i];
+        if(c == '-')
+        {
+            upper = true;
+            continue;
+        }
+        if(upper)
+        {
+            out += (char) ((c >= 'a' && c <= 'z') ? c - 32 : c);
+            upper = false;
+        } else out += c;
+    }
+    return out;
+}
+
+/* magic：0 get / 1 set / 2 has / 3 deleteProperty / 4 ownKeys / 5 getOwnPropertyDescriptor
+ * `func_data[0]` 是这个 dataset 所属的元素对象（创建 Proxy 时带进去）。 */
+JSValue dataset_trap(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int magic,
+                     JSValueConst* func_data)
+{
+    lxb_dom_element_t* element =
+        as_element(static_cast<lxb_dom_node_t*>(JS_GetOpaque(func_data[0], g_element_class)));
+    if(!element) return magic == 1 ? JS_TRUE : JS_UNDEFINED;
+
+    if(magic == 4) /* ownKeys：列出现有 data-* 的驼峰键 */
+    {
+        JSValue arr = JS_NewArray(ctx);
+        if(JS_IsException(arr)) return arr;
+        uint32_t i = 0;
+        for(lxb_dom_attr_t* attr = lxb_dom_element_first_attribute(element); attr;
+            attr                 = lxb_dom_element_next_attribute(attr))
+        {
+            size_t            len  = 0;
+            const lxb_char_t* name = lxb_dom_attr_qualified_name(attr, &len);
+            std::string       key  = dataset_key_name(to_std(name, len));
+            if(!key.empty()) JS_SetPropertyUint32(ctx, arr, i++, JS_NewString(ctx, key.c_str()));
+        }
+        return arr;
+    }
+
+    if(argc < 2) return magic == 1 ? JS_TRUE : JS_UNDEFINED;
+    std::string key = js_to_string(ctx, argv[1]);
+    if(key.empty()) return magic == 1 ? JS_TRUE : JS_UNDEFINED;
+
+    std::string attr_name = dataset_attr_name(key);
+    bool        present   = has_attr(element, attr_name.c_str());
+
+    switch(magic)
+    {
+    case 0: /* get */
+        if(!present) return JS_UNDEFINED;
+        return JS_NewString(ctx, get_attr_string(element, attr_name.c_str()).c_str());
+    case 1: /* set */
+    {
+        std::string value = js_to_string(ctx, argv[2]);
+        if(set_attr_string(element, attr_name.c_str(), value)) mark_dirty(g_engine);
+        return JS_TRUE;
+    }
+    case 2: /* has */
+        return JS_NewBool(ctx, present);
+    case 3: /* deleteProperty */
+        if(present)
+        {
+            remove_attr_string(element, attr_name.c_str());
+            mark_dirty(g_engine);
+        }
+        return JS_TRUE;
+    default: /* 5 getOwnPropertyDescriptor */
+    {
+        if(!present) return JS_UNDEFINED;
+        JSValue desc = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, desc, "value",
+                          JS_NewString(ctx, get_attr_string(element, attr_name.c_str()).c_str()));
+        JS_SetPropertyStr(ctx, desc, "writable", JS_TRUE);
+        JS_SetPropertyStr(ctx, desc, "enumerable", JS_TRUE);
+        JS_SetPropertyStr(ctx, desc, "configurable", JS_TRUE);
+        return desc;
+    }
+    }
+}
+
+JSValue element_get_dataset(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node) return JS_UNDEFINED;
+
+    JSValue target  = JS_NewObject(ctx);
+    JSValue handler = JS_NewObject(ctx);
+    if(JS_IsException(target) || JS_IsException(handler)) return JS_UNDEFINED;
+
+    JSValue element_ref = JS_DupValue(ctx, this_val);
+    const char* const kTraps[6] = {"get", "set", "has", "deleteProperty", "ownKeys",
+                                   "getOwnPropertyDescriptor"};
+    for(int i = 0; i < 6; i++)
+    {
+        JSValue fn = JS_NewCFunctionData2(ctx, dataset_trap, kTraps[i], 1, i, 1, &element_ref);
+        JS_SetPropertyStr(ctx, handler, kTraps[i], fn);
+    }
+    JS_FreeValue(ctx, element_ref);
+
+    JSValue proxy = JS_NewProxy(ctx, target, handler);
+    JS_FreeValue(ctx, target);
+    JS_FreeValue(ctx, handler);
+    return proxy;
+}
+
+/* ---- outerHTML ---- */
+
+JSValue element_get_outer_html(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node) return JS_NewString(ctx, "");
+    std::string out;
+    if(node->type == LXB_DOM_NODE_TYPE_ELEMENT)
+    {
+        serialize_element(node, out);
+    } else if(node->type == LXB_DOM_NODE_TYPE_TEXT)
+    {
+        std::string text;
+        mini_ele::lexbor_node_text(node, text);
+        for(size_t i = 0; i < text.size(); i++)
+        {
+            char c = text[i];
+            if(c == '&') out += "&amp;";
+            else if(c == '<') out += "&lt;";
+            else if(c == '>') out += "&gt;";
+            else out += c;
+        }
+    } else if(node->type == LXB_DOM_NODE_TYPE_COMMENT)
+    {
+        std::string text;
+        mini_ele::lexbor_node_text(node, text);
+        out = "<!--" + text + "-->";
+    }
+    return JS_NewStringLen(ctx, out.c_str(), out.size());
+}
+
+/* 解析一段 HTML 片段（容器归属由 context 决定，与 innerHTML 同一条路径） */
+static lxb_dom_node_t* parse_fragment_html(lxb_dom_element_t* context, const std::string& html)
+{
+    if(!g_engine || !g_engine->doc || !context || html.empty()) return nullptr;
+    return lxb_html_document_parse_fragment(g_engine->doc, context, (const lxb_char_t*) html.c_str(),
+                                           html.size());
+}
+
+/* `outerHTML = html`：解析出来插在自己前面，再把自己摘掉（浏览器语义）。
+ * 拿不到父元素时（比如直接改 `<html>`）退化成"用自己当上下文解析"，插在自己前面。 */
+JSValue element_set_outer_html(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || argc < 1) return JS_UNDEFINED;
+
+    lxb_dom_element_t* context = as_element(node->parent);
+    if(!context) context = as_element(node);
+
+    lxb_dom_node_t* parent = node->parent;
+
+    lxb_dom_node_t* fragment = parse_fragment_html(context, js_to_string(ctx, argv[0]));
+    if(!fragment) return JS_UNDEFINED;
+
+    /* 阶段17 第六片：搬之前把 fragment 的孩子列出来（搬完容器就空了），parent 也要先存——
+     * 把自己摘掉之后 node->parent 就没了，记录得挂在原来的父上。 */
+    std::vector<lxb_dom_node_t*> inserted;
+    for(lxb_dom_node_t* child = fragment->first_child; child; child = child->next) inserted.push_back(child);
+
+    dom_move_children(fragment, parent, node); /* 逐个先摘再插，插在自己前面 */
+    lxb_dom_node_destroy(fragment);
+    lxb_dom_node_remove(node);
+    mark_dirty(g_engine);
+
+    std::vector<lxb_dom_node_t*> removed;
+    removed.push_back(node);
+    mut_note_nodes(g_engine, parent, inserted, removed, nullptr, nullptr);
+    return JS_UNDEFINED;
+}
+
+/* ---- insertAdjacentHTML / insertAdjacentText ---- */
+
+/* 四个位置：beforebegin（自己前面）/ afterbegin（第一个子节点前）/ beforeend（末尾）/
+ * afterend（自己后面）。`container` 是 parse_fragment_html 给的"上下文元素"，孩子挂在它下面。 */
+static bool insert_adjacent(JSContext* ctx, lxb_dom_node_t* node, const std::string& where,
+                           lxb_dom_node_t* container)
+{
+    (void) ctx;
+    if(!node || !container) return false;
+    if(where != "beforebegin" && where != "afterbegin" && where != "beforeend" && where != "afterend")
+        return false;
+    /* 先验位置再动手：搬了一半才发现没有父元素，会留下半截插入 */
+    if((where == "beforebegin" || where == "afterend") && !node->parent) return false;
+
+    /* 阶段17 第六片：容器里的孩子马上要被搬空，记账得先把它们列出来 */
+    std::vector<lxb_dom_node_t*> moving;
+    for(lxb_dom_node_t* child = container->first_child; child; child = child->next) moving.push_back(child);
+
+    if(where == "beforebegin")
+    {
+        dom_move_children(container, node->parent, node);
+    } else if(where == "afterbegin")
+    {
+        dom_move_children(container, node, node->first_child);
+    } else if(where == "beforeend")
+    {
+        dom_move_children(container, node, nullptr);
+    } else
+    {
+        dom_move_children(container, node->parent, node->next);
+    }
+
+    lxb_dom_node_t* owner = (where == "beforebegin" || where == "afterend") ? node->parent : node;
+    mut_note_nodes(g_engine, owner, moving, std::vector<lxb_dom_node_t*>(), nullptr, nullptr);
+    return true;
+}
+
+static void lower_ascii(std::string& s)
+{
+    for(char& c : s)
+        if(c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
+}
+
+JSValue element_insert_adjacent_html(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || argc < 2) return JS_UNDEFINED;
+
+    std::string where = js_to_string(ctx, argv[0]);
+    lower_ascii(where);
+    if(where.empty()) return JS_UNDEFINED;
+
+    /* beforebegin / afterend 的解析上下文是**父元素**（片段要跟父级的语法环境一致） */
+    lxb_dom_element_t* context = as_element(node);
+    if(where == "beforebegin" || where == "afterend") context = as_element(node->parent);
+
+    lxb_dom_node_t* fragment = parse_fragment_html(context, js_to_string(ctx, argv[1]));
+    if(!fragment)
+    {
+        std::fprintf(stderr, "[js] insertAdjacentHTML 失败：位置「%s」或容器不可用\n", where.c_str());
+        return JS_UNDEFINED;
+    }
+    if(insert_adjacent(ctx, node, where, fragment)) mark_dirty(g_engine);
+    lxb_dom_node_destroy(fragment);
+    return JS_UNDEFINED;
+}
+
+JSValue element_insert_adjacent_text(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    lxb_dom_document_t* doc = engine_document();
+    if(!node || !doc || argc < 2) return JS_UNDEFINED;
+
+    std::string where = js_to_string(ctx, argv[0]);
+    lower_ascii(where);
+
+    std::string     text = js_to_string(ctx, argv[1]);
+    lxb_dom_text_t* t    = lxb_dom_document_create_text_node(doc, (const lxb_char_t*) text.c_str(),
+                                                             text.size());
+    if(!t) return JS_UNDEFINED;
+
+    /* 文本节点不能当"容器"用（它没有子节点），先塞进一个临时 fragment 再按同一套位置规则搬 */
+    lxb_dom_document_fragment_t* frag = lxb_dom_document_create_document_fragment(doc);
+    if(!frag) return JS_UNDEFINED;
+    lxb_dom_node_t* holder = lxb_dom_interface_node(frag);
+    lxb_dom_node_insert_child(holder, lxb_dom_interface_node(t));
+
+    if(!insert_adjacent(ctx, node, where, holder))
+    {
+        std::fprintf(stderr, "[js] insertAdjacentText 位置不合法：%s\n", where.c_str());
+        return JS_UNDEFINED;
+    }
+    lxb_dom_node_destroy(holder); /* 空了才销毁；文本节点已经搬进树 */
+    mark_dirty(g_engine);
+    return JS_UNDEFINED;
+}
+
+/* `insertAdjacentElement(where, el)`：把一个**已经在树上的元素**搬到相邻位置（浏览器语义是移动，
+ * 不是拷贝）。搬之前先给旧父记一条 removed、搬完给新父记一条 added，观察者看到的是"一摘一插"。 */
+JSValue element_insert_adjacent_element(JSContext* ctx, JSValueConst this_val, int argc,
+                                        JSValueConst* argv)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || argc < 2) return JS_NULL;
+
+    std::string where = js_to_string(ctx, argv[0]);
+    lower_ascii(where);
+    if(where != "beforebegin" && where != "afterbegin" && where != "beforeend" &&
+       where != "afterend")
+        return JS_NULL;
+
+    lxb_dom_node_t* child = this_element(ctx, argv[1]);
+    if(!child) return JS_NULL;
+
+    lxb_dom_node_t* parent = nullptr;
+    lxb_dom_node_t* ref    = nullptr;
+    if(where == "beforebegin")
+    {
+        parent = node->parent;
+        ref    = node;
+    } else if(where == "afterbegin")
+    {
+        parent = node;
+        ref    = node->first_child;
+    } else if(where == "beforeend")
+    {
+        parent = node;
+        ref    = nullptr;
+    } else
+    {
+        parent = node->parent;
+        ref    = node->next;
+    }
+    if(!parent) return JS_NULL; /* 没有父元素时 beforebegin / afterend 无处可放 */
+
+    /* 不许把祖先搬进自己的后代里（浏览器抛 HierarchyRequestError，这里退回 null） */
+    if(node_in_subtree(child, parent)) return JS_NULL;
+
+    lxb_dom_node_t* old_parent = child->parent;
+    if(old_parent) mut_note(g_engine, MUT_CHILD_LIST, old_parent, nullptr, child, nullptr, nullptr);
+    dom_insert(parent, child, ref);
+    mut_note(g_engine, MUT_CHILD_LIST, parent, child, nullptr, nullptr, nullptr);
+    mark_dirty(g_engine);
+    /* 浏览器返回**传进来的那个对象**（`el.insertAdjacentElement(where, x) === x`）。
+     * 这里不能走 wrap_element：分离节点的包装缓存不存（见 wrap_element 的注释），
+     * 那样返回的会是另一个对象，身份比较就假了。 */
+    return JS_DupValue(ctx, argv[1]);
+}
+
+/* ---------------------------------------------------------------- 阶段17 第二片：DOM 构造器占位
+ *
+ * 库靠 `el instanceof HTMLElement` / `SVGElement` / `Element` 分流（Vue 的 `patchProp` 与
+ * `normalizeContainer` 都这么写），而我们的包装对象只有一个 `Element` 类。
+ * 直接把这些名字定义成函数，再用 `@@hasInstance` 决定真假：
+ *  - `HTMLElement` / `Element` / `Node`：本工程的元素全在 HTML 命名空间 → 真；
+ *  - `SVGElement`：本工程还不支持 SVG → **假**（正好让库走 HTML 分支）；
+ *  - `Text` / `Comment` / `DocumentFragment` 按节点类型判。
+ * `new HTMLElement()` 不做支持，返回一个空对象（库不会这么用）。 */
+JSValue dom_ctor_stub(JSContext* ctx, JSValueConst, int, JSValueConst*, int)
+{
+    return JS_NewObject(ctx);
+}
+
+JSValue dom_ctor_has_instance(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int magic)
+{
+    if(argc < 1) return JS_FALSE;
+    if(magic == 16) /* Document：document 对象是普通 JS 对象，用不可枚举标记认 */
+    {
+        JSValue marker = JS_GetPropertyStr(ctx, argv[0], "__miniDocument");
+        bool is_doc = JS_ToBool(ctx, marker) > 0;
+        JS_FreeValue(ctx, marker);
+        return is_doc ? JS_TRUE : JS_FALSE;
+    }
+    lxb_dom_node_t* node = static_cast<lxb_dom_node_t*>(JS_GetOpaque(argv[0], g_element_class));
+    if(!node) return JS_FALSE;
+    if(magic == 2 || (magic >= 11 && magic <= 14))
+    {
+        if(node->type != LXB_DOM_NODE_TYPE_ELEMENT) return JS_FALSE;
+        size_t len = 0;
+        const lxb_char_t* name =
+            lxb_dom_element_local_name(lxb_dom_interface_element(node), &len);
+        std::string tag(reinterpret_cast<const char*>(name), len);
+        if(magic == 2) /* SVGElement：本引擎不记命名空间，按常见 SVG 标签认 */
+            return (tag == "svg" || tag == "path" || tag == "g" || tag == "circle" ||
+                    tag == "rect" || tag == "line" || tag == "polyline" || tag == "polygon" ||
+                    tag == "text" || tag == "use") ? JS_TRUE : JS_FALSE;
+        const char* want = magic == 11 ? "iframe" : magic == 12 ? "body"
+                          : magic == 13 ? "html" : "svg";
+        return tag == want ? JS_TRUE : JS_FALSE;
+    }
+    switch(magic)
+    {
+        case 0: /* HTMLElement */ return node->type == LXB_DOM_NODE_TYPE_ELEMENT ? JS_TRUE : JS_FALSE;
+        case 1: /* Element */ return node->type == LXB_DOM_NODE_TYPE_ELEMENT ? JS_TRUE : JS_FALSE;
+        case 2: /* SVGElement */ return JS_FALSE;
+        case 3: /* Node */ return JS_TRUE;
+        case 4: /* Text */ return node->type == LXB_DOM_NODE_TYPE_TEXT ? JS_TRUE : JS_FALSE;
+        case 5: /* Comment */ return node->type == LXB_DOM_NODE_TYPE_COMMENT ? JS_TRUE : JS_FALSE;
+        case 7: case 8: case 9: case 10: /* HTMLInput/TextArea/Select/ButtonElement */
+        {
+            if(node->type != LXB_DOM_NODE_TYPE_ELEMENT) return JS_FALSE;
+            size_t len = 0;
+            const lxb_char_t* name =
+                lxb_dom_element_local_name(lxb_dom_interface_element(node), &len);
+            std::string tag(reinterpret_cast<const char*>(name), len);
+            const char* want = magic == 7 ? "input" : magic == 8 ? "textarea"
+                              : magic == 9 ? "select" : "button";
+            return tag == want ? JS_TRUE : JS_FALSE;
+        }
+        case 15: /* ShadowRoot：引擎的 Shadow DOM 根不是元素包装，这里先恒 false */
+        case 17: /* DOMException：只补 instanceof 探测，不构造 */
+            return JS_FALSE;
+        default: /* DocumentFragment */
+            return node->type == LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT ? JS_TRUE : JS_FALSE;
+    }
+}
+
+void define_dom_ctors(JSContext* ctx)
+{
+    JSValue global = JS_GetGlobalObject(ctx);
+    /* Symbol.hasInstance 的原子在 quickjs.h 里没有导出，得从运行时取：
+     * Symbol 对象的 "hasInstance" 属性就是一个 symbol，转成原子当键用。 */
+    JSAtom has_instance_atom = JS_ATOM_NULL;
+    {
+        JSValue symbol_obj  = JS_GetPropertyStr(ctx, global, "Symbol");
+        JSValue symbol_vals = JS_GetPropertyStr(ctx, symbol_obj, "hasInstance");
+        has_instance_atom   = JS_ValueToAtom(ctx, symbol_vals);
+        JS_FreeValue(ctx, symbol_vals);
+        JS_FreeValue(ctx, symbol_obj);
+    }
+    /* 阶段17 第十四片：Element / HTMLElement / SVGElement 的 prototype 不再给空对象。
+     * Custom Elements 要真的能用：`class X extends HTMLElement {}` 的实例必须继承
+     * 元素方法（addEventListener / appendChild / setAttribute…）。所以把这三个构造器
+     * 的 prototype 指到 define_element_class 建好的那份真实原型上；Node/Text 等没有实例
+     * 语义，仍是空对象。`instanceof` 仍走 Symbol.hasInstance 的 opaque 检查，不靠原型链。 */
+    JSValue element_proto = JS_GetClassProto(ctx, g_element_class);
+    auto def = [&](const char* name, int magic, bool real_proto) {
+        /* 必须用 constructor_magic 变体：Vue 会写 `class MyEl extends HTMLElement {}`，
+         * 普通 generic 函数在 QuickJS 里不是 constructor，`extends` 立刻抛
+         * "parent class must be constructor"。 */
+        JSValue fn = JS_NewCFunctionMagic(ctx, dom_ctor_stub, name, 1, JS_CFUNC_constructor_magic, magic);
+        JSValue hi = JS_NewCFunctionMagic(ctx, dom_ctor_has_instance, "[Symbol.hasInstance]", 1,
+                                          JS_CFUNC_generic_magic, magic);
+        if(has_instance_atom != JS_ATOM_NULL)
+            JS_DefinePropertyValue(ctx, fn, has_instance_atom, hi, JS_PROP_CONFIGURABLE);
+        else
+            JS_FreeValue(ctx, hi);
+        /* C 函数默认没有 .prototype，而 `class X extends HTMLElement` 要求"父原型是对象或 null"。 */
+        JS_SetPropertyStr(ctx, fn, "prototype",
+                          real_proto ? JS_DupValue(ctx, element_proto) : JS_NewObject(ctx));
+        JS_SetPropertyStr(ctx, global, name, fn);
+        /* 实例的 `constructor` 沿原型链取到这里。React 的受控输入追踪会读
+         * `node.constructor.prototype` 上的 value getter/setter，缺失就退回 Object，
+         * 追踪器建不起来、onChange 也被静默跳过。统一挂到 HTMLElement 上。 */
+        if(std::strcmp(name, "HTMLElement") == 0)
+            JS_SetPropertyStr(ctx, element_proto, "constructor", JS_DupValue(ctx, fn));
+    };
+    def("Element", 1, true);
+    def("HTMLElement", 0, true);
+    def("SVGElement", 2, true);
+    def("Node", 3, false);
+    def("Text", 4, false);
+    def("Comment", 5, false);
+    def("DocumentFragment", 6, false);
+    def("HTMLInputElement", 7, true);
+    def("HTMLTextAreaElement", 8, true);
+    def("HTMLSelectElement", 9, true);
+    def("HTMLButtonElement", 10, true);
+    /* 阶段24：Node 的静态常量。luna-dom-viewer（Eruda 的 elements 面板）通篇用
+     * `node.nodeType === Node.ELEMENT_NODE` 判定，常量缺失时右边是 undefined，
+     * 所有判定永远为假——面板能开、面包屑有 html/body，但树一行都长不出来。
+     * 这不是"可选 API"：DOM 规范里这些常量是接口的一部分。 */
+    {
+        JSValue node_fn = JS_GetPropertyStr(ctx, global, "Node");
+        static const struct
+        {
+            const char *name;
+            int         value;
+        } kNodeConsts[] = {
+            {"ELEMENT_NODE", 1},
+            {"ATTRIBUTE_NODE", 2},
+            {"TEXT_NODE", 3},
+            {"CDATA_SECTION_NODE", 4},
+            {"PROCESSING_INSTRUCTION_NODE", 7},
+            {"COMMENT_NODE", 8},
+            {"DOCUMENT_NODE", 9},
+            {"DOCUMENT_TYPE_NODE", 10},
+            {"DOCUMENT_FRAGMENT_NODE", 11},
+            {"DOCUMENT_POSITION_DISCONNECTED", 0x01},
+            {"DOCUMENT_POSITION_PRECEDING", 0x02},
+            {"DOCUMENT_POSITION_FOLLOWING", 0x04},
+            {"DOCUMENT_POSITION_CONTAINS", 0x08},
+            {"DOCUMENT_POSITION_CONTAINED_BY", 0x10},
+            {"DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC", 0x20},
+        };
+        if(JS_IsObject(node_fn))
+        {
+            for(const auto &c : kNodeConsts)
+            {
+                JS_SetPropertyStr(ctx, node_fn, c.name, JS_NewInt32(ctx, c.value));
+                /* 规范里这些常量同时挂在 Node.prototype 上，所以 `el.ELEMENT_NODE` 也能用。
+                 * luna 的 initTpl 写的就是 `o.nodeType === o.ELEMENT_NODE`（实例侧），
+                 * 只补静态一侧仍会漏掉 $children，elements 初始化直接抛 rmClass of undefined。 */
+                JS_SetPropertyStr(ctx, element_proto, c.name, JS_NewInt32(ctx, c.value));
+            }
+        }
+        JS_FreeValue(ctx, node_fn);
+    }
+    def("HTMLIFrameElement", 11, true);
+    def("HTMLBodyElement", 12, true);
+    def("HTMLHtmlElement", 13, true);
+    def("HTMLSvgElement", 14, true); /* 非标准别名，仅补 React 的 instanceof 探测 */
+    def("ShadowRoot", 15, false);
+    def("Document", 16, false);
+    def("DOMException", 17, false);
+    if(has_instance_atom != JS_ATOM_NULL) JS_FreeAtom(ctx, has_instance_atom);
+    JS_FreeValue(ctx, global);
+}
+
+/* ---------------------------------------------------------------- 阶段17 第四片：查询与几何 */
+
+/* Lexbor 自带完整的 CSS 选择器实现（本工程解析 CSS 的就是它），这里不自己写选择器引擎——
+ * 手写选择器是"看着能用、边界全错"的典型：`>`、空格、`+`、属性、`:nth-child`、转义，
+ * 每一处错法都会让页面里某个组件悄悄选不到元素。R51 的口径是"能借就借"。
+ *
+ * 一份 parser 挂在引擎上懒建，parse 出来的 list 用完立刻 `lxb_css_selector_list_destroy()`
+ * （它把节点还给 parser 的内存池，池子本身留着复用；**不能**用 `_destroy_memory`——
+ * 那会把 parser->memory 指的那块池子也销毁掉，下一次 parse 就踩野指针）。 */
+static lxb_css_parser_t* css_parser_for(js_engine* engine)
+{
+    if(!engine) return nullptr;
+    if(engine->css_parser) return static_cast<lxb_css_parser_t*>(engine->css_parser);
+
+    lxb_css_parser_t* parser = lxb_css_parser_create();
+    if(!parser) return nullptr;
+    if(lxb_css_parser_init(parser, nullptr) != LXB_STATUS_OK)
+    {
+        lxb_css_parser_destroy(parser, true);
+        return nullptr;
+    }
+    /* 选择器模块要单独初始化；`parser->selectors` 就是 find / match_node 要的那个对象 */
+    if(lxb_css_parser_selectors_init(parser) != LXB_STATUS_OK)
+    {
+        if(parser->selectors) lxb_css_parser_selectors_destroy(parser);
+        lxb_css_parser_destroy(parser, true);
+        return nullptr;
+    }
+    engine->css_parser = parser;
+    return parser;
+}
+
+/* 匹配用的那个对象（`lxb_selectors_t`）和 CSS 解析状态（`parser->selectors`）是两样东西，
+ * 不能混用：前者是"拿选择器去树里找节点"的引擎，后者是解析中途的临时状态。 */
+static lxb_selectors_t* css_matcher_for(js_engine* engine)
+{
+    if(!engine) return nullptr;
+    if(engine->css_matcher) return static_cast<lxb_selectors_t*>(engine->css_matcher);
+
+    lxb_selectors_t* matcher = lxb_selectors_create();
+    if(!matcher) return nullptr;
+    if(lxb_selectors_init(matcher) != LXB_STATUS_OK)
+    {
+        lxb_selectors_destroy(matcher, true);
+        return nullptr;
+    }
+    engine->css_matcher = matcher;
+    return matcher;
+}
+
+struct css_hits
+{
+    std::vector<lxb_dom_node_t*> nodes;
+    int                          stop_after = 0; /* 0 = 全收；>0 = 收够就停（找第一个用） */
+};
+
+static lxb_status_t css_hits_cb(lxb_dom_node_t* node, lxb_css_selector_specificity_t, void* ctx)
+{
+    css_hits* hits = static_cast<css_hits*>(ctx);
+    hits->nodes.push_back(node);
+    if(hits->stop_after > 0 && (int) hits->nodes.size() >= hits->stop_after) return LXB_STATUS_STOP;
+    return LXB_STATUS_OK;
+}
+
+/* root **本身不算**在结果里（`element.querySelectorAll` 的浏览器语义）。
+ * 文档根（#document）不是元素，所以 `document.querySelectorAll` 天然一致。 */
+static std::vector<lxb_dom_node_t*> css_find(js_engine* engine, lxb_dom_node_t* root,
+                                             const std::string& selector, int stop_after)
+{
+    std::vector<lxb_dom_node_t*> out;
+    lxb_css_parser_t*  parser  = css_parser_for(engine);
+    lxb_selectors_t*   matcher = css_matcher_for(engine);
+    if(!parser || !matcher || !root || selector.empty()) return out;
+
+    lxb_css_selector_list_t* list =
+        lxb_css_selectors_parse(parser, (const lxb_char_t*) selector.c_str(), selector.size());
+    if(!list)
+    {
+        std::fprintf(stderr, "[js] 选择器解析失败：%s\n", selector.c_str());
+        return out;
+    }
+
+    css_hits hits;
+    hits.stop_after = stop_after;
+    lxb_status_t status = lxb_selectors_find(matcher, root, list, css_hits_cb, &hits);
+    lxb_css_selector_list_destroy(list);
+    /* 匹配半路出错时不交半截结果：宁可"没找到"，也不给调用方一棵错树 */
+    if(status == LXB_STATUS_OK || status == LXB_STATUS_STOP) out.swap(hits.nodes);
+    return out;
+}
+
+static bool css_matches(js_engine* engine, lxb_dom_node_t* node, const std::string& selector)
+{
+    lxb_css_parser_t* parser  = css_parser_for(engine);
+    lxb_selectors_t*  matcher = css_matcher_for(engine);
+    if(!parser || !matcher || !node || selector.empty()) return false;
+
+    lxb_css_selector_list_t* list =
+        lxb_css_selectors_parse(parser, (const lxb_char_t*) selector.c_str(), selector.size());
+    if(!list) return false;
+
+    css_hits hits;
+    hits.stop_after = 1;
+    lxb_status_t status = lxb_selectors_match_node(matcher, node, list, css_hits_cb, &hits);
+    lxb_css_selector_list_destroy(list);
+    /* 找到后回调返回 STOP 让引擎收手，所以 STOP 也算成功，不是错误 */
+    return (status == LXB_STATUS_OK || status == LXB_STATUS_STOP) && !hits.nodes.empty();
+}
+
+static JSValue nodes_to_array(JSContext* ctx, const std::vector<lxb_dom_node_t*>& nodes)
+{
+    JSValue arr = JS_NewArray(ctx);
+    for(size_t i = 0; i < nodes.size(); i++)
+        JS_SetPropertyUint32(ctx, arr, (uint32_t) i, wrap_element(ctx, nodes[i]));
+    return arr;
+}
+
+/* `document.querySelectorAll` / `element.querySelectorAll` 共用一个实现：
+ * 一个传 document 根、一个传元素自己（都不含 root 自身）。 */
+static JSValue query_all_from(JSContext* ctx, lxb_dom_node_t* root, JSValueConst arg)
+{
+    std::string selector = js_to_string(ctx, arg);
+    if(selector.empty()) return JS_NewArray(ctx);
+    if(selector.compare(0, 8, "[object ") == 0)
+    {
+        JSValue nt = JS_GetPropertyStr(ctx, arg, "nodeType");
+        JSValue tn = JS_GetPropertyStr(ctx, arg, "tagName");
+        JSValue ln = JS_GetPropertyStr(ctx, arg, "length");
+        std::fprintf(stderr, "[js] qsa 收到对象 selector：nodeType=%s tag=%s len=%s\n",
+                     JS_IsNumber(nt) ? js_to_string(ctx, nt).c_str() : "-",
+                     JS_IsString(tn) ? js_to_string(ctx, tn).c_str() : "-",
+                     JS_IsNumber(ln) ? js_to_string(ctx, ln).c_str() : "-");
+        JS_FreeValue(ctx, nt);
+        JS_FreeValue(ctx, tn);
+        JS_FreeValue(ctx, ln);
+    }
+    return nodes_to_array(ctx, css_find(g_engine, root, selector, 0));
+}
+
+JSValue element_query_selector(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || argc < 1 || !g_engine) return JS_NULL;
+    std::string selector = js_to_string(ctx, argv[0]);
+    if(selector.empty()) return JS_NULL;
+    std::vector<lxb_dom_node_t*> hits = css_find(g_engine, node, selector, 1);
+    if(hits.empty()) return JS_NULL;
+    return wrap_element(ctx, hits.front());
+}
+
+JSValue element_query_selector_all(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || argc < 1) return JS_NewArray(ctx);
+    return query_all_from(ctx, node, argv[0]);
+}
+
+/* iconfont.js 这类老库会先 createElement("div")，再把 SVG 字符串塞进 innerHTML，
+ * 然后在**这个 div 自己**上 getElementsByTagName("svg")。之前只给 document 注册了这两个
+ * 别名，元素上没有，rAF 后的 setTimeout 回调直接 "not a function"，整页停在加载态。 */
+JSValue element_get_elements_by_tag(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || argc < 1) return JS_NewArray(ctx);
+    return query_all_from(ctx, node, argv[0]);
+}
+
+JSValue element_get_elements_by_class(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || argc < 1) return JS_NewArray(ctx);
+    std::string names = js_to_string(ctx, argv[0]);
+    std::string selector;
+    size_t      pos = 0;
+    while(pos < names.size())
+    {
+        while(pos < names.size() && (names[pos] == ' ' || names[pos] == '\t')) pos++;
+        size_t end = pos;
+        while(end < names.size() && names[end] != ' ' && names[end] != '\t') end++;
+        if(end > pos) selector += "." + names.substr(pos, end - pos);
+        pos = end;
+    }
+    if(selector.empty()) return JS_NewArray(ctx);
+    JSValue sel = JS_NewString(ctx, selector.c_str());
+    JSValue out = query_all_from(ctx, node, sel);
+    JS_FreeValue(ctx, sel);
+    return out;
+}
+
+/* `matches()`：单个节点是否匹配（`lxb_selectors_match_node` 只判一个节点，不扫子树） */
+JSValue element_matches(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || argc < 1 || !g_engine) return JS_FALSE;
+    return JS_NewBool(ctx, css_matches(g_engine, node, js_to_string(ctx, argv[0])));
+}
+
+/* `closest()`：从自己往上找第一个匹配的祖先（含自己）。走到 document 就停。 */
+JSValue element_closest(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || argc < 1 || !g_engine) return JS_NULL;
+    std::string selector = js_to_string(ctx, argv[0]);
+    if(selector.empty()) return JS_NULL;
+
+    for(lxb_dom_node_t* cur = node; cur; cur = cur->parent)
+    {
+        if(cur->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+        if(css_matches(g_engine, cur, selector)) return wrap_element(ctx, cur);
+    }
+    return JS_NULL;
+}
+
+/* 几何读数的唯一出口：`clientWidth` 这一组访问器和 `getBoundingClientRect` 都走它，
+ * 免得两处各算一遍、然后某天只改了一处。文档滚动元素按视口 + scroll_max 算，普通元素问宿主。 */
+bool is_document_scroller(lxb_dom_node_t* node); /* 定义在焦点那一节，先声明 */
+static int metric_of(lxb_dom_node_t* node, int which)
+{
+    if(!node || !g_engine) return 0;
+
+    if(is_document_scroller(node))
+    {
+        const int vw   = g_engine->width;
+        const int vh   = g_engine->height;
+        const int maxs = (g_engine->host && g_engine->host->scroll_max)
+                             ? g_engine->host->scroll_max(g_engine->host->user)
+                             : 0;
+        switch(which)
+        {
+        case mini_ele::js_metric_client_width:
+        case mini_ele::js_metric_scroll_width:
+        case mini_ele::js_metric_offset_width:  return vw;
+        case mini_ele::js_metric_client_height: return vh;
+        case mini_ele::js_metric_scroll_height:
+        case mini_ele::js_metric_offset_height: return vh + maxs;
+        default:                                return 0; /* offsetLeft / offsetTop 恒 0 */
+        }
+    }
+
+    if(!g_engine->host || !g_engine->host->elem_metric) return 0;
+    int v = g_engine->host->elem_metric(g_engine->host->user, node, which);
+    return v < 0 ? 0 : v;
+}
+
+/* `getBoundingClientRect()`：视口坐标（= 文档坐标 − 页面滚动），字段齐 DOMRect 那一套。
+ * 文档坐标独立于 offsetLeft：后者相对 offsetParent，组件库拼滑块位移时要用；
+ * rect 仍用文档 border-box，容器滚动时跟着走（tests\query_geometry.html 的 D1）。 */
+JSValue element_get_bounding_rect(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    /* 浏览器里 `getBoundingClientRect` 恒有返回：元素被移除、display:none、尚未布局时
+     * 给全 0 的 DOMRect。这里不能因为拿不到节点就交 null——Floating UI 会直接读 `.left`，
+     * 一交 null 就是 `cannot read property 'left' of null` 的未处理拒绝。 */
+    if(!g_engine) return JS_NULL;
+
+    const int scroll = (g_engine->host && g_engine->host->scroll_y)
+                           ? g_engine->host->scroll_y(g_engine->host->user)
+                           : 0;
+    const int left   = metric_of(node, mini_ele::js_metric_doc_left);
+    const int top    = metric_of(node, mini_ele::js_metric_doc_top) - scroll;
+    const int width  = metric_of(node, mini_ele::js_metric_offset_width);
+    const int height = metric_of(node, mini_ele::js_metric_offset_height);
+
+    JSValue rect = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, rect, "x", JS_NewFloat64(ctx, (double) left));
+    JS_SetPropertyStr(ctx, rect, "y", JS_NewFloat64(ctx, (double) top));
+    JS_SetPropertyStr(ctx, rect, "left", JS_NewFloat64(ctx, (double) left));
+    JS_SetPropertyStr(ctx, rect, "top", JS_NewFloat64(ctx, (double) top));
+    JS_SetPropertyStr(ctx, rect, "width", JS_NewFloat64(ctx, (double) width));
+    JS_SetPropertyStr(ctx, rect, "height", JS_NewFloat64(ctx, (double) height));
+    JS_SetPropertyStr(ctx, rect, "right", JS_NewFloat64(ctx, (double) (left + width)));
+    JS_SetPropertyStr(ctx, rect, "bottom", JS_NewFloat64(ctx, (double) (top + height)));
+    return rect;
+}
+
+/* `getClientRects()`：本工程拿不到"每个行内盒"的分解，退化成单元素数组（一个 bounding rect）。
+ * 组件库常用它判断"是否可见/有尺寸"（arr.length === 0 视为不渲染），这条退化能过掉大部分用法。 */
+JSValue element_get_client_rects(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    JSValue         arr  = JS_NewArray(ctx);
+    if(!node || !g_engine) return arr;
+    JSValue rect = element_get_bounding_rect(ctx, this_val, 0, nullptr, 0);
+    if(JS_IsException(rect)) return rect;
+    JS_SetPropertyUint32(ctx, arr, 0, rect);
+    return arr;
+}
+
+/* `offsetParent`：浏览器口径是"最近的有定位的祖先 / body"。宿主按 litehtml 的
+ * position 链给出节点；宿主不可用时退化成"最近的祖先元素"。 */
+JSValue element_get_offset_parent(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node) return JS_NULL;
+    if(g_engine && g_engine->host && g_engine->host->offset_parent)
+    {
+        lxb_dom_node_t* op = g_engine->host->offset_parent(g_engine->host->user, node);
+        return op ? wrap_element(ctx, op) : JS_NULL;
+    }
+    for(lxb_dom_node_t* p = node->parent; p; p = p->parent)
+        if(as_element(p)) return wrap_element(ctx, p);
+    return JS_NULL;
+}
+/* 阶段17 第十片：`getComputedStyle(el)`。
+ *
+ * 只暴露宿主真能给出值的字段（litehtml css_properties 里有存的那些）；font-family / font-weight
+ * 这类它没存进计算结果的，给空串——组件库的 `if (style.x === 'none')` 遇到空串会走"不是 none"的
+ * 保守分支，比编一个假值安全。opacity / transform 是例外：litehtml 不支持，渲染事实就是 `1` / `none`。
+ *
+ * 值在**调用时快照**（不是活视图）：浏览器返回的是 live CSSStyleDeclaration，这里每次重新读宿主。
+ * 组件库的常见用法（挂载时读一次、过渡前后各读一次）都能覆盖；跨帧持有的样式对象不会自己变。 */
+/* 内联 style 里声明过的属性，`getComputedStyle` 立刻能看到——浏览器就是这样（改 style 后马上读
+ * 就是新值），而我们的 litehtml 布局要等脚本跑完才重建。所以这一步先查元素的 style 属性，
+ * 有声明就用声明值，没有才问宿主。代价：`width:50%` 这种会给出声明文本而不是用后像素，
+ * 与浏览器 computed value 的差异记在 ROADMAP 边界里。 */
+static std::string computed_inline_value(lxb_dom_node_t* node, const char* css)
+{
+    lxb_dom_element_t* el = lxb_dom_interface_element(node);
+    return el ? style_get_property(el, css) : std::string();
+}
+
+/* 颜色归一：#123456 / #abc → rgb(r, g, b)。浏览器 computed style 不给十六进制。 */
+static std::string computed_normalize_color(const std::string& raw)
+{
+    std::string s;
+    for(char c : raw)
+        if(c != ' ' && c != '\t') s.push_back(c);
+    int r = -1, g = -1, b = -1;
+    auto hex = [](char c) {
+        if(c >= '0' && c <= '9') return c - '0';
+        if(c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if(c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    if(s.size() == 4 && s[0] == '#')
+    {
+        int a = hex(s[1]), c2 = hex(s[2]), d = hex(s[3]);
+        if(a >= 0 && c2 >= 0 && d >= 0) { r = a * 17; g = c2 * 17; b = d * 17; }
+    }
+    else if(s.size() == 7 && s[0] == '#')
+    {
+        int a = hex(s[1]), c2 = hex(s[2]), d = hex(s[3]), e = hex(s[4]), f = hex(s[5]), h = hex(s[6]);
+        if(a >= 0 && c2 >= 0 && d >= 0 && e >= 0 && f >= 0 && h >= 0)
+        {
+            r = a * 16 + c2; g = d * 16 + e; b = f * 16 + h;
+        }
+    }
+    if(r < 0) return raw;
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "rgb(%d, %d, %d)", r, g, b);
+    return std::string(buf);
+}
+
+struct computed_prop
+{
+    const char* css;  /* getPropertyValue 用的 kebab 名 */
+    const char* camel; /* 属性访问用的驼峰名 */
+};
+
+static const computed_prop k_computed_props[] = {
+    {"display", "display"},
+    {"position", "position"},
+    {"visibility", "visibility"},
+    {"overflow", "overflow"},
+    {"overflow-x", "overflowX"},
+    {"overflow-y", "overflowY"},
+    {"z-index", "zIndex"},
+    {"color", "color"},
+    {"background-color", "backgroundColor"},
+    {"font-size", "fontSize"},
+    {"line-height", "lineHeight"},
+    {"text-align", "textAlign"},
+    {"width", "width"},
+    {"height", "height"},
+    {"margin-top", "marginTop"},
+    {"margin-right", "marginRight"},
+    {"margin-bottom", "marginBottom"},
+    {"margin-left", "marginLeft"},
+    {"padding-top", "paddingTop"},
+    {"padding-right", "paddingRight"},
+    {"padding-bottom", "paddingBottom"},
+    {"padding-left", "paddingLeft"},
+    {"border-top-width", "borderTopWidth"},
+    {"border-right-width", "borderRightWidth"},
+    {"border-bottom-width", "borderBottomWidth"},
+    {"border-left-width", "borderLeftWidth"},
+    {"top", "top"},
+    {"right", "right"},
+    {"bottom", "bottom"},
+    {"left", "left"},
+    {"opacity", "opacity"},
+    {"transform", "transform"},
+    {"filter", "filter"},
+    {"box-shadow", "boxShadow"},
+    {"outline", "outline"},
+    {"outline-offset", "outlineOffset"},
+    {"object-fit", "objectFit"},
+    {"object-position", "objectPosition"},
+    {"text-shadow", "textShadow"},
+    {"table-layout", "tableLayout"},
+    {"color-scheme", "colorScheme"},
+    {"letter-spacing", "letterSpacing"},
+};
+
+/* 阶段24 第一片：UA 默认值。
+ * 浏览器里 computed display / position / visibility / overflow 永远不是空串：
+ * 新建、未挂载、或没有任何规则命中的元素也有一份"初始值"。我们原来对这类元素
+ * 直接给空串，Vue 系库不在乎，但 Eruda 的 `show()` 依赖
+ * `getComputedStyle(el).getPropertyValue('display') === 'none'` 来判断要不要恢复
+ * 默认值，再靠 `document.createElement(tag)` 探测该标签的默认 display——
+ * 探到的若是空串，`el.style.display = ''` 就等于没改，面板永远开不出来。
+ * 这里按 HTML 规范的初始值补齐，标签相关的只做"块级 / 行内"这一档粒度。 */
+static const char* ua_default_display(const lxb_dom_node_t* node)
+{
+    const lxb_dom_element_t* el = lxb_dom_interface_element((lxb_dom_node_t*) node);
+    if(!el) return "inline";
+    size_t                    len  = 0;
+    const lxb_char_t*         name = lxb_dom_element_local_name((lxb_dom_element_t*) el, &len);
+    if(!name || len == 0) return "inline";
+    std::string tag((const char*) name, len);
+    static const char* k_block[] = {
+        "html", "body", "div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li",
+        "dl", "dt", "dd", "table", "thead", "tbody", "tfoot", "tr", "td", "th", "caption",
+        "form", "fieldset", "legend", "section", "article", "aside", "header", "footer",
+        "nav", "main", "figure", "figcaption", "blockquote", "pre", "hr", "address",
+        "canvas", "details", "summary", "dialog", "optgroup", "option", "video", "audio",
+    };
+    for(const char* t : k_block)
+        if(tag == t) return "block";
+    if(tag == "head" || tag == "title" || tag == "meta" || tag == "link" || tag == "style" ||
+       tag == "script" || tag == "base")
+        return "none";
+    if(tag == "textarea") return "inline-block";
+    return "inline";
+}
+
+JSValue document_get_computed_style(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    diag_bump(DIAG_COMPUTED);
+    JSValue out = JS_NewObject(ctx);
+    if(argc < 1 || !g_engine || !g_engine->host || !g_engine->host->computed_style) return out;
+
+    lxb_dom_node_t* node = this_element(ctx, argv[0]);
+    if(!node) return out; /* 非元素（文本节点等）给空对象，浏览器会抛 TypeError，这里选宽松 */
+
+    JSValue map = JS_NewObject(ctx);
+    for(const computed_prop& cp : k_computed_props)
+    {
+        char buf[256] = {0};
+        int  n = g_engine->host->computed_style(g_engine->host->user, node, cp.css, buf, (int) sizeof buf);
+        std::string v = (n >= 0) ? std::string(buf, (size_t) n) : std::string();
+
+        std::string declared = computed_inline_value(node, cp.css);
+        if(!declared.empty())
+        {
+            if(strcmp(cp.css, "color") == 0 || strcmp(cp.css, "background-color") == 0)
+                declared = computed_normalize_color(declared);
+            v = declared;
+        }
+        /* 阶段24 第一片：补 UA 初始值，别让这些字段回空串（理由见 ua_default_display） */
+        if(v.empty())
+        {
+            if(strcmp(cp.css, "display") == 0) v = ua_default_display(node);
+            else if(strcmp(cp.css, "position") == 0) v = "static";
+            else if(strcmp(cp.css, "visibility") == 0) v = "visible";
+            else if(strcmp(cp.css, "overflow") == 0) v = "visible";
+        }
+        JSValue     sv = JS_NewStringLen(ctx, v.data(), v.size());
+        JS_SetPropertyStr(ctx, out, cp.camel, JS_DupValue(ctx, sv));
+        JS_SetPropertyStr(ctx, map, cp.css, sv);
+    }
+
+    /* getPropertyValue 用一小段固定 JS 挂上去：C 属性 API 只吃 atom，这里借闭包最省事。 */
+    JSValue helper = JS_Eval(ctx,
+                             "(function(o,m){o.getPropertyValue=function(n){var v=m[n];return v===undefined?'':v};"
+                             "o.cssText='';o.length=0;o.item=function(){return ''};return o;})",
+                             strlen("(function(o,m){o.getPropertyValue=function(n){var v=m[n];return v===undefined?'':v};"
+                                    "o.cssText='';o.length=0;o.item=function(){return ''};return o;})"),
+                             "<computed-style-helper>", JS_EVAL_TYPE_GLOBAL);
+    if(JS_IsException(helper))
+    {
+        JS_FreeValue(ctx, map);
+        return out;
+    }
+    JSValue args[2] = {out, map};
+    JSValue ret     = JS_Call(ctx, helper, JS_UNDEFINED, 2, args);
+    JS_FreeValue(ctx, map);
+    JS_FreeValue(ctx, helper);
+    if(JS_IsException(ret))
+    {
+        JSValue ex = JS_GetException(ctx);
+        JS_FreeValue(ctx, ex);
+        return out;
+    }
+    JS_FreeValue(ctx, ret);
+    return out;
+}
+
+/* `scrollIntoView(center?)`：只做页面级滚动（容器内滚动留给下一片）。
+ * 对齐方式按浏览器最常见的那两种：默认顶对齐；传 true 时垂直居中。 */
+JSValue element_scroll_into_view(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || !g_engine || !g_engine->host || !g_engine->host->set_scroll_y) return JS_UNDEFINED;
+    if(is_document_scroller(node)) return JS_UNDEFINED;
+
+    const int top    = metric_of(node, mini_ele::js_metric_offset_top);
+    const int height = metric_of(node, mini_ele::js_metric_offset_height);
+    bool      center = argc >= 1 && JS_ToBool(ctx, argv[0]) > 0;
+    int       y      = center ? top - (g_engine->height - height) / 2 : top;
+    if(y < 0) y = 0;
+
+    g_engine->host->set_scroll_y(g_engine->host->user, y);
+    return JS_UNDEFINED;
+}
+
+/* ================= 阶段17 第七片：document.elementFromPoint / window 滚动 =================
+ * `elementFromPoint(x, y)` 吃的是**视口坐标**（和 `getBoundingClientRect` 同口径），
+ * 命中走宿主的 hit_test（内部自己加页面滚动）；点在空白处返回 null。
+ * 这一族里 `elementsFromPoint` 与 `document.caretPositionFromPoint` 没做（边界记在 ROADMAP）。 */
+JSValue document_element_from_point(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 2 || !g_engine || !g_engine->host || !g_engine->host->hit_test) return JS_NULL;
+    int32_t x = 0, y = 0;
+    JS_ToInt32(ctx, &x, argv[0]);
+    JS_ToInt32(ctx, &y, argv[1]);
+    return wrap_element(ctx, g_engine->host->hit_test(g_engine->host->user, (int) x, (int) y));
+}
+
+/* 阶段17 第八片：`elementsFromPoint`。
+ * 命中给的是**最深的那个元素**；覆盖同一点的其余元素就是它的祖先链（祖先盒子必然包含该点），
+ * 所以顺着 parent 往上收即可，不需要宿主再给一份"重叠栈"。数组顺序与浏览器一致：最深在前，
+ * `document`/`html` 在后；点在空白处给空数组（不是 null）。 */
+JSValue document_elements_from_point(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    JSValue arr = JS_NewArray(ctx);
+    if(JS_IsException(arr)) return arr;
+    if(argc < 2 || !g_engine || !g_engine->host || !g_engine->host->hit_test) return arr;
+    int32_t x = 0, y = 0;
+    JS_ToInt32(ctx, &x, argv[0]);
+    JS_ToInt32(ctx, &y, argv[1]);
+
+    lxb_dom_node_t* node = g_engine->host->hit_test(g_engine->host->user, (int) x, (int) y);
+    uint32_t        i    = 0;
+    for(; node; node = node->parent)
+    {
+        if(node->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+        JS_SetPropertyUint32(ctx, arr, i++, wrap_element(ctx, node));
+    }
+    return arr;
+}
+
+static lxb_dom_node_t* first_text_descendant(lxb_dom_node_t* node)
+{
+    for(lxb_dom_node_t* c = node ? node->first_child : nullptr; c; c = c->next)
+    {
+        if(c->type == LXB_DOM_NODE_TYPE_TEXT) return c;
+        lxb_dom_node_t* deep = first_text_descendant(c);
+        if(deep) return deep;
+    }
+    return nullptr;
+}
+
+/* 阶段17 第八片：`caretPositionFromPoint`。
+ * 编辑框（input/textarea）走真的横坐标映射（复用点击落点那套，按前缀宽度取最近码点边界），
+ * offset 给**码点下标**（与 `selectionStart` 同口径）。非编辑元素上没有字符级度量，
+ * 退化为"该元素下第一个文本节点 + offset 0"——这是本片明确的边界，文档里如实记。
+ * 空白处（命中不到）给 null。 */
+JSValue document_caret_position_from_point(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 2 || !g_engine || !g_engine->host || !g_engine->host->hit_test) return JS_NULL;
+    int32_t x = 0, y = 0;
+    JS_ToInt32(ctx, &x, argv[0]);
+    JS_ToInt32(ctx, &y, argv[1]);
+
+    lxb_dom_node_t* hit = g_engine->host->hit_test(g_engine->host->user, (int) x, (int) y);
+    if(!hit) return JS_NULL;
+
+    lxb_dom_node_t* offset_node = nullptr;
+    int             offset      = 0;
+
+    lxb_dom_element_t* element = lxb_dom_interface_element(hit);
+    size_t             len     = 0;
+    const lxb_char_t*  name    = lxb_dom_element_local_name(element, &len);
+    std::string        tag(reinterpret_cast<const char*>(name), len);
+    if(tag == "input" || tag == "textarea")
+    {
+        offset_node = hit;
+        int byte    = 0;
+        if(g_engine->host->caret_at_x &&
+           g_engine->host->caret_at_x(g_engine->host->user, hit, (int) x, &byte) == 0 && byte >= 0)
+        {
+            char   buf[4096] = {0};
+            size_t n         = g_engine->host->get_value ? g_engine->host->get_value(g_engine->host->user, hit,
+                                                                                     buf, (int) sizeof buf - 1)
+                                                         : 0;
+            std::string val(buf, n);
+            if((size_t) byte <= val.size()) offset = utf8_cp_count(val.substr(0, (size_t) byte));
+        }
+    }
+    if(!offset_node)
+    {
+        offset_node = first_text_descendant(hit);
+        if(!offset_node) offset_node = hit;
+        offset = 0;
+    }
+
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "offsetNode", wrap_element(ctx, offset_node));
+    JS_SetPropertyStr(ctx, obj, "offset", JS_NewInt32(ctx, offset));
+    return obj;
+}
+
+/* 页面滚动位置：本工程只有纵向（横向恒 0），`scrollX` / `pageXOffset` 就交回 0。 */
+static int page_scroll_now()
+{
+    if(!g_engine || !g_engine->host || !g_engine->host->scroll_y) return 0;
+    return g_engine->host->scroll_y(g_engine->host->user);
+}
+
+JSValue window_get_scroll_x(JSContext* ctx, JSValueConst, int, JSValueConst*) { return JS_NewInt32(ctx, 0); }
+JSValue window_get_scroll_y(JSContext* ctx, JSValueConst, int, JSValueConst*)
+{
+    return JS_NewInt32(ctx, page_scroll_now());
+}
+
+/* 阶段17 第四十九片：window.open。子窗口是独立进程；不返回可操作的
+ * WindowProxy（没有跨进程句柄），成功返回 null，调用方靠页面自身状态判断。 */
+JSValue window_open(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    std::string url = argc > 0 ? js_to_string(ctx, argv[0]) : std::string();
+    if(url.empty() || url == "about:blank" || url[0] == '#') return JS_NULL;
+
+    int w = 800, h = 600;
+    /* 第三参数按浏览器顺序是 features；只认 "width=..,height=.."
+     * 或 "800x600" 这种尺寸串，name 不参与。 */
+    if(argc > 2)
+    {
+        std::string feat = js_to_string(ctx, argv[2]);
+        int fw = 0, fh = 0;
+        if(sscanf(feat.c_str(), "%dx%d", &fw, &fh) == 2 && fw > 0 && fh > 0)
+        {
+            w = fw; h = fh;
+        }
+        else
+        {
+            const char* pw = strstr(feat.c_str(), "width=");
+            const char* ph = strstr(feat.c_str(), "height=");
+            if(pw) w = atoi(pw + 6);
+            if(ph) h = atoi(ph + 7);
+        }
+    }
+    mini_ele_spawn_window(url.c_str(), w, h);
+    return JS_NULL;
+}
+
+/* scrollTo / scrollBy：两种调用形态都收
+ *   scrollTo(x, y)              —— 数字
+ *   scrollTo({top: 123})        —— 对象（left 收了但忽略，behavior 忽略）
+ * magic：0 scrollTo / 1 scrollBy。宿主负责夹取、标脏、发 scroll 事件。 */
+JSValue window_scroll(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int magic)
+{
+    if(!g_engine || !g_engine->host || !g_engine->host->set_scroll_y) return JS_UNDEFINED;
+    const int current = page_scroll_now();
+    int       target  = current;
+
+    if(argc >= 1 && JS_IsObject(argv[0]))
+    {
+        JSValue tv = JS_GetPropertyStr(ctx, argv[0], "top");
+        if(!JS_IsUndefined(tv))
+        {
+            int32_t v = 0;
+            if(JS_ToInt32(ctx, &v, tv) == 0) target = (int) v;
+        }
+        JS_FreeValue(ctx, tv);
+    } else if(argc >= 2)
+    {
+        int32_t y = 0;
+        if(JS_ToInt32(ctx, &y, argv[1]) == 0) target = (int) y;
+    } else
+    {
+        return JS_UNDEFINED;
+    }
+
+    if(magic == 1) target += current;
+    if(target < 0) target = 0;
+    g_engine->host->set_scroll_y(g_engine->host->user, target);
+    return JS_UNDEFINED;
+}
+
+
+/* ---------------------------------------------------------------- document */
+JSValue document_get_element_by_id(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 1) return JS_NULL;
+    return wrap_element(ctx, find_by_id(doc_root_node(), js_to_string(ctx, argv[0])));
+}
+
+JSValue document_query_selector(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 1) return JS_NULL;
+
+    std::string selector = js_to_string(ctx, argv[0]);
+    if(selector.empty()) return JS_NULL;
+    if(selector.compare(0, 8, "[object ") == 0)
+        std::fprintf(stderr, "[js] document.querySelector 收到对象 selector\n");
+
+    /* 阶段17 第四片：改走 Lexbor 选择器引擎，`#id` / `.class` / `tag` 这老三样自然还认，
+     * 空格、`>`、`[attr]`、`:nth-child` 这些也一并有据可依（原来遇组合符直接返回 null）。 */
+    std::vector<lxb_dom_node_t*> hits = css_find(g_engine, doc_root_node(), selector, 1);
+    if(hits.empty()) return JS_NULL;
+    return wrap_element(ctx, hits.front());
+}
+
+JSValue document_query_selector_all(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    diag_bump(DIAG_QS);
+    if(argc < 1) return JS_NewArray(ctx);
+    return query_all_from(ctx, doc_root_node(), argv[0]);
+}
+
+/* 老库常用的两个别名，用选择器引擎转一手：
+ * `getElementsByClassName("a b")` → `.a.b`（浏览器语义就是"同时含这两个类"）；
+ * `getElementsByTagName("*")` → 全部元素，`"div"` → `div`。
+ * 类名里带选择器特殊字符（冒号之类）的，这里不转义——那种类名在真实项目里也基本不出现。 */
+JSValue document_query_selector_all_by_class(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 1) return JS_NewArray(ctx);
+
+    std::string names = js_to_string(ctx, argv[0]);
+    std::string selector;
+    size_t      pos = 0;
+    while(pos < names.size())
+    {
+        while(pos < names.size() && (names[pos] == ' ' || names[pos] == '\t')) pos++;
+        size_t end = pos;
+        while(end < names.size() && names[end] != ' ' && names[end] != '\t') end++;
+        if(end > pos) selector += "." + names.substr(pos, end - pos);
+        pos = end;
+    }
+    if(selector.empty()) return JS_NewArray(ctx);
+    return nodes_to_array(ctx, css_find(g_engine, doc_root_node(), selector, 0));
+}
+
+JSValue document_query_selector_all_by_tag(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 1) return JS_NewArray(ctx);
+    std::string tag = js_to_string(ctx, argv[0]);
+    if(tag.empty()) return JS_NewArray(ctx);
+    return nodes_to_array(ctx, css_find(g_engine, doc_root_node(), tag, 0));
+}
+
+JSValue document_get_document_element(JSContext* ctx, JSValueConst, int, JSValueConst*, int)
+{
+    return wrap_element(ctx, document_element());
+}
+
+JSValue document_get_body(JSContext* ctx, JSValueConst, int, JSValueConst*, int)
+{
+    return wrap_element(ctx, body_element());
+}
+
+/* 阶段12 第二片：`document.activeElement`。
+ * 浏览器在没有焦点时交回 `<body>`，这里同口径；焦点本身存在页面层，JS 只读。 */
+JSValue document_get_active_element(JSContext* ctx, JSValueConst, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = nullptr;
+    if(g_engine && g_engine->host && g_engine->host->get_focus)
+        node = g_engine->host->get_focus(g_engine->host->user);
+    if(!node) node = body_element();
+    return wrap_element(ctx, node);
+}
+
+/* 阶段15：`document.title`。
+ * 真源改成 **DOM 里的 `<title>` 元素**。阶段6 的 `page_title` 是"从 HTML 源码扫一遍"的静态结果，
+ * JS 后来改了标题窗口也不跟（这就是 R27 记的那条限制）。现在读写都走这棵树：
+ *   读 = `lexbor_node_text` 取整棵子树文本并压掉首尾空白（`<title>\n  标题\n</title>` 在浏览器里也是 trim 过的）；
+ *   写 = `lexbor_node_set_text` **原地**改那个文本子节点（不新建节点，理由见阶段8 的内存事故）。
+ * 找不到 `<title>` 时读回空串、写只落到页面层的标题缓存——本工程没有 createElement，
+ * 不为"动态造一个 title 元素"再开一条建节点路径。 */
+static lxb_dom_node_t* find_tag_in(lxb_dom_node_t* n, const char* tag)
+{
+    if(!n || !tag) return nullptr;
+    size_t cap = strlen(tag);
+
+    if(n->type == LXB_DOM_NODE_TYPE_ELEMENT)
+    {
+        size_t      len  = 0;
+        const char* name = (const char*) lxb_dom_element_local_name(lxb_dom_interface_element(n), &len);
+        if(name && len == cap && memcmp(name, tag, len) == 0) return n;
+    }
+    for(lxb_dom_node_t* c = lxb_dom_node_first_child(n); c; c = lxb_dom_node_next(c))
+    {
+        lxb_dom_node_t* hit = find_tag_in(c, tag);
+        if(hit) return hit;
+    }
+    return nullptr;
+}
+
+static lxb_dom_node_t* title_node()
+{
+    if(!g_engine || !g_engine->doc) return nullptr;
+    return find_tag_in(lxb_dom_interface_node(&g_engine->doc->dom_document), "title");
+}
+
+static void trim_ws(std::string& s)
+{
+    size_t b = 0, e = s.size();
+    while(b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) b++;
+    while(e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) e--;
+    s = s.substr(b, e - b);
+}
+
+JSValue document_get_title(JSContext* ctx, JSValueConst, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = title_node();
+    if(!node) return JS_NewString(ctx, "");
+    std::string text;
+    lexbor_node_text(node, text);
+    trim_ws(text);
+    return JS_NewStringLen(ctx, text.c_str(), (int) text.size());
+}
+
+JSValue document_set_title(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int)
+{
+    if(argc < 1) return JS_UNDEFINED;
+
+    std::string     text = js_to_string(ctx, argv[0]);
+    lxb_dom_node_t* node = title_node();
+    if(node) lexbor_node_set_text(node, text.c_str(), text.size());
+
+    if(g_engine && g_engine->host && g_engine->host->set_title)
+        g_engine->host->set_title(g_engine->host->user, text.c_str());
+
+    /* 刻意**不置 g_dirty**：`<title>` 不参与布局，改它不需要重建渲染树。
+     * 置了会变成"每改一次标题就整棵重建一次"，代价白付。 */
+    return JS_UNDEFINED;
+}
+
+/* 阶段17 第二十三片：`document.cookie`。js-cookie（pure-admin 的登录态）只依赖这个属性：
+ * `Cookies.set` 拼 `name=value; path=/; expires=...` 写进来，`Cookies.get` 读整串再自己拆。
+ * 这里按浏览器语义存"名字 → 原样值"，不做 URL 编解码（编解码是 js-cookie 自己的事）。
+ * expires / max-age 只处理"过期即删"，会话 cookie 的跨进程持久化留到下一片。 */
+JSValue document_get_cookie(JSContext* ctx, JSValueConst, int, JSValueConst*, int)
+{
+    std::string text;
+    if(g_engine)
+    {
+        for(const auto& kv : g_engine->cookies)
+        {
+            if(!text.empty()) text += "; ";
+            text += kv.first + "=" + kv.second;
+        }
+    }
+    return JS_NewStringLen(ctx, text.c_str(), (int) text.size());
+}
+
+JSValue document_set_cookie(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int)
+{
+    if(argc < 1 || !g_engine) return JS_UNDEFINED;
+
+    std::string raw = js_to_string(ctx, argv[0]);
+    std::string first = raw.substr(0, raw.find(';'));
+    trim_ws(first);
+    size_t eq = first.find('=');
+    if(eq == std::string::npos) return JS_UNDEFINED;
+    std::string name = first.substr(0, eq);
+    std::string value = first.substr(eq + 1);
+    trim_ws(name);
+    if(name.empty()) return JS_UNDEFINED;
+
+    bool expired = false;
+    std::string lower = raw;
+    for(auto& c : lower) c = (char) std::tolower((unsigned char) c);
+    if(lower.find("max-age=0") != std::string::npos ||
+       lower.find("max-age=-") != std::string::npos ||
+       lower.find("expires=thu, 01 jan 1970") != std::string::npos)
+        expired = true;
+
+    if(expired) g_engine->cookies.erase(name);
+    else g_engine->cookies[name] = value;
+    return JS_UNDEFINED;
+}
+
+/* 阶段12 第二片：`element.focus()` / `element.blur()`。
+ * 焦点真的变了才由宿主派发 blur / focus（这里不重复发，免得监听器被叫两次）。 */
+JSValue element_focus(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || !g_engine || !g_engine->host || !g_engine->host->set_focus) return JS_UNDEFINED;
+    if(g_engine->host->set_focus(g_engine->host->user, node)) mark_dirty(g_engine);
+    return JS_UNDEFINED;
+}
+
+JSValue element_blur(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || !g_engine || !g_engine->host || !g_engine->host->set_focus) return JS_UNDEFINED;
+    /* 只有"自己就是焦点"时 blur 才有意义（浏览器语义：blur 不作用于非焦点元素） */
+    lxb_dom_node_t* cur = g_engine->host->get_focus ? g_engine->host->get_focus(g_engine->host->user) : nullptr;
+    if(cur == node && g_engine->host->set_focus(g_engine->host->user, nullptr)) mark_dirty(g_engine);
+    return JS_UNDEFINED;
+}
+
+/* 阶段7：document 级的 addEventListener / removeEventListener。
+ * 监听器挂在文档节点上——元素冒泡时最后会走到这里，所以 document 上
+ * 能收到 click / wheel / scroll（和浏览器一致：事件在 document 上是冒泡终点）。 */
+JSValue document_add_event_listener(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 2 || !JS_IsFunction(ctx, argv[1]))
+    {
+        /* React 会拿一个对象监听器探测 passive 支持（`document.addEventListener('test', {}, ...)`）；
+         * 浏览器允许 EventListener 对象，这里只做"不抛错、不注册"，不再打日志。 */
+        return JS_UNDEFINED;
+    }
+    std::string type = js_to_string(ctx, argv[0]);
+    if(type.empty()) return JS_UNDEFINED;
+    add_listener(doc_root_node(), type, argv[1]);
+    return JS_UNDEFINED;
+}
+
+JSValue document_remove_event_listener(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 2 || !JS_IsFunction(ctx, argv[1])) return JS_UNDEFINED;
+    remove_listener(doc_root_node(), js_to_string(ctx, argv[0]), argv[1]);
+    return JS_UNDEFINED;
+}
+
+/* document.scrollingElement：本工程的滚动是"整页滚动"，直接给 documentElement，
+ * 这样 document.scrollingElement.scrollTop 与 document.documentElement.scrollTop 等价 */
+JSValue document_get_scrolling_element(JSContext* ctx, JSValueConst, int, JSValueConst*, int)
+{
+    return wrap_element(ctx, document_element());
+}
+
+/* ---------------------------------------------------------------- 阶段7/10：滚动位置 */
+/* scrollTop / scrollLeft 有两套含义（和浏览器一致）：
+ *  - 写在 documentElement / body 上 = 整页滚动，走 js_host 的 scroll_y / set_scroll_y；
+ *  - 写在普通元素上 = 元素级滚动（阶段10）。读走 elem_scroll，**不是 overflow 容器**时宿主
+ *    返回 -1，这里按 0 交回（浏览器里普通 div 的 scrollTop 就是 0）。
+ * 阶段11 起 geometry 一起补上（见下面的 element_get_metric），JS 由此能算"还能滚多远"：
+ * scrollHeight - scrollTop - clientHeight。 */
+bool is_document_scroller(lxb_dom_node_t* node)
+{
+    if(!node) return false;
+    lxb_dom_node_t* html = document_element();
+    return node == html || node == body_element();
+}
+
+JSValue element_get_scroll_top(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!g_engine || !g_engine->host) return JS_NewInt32(ctx, 0);
+    if(is_document_scroller(node))
+    {
+        if(!g_engine->host->scroll_y) return JS_NewInt32(ctx, 0);
+        return JS_NewInt32(ctx, (int32_t) g_engine->host->scroll_y(g_engine->host->user));
+    }
+    if(!g_engine->host->elem_scroll) return JS_NewInt32(ctx, 0);
+    int v = g_engine->host->elem_scroll(g_engine->host->user, node, 0);
+    return JS_NewInt32(ctx, (int32_t) (v < 0 ? 0 : v));
+}
+
+JSValue element_set_scroll_top(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    lxb_dom_node_t* node = (argc >= 1) ? this_element(ctx, this_val) : nullptr;
+    if(!node || !g_engine || !g_engine->host) return JS_UNDEFINED;
+
+    int32_t y = 0;
+    JS_ToInt32(ctx, &y, argv[0]);
+
+    if(is_document_scroller(node))
+    {
+        if(g_engine->host->set_scroll_y) g_engine->host->set_scroll_y(g_engine->host->user, (int) y);
+    } else if(g_engine->host->set_elem_scroll)
+    {
+        g_engine->host->set_elem_scroll(g_engine->host->user, node, 0, (int) y);
+    }
+    /* 注意：滚动不是 DOM 变更，**不要**置 g_dirty。置了会让每次滚动都整棵重建渲染树。 */
+    return JS_UNDEFINED;
+}
+
+JSValue element_get_scroll_left(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    /* 整页没有水平滚动（文档宽度 = 视口宽度）；容器级横向由 litehtml 的 scroll_view 决定 */
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || !g_engine || !g_engine->host || !g_engine->host->elem_scroll) return JS_NewInt32(ctx, 0);
+    if(is_document_scroller(node)) return JS_NewInt32(ctx, 0);
+    int v = g_engine->host->elem_scroll(g_engine->host->user, node, 1);
+    return JS_NewInt32(ctx, (int32_t) (v < 0 ? 0 : v));
+}
+
+JSValue element_set_scroll_left(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    lxb_dom_node_t* node = (argc >= 1) ? this_element(ctx, this_val) : nullptr;
+    if(!node || !g_engine || !g_engine->host || !g_engine->host->set_elem_scroll) return JS_UNDEFINED;
+    if(is_document_scroller(node)) return JS_UNDEFINED;
+    int32_t x = 0;
+    JS_ToInt32(ctx, &x, argv[0]);
+    g_engine->host->set_elem_scroll(g_engine->host->user, node, 1, (int) x);
+    return JS_UNDEFINED;
+}
+
+/* ---------------------------------------------------------------- 阶段11：元素几何 */
+/* clientWidth/clientHeight、scrollWidth/scrollHeight、offsetLeft/Top/Width/Height。
+ *  - 文档滚动元素（documentElement / body）：client = 视口尺寸，scrollHeight = 视口 + 页面最大滚动，
+ *    scrollWidth = 视口宽（本工程整页没有横向滚动），offsetLeft/Top 恒 0（浏览器同语义）。
+ *  - 普通元素：全部交给宿主（litehtml 的 render_item），拿不到布局就按 0 交回。
+ * magic 的编号与 js_dom.h 的 js_metric 枚举一一对应，注册时写死。 */
+JSValue element_get_metric(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int magic)
+{
+    return JS_NewInt32(ctx, metric_of(this_element(ctx, this_val), magic));
+}
+
+/* ---------------------------------------------------------------- console */
+/* 阶段23 第一片：DevTools 控制台的宿主环形缓冲。**所有** console.* 与未捕获异常都从这里过，
+ * 主循环以后面 F12 面板的形式读它；stderr 保留原样，命令行调试不受影响。 */
+static void console_push(js_engine* e, int level, const std::string& line)
+{
+    if(!e) return;
+    std::string text = line;
+    if(text.size() > 2000) text.resize(2000);
+    e->console_lines.push_back({level, std::move(text)});
+    if(e->console_lines.size() > 600) e->console_lines.erase(e->console_lines.begin());
+    e->console_version++;
+    /* 阶段28：同一条同时落盘（环形缓冲只留 600 行，磁盘那份才是完整历史）。 */
+    log_sink_line(level, e->console_lines.back().text.c_str());
+}
+
+static JSValue console_emit(JSContext* ctx, int level, int argc, JSValueConst* argv)
+{
+    std::string line = "[js]";
+    for(int i = 0; i < argc; i++)
+    {
+        if(JS_IsObject(argv[i]))
+        {
+            std::string text = js_exception_text(ctx, argv[i]);
+            line += " " + text;
+        }
+        else
+            line += " " + js_to_string(ctx, argv[i]);
+    }
+    std::fprintf(stderr, "%s\n", line.c_str());
+    console_push(g_engine, level, line);
+    return JS_UNDEFINED;
+}
+
+JSValue console_log(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    return console_emit(ctx, 0, argc, argv);
+}
+
+JSValue console_warn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    return console_emit(ctx, 1, argc, argv);
+}
+
+JSValue console_error(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    return console_emit(ctx, 2, argc, argv);
+}
+
+
+/* ---------------------------------------------------------------- 阶段14：canvas 2D
+ *
+ * 分工：位图与字体归 canvas_host.cpp（那里才 include canvas_ity 的实现），这里只做
+ * ① 语义：属性/方法怎么落到 canvas_ity 上、颜色字符串怎么解析、事件式样；
+ * ② 脏区：每次绘制完成后请宿主把**那个元素**的盒子标脏（不是整棵重建）。
+ *
+ * 刻意不支持（写在这里，免得被当成 bug）：
+ *   渐变（createLinearGradient / createRadialGradient / createConicGradient）、pattern、
+ *   shadow、globalCompositeOperation、clip 的返回值、toDataURL / toBlob、Image / Path2D、
+ *   getLineDash / setLineDash、Uint8ClampedArray（getImageData 交回的是普通数组）。
+ * 已知近似：save/restore 由 canvas_ity 负责（变换、画笔、字号都在里面），但 fillStyle 之类
+ *   的**字符串**副本存在 JS 对象的隐藏属性里，restore 不会把它一起回滚。
+ */
+canvas_entry* this_canvas(JSContext* ctx, JSValueConst value)
+{
+    if(g_canvas_class == 0) return nullptr;
+    return static_cast<canvas_entry*>(JS_GetOpaque2(ctx, value, g_canvas_class));
+}
+
+/* 一次绘制结束：位图版本 +1（渲染侧据此重新取像素），并把该元素的盒子标脏。
+ * 注意**不置 g_dirty**——那是"DOM 变了要整棵重建"的旗子，画一次 canvas 就重建一页树的话，
+ * 60fps 的动画页会瞬间卡死（阶段8 的快照 diff 也白做了）。 */
+void canvas_changed(canvas_entry* e)
+{
+    if(!e) return;
+    canvas_touch(e);
+    if(g_engine && g_engine->host && g_engine->host->invalidate_node)
+        g_engine->host->invalidate_node(g_engine->host->user, e->node);
+}
+
+/* 少参数按 0 处理（浏览器对 fillRect(x,y,undefined,undefined) 也是画不出东西，不报错） */
+static void arg_f64(JSContext* ctx, int argc, JSValueConst* argv, int i, double* out)
+{
+    *out = 0.0;
+    if(i < argc) JS_ToFloat64(ctx, out, argv[i]);
+}
+
+static void arg_i32(JSContext* ctx, int argc, JSValueConst* argv, int i, int* out)
+{
+    int32_t v = 0;
+    if(i < argc) JS_ToInt32(ctx, &v, argv[i]);
+    *out = (int) v;
+}
+
+/* 颜色解析：只认页面里真正会写的那几种写法。
+ *   #rgb / #rrggbb / #rrggbbaa  |  rgb(r,g,b) / rgba(r,g,b,a)  |  几个常用色名  |  transparent
+ * 解析失败按不透明黑（和浏览器"非法值保留原样"不同：这里直接落到黑，页面能一眼看出来）。 */
+static bool parse_css_color(const std::string& in, float out[4])
+{
+    out[0] = out[1] = out[2] = 0.0f;
+    out[3] = 1.0f;
+
+    std::string s;
+    s.reserve(in.size());
+    for(char c : in)
+    {
+        if(c != ' ' && c != '\t') s.push_back((char) (c >= 'A' && c <= 'Z' ? c + 32 : c));
+    }
+    if(s.empty()) return false;
+
+    if(s == "transparent")
+    {
+        out[3] = 0.0f;
+        return true;
+    }
+    static const struct
+    {
+        const char* name;
+        int         r, g, b;
+    } kNames[] = {
+        {"black", 0, 0, 0},       {"white", 255, 255, 255}, {"red", 255, 0, 0},
+        {"green", 0, 128, 0},     {"blue", 0, 0, 255},      {"gray", 128, 128, 128},
+        {"grey", 128, 128, 128},  {"orange", 255, 165, 0},  {"yellow", 255, 255, 0},
+        {"purple", 128, 0, 128},  {"teal", 0, 128, 128},    {"navy", 0, 0, 128},
+        {"silver", 192, 192, 192},
+    };
+    for(const auto& n : kNames)
+    {
+        if(s == n.name)
+        {
+            out[0] = (float) n.r / 255.0f;
+            out[1] = (float) n.g / 255.0f;
+            out[2] = (float) n.b / 255.0f;
+            return true;
+        }
+    }
+
+    if(s[0] == '#')
+    {
+        std::string hex = s.substr(1);
+        if(hex.size() == 3)
+        {
+            for(int i = 0; i < 3; ++i)
+            {
+                char        c = hex[(size_t) i];
+                unsigned    v = (unsigned) (c >= '0' && c <= '9' ? c - '0' : (c >= 'a' && c <= 'f' ? c - 'a' + 10 : 0));
+                out[i]        = (float) (v * 16 + v) / 255.0f;
+            }
+            return true;
+        }
+        if(hex.size() == 6 || hex.size() == 8)
+        {
+            auto byte_at = [&](size_t idx) -> float {
+                char     c0 = hex[idx * 2];
+                char     c1 = hex[idx * 2 + 1];
+                unsigned v0 = (unsigned) (c0 >= '0' && c0 <= '9' ? c0 - '0' : (c0 >= 'a' && c0 <= 'f' ? c0 - 'a' + 10 : 0));
+                unsigned v1 = (unsigned) (c1 >= '0' && c1 <= '9' ? c1 - '0' : (c1 >= 'a' && c1 <= 'f' ? c1 - 'a' + 10 : 0));
+                return (float) (v0 * 16 + v1) / 255.0f;
+            };
+            out[0] = byte_at(0);
+            out[1] = byte_at(1);
+            out[2] = byte_at(2);
+            if(hex.size() == 8) out[3] = byte_at(3);
+            return true;
+        }
+        return false;
+    }
+
+    if(s.compare(0, 4, "rgb") == 0 && (s[3] == '(' || s.compare(0, 5, "rgba(") == 0))
+    {
+        const char* p = std::strchr(s.c_str(), '(');
+        if(!p) return false;
+        ++p;
+        float vals[4] = {0, 0, 0, 1};
+        int   n       = 0;
+        while(*p && n < 4)
+        {
+            while(*p == ',' || *p == ' ') ++p;
+            if(*p == ')' || *p == '\0') break;
+            char* end  = nullptr;
+            float v    = (float) std::strtod(p, &end);
+            if(end == p) break;
+            vals[n++] = v;
+            p         = end;
+        }
+        if(n < 3) return false;
+        for(int i = 0; i < 3; ++i) out[i] = vals[i] / 255.0f;
+        out[3]                          = (n >= 4 ? vals[3] : 1.0f);
+        return true;
+    }
+    return false;
+}
+
+static std::string ctx_saved_string(JSContext* ctx, JSValueConst this_val, const char* key, const char* def)
+{
+    JSValue v = JS_GetPropertyStr(ctx, this_val, key);
+    std::string s = def;
+    if(!JS_IsUndefined(v) && !JS_IsNull(v)) s = js_to_string(ctx, v);
+    JS_FreeValue(ctx, v);
+    return s;
+}
+
+static void ctx_store_string(JSContext* ctx, JSValueConst this_val, const char* key, const std::string& s)
+{
+    JS_SetPropertyStr(ctx, this_val, key, JS_NewString(ctx, s.c_str()));
+}
+
+static JSValue canvas_ctx_set_brush(JSContext* ctx, JSValueConst this_val, JSValueConst v, bool fill)
+{
+    std::string s = js_to_string(ctx, v);
+    float       c[4];
+    if(!parse_css_color(s, c))
+    {
+        std::fprintf(stderr, "[canvas] 颜色 \"%s\" 解析失败，按黑色处理\n", s.c_str());
+        c[0] = c[1] = c[2] = 0.0f;
+        c[3]               = 1.0f;
+    }
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(e && e->cv)
+        e->cv->set_color(fill ? canvas_ity::fill_style : canvas_ity::stroke_style, c[0], c[1], c[2], c[3]);
+    ctx_store_string(ctx, this_val, fill ? "__fill" : "__stroke", s);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_get_fill_style(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    return JS_NewString(ctx, ctx_saved_string(ctx, this_val, "__fill", "#000000").c_str());
+}
+
+JSValue canvas_set_fill_style(JSContext* ctx, JSValueConst this_val, int, JSValueConst* argv, int)
+{
+    return canvas_ctx_set_brush(ctx, this_val, argv[0], true);
+}
+
+JSValue canvas_get_stroke_style(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    return JS_NewString(ctx, ctx_saved_string(ctx, this_val, "__stroke", "#000000").c_str());
+}
+
+JSValue canvas_set_stroke_style(JSContext* ctx, JSValueConst this_val, int, JSValueConst* argv, int)
+{
+    return canvas_ctx_set_brush(ctx, this_val, argv[0], false);
+}
+
+JSValue canvas_get_number(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int magic)
+{
+    const char* key = magic == 0 ? "__lineWidth" : (magic == 1 ? "__alpha" : "__fontSize");
+    JSValue     v   = JS_GetPropertyStr(ctx, this_val, key);
+    double      d   = (magic == 0 ? 1.0 : (magic == 1 ? 1.0 : 10.0));
+    if(!JS_IsUndefined(v)) JS_ToFloat64(ctx, &d, v);
+    JS_FreeValue(ctx, v);
+    return JS_NewFloat64(ctx, d);
+}
+
+JSValue canvas_set_line_width(JSContext* ctx, JSValueConst this_val, int, JSValueConst* argv, int)
+{
+    double        w = 1.0;
+    JS_ToFloat64(ctx, &w, argv[0]);
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(e && e->cv) e->cv->set_line_width((float) (w > 0.0 ? w : 0.0));
+    JS_SetPropertyStr(ctx, this_val, "__lineWidth", JS_NewFloat64(ctx, w));
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_set_global_alpha(JSContext* ctx, JSValueConst this_val, int, JSValueConst* argv, int)
+{
+    double        a = 1.0;
+    JS_ToFloat64(ctx, &a, argv[0]);
+    if(a < 0.0) a = 0.0;
+    if(a > 1.0) a = 1.0;
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(e && e->cv) e->cv->set_global_alpha((float) a);
+    JS_SetPropertyStr(ctx, this_val, "__alpha", JS_NewFloat64(ctx, a));
+    return JS_UNDEFINED;
+}
+
+/* font：只解析 "Npx" 里的 N（字号）；字族/字重/斜体一律忽略——canvas_ity 只接受单个字体文件，
+ * 没有 family/weight/style 的入口。 */
+static float parse_font_px(const std::string& s, float fallback)
+{
+    const char* px = std::strstr(s.c_str(), "px");
+    if(!px) return fallback;
+    const char* p = px;
+    while(p > s.c_str() && (p[-1] == '.' || (p[-1] >= '0' && p[-1] <= '9'))) --p;
+    if(p == px) return fallback;
+    return (float) std::strtod(p, nullptr);
+}
+
+JSValue canvas_get_font(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    return JS_NewString(ctx, ctx_saved_string(ctx, this_val, "__font", "10px sans-serif").c_str());
+}
+
+JSValue canvas_set_font(JSContext* ctx, JSValueConst this_val, int, JSValueConst* argv, int)
+{
+    std::string s = js_to_string(ctx, argv[0]);
+    float       px = parse_font_px(s, 10.0f);
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(e) canvas_set_font_size(e, px);
+    ctx_store_string(ctx, this_val, "__font", s);
+    JS_SetPropertyStr(ctx, this_val, "__fontSize", JS_NewFloat64(ctx, px));
+    return JS_UNDEFINED;
+}
+
+/* textAlign / textBaseline / lineCap / lineJoin：都是枚举，落到 canvas_ity 的公开成员上
+ * （它的状态在 save/restore 里，所以这四个跟着 ctx.save() 一起回滚，符合规范）。 */
+JSValue canvas_set_text_align(JSContext* ctx, JSValueConst this_val, int, JSValueConst* argv, int)
+{
+    std::string   s = js_to_string(ctx, argv[0]);
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(e && e->cv)
+    {
+        if(s == "right" || s == "end")
+            e->cv->text_align = canvas_ity::rightward;
+        else if(s == "center")
+            e->cv->text_align = canvas_ity::center;
+        else
+            e->cv->text_align = canvas_ity::leftward;
+    }
+    ctx_store_string(ctx, this_val, "__align", s);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_get_text_align(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    return JS_NewString(ctx, ctx_saved_string(ctx, this_val, "__align", "start").c_str());
+}
+
+JSValue canvas_set_text_baseline(JSContext* ctx, JSValueConst this_val, int, JSValueConst* argv, int)
+{
+    std::string   s = js_to_string(ctx, argv[0]);
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(e && e->cv)
+    {
+        if(s == "top")
+            e->cv->text_baseline = canvas_ity::top;
+        else if(s == "middle")
+            e->cv->text_baseline = canvas_ity::middle;
+        else if(s == "bottom")
+            e->cv->text_baseline = canvas_ity::bottom;
+        else if(s == "hanging")
+            e->cv->text_baseline = canvas_ity::hanging;
+        else
+            e->cv->text_baseline = canvas_ity::alphabetic;
+    }
+    ctx_store_string(ctx, this_val, "__baseline", s);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_get_text_baseline(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    return JS_NewString(ctx, ctx_saved_string(ctx, this_val, "__baseline", "alphabetic").c_str());
+}
+
+JSValue canvas_set_line_cap(JSContext* ctx, JSValueConst this_val, int, JSValueConst* argv, int)
+{
+    std::string   s = js_to_string(ctx, argv[0]);
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(e && e->cv)
+    {
+        if(s == "round")
+            e->cv->line_cap = canvas_ity::circle;
+        else if(s == "square")
+            e->cv->line_cap = canvas_ity::square;
+        else
+            e->cv->line_cap = canvas_ity::butt;
+    }
+    ctx_store_string(ctx, this_val, "__cap", s);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_get_line_cap(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    return JS_NewString(ctx, ctx_saved_string(ctx, this_val, "__cap", "butt").c_str());
+}
+
+JSValue canvas_set_line_join(JSContext* ctx, JSValueConst this_val, int, JSValueConst* argv, int)
+{
+    std::string   s = js_to_string(ctx, argv[0]);
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(e && e->cv)
+    {
+        if(s == "round")
+            e->cv->line_join = canvas_ity::rounded;
+        else if(s == "bevel")
+            e->cv->line_join = canvas_ity::bevel;
+        else
+            e->cv->line_join = canvas_ity::miter;
+    }
+    ctx_store_string(ctx, this_val, "__join", s);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_get_line_join(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    return JS_NewString(ctx, ctx_saved_string(ctx, this_val, "__join", "miter").c_str());
+}
+
+/* ---------------- 画图方法 ---------------- */
+
+JSValue canvas_fill_rect(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(!e || !e->cv) return JS_UNDEFINED;
+    double x, y, w, h;
+    arg_f64(ctx, argc, argv, 0, &x);
+    arg_f64(ctx, argc, argv, 1, &y);
+    arg_f64(ctx, argc, argv, 2, &w);
+    arg_f64(ctx, argc, argv, 3, &h);
+    e->cv->fill_rectangle((float) x, (float) y, (float) w, (float) h);
+    canvas_changed(e);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_stroke_rect(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(!e || !e->cv) return JS_UNDEFINED;
+    double x, y, w, h;
+    arg_f64(ctx, argc, argv, 0, &x);
+    arg_f64(ctx, argc, argv, 1, &y);
+    arg_f64(ctx, argc, argv, 2, &w);
+    arg_f64(ctx, argc, argv, 3, &h);
+    e->cv->stroke_rectangle((float) x, (float) y, (float) w, (float) h);
+    canvas_changed(e);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_clear_rect(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(!e || !e->cv) return JS_UNDEFINED;
+    double x, y, w, h;
+    arg_f64(ctx, argc, argv, 0, &x);
+    arg_f64(ctx, argc, argv, 1, &y);
+    arg_f64(ctx, argc, argv, 2, &w);
+    arg_f64(ctx, argc, argv, 3, &h);
+    e->cv->clear_rectangle((float) x, (float) y, (float) w, (float) h);
+    canvas_changed(e);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_begin_path(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(e && e->cv) e->cv->begin_path();
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_close_path(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(e && e->cv) e->cv->close_path();
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_move_to(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(!e || !e->cv) return JS_UNDEFINED;
+    double x, y;
+    arg_f64(ctx, argc, argv, 0, &x);
+    arg_f64(ctx, argc, argv, 1, &y);
+    e->cv->move_to((float) x, (float) y);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_line_to(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(!e || !e->cv) return JS_UNDEFINED;
+    double x, y;
+    arg_f64(ctx, argc, argv, 0, &x);
+    arg_f64(ctx, argc, argv, 1, &y);
+    e->cv->line_to((float) x, (float) y);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_quadratic_to(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(!e || !e->cv) return JS_UNDEFINED;
+    double a, b, c, d;
+    arg_f64(ctx, argc, argv, 0, &a);
+    arg_f64(ctx, argc, argv, 1, &b);
+    arg_f64(ctx, argc, argv, 2, &c);
+    arg_f64(ctx, argc, argv, 3, &d);
+    e->cv->quadratic_curve_to((float) a, (float) b, (float) c, (float) d);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_bezier_to(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(!e || !e->cv) return JS_UNDEFINED;
+    double a, b, c, d, g, h;
+    arg_f64(ctx, argc, argv, 0, &a);
+    arg_f64(ctx, argc, argv, 1, &b);
+    arg_f64(ctx, argc, argv, 2, &c);
+    arg_f64(ctx, argc, argv, 3, &d);
+    arg_f64(ctx, argc, argv, 4, &g);
+    arg_f64(ctx, argc, argv, 5, &h);
+    e->cv->bezier_curve_to((float) a, (float) b, (float) c, (float) d, (float) g, (float) h);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_arc_to(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(!e || !e->cv) return JS_UNDEFINED;
+    double a, b, c, d, r;
+    arg_f64(ctx, argc, argv, 0, &a);
+    arg_f64(ctx, argc, argv, 1, &b);
+    arg_f64(ctx, argc, argv, 2, &c);
+    arg_f64(ctx, argc, argv, 3, &d);
+    arg_f64(ctx, argc, argv, 4, &r);
+    e->cv->arc_to((float) a, (float) b, (float) c, (float) d, (float) r);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_arc(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(!e || !e->cv) return JS_UNDEFINED;
+    double x, y, r, start, end;
+    arg_f64(ctx, argc, argv, 0, &x);
+    arg_f64(ctx, argc, argv, 1, &y);
+    arg_f64(ctx, argc, argv, 2, &r);
+    arg_f64(ctx, argc, argv, 3, &start);
+    arg_f64(ctx, argc, argv, 4, &end);
+    bool ccw = false;
+    if(argc >= 6) ccw = JS_ToBool(ctx, argv[5]) != 0;
+    e->cv->arc((float) x, (float) y, (float) r, (float) start, (float) end, ccw);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_rect(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(!e || !e->cv) return JS_UNDEFINED;
+    double x, y, w, h;
+    arg_f64(ctx, argc, argv, 0, &x);
+    arg_f64(ctx, argc, argv, 1, &y);
+    arg_f64(ctx, argc, argv, 2, &w);
+    arg_f64(ctx, argc, argv, 3, &h);
+    e->cv->rectangle((float) x, (float) y, (float) w, (float) h);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_fill(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(!e || !e->cv) return JS_UNDEFINED;
+    e->cv->fill();
+    canvas_changed(e);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_stroke(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(!e || !e->cv) return JS_UNDEFINED;
+    e->cv->stroke();
+    canvas_changed(e);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_clip(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(!e || !e->cv) return JS_UNDEFINED;
+    e->cv->clip();
+    return JS_UNDEFINED;
+}
+
+/* ---------------- 变换 ---------------- */
+
+JSValue canvas_translate(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(!e || !e->cv) return JS_UNDEFINED;
+    double x, y;
+    arg_f64(ctx, argc, argv, 0, &x);
+    arg_f64(ctx, argc, argv, 1, &y);
+    e->cv->translate((float) x, (float) y);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_scale(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(!e || !e->cv) return JS_UNDEFINED;
+    double x = 1.0, y = 1.0;
+    arg_f64(ctx, argc, argv, 0, &x);
+    arg_f64(ctx, argc, argv, 1, &y);
+    /* canvas_ity 对 0 缩放是"什么都不画"，不崩；这里照原样传下去 */
+    e->cv->scale((float) x, (float) y);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_rotate(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(!e || !e->cv) return JS_UNDEFINED;
+    double a = 0.0;
+    arg_f64(ctx, argc, argv, 0, &a);
+    e->cv->rotate((float) a);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_set_transform(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(!e || !e->cv) return JS_UNDEFINED;
+    double a = 1, b = 0, c = 0, d = 1, g = 0, h = 0;
+    arg_f64(ctx, argc, argv, 0, &a);
+    arg_f64(ctx, argc, argv, 1, &b);
+    arg_f64(ctx, argc, argv, 2, &c);
+    arg_f64(ctx, argc, argv, 3, &d);
+    arg_f64(ctx, argc, argv, 4, &g);
+    arg_f64(ctx, argc, argv, 5, &h);
+    e->cv->set_transform((float) a, (float) b, (float) c, (float) d, (float) g, (float) h);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_transform(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(!e || !e->cv) return JS_UNDEFINED;
+    double a = 1, b = 0, c = 0, d = 1, g = 0, h = 0;
+    arg_f64(ctx, argc, argv, 0, &a);
+    arg_f64(ctx, argc, argv, 1, &b);
+    arg_f64(ctx, argc, argv, 2, &c);
+    arg_f64(ctx, argc, argv, 3, &d);
+    arg_f64(ctx, argc, argv, 4, &g);
+    arg_f64(ctx, argc, argv, 5, &h);
+    e->cv->transform((float) a, (float) b, (float) c, (float) d, (float) g, (float) h);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_reset_transform(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(e && e->cv) e->cv->set_transform(1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_save(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(e && e->cv) e->cv->save();
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_restore(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(e && e->cv) e->cv->restore();
+    return JS_UNDEFINED;
+}
+
+/* ---------------- 文字 ---------------- */
+
+JSValue canvas_fill_text(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(!e || !e->cv) return JS_UNDEFINED;
+    std::string s  = argc >= 1 ? js_to_string(ctx, argv[0]) : std::string();
+    double      x  = 0, y = 0, maxw = 1.0e30;
+    arg_f64(ctx, argc, argv, 1, &x);
+    arg_f64(ctx, argc, argv, 2, &y);
+    if(argc >= 4) arg_f64(ctx, argc, argv, 3, &maxw);
+    e->cv->fill_text(s.c_str(), (float) x, (float) y, (float) maxw);
+    canvas_changed(e);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_stroke_text(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(!e || !e->cv) return JS_UNDEFINED;
+    std::string s  = argc >= 1 ? js_to_string(ctx, argv[0]) : std::string();
+    double      x  = 0, y = 0, maxw = 1.0e30;
+    arg_f64(ctx, argc, argv, 1, &x);
+    arg_f64(ctx, argc, argv, 2, &y);
+    if(argc >= 4) arg_f64(ctx, argc, argv, 3, &maxw);
+    e->cv->stroke_text(s.c_str(), (float) x, (float) y, (float) maxw);
+    canvas_changed(e);
+    return JS_UNDEFINED;
+}
+
+JSValue canvas_measure_text(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    std::string   s = argc >= 1 ? js_to_string(ctx, argv[0]) : std::string();
+    double        w = 0.0;
+    if(e && e->cv) w = (double) e->cv->measure_text(s.c_str());
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "width", JS_NewFloat64(ctx, w));
+    return obj;
+}
+
+/* ---------------- 像素 ---------------- */
+
+JSValue canvas_get_image_data(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    int x = 0, y = 0, w = 0, h = 0;
+    arg_i32(ctx, argc, argv, 0, &x);
+    arg_i32(ctx, argc, argv, 1, &y);
+    arg_i32(ctx, argc, argv, 2, &w);
+    arg_i32(ctx, argc, argv, 3, &h);
+
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "width", JS_NewInt32(ctx, w));
+    JS_SetPropertyStr(ctx, obj, "height", JS_NewInt32(ctx, h));
+
+    canvas_entry* e = this_canvas(ctx, this_val);
+    std::vector<unsigned char> buf;
+    if(w < 0) w = 0;
+    if(h < 0) h = 0;
+    if(w > 4096) w = 4096;
+    if(h > 4096) h = 4096;
+    buf.assign((size_t) w * (size_t) h * 4, 0);
+
+    bool in_range = e && e->cv && x >= 0 && y >= 0 && x + w <= e->w && y + h <= e->h && w > 0 && h > 0;
+    if(in_range) e->cv->get_image_data(buf.data(), w, h, w * 4, x, y);
+
+    /* 交回普通数组（不是 Uint8ClampedArray：本工程的 JS 暴露面里没有类型化数组的完整支持，
+     * 普通数组对页面脚本来说一样能下标读，`data[0]` 这种写法不受影响）。 */
+    JSValue arr = JS_NewArray(ctx);
+    for(int i = 0; i < w * h * 4; ++i) JS_SetPropertyUint32(ctx, arr, (uint32_t) i, JS_NewInt32(ctx, (int32_t) buf[(size_t) i]));
+    JS_SetPropertyStr(ctx, obj, "data", arr);
+    return obj;
+}
+
+JSValue canvas_put_image_data(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(!e || !e->cv) return JS_UNDEFINED;
+
+    int dx = 0, dy = 0;
+    arg_i32(ctx, argc, argv, 1, &dx);
+    arg_i32(ctx, argc, argv, 2, &dy);
+
+    JSValue    img = argc >= 1 ? argv[0] : JS_UNDEFINED;
+    int32_t    w = 0, h = 0;
+    JSValue    vw = JS_GetPropertyStr(ctx, img, "width");
+    JSValue    vh = JS_GetPropertyStr(ctx, img, "height");
+    JS_ToInt32(ctx, &w, vw);
+    JS_ToInt32(ctx, &h, vh);
+    JS_FreeValue(ctx, vw);
+    JS_FreeValue(ctx, vh);
+    if(w <= 0 || h <= 0 || w > 4096 || h > 4096) return JS_UNDEFINED;
+
+    JSValue data = JS_GetPropertyStr(ctx, img, "data");
+    int64_t len  = 0;
+    JS_GetLength(ctx, data, &len);
+    if(len < (int64_t) (w * h * 4))
+    {
+        JS_FreeValue(ctx, data);
+        return JS_UNDEFINED;
+    }
+
+    std::vector<unsigned char> buf((size_t) w * (size_t) h * 4, 0);
+    for(int i = 0; i < w * h * 4; ++i)
+    {
+        JSValue v = JS_GetPropertyUint32(ctx, data, (uint32_t) i);
+        int32_t c = 0;
+        JS_ToInt32(ctx, &c, v);
+        JS_FreeValue(ctx, v);
+        buf[(size_t) i] = (unsigned char) (c < 0 ? 0 : (c > 255 ? 255 : c));
+    }
+    JS_FreeValue(ctx, data);
+
+    e->cv->put_image_data(buf.data(), w, h, w * 4, dx, dy);
+    canvas_changed(e);
+    return JS_UNDEFINED;
+}
+
+/* drawImage(srcCanvas, dx, dy) / drawImage(srcCanvas, dx, dy, dw, dh)
+ * 只接受"另一个 canvas 元素"当源（没有 Image 对象、没有离屏 canvas）。 */
+JSValue canvas_draw_image(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
+{
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(!e || !e->cv || argc < 1) return JS_UNDEFINED;
+
+    lxb_dom_node_t* src_node = this_element(ctx, argv[0]);
+    canvas_entry*   src      = canvas_for(src_node);
+    if(!src) return JS_UNDEFINED;
+
+    int                  sw = 0, sh = 0;
+    const unsigned char* sp = canvas_pixels(src, &sw, &sh);
+    if(!sp || sw <= 0 || sh <= 0) return JS_UNDEFINED;
+
+    double dx = 0, dy = 0, dw = (double) sw, dh = (double) sh;
+    arg_f64(ctx, argc, argv, 1, &dx);
+    arg_f64(ctx, argc, argv, 2, &dy);
+    if(argc >= 5)
+    {
+        arg_f64(ctx, argc, argv, 3, &dw);
+        arg_f64(ctx, argc, argv, 4, &dh);
+    }
+    e->cv->draw_image(sp, sw, sh, sw * 4, (float) dx, (float) dy, (float) dw, (float) dh);
+    canvas_changed(e);
+    return JS_UNDEFINED;
+}
+
+/* 渐变：明确不做（canvas_ity 有 gradient 对象，但那要一套 JS 包装类和 addColorStop 的状态机）。 */
+JSValue canvas_no_gradient(JSContext*, JSValueConst, int, JSValueConst*, int)
+{
+    std::fprintf(stderr, "[canvas] create*Gradient 尚未实现（本工程第一片只支持纯色画笔）\n");
+    return JS_NULL;
+}
+
+JSValue element_get_context(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || !lexbor_node_tag_is(node, "canvas")) return JS_NULL;
+
+    std::string kind = argc >= 1 ? js_to_string(ctx, argv[0]) : std::string();
+    if(kind != "2d")
+    {
+        std::fprintf(stderr, "[canvas] getContext(\"%s\") 不支持（只支持 \"2d\"）\n", kind.c_str());
+        return JS_NULL;
+    }
+    if(!g_engine) return JS_NULL;
+
+    auto it = g_engine->canvas_ctxs.find(node);
+    if(it != g_engine->canvas_ctxs.end()) return JS_DupValue(ctx, it->second);
+
+    lxb_dom_element_t* el = as_element(node);
+    if(!el) return JS_NULL;
+
+    /* width/height 按属性来，缺省 300×150（和浏览器一致）。属性只在第一次 getContext 时读：
+     * 之后再改属性不会重建位图（浏览器里那会清空画布，本工程没做这个语义）。 */
+    int         w     = 300, h = 150;
+    std::string attr_w = get_attr_string(el, "width");
+    std::string attr_h = get_attr_string(el, "height");
+    if(!attr_w.empty()) w = std::atoi(attr_w.c_str());
+    if(!attr_h.empty()) h = std::atoi(attr_h.c_str());
+    if(w <= 0) w = 1;
+    if(h <= 0) h = 1;
+
+    canvas_entry* e = canvas_create(node, g_engine->doc, w, h);
+    if(!e)
+    {
+        std::fprintf(stderr, "[canvas] 位图创建失败（%dx%d）\n", w, h);
+        return JS_NULL;
+    }
+    /* 默认画笔：不透明黑，线宽 1（规范默认值；不设的话 canvas_ity 自己的默认也是黑，
+     * 这里显式设一遍是为了让 `ctx.fillStyle` 的读取值和实际一致） */
+    e->cv->set_color(canvas_ity::fill_style, 0.0f, 0.0f, 0.0f, 1.0f);
+    e->cv->set_color(canvas_ity::stroke_style, 0.0f, 0.0f, 0.0f, 1.0f);
+    e->cv->set_line_width(1.0f);
+    /* 字体的默认字号也要当场落地：canvas_ity 在没设过字体时 measureText 恒为 0、
+     * fillText 什么都不画（它不像浏览器那样有内置字体）。默认 10px 与规范一致。 */
+    canvas_set_font_size(e, 10.0f);
+
+    JSValue obj = JS_NewObjectProtoClass(ctx, JS_GetClassProto(ctx, g_canvas_class), g_canvas_class);
+    if(JS_IsException(obj)) return obj;
+    JS_SetOpaque(obj, e);
+    JS_SetPropertyStr(ctx, obj, "canvas", wrap_element(ctx, node));
+
+    g_engine->canvas_ctxs.emplace(node, JS_DupValue(ctx, obj));
+    canvas_changed(e); /* 新画布是透明黑，也要把那块盒子标脏（否则第一帧看不到它） */
+    return obj;
+}
+
+void define_canvas_class(JSContext* ctx)
+{
+    JSRuntime* rt = JS_GetRuntime(ctx);
+
+    JS_NewClassID(rt, &g_canvas_class);
+    JSClassDef def{};
+    def.class_name = "CanvasRenderingContext2D";
+    JS_NewClass(rt, g_canvas_class, &def);
+
+    JSValue proto = JS_NewObject(ctx);
+
+    /* 方法：名字和浏览器一致，参数从 0 开始按顺序读；少传的按 0 处理 */
+    struct
+    {
+        const char*      name;
+        JSCFunctionMagic* fn;   /* 全部按 generic_magic 签名：(ctx, this, argc, argv, magic) */
+        int               length;
+    } kMethods[] = {
+        {"fillRect", canvas_fill_rect, 4},
+        {"strokeRect", canvas_stroke_rect, 4},
+        {"clearRect", canvas_clear_rect, 4},
+        {"beginPath", canvas_begin_path, 0},
+        {"closePath", canvas_close_path, 0},
+        {"moveTo", canvas_move_to, 2},
+        {"lineTo", canvas_line_to, 2},
+        {"quadraticCurveTo", canvas_quadratic_to, 4},
+        {"bezierCurveTo", canvas_bezier_to, 6},
+        {"arcTo", canvas_arc_to, 5},
+        {"arc", canvas_arc, 5},
+        {"rect", canvas_rect, 4},
+        {"fill", canvas_fill, 0},
+        {"stroke", canvas_stroke, 0},
+        {"clip", canvas_clip, 0},
+        {"translate", canvas_translate, 2},
+        {"scale", canvas_scale, 2},
+        {"rotate", canvas_rotate, 1},
+        {"setTransform", canvas_set_transform, 6},
+        {"transform", canvas_transform, 6},
+        {"resetTransform", canvas_reset_transform, 0},
+        {"save", canvas_save, 0},
+        {"restore", canvas_restore, 0},
+        {"fillText", canvas_fill_text, 3},
+        {"strokeText", canvas_stroke_text, 3},
+        {"measureText", canvas_measure_text, 1},
+        {"getImageData", canvas_get_image_data, 4},
+        {"putImageData", canvas_put_image_data, 3},
+        {"drawImage", canvas_draw_image, 3},
+        {"createLinearGradient", canvas_no_gradient, 4},
+        {"createRadialGradient", canvas_no_gradient, 6},
+        {"createConicGradient", canvas_no_gradient, 3},
+    };
+    for(const auto& m : kMethods)
+        JS_SetPropertyStr(
+            ctx, proto, m.name,
+            JS_NewCFunctionMagic(ctx, m.fn, m.name, m.length, JS_CFUNC_generic_magic, 0));
+
+    /* 属性：getter/setter 都是"普通 C 函数 + magic"的统一签名（和 element 的访问器一个套路） */
+    auto accessor = [&](const char* name, JSCFunctionMagic* getter, int gmagic, JSCFunctionMagic* setter, int smagic) {
+        JSAtom atom = JS_NewAtom(ctx, name);
+        JS_DefinePropertyGetSet(ctx, proto, atom, JS_NewCFunctionMagic(ctx, getter, name, 0, JS_CFUNC_generic_magic, gmagic),
+                                JS_NewCFunctionMagic(ctx, setter, name, 1, JS_CFUNC_generic_magic, smagic),
+                                JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+        JS_FreeAtom(ctx, atom);
+    };
+    accessor("fillStyle", canvas_get_fill_style, 0, canvas_set_fill_style, 0);
+    accessor("strokeStyle", canvas_get_stroke_style, 0, canvas_set_stroke_style, 0);
+    accessor("lineWidth", canvas_get_number, 0, canvas_set_line_width, 0);
+    accessor("globalAlpha", canvas_get_number, 1, canvas_set_global_alpha, 0);
+    accessor("font", canvas_get_font, 0, canvas_set_font, 0);
+    accessor("textAlign", canvas_get_text_align, 0, canvas_set_text_align, 0);
+    accessor("textBaseline", canvas_get_text_baseline, 0, canvas_set_text_baseline, 0);
+    accessor("lineCap", canvas_get_line_cap, 0, canvas_set_line_cap, 0);
+    accessor("lineJoin", canvas_get_line_join, 0, canvas_set_line_join, 0);
+
+    JS_SetClassProto(ctx, g_canvas_class, proto);
+}
+/* ---------------------------------------------------------------- 事件对象 */
+JSValue event_stop_propagation(JSContext*, JSValueConst, int, JSValueConst*)
+{
+    if(g_engine) g_engine->stop = true;
+    return JS_UNDEFINED;
+}
+
+JSValue event_prevent_default(JSContext*, JSValueConst, int, JSValueConst*)
+{
+    /* 阶段17 第六片：不可取消的事件上 preventDefault 是空操作（浏览器语义） */
+    if(g_engine && g_engine->cancelable) g_engine->prevented = true;
+    return JS_UNDEFINED;
+}
+
+/* ---------------------------------------------------------------- 注册 */
+void define_element_class(JSContext* ctx)
+{
+    JSRuntime* rt = JS_GetRuntime(ctx);
+
+    JS_NewClassID(rt, &g_element_class);
+    JSClassDef def{};
+    def.class_name = "Element";
+    JS_NewClass(rt, g_element_class, &def);
+
+    JSValue proto = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, proto, "getAttribute", JS_NewCFunction(ctx, element_get_attribute, "getAttribute", 1));
+    JS_SetPropertyStr(ctx, proto, "setAttribute", JS_NewCFunction(ctx, element_set_attribute, "setAttribute", 2));
+    JS_SetPropertyStr(ctx, proto, "setAttributeNS",
+                      JS_NewCFunction(ctx, element_set_attribute_ns, "setAttributeNS", 3));
+    JS_SetPropertyStr(ctx, proto, "getAttributeNS",
+                      JS_NewCFunction(ctx, element_get_attribute_ns, "getAttributeNS", 2));
+    JS_SetPropertyStr(ctx, proto, "removeAttributeNS",
+                      JS_NewCFunction(ctx, element_remove_attribute_ns, "removeAttributeNS", 2));
+    JS_SetPropertyStr(ctx, proto, "removeAttribute",
+                      JS_NewCFunction(ctx, element_remove_attribute, "removeAttribute", 1));
+    JS_SetPropertyStr(ctx, proto, "hasAttribute", JS_NewCFunction(ctx, element_has_attribute, "hasAttribute", 1));
+    /* 阶段17 第五片：属性家族 */
+    JS_SetPropertyStr(ctx, proto, "getAttributeNames",
+                      JS_NewCFunction(ctx, element_get_attribute_names, "getAttributeNames", 0));
+    JS_SetPropertyStr(ctx, proto, "toggleAttribute",
+                      JS_NewCFunction(ctx, element_toggle_attribute, "toggleAttribute", 1));
+    JS_SetPropertyStr(ctx, proto, "insertAdjacentHTML",
+                      JS_NewCFunction(ctx, element_insert_adjacent_html, "insertAdjacentHTML", 2));
+    JS_SetPropertyStr(ctx, proto, "insertAdjacentText",
+                      JS_NewCFunction(ctx, element_insert_adjacent_text, "insertAdjacentText", 2));
+    JS_SetPropertyStr(ctx, proto, "insertAdjacentElement",
+                      JS_NewCFunction(ctx, element_insert_adjacent_element,
+                                      "insertAdjacentElement", 2));
+    JS_SetPropertyStr(ctx, proto, "addEventListener",
+                      JS_NewCFunction(ctx, element_add_event_listener, "addEventListener", 2));
+    JS_SetPropertyStr(ctx, proto, "removeEventListener",
+                      JS_NewCFunction(ctx, element_remove_event_listener, "removeEventListener", 2));
+    /* 阶段17 第六片：dispatchEvent（同步派发 + 结束跑一次微任务检查点） */
+    JS_SetPropertyStr(ctx, proto, "dispatchEvent",
+                      JS_NewCFunction(ctx, element_dispatch_event, "dispatchEvent", 1));
+    JS_SetPropertyStr(ctx, proto, "click", JS_NewCFunction(ctx, element_click, "click", 0));
+    /* 阶段12 第二片：焦点（method，不是属性） */
+    JS_SetPropertyStr(ctx, proto, "focus", JS_NewCFunction(ctx, element_focus, "focus", 0));
+    JS_SetPropertyStr(ctx, proto, "blur", JS_NewCFunction(ctx, element_blur, "blur", 0));
+    /* 阶段16 第二片：选区（method，与 selectionStart/selectionEnd 两个访问器配套） */
+    JS_SetPropertyStr(ctx, proto, "setSelectionRange",
+                      JS_NewCFunction(ctx, element_set_selection_range, "setSelectionRange", 2));
+    JS_SetPropertyStr(ctx, proto, "select", JS_NewCFunction(ctx, element_select, "select", 0));
+    /* 阶段14：`<canvas>` 的 2D 上下文。非 canvas 元素、非 "2d" 类型都返回 null */
+    JS_SetPropertyStr(ctx, proto, "getContext", JS_NewCFunction(ctx, element_get_context, "getContext", 1));
+
+    /* 阶段17 第二片：节点增删改查（探路 Vue 的第一道门就是这一组） */
+    JS_SetPropertyStr(ctx, proto, "appendChild", JS_NewCFunction(ctx, element_append_child, "appendChild", 1));
+    JS_SetPropertyStr(ctx, proto, "before", JS_NewCFunction(ctx, element_before, "before", 1));
+    JS_SetPropertyStr(ctx, proto, "after", JS_NewCFunction(ctx, element_after, "after", 1));
+    JS_SetPropertyStr(ctx, proto, "insertBefore",
+                      JS_NewCFunction(ctx, element_insert_before, "insertBefore", 2));
+    JS_SetPropertyStr(ctx, proto, "removeChild", JS_NewCFunction(ctx, element_remove_child, "removeChild", 1));
+    JS_SetPropertyStr(ctx, proto, "replaceChild",
+                      JS_NewCFunction(ctx, element_replace_child, "replaceChild", 2));
+    JS_SetPropertyStr(ctx, proto, "cloneNode", JS_NewCFunction(ctx, element_clone_node, "cloneNode", 1));
+
+    /* 阶段17 第四片：查询与几何 */
+    JS_SetPropertyStr(ctx, proto, "querySelector",
+                      JS_NewCFunction(ctx, element_query_selector, "querySelector", 1));
+    JS_SetPropertyStr(ctx, proto, "querySelectorAll",
+                      JS_NewCFunction(ctx, element_query_selector_all, "querySelectorAll", 1));
+    JS_SetPropertyStr(ctx, proto, "getElementsByTagName",
+                      JS_NewCFunction(ctx, element_get_elements_by_tag, "getElementsByTagName", 1));
+    JS_SetPropertyStr(ctx, proto, "getElementsByClassName",
+                      JS_NewCFunction(ctx, element_get_elements_by_class, "getElementsByClassName", 1));
+    JS_SetPropertyStr(ctx, proto, "matches", JS_NewCFunction(ctx, element_matches, "matches", 1));
+    JS_SetPropertyStr(ctx, proto, "closest", JS_NewCFunction(ctx, element_closest, "closest", 1));
+    JS_SetPropertyStr(ctx, proto, "getBoundingClientRect",
+                      JS_NewCFunctionMagic(ctx, element_get_bounding_rect, "getBoundingClientRect", 0,
+                                           JS_CFUNC_generic_magic, 0));
+    JS_SetPropertyStr(ctx, proto, "getClientRects",
+                      JS_NewCFunctionMagic(ctx, element_get_client_rects, "getClientRects", 0,
+                                           JS_CFUNC_generic_magic, 0));
+    JS_SetPropertyStr(ctx, proto, "scrollIntoView",
+                      JS_NewCFunctionMagic(ctx, element_scroll_into_view, "scrollIntoView", 1,
+                                           JS_CFUNC_generic_magic, 0));
+
+    /* 这些访问器都带 magic 形参（统一签名，方便以后按索引扩展），所以必须用
+     * JS_NewCFunctionMagic + JS_CFUNC_generic_magic 注册，不能直接用 JS_NewCFunction。 */
+    auto make_fn = [&](JSCFunctionMagic* fn, const char* name, int length, int magic = 0) {
+        return JS_NewCFunctionMagic(ctx, fn, name, length, JS_CFUNC_generic_magic, magic);
+    };
+    auto define_accessor = [&](const char* name, JSCFunctionMagic* getter, JSCFunctionMagic* setter,
+                               int magic = 0) {
+        JSAtom atom = JS_NewAtom(ctx, name);
+        JS_DefinePropertyGetSet(ctx, proto, atom, make_fn(getter, name, 0, magic),
+                                setter ? make_fn(setter, name, 1, magic) : JS_UNDEFINED,
+                                JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+        JS_FreeAtom(ctx, atom);
+    };
+    define_accessor("id", element_get_id, element_set_id);
+    define_accessor("className", element_get_class, element_set_class);
+    define_accessor("textContent", element_get_text, element_set_text);
+    define_accessor("innerText", element_get_text, element_set_text);
+    define_accessor("tagName", element_get_tag, nullptr);
+    define_accessor("contentEditable", element_get_content_editable, nullptr);
+    define_accessor("isContentEditable", element_is_content_editable, nullptr);
+    define_accessor("tabIndex", element_get_tab_index, element_set_tab_index);
+    define_accessor("style", element_get_style, nullptr);
+    /* 阶段7：文档滚动位置（只有 documentElement / body 上有意义，其他元素读到 0） */
+    define_accessor("scrollTop", element_get_scroll_top, element_set_scroll_top);
+    define_accessor("scrollLeft", element_get_scroll_left, element_set_scroll_left);
+    /* 阶段11：几何（只读）。编号即 js_dom.h 的 js_metric，必须与宿主侧一致 */
+    define_accessor("clientWidth", element_get_metric, nullptr, mini_ele::js_metric_client_width);
+    define_accessor("clientHeight", element_get_metric, nullptr, mini_ele::js_metric_client_height);
+    define_accessor("scrollWidth", element_get_metric, nullptr, mini_ele::js_metric_scroll_width);
+    define_accessor("scrollHeight", element_get_metric, nullptr, mini_ele::js_metric_scroll_height);
+    define_accessor("offsetLeft", element_get_metric, nullptr, mini_ele::js_metric_offset_left);
+    define_accessor("offsetTop", element_get_metric, nullptr, mini_ele::js_metric_offset_top);
+    define_accessor("offsetWidth", element_get_metric, nullptr, mini_ele::js_metric_offset_width);
+    define_accessor("offsetHeight", element_get_metric, nullptr, mini_ele::js_metric_offset_height);
+    /* 阶段17 第九片：offsetParent（近似：最近的祖先元素） */
+    define_accessor("offsetParent", element_get_offset_parent, nullptr);
+    /* 阶段12 第三片：输入框的值与光标（普通元素读 value 是空串、写 value 是空操作） */
+    define_accessor("value", element_get_value, element_set_value);
+    define_accessor("checked", element_get_checked, element_set_checked);
+    define_accessor("defaultChecked", element_get_default_checked, element_set_default_checked);
+    define_accessor("files", element_get_files, nullptr);
+    define_accessor("type", element_get_type_attr, element_set_type_attr);
+    define_accessor("selectionStart", element_get_selection_start, element_set_selection_start);
+    define_accessor("selectionEnd", element_get_selection_end, element_set_selection_end);
+
+    /* 阶段17 第二十三片：href / rel / src 反射到属性（见 element_get_reflected_attr）。 */
+    define_accessor("href", element_get_reflected_attr, element_set_reflected_attr, 0);
+    define_accessor("rel", element_get_reflected_attr, element_set_reflected_attr, 1);
+    define_accessor("src", element_get_reflected_attr, element_set_reflected_attr, 2);
+    define_accessor("naturalWidth", element_get_image_metric, nullptr, 0);
+    define_accessor("naturalHeight", element_get_image_metric, nullptr, 1);
+    define_accessor("complete", element_get_image_metric, nullptr, 3);
+    /* 阶段17 第五十三片续：img.width / height（写入反射到属性并触发重排） */
+    define_accessor("width", element_get_dimension, element_set_dimension, 0);
+    define_accessor("height", element_get_dimension, element_set_dimension, 1);
+
+    /* 浏览器元素原型上每个事件都有一个 `on<type>` 槽位。React 用
+     * `'oninput' in div` 探测是否支持 input 事件，探不到就退回 IE 的 keyup 轮询，
+     * 导致脚本 `dispatchEvent(new Event('input'))` 不会被 onChange 收到。 */
+    {
+        static const char* k_handler_slots[] = {
+            "oninput", "onchange", "onclick", "ondblclick", "onkeydown", "onkeyup", "onkeypress",
+            "onfocus", "onblur", "onfocusin", "onfocusout", "onsubmit", "onreset", "onload",
+            "onerror", "onscroll", "onmouseover", "onmouseout", "onmouseenter", "onmouseleave",
+            "onmousedown", "onmouseup", "onmousemove", "onwheel", "onpointerdown", "onpointerup",
+            "onpointermove", "onpointercancel", "onpointerover", "onpointerout", "onpointerenter",
+            "onpointerleave", "ondragstart", "ondragend", "ondragover", "ondragleave", "ondrop",
+            "ondragenter", "ontouchstart", "ontouchend", "ontouchmove", "ontouchcancel",
+            "onpaste", "oncopy", "oncut", "oncompositionstart", "oncompositionend",
+            "onanimationstart", "onanimationend", "onanimationiteration", "ontransitionend",
+            "oncontextmenu", "onauxclick", "oninvalid", "onselect", "onselectionchange",
+            "onbeforeinput", "onpopstate", "onhashchange", "onmessage", "onresize",
+        };
+        for(const char* name : k_handler_slots) JS_SetPropertyStr(ctx, proto, name, JS_NULL);
+    }
+
+    /* 阶段17 第二片：节点关系 / 类型 / 内容（magic 即"取哪个字段"，与 element_get_relation 对齐） */
+    define_accessor("parentNode", element_get_relation, nullptr, 0);
+    /* 浏览器给"父元素"单独一个名字；Element Plus 的弹窗锁滚动直接写
+     * `t.value.parentElement.scrollTop`，缺它就是一个未处理拒绝。 */
+    define_accessor("parentElement", element_get_parent_element, nullptr, 0);
+    define_accessor("firstChild", element_get_relation, nullptr, 1);
+    define_accessor("lastChild", element_get_relation, nullptr, 2);
+    define_accessor("nextSibling", element_get_relation, nullptr, 3);
+    define_accessor("previousSibling", element_get_relation, nullptr, 4);
+    define_accessor("firstElementChild", element_get_element_sibling, nullptr, 0);
+    define_accessor("lastElementChild", element_get_element_sibling, nullptr, 1);
+    define_accessor("nextElementSibling", element_get_element_sibling, nullptr, 2);
+    define_accessor("previousElementSibling", element_get_element_sibling, nullptr, 3);
+    define_accessor("ownerDocument", element_get_owner_document, nullptr, 0);
+    define_accessor("childNodes", element_get_child_list, nullptr, 0);
+    define_accessor("children", element_get_child_list, nullptr, 1);
+    define_accessor("nodeType", element_get_node_type, nullptr, 0);
+    define_accessor("isConnected", element_get_is_connected, nullptr, 0);
+    define_accessor("nodeName", element_get_node_name, nullptr, 0);
+    define_accessor("nodeValue", element_get_node_value, element_set_node_value, 0);
+    define_accessor("innerHTML", element_get_inner_html, element_set_inner_html, 0);
+    define_accessor("outerHTML", element_get_outer_html, element_set_outer_html, 0);
+    /* 阶段17 第五片：属性家族的三个视图 */
+    define_accessor("classList", element_get_class_list, nullptr, 0);
+    define_accessor("dataset", element_get_dataset, nullptr, 0);
+    define_accessor("attributes", element_get_attributes, nullptr, 0);
+    define_accessor("content", element_get_content, nullptr, 0);
+
+    JS_SetPropertyStr(ctx, proto, "contains",
+                      JS_NewCFunction(ctx, element_contains, "contains", 1));
+    JS_SetPropertyStr(ctx, proto, "isSameNode",
+                      JS_NewCFunction(ctx, element_is_same_node, "isSameNode", 1));
+    JS_SetPropertyStr(ctx, proto, "getRootNode",
+                      JS_NewCFunction(ctx, element_get_root_node, "getRootNode", 0));
+
+    /* 浏览器里 `Object.prototype.toString.call(el)` 是 "[object Element]"。
+     * Tippy 的 getTargets 用它判断"传进来的是元素还是选择器字符串"，返回 "Object"
+     * 会把元素当选择器塞进 document.querySelectorAll，触发一串解析失败。 */
+    if(true)
+    {
+        JSValue global = JS_GetGlobalObject(ctx);
+        JSValue sym_ctor = JS_GetPropertyStr(ctx, global, "Symbol");
+        JSValue tag_sym  = JS_GetPropertyStr(ctx, sym_ctor, "toStringTag");
+        JSAtom  tag_atom = JS_ValueToAtom(ctx, tag_sym);
+        if(tag_atom != JS_ATOM_NULL)
+        {
+            JS_DefinePropertyValue(ctx, proto, tag_atom, JS_NewString(ctx, "Element"),
+                                   JS_PROP_C_W_E);
+            JS_FreeAtom(ctx, tag_atom);
+        }
+        JS_FreeValue(ctx, tag_sym);
+        JS_FreeValue(ctx, sym_ctor);
+        JS_FreeValue(ctx, global);
+    }
+
+    JS_SetClassProto(ctx, g_element_class, proto);
+}
+
+void define_style_class(JSContext* ctx)
+{
+    JSRuntime* rt = JS_GetRuntime(ctx);
+
+    JS_NewClassID(rt, &g_style_class);
+    JSClassDef def{};
+    def.class_name = "CSSStyleDeclaration";
+    JS_NewClass(rt, g_style_class, &def);
+
+    JSValue proto = JS_NewObject(ctx);
+    for(int i = 0; i < kCssPropCount; i++)
+    {
+        JSAtom atom = JS_NewAtom(ctx, kCssProps[i].js_name);
+        JS_DefinePropertyGetSet(ctx, proto, atom,
+                                JS_NewCFunctionMagic(ctx, style_get, kCssProps[i].js_name, 0, JS_CFUNC_generic_magic, i),
+                                JS_NewCFunctionMagic(ctx, style_set, kCssProps[i].js_name, 1, JS_CFUNC_generic_magic, i),
+                                JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+        JS_FreeAtom(ctx, atom);
+    }
+    JS_SetPropertyStr(ctx, proto, "setProperty", JS_NewCFunction(ctx, style_set_property_fn, "setProperty", 2));
+
+    JSAtom css_text = JS_NewAtom(ctx, "cssText");
+    JS_DefinePropertyGetSet(ctx, proto, css_text,
+                            JS_NewCFunctionMagic(ctx, style_get_css_text, "cssText", 0, JS_CFUNC_generic_magic, 0),
+                            JS_NewCFunctionMagic(ctx, style_set_css_text, "cssText", 1, JS_CFUNC_generic_magic, 0),
+                            JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+    JS_FreeAtom(ctx, css_text);
+
+    JS_SetClassProto(ctx, g_style_class, proto);
+}
+
+/* ---------------------------------------------------------------- 脚本收集 */
+struct script_block
+{
+    std::string code;       /* 内联脚本的源码（外链留空） */
+    std::string src;        /* 阶段17：<script src> 的地址（原样，未解析） */
+    bool        external = false;
+    bool        module   = false; /* type="module"：阶段17 第三片接上了（deferred + 静态 import） */
+    bool        importmap = false; /* 阶段17 第七片：type="importmap"（裸模块名映射表，只解析不执行） */
+};
+
+void collect_scripts(lxb_dom_node_t* node, std::vector<script_block>& out)
+{
+    if(!node) return;
+    for(lxb_dom_node_t* child = node->first_child; child; child = child->next)
+    {
+        if(lxb_dom_element_t* element = as_element(child))
+        {
+            size_t            len  = 0;
+            const lxb_char_t* name = lxb_dom_element_local_name(element, &len);
+            if(name && len == 6 && std::strcmp(reinterpret_cast<const char*>(name), "script") == 0)
+            {
+                script_block block;
+                block.src      = get_attr_string(element, "src");
+                block.external = !block.src.empty();
+                std::string type = get_attr_string(element, "type");
+                /* 大小写不敏感地认 module（浏览器那边 type 是 ASCII 不敏感） */
+                block.module = type.size() == 6 &&
+                               (type[0] == 'm' || type[0] == 'M') &&
+                               std::strcmp(type.c_str() + 1, "odule") == 0;
+                /* 阶段17 第七片：importmap 同样按文档顺序收进来（内容不执行，解析成映射表） */
+                block.importmap = type.size() == 9 &&
+                                  (type[0] == 'i' || type[0] == 'I') &&
+                                  std::strcmp(type.c_str() + 1, "mportmap") == 0;
+                if(!block.external)
+                {
+                    /* 阶段8 收尾修：零分配读取（每调一次 text_content 就在 DOM 池里留一块） */
+                    std::string code;
+                    mini_ele::lexbor_node_text(child, code);
+                    block.code = code;
+                }
+                out.push_back(block);
+                continue; /* script 里不再往下找嵌套 script */
+            }
+        }
+        collect_scripts(child, out);
+    }
+}
+/* 阶段17：<script src> 的相对地址解析到页面目录（ESM 的模块名也以它为基准）。
+ * host->page_url 给的是 "file:///C:/dir/"（页面层统一这么造），这里只服**本地**脚本；
+ * http(s) 一律拒绝——网络脚本要另立一片（缓存、超时、执行顺序、失败回退都得先定），先不混进来。 */
+static std::string script_base_dir(js_engine* engine)
+{
+    std::string dir;
+    if(engine && engine->host && engine->host->page_url)
+    {
+        char buf[2048] = {0};
+        engine->host->page_url(engine->host->user, buf, (int) sizeof buf);
+        dir = buf;
+        if(dir.compare(0, 8, "file:///") == 0) dir = dir.substr(8);
+        while(!dir.empty() && (dir.back() == '/' || dir.back() == '\\')) dir.pop_back();
+    }
+    if(!dir.empty())
+    {
+        /* 阶段17 第三片：页面目录可能是相对的（CLI 传 ..\tests\x.html 时就是这样），
+         * 而 ESM 的模块名必须是绝对路径（QuickJS 拿它当模块缓存的键，且 loader 要用它直接读文件）。
+         * 这里一次性折成绝对路径；不改页面层算 base_dir 的口径（R2：身份只在一处定义）。 */
+        const bool http_dir = dir.compare(0, 7, "http://") == 0 || dir.compare(0, 8, "https://") == 0;
+        const bool absolute = (dir.size() >= 2 && std::isalpha((unsigned char) dir[0]) && dir[1] == ':') ||
+                              dir[0] == '/' || dir[0] == '\\';
+        if(!absolute && !http_dir)
+        {
+            char full[2048] = {0};
+            if(_fullpath(full, dir.c_str(), (int) sizeof full) != nullptr) dir = full;
+        }
+        for(auto& c : dir)
+            if(c == '\\') c = '/';
+    }
+    return dir;
+}
+
+/* ================================================================
+ * 阶段17 第三片：ESM（<script type="module"> + 静态 import）
+ *
+ * 三条通道的定位（"兼容性最好"的那一组）：
+ *   classic <script>       —— 全局作用域、按文档顺序当场执行（阶段17 第一片已有）
+ *   <script type="module"> —— 严格模式、deferred（全部排在 classic 之后）、支持静态 import
+ *   UMD / CJS 产物         —— 浏览器里本来就落到全局那一支（stage17 第二片已实测）
+ *
+ * 本片只做"本地文件 + 静态 import"这一档，明确不做：网络模块、动态 import()、
+ * import map（裸模块名）、JSON/文本 import attributes、顶层 await。
+ * 网络模块与裸模块名各留一条明确异常，不许静默失败——那会变成"页面全白、没有一行日志"。
+ *
+ * 模块名就是**绝对路径（正斜杠）**，比如 `C:/proj/tests/vendor/vue.esm-browser.prod.js`：
+ * QuickJS 用它做模块缓存的键，绝对路径天然唯一，也不需要额外的 normalize 状态。
+ * ================================================================ */
+
+/* 反斜杠统一成正斜杠（模块名只在这里用，不碰真实文件系统路径） */
+static std::string path_forward(std::string p)
+{
+    for(auto& c : p) if(c == '\\') c = '/';
+    return p;
+}
+
+/* 折叠 "." / ".." / 重复斜杠；盘符与第一个目录段保持原样 */
+static std::string path_normalize(const std::string& in)
+{
+    std::string p = path_forward(in);
+    std::vector<std::string> segs;
+    std::string prefix;
+    size_t      i = 0;
+    if(p.size() >= 3 && std::isalpha((unsigned char) p[0]) && p[1] == ':' && p[2] == '/')
+    {
+        prefix = p.substr(0, 3); /* "C:/" */
+        i      = 3;
+    }
+    else if(!p.empty() && p[0] == '/')
+    {
+        prefix = "/";
+        i      = 1;
+    }
+    for(; i <= p.size();)
+    {
+        size_t next = p.find('/', i);
+        if(next == std::string::npos) next = p.size();
+        std::string seg = p.substr(i, next - i);
+        if(seg.empty() || seg == ".") { /* 跳过 */ }
+        else if(seg == "..")
+        {
+            if(!segs.empty()) segs.pop_back();
+        }
+        else segs.push_back(seg);
+        if(next == p.size()) break;
+        i = next + 1;
+    }
+    std::string out = prefix;
+    for(size_t k = 0; k < segs.size(); k++)
+    {
+        if(k) out += "/";
+        out += segs[k];
+    }
+    return out;
+}
+
+/* "C:/a/b.js" → "C:/a"；没有目录段时返回原串（调用方再兜底） */
+static std::string path_dirname(const std::string& file)
+{
+    std::string f = path_forward(file);
+    size_t      pos = f.rfind('/');
+    if(pos == std::string::npos) return f;
+    if(pos == 2 && f.size() >= 3 && f[1] == ':') return f.substr(0, 3); /* "C:/" */
+    return f.substr(0, pos);
+}
+
+/* base_dir + spec → 绝对路径（绝对 spec 原样穿过，file:/// 剥壳） */
+static std::string path_resolve(const std::string& base_dir, const std::string& spec)
+{
+    std::string s = spec;
+    if(s.compare(0, 8, "file:///") == 0) s = s.substr(8);
+    else if(s.compare(0, 7, "file://") == 0) s = s.substr(7);
+    const bool absolute = (!s.empty() && (s[0] == '/' || s[0] == '\\')) ||
+                          (s.size() >= 2 && std::isalpha((unsigned char) s[0]) && s[1] == ':');
+    if(absolute) return path_normalize(s);
+    std::string dir = path_forward(base_dir);
+    if(dir.empty()) return path_normalize(s);
+    return path_normalize(dir + "/" + s);
+}
+
+/* 判"是不是 URL 式 specifier"（http/https/其它协议），loader 与 normalize 共用 */
+static bool spec_is_url(const std::string& s)
+{
+    size_t p = s.find("://");
+    return p != std::string::npos && p > 0;
+}
+
+/* 裸模块名（"vue"、"lodash/x"）：浏览器要 import map 才认，这里明确拒绝 */
+static bool spec_is_bare(const std::string& s)
+{
+    if(s.empty() || s[0] == '.' || s[0] == '/' || s[0] == '\\') return false;
+    if(s.size() >= 2 && std::isalpha((unsigned char) s[0]) && s[1] == ':') return false;
+    return !spec_is_url(s);
+}
+
+/* 阶段17 第七片：`<script type="importmap">` 的解析。
+ * 第八片补上 `scopes`：键按**页面目录**折成绝对前缀（与浏览器把 scope 键当 URL 解析同义），
+ * 留着给"引用方模块 URL 最长前缀匹配"用；值仍是原文，解析到绝对路径交给 path_resolve。 */
+static void parse_import_map(js_engine* engine, const std::string& json)
+{
+    if(!engine || !engine->ctx || json.empty()) return;
+    JSContext* ctx    = engine->ctx;
+    JSValue    parsed = JS_ParseJSON(ctx, json.c_str(), json.size(), "<importmap>");
+    if(JS_IsException(parsed))
+    {
+        JSValue e = JS_GetException(ctx);
+        std::fprintf(stderr, "[js] import map 解析失败：%s\n", js_exception_text(ctx, e).c_str());
+        JS_FreeValue(ctx, e);
+        return;
+    }
+
+    /* 一张表读成 "键 → 值"（imports 与 scopes 里的子表共用）。
+     * 值在这里就按**页面目录**折成绝对路径：浏览器解析 import map 用的是文档 base URL，
+     * 不是引用方模块的目录——映射值写 "./x.js" 就永远是相对页面那一份。 */
+    const std::string page_dir = script_base_dir(engine);
+    auto read_table = [ctx, page_dir](JSValue obj, std::map<std::string, std::string>& out) {
+        if(!JS_IsObject(obj)) return;
+        JSPropertyEnum* tab = nullptr;
+        uint32_t        n   = 0;
+        if(JS_GetOwnPropertyNames(ctx, &tab, &n, obj, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0)
+        {
+            for(uint32_t i = 0; i < n; i++)
+            {
+                JSValue name = JS_AtomToString(ctx, tab[i].atom);
+                if(!JS_IsException(name))
+                {
+                    std::string key = js_to_string(ctx, name);
+                    JSValue     v   = JS_GetProperty(ctx, obj, tab[i].atom);
+                    if(JS_IsString(v))
+                    {
+                        std::string value = js_to_string(ctx, v);
+                        if(!key.empty() && !value.empty())
+                            out[key] = path_forward(path_resolve(page_dir, value));
+                    }
+                    JS_FreeValue(ctx, v);
+                }
+                JS_FreeValue(ctx, name);
+            }
+            for(uint32_t i = 0; i < n; i++) JS_FreeAtom(ctx, tab[i].atom);
+            js_free(ctx, tab);
+        }
+    };
+
+    JSValue imports = JS_GetPropertyStr(ctx, parsed, "imports");
+    read_table(imports, engine->import_map);
+    JS_FreeValue(ctx, imports);
+
+    JSValue scopes = JS_GetPropertyStr(ctx, parsed, "scopes");
+    if(JS_IsObject(scopes))
+    {
+        JSPropertyEnum* tab = nullptr;
+        uint32_t        n   = 0;
+        if(JS_GetOwnPropertyNames(ctx, &tab, &n, scopes, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0)
+        {
+            const std::string page_dir = script_base_dir(engine);
+            for(uint32_t i = 0; i < n; i++)
+            {
+                JSValue name = JS_AtomToString(ctx, tab[i].atom);
+                if(!JS_IsException(name))
+                {
+                    std::string scope = js_to_string(ctx, name);
+                    JSValue     table = JS_GetProperty(ctx, scopes, tab[i].atom);
+                    if(!scope.empty() && JS_IsObject(table))
+                    {
+                        /* 键可能是 "./sub/" 也可能是绝对路径；统一折成 "…/tests/sub/" */
+                        std::string abs = path_forward(path_resolve(page_dir, scope));
+                        if(!abs.empty() && abs.back() != '/') abs += '/';
+                        std::map<std::string, std::string> sub;
+                        read_table(table, sub);
+                        if(!sub.empty()) engine->import_scopes[abs] = sub;
+                    }
+                    JS_FreeValue(ctx, table);
+                }
+                JS_FreeValue(ctx, name);
+            }
+            for(uint32_t i = 0; i < n; i++) JS_FreeAtom(ctx, tab[i].atom);
+            js_free(ctx, tab);
+        }
+    }
+    JS_FreeValue(ctx, scopes);
+    JS_FreeValue(ctx, parsed);
+    std::fprintf(stderr, "[js] import map：%d 个裸模块名、%d 个 scope 已登记\n",
+                 (int) engine->import_map.size(), (int) engine->import_scopes.size());
+}
+
+/* 一张表里查裸名：精确键优先，其次最长前缀键；找不到给空串 */
+static std::string resolve_map_table(const std::map<std::string, std::string>& table,
+                                     const std::string& spec)
+{
+    auto it = table.find(spec);
+    if(it != table.end()) return it->second;
+
+    std::string best, best_prefix;
+    for(const auto& kv : table)
+    {
+        const std::string& key = kv.first;
+        if(key.size() < 2 || key.back() != '/') continue;
+        if(spec.size() > key.size() && spec.compare(0, key.size(), key) == 0)
+        {
+            if(key.size() > best_prefix.size())
+            {
+                best_prefix = key;
+                best        = kv.second + spec.substr(key.size());
+            }
+        }
+    }
+    return best;
+}
+
+/* 裸模块名 → 实际 spec（阶段17 第八片）：
+ *   1) 先看"引用方模块 URL"落在哪个 scope 里（最长前缀），查该 scope 的 imports；
+ *   2) 没命中再回落顶层 imports。 */
+static std::string resolve_import_map(js_engine* engine, const std::string& spec,
+                                      const std::string& referrer)
+{
+    if(!engine) return std::string();
+    if(!engine->import_scopes.empty() && !referrer.empty())
+    {
+        std::string ref = path_forward(referrer);
+        std::string best_scope;
+        for(const auto& kv : engine->import_scopes)
+        {
+            if(ref.compare(0, kv.first.size(), kv.first) == 0 && kv.first.size() > best_scope.size())
+                best_scope = kv.first;
+        }
+        if(!best_scope.empty())
+        {
+            std::string mapped = resolve_map_table(engine->import_scopes[best_scope], spec);
+            if(!mapped.empty()) return mapped;
+        }
+    }
+    return resolve_map_table(engine->import_map, spec);
+}
+
+
+/* http(s) URL 的相对解析：模块名本身是 URL 时（网络模块），相对 import 要按 URL 规则走，
+ * 不能掉进 path_resolve（那会把 "https://…" 当成文件路径）。只处理 path 段，保留 origin。 */
+static std::string url_resolve(const std::string& base, const std::string& spec)
+{
+    if(spec_is_url(spec)) return spec;
+    size_t scheme = base.find("://");
+    if(scheme == std::string::npos) return spec;
+
+    size_t slash   = base.find('/', scheme + 3);
+    std::string origin = (slash == std::string::npos) ? base : base.substr(0, slash);
+    std::string path   = (slash == std::string::npos) ? "/" : base.substr(slash);
+    size_t q = path.find_first_of("?#");
+    if(q != std::string::npos) path = path.substr(0, q);
+
+    if(!spec.empty() && spec[0] == '/')
+    {
+        path = spec;
+    }
+    else
+    {
+        size_t last = path.rfind('/');
+        path = (last == std::string::npos ? "/" : path.substr(0, last + 1)) + spec;
+    }
+
+    /* 折 "." / ".." / 重复斜杠；不碰 query（模块名不认 query） */
+    std::vector<std::string> segs;
+    std::string              cur;
+    for(size_t i = 0; i <= path.size(); i++)
+    {
+        char c = (i < path.size()) ? path[i] : '/';
+        if(c == '/')
+        {
+            if(cur.empty() || cur == ".") { /* 空段跳过 */ }
+            else if(cur == "..") { if(!segs.empty()) segs.pop_back(); }
+            else segs.push_back(cur);
+            cur.clear();
+        }
+        else cur += c;
+    }
+
+    std::string out = origin + "/";
+    for(size_t i = 0; i < segs.size(); i++)
+    {
+        if(i) out += "/";
+        out += segs[i];
+    }
+    return out;
+}
+
+static char* mini_ele_module_normalize(JSContext* ctx, const char* module_base_name,
+                                       const char* module_name, void* opaque)
+{
+    js_engine*  engine = static_cast<js_engine*>(opaque);
+    std::string spec   = module_name ? module_name : "";
+    std::string base   = module_base_name ? module_base_name : "";
+
+    /* 阶段17 第八片：归一化缓存。键是"引用方 + 原始 spec"，值只存**最终绝对路径**；
+     * 每次仍 js_strdup 一份交出去（QuickJS 会把返回值当自己的内存释放，不能返回同一个指针两次）。 */
+    auto dup_abs = [ctx](const std::string& s) -> char* {
+        char* out = static_cast<char*>(js_malloc(ctx, s.size() + 1));
+        if(!out) return nullptr;
+        std::memcpy(out, s.c_str(), s.size() + 1);
+        return out;
+    };
+    const std::string cache_key = base + "\n" + spec;
+    auto              cached    = engine->module_cache.find(cache_key);
+    if(cached != engine->module_cache.end()) return dup_abs(cached->second);
+
+    if(spec_is_bare(spec))
+    {
+        /* 阶段17 第八片：先问 import map（scopes 按引用方 URL 最长前缀匹配，回落顶层 imports）。
+         * 查到就换成实际 spec 继续往下走（相对写法按页面目录解析）；查不到才报"没有映射"。 */
+        std::string mapped = resolve_import_map(engine, spec, base);
+        if(mapped.empty())
+        {
+            JS_ThrowReferenceError(
+                ctx, "裸模块名「%s」没有映射：请在页面里加 <script type=\"importmap\"> {\"imports\":{\"%s\":\"./实际文件.js\"}} </script>",
+                spec.c_str(), spec.c_str());
+            return nullptr;
+        }
+        spec = mapped;
+        if(spec_is_bare(spec))
+        {
+            JS_ThrowReferenceError(ctx, "import map 把「%s」映到了另一个裸名「%s」，未支持（映射值必须是 ./ 或绝对路径）",
+                                   (module_name ? module_name : ""), spec.c_str());
+            return nullptr;
+        }
+    }
+    /* 阶段17 第九片：网络模块。
+     * 引用方本身是 URL 时，相对 spec 先按 URL 规则折成绝对 URL（不再走文件路径那套）；
+     * spec 是 http(s) 绝对地址时，模块名就是 URL 本身——QuickJS 拿它做缓存键，loader 直接取字节。 */
+    if(spec_is_url(base)) spec = url_resolve(base, spec);
+    if(spec_is_url(spec) && spec.compare(0, 5, "file:") != 0)
+    {
+        engine->module_cache[cache_key] = spec;
+        return dup_abs(spec);
+    }
+
+    std::string dir = base.empty() ? script_base_dir(engine) : path_dirname(base);
+    std::string abs = path_resolve(dir, spec);
+    engine->module_cache[cache_key] = abs;
+    return dup_abs(abs);
+}
+
+/* 阶段17 第九片：脚本 / 模块取字节。http(s) 走 WinHTTP（net_win.h 的现成入口），
+ * 其余仍按本地文件读——两条路都交回 malloc 的 buffer，由调用方 mini_ele_bytes_free。 */
+static int fetch_script_bytes(const std::string& base_dir, const std::string& url, char** out_body, int* out_len,
+                              char* err, int errcap)
+{
+    *out_body = nullptr;
+    *out_len  = 0;
+    int   status  = 0;
+    char* headers = nullptr;
+    std::string target = url;
+    const bool http_base = base_dir.compare(0, 7, "http://") == 0 || base_dir.compare(0, 8, "https://") == 0;
+    if(http_base && !spec_is_url(target))
+    {
+        /* 阶段37：HTTP 文档里的 <script src="app.js"> 先按文档 URL 折成
+         * 绝对地址，再走 WinHTTP；本地文档仍走下面的文件读取。 */
+        target = url_resolve(base_dir + "/", target);
+    }
+    if(target.compare(0, 7, "http://") == 0 || target.compare(0, 8, "https://") == 0)
+    {
+        int rc = mini_ele_http_request(target.c_str(), "GET", nullptr, nullptr, 0, 15000, out_body, out_len,
+                                       &status, &headers, nullptr, err, errcap);
+        if(headers) mini_ele_bytes_free(headers);
+        /* 浏览器口径：非 2xx 不执行脚本（否则 404 页的 HTML 会被当 JS 编译，只剩一行语法错）。 */
+        if(rc == 0 && (status < 200 || status >= 300))
+        {
+            if(*out_body) mini_ele_bytes_free(*out_body);
+            *out_body = nullptr;
+            *out_len  = 0;
+            std::snprintf(err, (size_t) errcap, "HTTP %d（脚本未执行）", status);
+            return -1;
+        }
+        return rc;
+    }
+    return mini_ele_file_request(base_dir.c_str(), url.c_str(), out_body, out_len, &status, &headers, err, errcap);
+}
+
+/* 模块加载：把绝对路径读成源码，编译成 JSModuleDef（与 quickjs-libc 的 js_module_load 同款流程） */
+static JSModuleDef* mini_ele_module_load(JSContext* ctx, const char* module_name, void* opaque)
+{
+    (void) opaque;
+    std::string name = module_name ? module_name : "";
+    /* 动态 import("\/static\/...") 走的是 QuickJS 的 import() 路径，不经过下面的
+     * module_resolve，模块名就是原样的站根路径。这里按页面目录补一下，否则 loader 把
+     * 单个前导 "/" 当成相对路径、base_dir 为空直接报错，整个路由 chunk 永不落地。 */
+    if(!name.empty() && (name[0] == '/' || name[0] == '\\') && g_engine)
+    {
+        char buf[2048] = {0};
+        if(g_engine->host && g_engine->host->page_url)
+            g_engine->host->page_url(g_engine->host->user, buf, (int) sizeof buf);
+        std::string page = buf;
+        if(spec_is_url(page))
+        {
+            /* 阶段41：网络文档里的根路径模块（动态 import("/static/...")）按 URL 解析到
+             * origin，而不是拼到页面目录后面——否则 "http://host/app/x.html" 会得到
+             * "http://host/app/static/..."，路径多一层。 */
+            name = url_resolve(page, name);
+        }
+        else
+        {
+            std::string dir = script_base_dir(g_engine);
+            if(!dir.empty()) name = dir + name;
+        }
+    }
+
+    /* 规范化之后再查重：同一份文件换个写法不该编译第二遍 */
+    if(g_engine)
+    {
+        auto it = g_engine->module_defs.find(name);
+        if(it != g_engine->module_defs.end()) return it->second;
+    }
+
+    char* body     = nullptr;
+    int   len      = 0;
+    char  err[512] = {0};
+    std::fprintf(stderr, "[mod] load %s\n", name.c_str());
+    int   rc = fetch_script_bytes("", name, &body, &len, err, (int) sizeof err);
+    if(rc != 0 || !body)
+    {
+        if(body) mini_ele_bytes_free(body);
+        JS_ThrowReferenceError(ctx, "模块读取失败（%s）：%s", name.c_str(), err[0] ? err : "未知原因");
+        return nullptr;
+    }
+    std::string code(body, (size_t) len);
+    mini_ele_bytes_free(body);
+    if(code.empty())
+    {
+        JS_ThrowReferenceError(ctx, "模块是空文件（%s）", name.c_str());
+        return nullptr;
+    }
+
+    JSValue val = JS_Eval(ctx, code.c_str(), code.size(), name.c_str(),
+                          JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    if(JS_IsException(val))
+    {
+        JSValue exception = JS_GetException(ctx);
+        std::fprintf(stderr, "[js] 模块编译失败（%s，%zu 字节）：%s\n", name.c_str(),
+                     code.size(), js_to_string(ctx, exception).c_str());
+        JS_FreeValue(ctx, exception);
+        return nullptr; /* 异常已挂在 ctx 上，交给上层打日志 */
+    }
+    JSModuleDef* m = static_cast<JSModuleDef*>(JS_VALUE_GET_PTR(val));
+    JS_FreeValue(ctx, val); /* 模块已被引用计数持有，这里只丢这个句柄（libc 同款注释） */
+    if(g_engine) g_engine->module_defs[name] = m;
+    return m;
+}
+
+/* ---------------------------------------------------------------- 阶段13 第一片：localStorage
+ * 分工：**格式归 JS 层，落盘归页面层**。页面层只拿到一串字节（storage_read / storage_write），
+ * 不认识键值对、也不知道格式——以后换存储位置（从 %LOCALAPPDATA% 换到页面同级目录）
+ * 或者换容器格式，只改这一层。
+ *
+ * 格式（v1，纯文本、逐行）：
+ *   webglance-storage 1
+ *   k:<转义后的 key>
+ *   v:<转义后的 value>
+ *   …（重复）
+ * 转义只处理三个字符：`\` → `\\`、换行 → `\n`、回车 → `\r`。够用了——真正需要二进制/JSON
+ * 的内容由页面自己字符串化后再存。内部用 std::map，所以 `key(n)` 按**字典序**返回；
+ * 浏览器是插入序，这一点本工程不模仿（R39 记一笔）。 */
+static const int kStorageCap = 64 * 1024; /* 一页一个库，64 KB 上限 */
+
+static std::string store_escape(const std::string& s)
+{
+    std::string out;
+    out.reserve(s.size() + 8);
+    for(size_t i = 0; i < s.size(); i++)
+    {
+        switch(s[i])
+        {
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        default: out += s[i];
+        }
+    }
+    return out;
+}
+
+static bool store_unescape(const std::string& s, std::string* out)
+{
+    out->clear();
+    out->reserve(s.size());
+    for(size_t i = 0; i < s.size(); i++)
+    {
+        if(s[i] != '\\')
+        {
+            *out += s[i];
+            continue;
+        }
+        if(++i >= s.size()) return false;
+        switch(s[i])
+        {
+        case 'n': *out += '\n'; break;
+        case 'r': *out += '\r'; break;
+        case '\\': *out += '\\'; break;
+        default: return false; /* 不认识的转义：整条当坏数据处理 */
+        }
+    }
+    return true;
+}
+
+static std::string storage_serialize(const std::map<std::string, std::string>& m)
+{
+    std::string text = "webglance-storage 1\n";
+    for(const auto& kv : m)
+    {
+        text += "k:" + store_escape(kv.first) + "\n";
+        text += "v:" + store_escape(kv.second) + "\n";
+    }
+    return text;
+}
+
+static void storage_parse(const std::string& text, std::map<std::string, std::string>* m)
+{
+    m->clear();
+    std::vector<std::string> lines;
+    std::string cur;
+    for(size_t i = 0; i < text.size(); i++)
+    {
+        if(text[i] == '\n')
+        {
+            lines.push_back(cur);
+            cur.clear();
+        }
+        else cur += text[i];
+    }
+    if(!cur.empty()) lines.push_back(cur);
+
+    if(lines.empty() || lines[0].compare(0, 17, "webglance-storage") != 0)
+    {
+        if(!text.empty()) std::fprintf(stderr, "[storage] 文件头不认识，按空库处理\n");
+        return;
+    }
+    std::string key, value;
+    bool        have_key = false;
+    for(size_t i = 1; i < lines.size(); i++)
+    {
+        const std::string& ln = lines[i];
+        if(ln.size() < 2 || ln[1] != ':') continue;
+        std::string body;
+        if(!store_unescape(ln.substr(2), &body))
+        {
+            std::fprintf(stderr, "[storage] 转义坏了，跳过一条\n");
+            continue;
+        }
+        if(ln[0] == 'k')
+        {
+            key      = body;
+            have_key = true;
+        } else if(ln[0] == 'v' && have_key)
+        {
+            (*m)[key] = body;
+            have_key  = false;
+        }
+    }
+}
+
+static void storage_persist(js_engine* e)
+{
+    if(!e) return;
+    std::string text = storage_serialize(e->storage);
+    if(!e->host || !e->host->storage_write)
+    {
+        std::fprintf(stderr, "[storage] 没有落盘钩子，改动只在内存里\n");
+        return;
+    }
+    if(!e->host->storage_write(e->host->user, text.c_str(), (int) text.size()))
+    {
+        std::fprintf(stderr, "[storage] 写入失败，改动只在内存里\n");
+        return;
+    }
+    /* 阶段13 第三片：把自己的这次写记成"最新的代"，否则下一次轮询会把自己的写
+     * 当成"外面改的"，白派一轮 storage 事件（还会把值再覆盖一遍）。 */
+    if(e->host->storage_stamp) e->store_stamp = e->host->storage_stamp(e->host->user);
+}
+
+/* 两个库对象的 length 都跟着各自的内存表走 */
+static void storage_refresh_length(js_engine* e)
+{
+    if(!e || !e->ctx) return;
+    if(!JS_IsUndefined(e->storage_obj))
+        JS_SetPropertyStr(e->ctx, e->storage_obj, "length", JS_NewInt64(e->ctx, (int64_t) e->storage.size()));
+    if(!JS_IsUndefined(e->session_obj))
+        JS_SetPropertyStr(e->ctx, e->session_obj, "length", JS_NewInt64(e->ctx, (int64_t) e->session.size()));
+}
+
+static void storage_touch(js_engine* e)
+{
+    storage_persist(e);
+    storage_refresh_length(e);
+}
+
+/* ------------------------------------------- 阶段13 第三片：storage 事件（跨页面/跨进程）
+ * 浏览器语义：改库的那一方**自己不收**事件，同一个库的**别的**页面各收一条。
+ * 本工程有两种"别的页面"，各用一条通路：
+ *   ① 同一进程里的另一个 page 实例 → 写库时直接调 storage_broadcast（即时、不用等轮询）；
+ *   ② 另一个窗口/进程（PiP 双开、两个 exe）→ 只能看文件：js_tick 每 16 帧问一次
+ *      host->storage_stamp()，代变了就整份读回来、逐键对差、各派一条。
+ * 两条通路都只认 store_ident（同一个 .dat 路径），不同库之间互不打扰。
+ * 事件字段按规范：key / oldValue / newValue / url / storageArea；
+ * clear() 那条是 key = null。派发目标是文档节点——本工程 window.addEventListener 就挂在它上面。 */
+
+static void storage_dispatch(js_engine* e, const char* key, const char* oldv, const char* newv, bool session_area)
+{
+    if(!e || !e->ctx || !e->doc) return;
+    if(e->storage_busy) return; /* 事件回调里又改了库：不递归，等这一轮结束 */
+
+    lxb_dom_node_t* root = lxb_dom_interface_node(&e->doc->dom_document);
+    if(!root) return;
+
+    /* wrap_element / 监听器表都挂在 g_engine 上，派发给谁就临时切到谁（单线程，切回来即可） */
+    js_engine* prev   = g_engine;
+    g_engine          = e;
+    e->storage_busy   = true;
+
+    JSContext* ctx   = e->ctx;
+    JSValue    event = JS_NewObject(ctx);
+    if(!JS_IsException(event))
+    {
+        JS_SetPropertyStr(ctx, event, "type", JS_NewString(ctx, "storage"));
+        JS_SetPropertyStr(ctx, event, "target", wrap_element(ctx, root));
+        JS_SetPropertyStr(ctx, event, "key", key ? JS_NewString(ctx, key) : JS_NULL);
+        JS_SetPropertyStr(ctx, event, "oldValue", oldv ? JS_NewString(ctx, oldv) : JS_NULL);
+        JS_SetPropertyStr(ctx, event, "newValue", newv ? JS_NewString(ctx, newv) : JS_NULL);
+
+        char url[512] = {0};
+        if(e->host && e->host->page_url) e->host->page_url(e->host->user, url, (int) sizeof url);
+        JS_SetPropertyStr(ctx, event, "url", JS_NewString(ctx, url));
+        JS_SetPropertyStr(ctx, event, "storageArea",
+                          JS_DupValue(ctx, session_area ? e->session_obj : e->storage_obj));
+        JS_SetPropertyStr(ctx, event, "stopPropagation",
+                          JS_NewCFunction(ctx, event_stop_propagation, "stopPropagation", 0));
+        JS_SetPropertyStr(ctx, event, "preventDefault",
+                          JS_NewCFunction(ctx, event_prevent_default, "preventDefault", 0));
+
+        auto found = e->listeners.find(root);
+        if(found != e->listeners.end())
+        {
+            for(const auto& listener : found->second)
+            {
+                if(listener.type != "storage") continue;
+                JSValue result = JS_Call(ctx, listener.fn, wrap_element(ctx, root), 1, &event);
+                if(JS_IsException(result))
+                {
+                    JSValue exception = JS_GetException(ctx);
+                    std::fprintf(stderr, "[storage] storage 监听器出错：%s\n",
+                                 js_to_string(ctx, exception).c_str());
+                    JS_FreeValue(ctx, exception);
+                }
+                JS_FreeValue(ctx, result);
+                if(e->storage_busy == false) break; /* stopPropagation 之类说"别继续了" */
+            }
+        }
+        JS_FreeValue(ctx, event);
+    }
+
+    e->storage_busy = false;
+    g_engine        = prev;
+}
+
+/* 同一个库的其它页面：先把改动落到对方的内存表（浏览器里对方立刻能读到新值），再派事件 */
+static void storage_broadcast(js_engine* src, const char* key, const std::string* newv, bool clear_all)
+{
+    if(!src || src->store_ident.empty()) return;
+
+    for(size_t i = 0; i < g_engines.size(); i++)
+    {
+        js_engine* o = g_engines[i];
+        if(!o || o == src || !o->ctx || !o->doc) continue;
+        if(o->store_ident != src->store_ident) continue;
+
+        if(clear_all)
+        {
+            if(o->storage.empty()) continue;
+            o->storage.clear();
+            storage_refresh_length(o);
+            storage_dispatch(o, nullptr, nullptr, nullptr, false);
+            continue;
+        }
+
+        auto it  = o->storage.find(std::string(key));
+        bool had = it != o->storage.end();
+        std::string oldv = had ? it->second : std::string();
+
+        if(newv)
+        {
+            if(had && it->second == *newv) continue; /* 对方那份值没变：不发事件 */
+            o->storage[key] = *newv;
+        }
+        else
+        {
+            if(!had) continue;
+            o->storage.erase(it);
+        }
+        storage_refresh_length(o);
+        storage_dispatch(o, key, had ? oldv.c_str() : nullptr, newv ? newv->c_str() : nullptr, false);
+    }
+}
+
+/* 跨进程：文件被别的窗口/进程写过了 */
+static void storage_poll_external(js_engine* e)
+{
+    if(!e || e->storage_busy || !e->host || !e->host->storage_stamp || e->store_ident.empty()) return;
+
+    long long st = e->host->storage_stamp(e->host->user);
+    if(st == 0)
+    {
+        e->store_stamp = 0;
+        return;
+    }
+    if(st == e->store_stamp) return;
+
+    e->store_stamp = st; /* 先记账：事件回调里再触发一轮就不好了 */
+
+    std::vector<char> buf((size_t) kStorageCap + 1, 0);
+    size_t            n = 0;
+    if(e->host->storage_read) n = e->host->storage_read(e->host->user, buf.data(), kStorageCap);
+
+    std::map<std::string, std::string> ext;
+    if(n > 0) storage_parse(std::string(buf.data(), n), &ext);
+
+    /* 先算差，再逐条应用：事件回调里可能写库，边遍历边 erase 会踩迭代器 */
+    struct change
+    {
+        std::string key;
+        std::string oldv;
+        std::string newv;
+        bool        has_old = false;
+        bool        has_new = false;
+    };
+    std::vector<change> changes;
+
+    for(const auto& kv : ext)
+    {
+        auto it = e->storage.find(kv.first);
+        if(it != e->storage.end() && it->second == kv.second) continue;
+        change c;
+        c.key     = kv.first;
+        c.newv    = kv.second;
+        c.has_new = true;
+        if(it != e->storage.end())
+        {
+            c.oldv    = it->second;
+            c.has_old = true;
+        }
+        changes.push_back(c);
+    }
+    for(const auto& kv : e->storage)
+    {
+        if(ext.find(kv.first) != ext.end()) continue;
+        change c;
+        c.key     = kv.first;
+        c.oldv    = kv.second;
+        c.has_old = true;
+        changes.push_back(c);
+    }
+
+    for(const auto& c : changes)
+    {
+        if(c.has_new) e->storage[c.key] = c.newv;
+        else e->storage.erase(c.key);
+        storage_refresh_length(e);
+        storage_dispatch(e, c.key.c_str(), c.has_old ? c.oldv.c_str() : nullptr,
+                         c.has_new ? c.newv.c_str() : nullptr, false);
+    }
+}
+
+static JSValue storage_get_item(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    (void) this_val;
+    if(!g_engine) return JS_NULL;
+    std::string key = js_to_string(ctx, argc > 0 ? argv[0] : JS_UNDEFINED);
+    auto        it  = g_engine->storage.find(key);
+    if(it == g_engine->storage.end()) return JS_NULL;
+    return JS_NewString(ctx, it->second.c_str());
+}
+
+static JSValue storage_set_item(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    (void) this_val;
+    if(!g_engine) return JS_UNDEFINED;
+    std::string key   = js_to_string(ctx, argc > 0 ? argv[0] : JS_UNDEFINED);
+    std::string value = js_to_string(ctx, argc > 1 ? argv[1] : JS_UNDEFINED);
+
+    /* 上限按"序列化之后的字节数"算：先试放一份，超了就整条失败（浏览器也是整体失败，不是截一半） */
+    std::map<std::string, std::string> trial = g_engine->storage;
+    trial[key] = value;
+    if((int) storage_serialize(trial).size() > kStorageCap)
+    {
+        std::fprintf(stderr, "[storage] 超过 %d 字节上限，setItem 被拒（值未写入）\n", kStorageCap);
+        return JS_UNDEFINED;
+    }
+    auto old = g_engine->storage.find(key);
+    bool changed = (old == g_engine->storage.end()) || old->second != value;
+
+    g_engine->storage[key] = value;
+    storage_touch(g_engine);
+    if(changed) storage_broadcast(g_engine, key.c_str(), &value, false);
+    return JS_UNDEFINED;
+}
+
+static JSValue storage_remove_item(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    (void) this_val;
+    if(!g_engine) return JS_UNDEFINED;
+    std::string key = js_to_string(ctx, argc > 0 ? argv[0] : JS_UNDEFINED);
+    if(g_engine->storage.erase(key) > 0)
+    {
+        storage_touch(g_engine);
+        storage_broadcast(g_engine, key.c_str(), nullptr, false);
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue storage_clear(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    (void) this_val;
+    (void) argc;
+    (void) argv;
+    if(!g_engine) return JS_UNDEFINED;
+    if(!g_engine->storage.empty())
+    {
+        g_engine->storage.clear();
+        storage_touch(g_engine);
+        storage_broadcast(g_engine, nullptr, nullptr, true);
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue storage_key(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    (void) this_val;
+    if(!g_engine) return JS_NULL;
+    int n = 0;
+    if(argc > 0 && JS_ToInt32(ctx, &n, argv[0]) < 0) return JS_EXCEPTION;
+    if(n < 0 || (size_t) n >= g_engine->storage.size()) return JS_NULL;
+    auto it = g_engine->storage.begin();
+    std::advance(it, n);
+    return JS_NewString(ctx, it->first.c_str());
+}
+
+/* ---------------------------------------------------------------- 阶段13 第三片：sessionStorage
+ * 和 localStorage **同一套 API、同一个 64 KB 上限**，区别只有两点：
+ *   ① 不落盘——进程一退就没了；
+ *   ② 不跨页面共享——浏览器里是"每个标签页一份"，本工程一个窗口就是一个标签页，
+ *      所以"每个 page 实例一份"就是对的语义（自检里第二个实例读不到第一个的值，这是**正确**行为）。
+ * `storage` 事件也不属于它：规范里 sessionStorage 的改动只影响自己，不跨页面通知。 */
+static JSValue session_get_item(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(!g_engine) return JS_NULL;
+    std::string key = js_to_string(ctx, argc > 0 ? argv[0] : JS_UNDEFINED);
+    auto        it  = g_engine->session.find(key);
+    if(it == g_engine->session.end()) return JS_NULL;
+    return JS_NewString(ctx, it->second.c_str());
+}
+
+static JSValue session_set_item(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(!g_engine) return JS_UNDEFINED;
+    std::string key   = js_to_string(ctx, argc > 0 ? argv[0] : JS_UNDEFINED);
+    std::string value = js_to_string(ctx, argc > 1 ? argv[1] : JS_UNDEFINED);
+
+    std::map<std::string, std::string> trial = g_engine->session;
+    trial[key] = value;
+    if((int) storage_serialize(trial).size() > kStorageCap)
+    {
+        std::fprintf(stderr, "[storage] sessionStorage 超过 %d 字节上限，setItem 被拒\n", kStorageCap);
+        return JS_UNDEFINED;
+    }
+    g_engine->session[key] = value;
+    storage_refresh_length(g_engine);
+    return JS_UNDEFINED;
+}
+
+static JSValue session_remove_item(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(!g_engine) return JS_UNDEFINED;
+    if(g_engine->session.erase(js_to_string(ctx, argc > 0 ? argv[0] : JS_UNDEFINED)) > 0)
+        storage_refresh_length(g_engine);
+    return JS_UNDEFINED;
+}
+
+static JSValue session_clear(JSContext* ctx, JSValueConst, int, JSValueConst*)
+{
+    (void) ctx;
+    if(!g_engine) return JS_UNDEFINED;
+    if(!g_engine->session.empty())
+    {
+        g_engine->session.clear();
+        storage_refresh_length(g_engine);
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue session_key(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(!g_engine) return JS_NULL;
+    int n = 0;
+    if(argc > 0 && JS_ToInt32(ctx, &n, argv[0]) < 0) return JS_EXCEPTION;
+    if(n < 0 || (size_t) n >= g_engine->session.size()) return JS_NULL;
+    auto it = g_engine->session.begin();
+    std::advance(it, n);
+    return JS_NewString(ctx, it->first.c_str());
+}
+
+/* 两个库对象长得一模一样，只有方法实现指向不同的表 */
+static JSValue make_storage_object(JSContext* ctx, bool session)
+{
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "getItem",
+                      JS_NewCFunction(ctx, session ? session_get_item : storage_get_item, "getItem", 1));
+    JS_SetPropertyStr(ctx, obj, "setItem",
+                      JS_NewCFunction(ctx, session ? session_set_item : storage_set_item, "setItem", 2));
+    JS_SetPropertyStr(ctx, obj, "removeItem",
+                      JS_NewCFunction(ctx, session ? session_remove_item : storage_remove_item, "removeItem", 1));
+    JS_SetPropertyStr(ctx, obj, "clear",
+                      JS_NewCFunction(ctx, session ? session_clear : storage_clear, "clear", 0));
+    JS_SetPropertyStr(ctx, obj, "key", JS_NewCFunction(ctx, session ? session_key : storage_key, "key", 1));
+    JS_SetPropertyStr(ctx, obj, "length", JS_NewInt64(ctx, (int64_t) (session ? g_engine->session.size()
+                                                                             : g_engine->storage.size())));
+    return obj;
+}
+
+/* --------------------------------------------------------- 阶段13 第二片：fetch
+ * 语义按浏览器最常用的那一小块来：fetch(url, {method, headers, body}) 返回 Promise<Response>，
+ * Response 有 status / ok / statusText / url / headers.get / text() / json()。
+ *
+ * **它是同步的**：请求在 fetch() 调用里就发完了，UI 线程会一直阻塞到响应回来（或超时）。
+ * 这不是偷懒，是不想为它开线程（R12）。页面里正常写法 `.then(r => ...)` 仍然能用——
+ * Promise 早已 resolved，回调在微任务里跑（js_tick 末尾统一 drain）。
+ *
+ * 不做：AbortController、流式 body、FormData/Blob、cookie、重定向之外的缓存语义、
+ *       非 GET 的方法体自动 JSON 化（body 就是原样的字节）。
+ */
+struct js_response
+{
+    std::string url;
+    int         status = 0;
+    std::string status_text;
+    std::string headers; /* 原始响应头："K: V\r\n..." */
+    std::string body;
+    std::string type = "basic"; /* 阶段26：fetch 一律同源 basic；chobitsu 会读它 */
+    bool        redirected = false;
+};
+
+JSClassID g_response_class = 0;
+
+js_response* response_of(JSValueConst value)
+{
+    if(g_response_class == 0) return nullptr;
+    return static_cast<js_response *>(JS_GetOpaque(value, g_response_class));
+}
+
+void response_finalizer(JSRuntime*, JSValue value)
+{
+    js_response* r = static_cast<js_response *>(JS_GetOpaque(value, g_response_class));
+    delete r;
+}
+
+/* 常见状态码的一句话。只列这十几个：查询状态码时页面真正会分支的也就这些 */
+std::string status_text_of(int status)
+{
+    switch(status)
+    {
+    case 200: return "OK";
+    case 201: return "Created";
+    case 204: return "No Content";
+    case 301: return "Moved Permanently";
+    case 302: return "Found";
+    case 304: return "Not Modified";
+    case 400: return "Bad Request";
+    case 401: return "Unauthorized";
+    case 403: return "Forbidden";
+    case 404: return "Not Found";
+    case 405: return "Method Not Allowed";
+    case 500: return "Internal Server Error";
+    case 502: return "Bad Gateway";
+    case 503: return "Service Unavailable";
+    default: return "";
+    }
+}
+
+/* 阶段17 第二十七片：给 XMLHttpRequest 用的同步请求入口。
+ *
+ * 为什么不直接复用 js_fetch：fetch 返回 Promise，而 XHR 的 `send()` 在浏览器里是
+ * "发出去、事件稍后到"；同步拿结果再在 JS 层派发事件更接近浏览器，也避免把
+ * Promise/Response 与 XHR 两套状态机缠在一起。请求本身仍走 host->net_fetch，
+ * 所以线程/超时口径与 fetch 完全一致（R12：没有自己的线程）。
+ *
+ * 参数：method, url, headers（"K: V\r\n..."）, body, timeout_ms。
+ * 返回普通对象：{ status, statusText, headers, body, url, error }；网络失败时
+ * status=0、error 非空，不抛异常——JS 层据此派发 error 事件。 */
+/* 第三十七片：base64 -> 原始字节（实现见 base64_encode 之后）。 */
+static std::string base64_decode(const std::string& b64);
+
+/* 请求体可能含二进制（multipart 里的文件字节，0..255 的 code unit）。
+ * JS_ToCString 会把 >=0x80 的字节按 UTF-8 再编码，PNG 会变成 c2 89...；
+ * cesu8=1 时每个 code unit 原样落成字节。只给 body 用，URL/头仍走 js_to_string。 */
+static std::string js_to_bytes(JSContext* ctx, JSValueConst value)
+{
+    size_t      len = 0;
+    const char* s   = JS_ToCStringLen2(ctx, &len, value, true);
+    std::string out = s ? std::string(s, len) : std::string();
+    if(s) JS_FreeCString(ctx, s);
+    return out;
+}
+
+JSValue js_mini_request(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 5) return JS_ThrowTypeError(ctx, "__miniRequest 需要 5 个参数");
+    std::string method = js_to_string(ctx, argv[0]);
+    std::string url    = js_to_string(ctx, argv[1]);
+    std::string headers = js_to_string(ctx, argv[2]);
+    std::string body;
+    bool body_base64 = argc > 5 && JS_ToBool(ctx, argv[5]) != 0;
+    if(body_base64)
+    {
+        body = base64_decode(js_to_string(ctx, argv[3]));
+    } else
+    {
+        body = js_to_bytes(ctx, argv[3]);
+    }
+    int32_t     timeout_ms = 10000;
+    JS_ToInt32(ctx, &timeout_ms, argv[4]);
+    if(timeout_ms <= 0) timeout_ms = 10000;
+    if(timeout_ms > 60000) timeout_ms = 60000;
+
+    JSValue out = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, out, "url", JS_NewString(ctx, url.c_str()));
+    JS_SetPropertyStr(ctx, out, "status", JS_NewInt32(ctx, 0));
+    JS_SetPropertyStr(ctx, out, "statusText", JS_NewString(ctx, ""));
+    JS_SetPropertyStr(ctx, out, "headers", JS_NewString(ctx, ""));
+    JS_SetPropertyStr(ctx, out, "body", JS_NewString(ctx, ""));
+    JS_SetPropertyStr(ctx, out, "error", JS_NewString(ctx, ""));
+
+    if(!g_engine || !g_engine->host || !g_engine->host->net_fetch)
+    {
+        JS_SetPropertyStr(ctx, out, "error", JS_NewString(ctx, "请求不可用（页面没有取字节的钩子）"));
+        return out;
+    }
+
+    char* rbody = nullptr;
+    char* rheaders = nullptr;
+    int   rlen = 0, rstatus = 0;
+    char  err[600] = {0};
+    int rc = g_engine->host->net_fetch(g_engine->host->user, url.c_str(), method.c_str(), headers.c_str(),
+                                       body.c_str(), (int) body.size(), timeout_ms, &rbody, &rlen, &rstatus,
+                                       &rheaders, err, (int) sizeof err);
+    if(rc != 0)
+    {
+        std::string msg = err[0] ? err : "请求失败";
+        std::fprintf(stderr, "[net] %s %s -> %s\n", method.c_str(), url.c_str(), msg.c_str());
+        if(rbody) g_engine->host->net_free(g_engine->host->user, rbody);
+        if(rheaders) g_engine->host->net_free(g_engine->host->user, rheaders);
+        JS_SetPropertyStr(ctx, out, "error", JS_NewString(ctx, msg.c_str()));
+        return out;
+    }
+
+    JS_SetPropertyStr(ctx, out, "status", JS_NewInt32(ctx, rstatus));
+    JS_SetPropertyStr(ctx, out, "statusText", JS_NewString(ctx, status_text_of(rstatus).c_str()));
+    if(rheaders) JS_SetPropertyStr(ctx, out, "headers", JS_NewString(ctx, rheaders));
+    if(rbody) JS_SetPropertyStr(ctx, out, "body", JS_NewStringLen(ctx, rbody, (size_t) (rlen > 0 ? rlen : 0)));
+    if(rbody) g_engine->host->net_free(g_engine->host->user, rbody);
+    if(rheaders) g_engine->host->net_free(g_engine->host->user, rheaders);
+    return out;
+}
+
+/* 阶段17 第三十六片：FileReader 读本地 File 用。C 侧读字节 + base64，
+ * 避免把二进制塞进 JS 字符串再编码。 */
+static std::string base64_encode(const unsigned char* p, int n)
+{
+    static const char* k = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((size_t) ((n + 2) / 3) * 4);
+    for(int i = 0; i < n; i += 3)
+    {
+        int c1 = p[i], c2 = i + 1 < n ? p[i + 1] : -1, c3 = i + 2 < n ? p[i + 2] : -1;
+        int e1 = c1 >> 2, e2 = ((c1 & 3) << 4) | ((c2 < 0 ? 0 : c2) >> 4),
+            e3 = c2 < 0 ? 64 : (((c2 & 15) << 2) | ((c3 < 0 ? 0 : c3) >> 6)),
+            e4 = c3 < 0 ? 64 : (c3 & 63);
+        out.push_back(k[e1]);
+        out.push_back(k[e2]);
+        out.push_back(e3 == 64 ? '=' : k[e3]);
+        out.push_back(e4 == 64 ? '=' : k[e4]);
+    }
+    return out;
+}
+
+/* 第三十七片：base64 -> 原始字节。multipart 里的文件内容用这条路，
+ * 避免经过 QuickJS 的 UTF-8 编码。 */
+static std::string base64_decode(const std::string& b64)
+{
+    static const char* k = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    uint32_t    acc = 0;
+    int         bits = 0;
+    for(char ch : b64)
+    {
+        if(std::isspace((unsigned char) ch)) continue;
+        const char* p = std::strchr(k, ch);
+        if(!p) continue;
+        acc = (acc << 6) | (uint32_t) (p - k);
+        bits += 6;
+        while(bits >= 8)
+        {
+            bits -= 8;
+            out.push_back((char) ((acc >> bits) & 0xFF));
+        }
+    }
+    return out;
+}
+
+JSValue js_read_file_base64(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 1) return JS_NewString(ctx, "");
+    std::string path = js_to_string(ctx, argv[0]);
+    char* body = nullptr;
+    char* headers = nullptr;
+    int   len = 0, status = 0;
+    char  err[256] = {0};
+    int rc = mini_ele_file_request("", path.c_str(), &body, &len, &status, &headers, err, (int) sizeof(err));
+    if(headers) mini_ele_bytes_free(headers);
+    if(rc != 0 || !body || len <= 0)
+    {
+        if(body) mini_ele_bytes_free(body);
+        return JS_NewString(ctx, "");
+    }
+    std::string b64 = base64_encode((const unsigned char*) body, len);
+    mini_ele_bytes_free(body);
+    return JS_NewStringLen(ctx, b64.c_str(), b64.size());
+}
+
+/* 阶段17 第三十三片：原生桥的同步出口。JS 层 miniEle.invoke 负责包 Promise；
+ * 这里只做四件事，不认识的 method 抛 TypeError，别静默返回 undefined。 */
+/* 阶段17 第四十三片：navigator.clipboard 的同步出口。JS 层包 Promise；
+ * 读不到给空串，写失败给 false（Promise 里变成 resolve 值，和浏览器权限拒绝区分）。 */
+JSValue js_mini_clipboard(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 1) return JS_FALSE;
+    std::string op = js_to_string(ctx, argv[0]);
+    if(op == "write")
+    {
+        std::string text = argc > 1 ? js_to_string(ctx, argv[1]) : std::string();
+        return JS_NewBool(ctx, mini_ele_clipboard_set(text.c_str()) != 0);
+    }
+    if(op == "read")
+    {
+        char buf[8192] = {0};
+        mini_ele_clipboard_get(buf, (int) sizeof buf);
+        return JS_NewString(ctx, buf);
+    }
+    return JS_FALSE;
+}
+
+JSValue js_mini_native(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv){
+    if(argc < 1) return JS_ThrowTypeError(ctx, "__miniNative 需要 method");
+    std::string method = js_to_string(ctx, argv[0]);
+    std::string a = argc > 1 ? js_to_string(ctx, argv[1]) : std::string();
+    std::string b = argc > 2 ? js_to_string(ctx, argv[2]) : std::string();
+
+    if(method == "platform") return JS_NewString(ctx, mini_ele_platform());
+    if(method == "version") return JS_NewString(ctx, mini_ele_version());
+
+    if(method == "download")
+    {
+        if(a.empty()) return JS_ThrowTypeError(ctx, "miniEle.download 需要 URL");
+        char        path[1024] = {0};
+        char        err[400]   = {0};
+        std::string base       = g_engine ? page_dir_of(g_engine) : std::string();
+        int rc = mini_ele_http_download(a.c_str(), base.c_str(), b.c_str(), 30000, path, (int) sizeof path, err,
+                                        (int) sizeof err);
+        if(rc == 1) return JS_NULL; /* 用户在保存对话框里取消 */
+        if(rc < 0) return JS_ThrowTypeError(ctx, "下载失败：%s", err[0] ? err : "未知错误");
+        return JS_NewString(ctx, path);
+    }
+
+    if(method == "openFile" || method == "saveFile")
+    {
+        char path[1024] = {0};
+        int  ok = mini_ele_open_file_dialog(method == "saveFile", a.c_str(), path, (int) sizeof(path));
+        if(!ok) return JS_NULL;
+        /* saveFile 的第二参数是可选的 base64 内容：用户已经在保存对话框里
+         * 选过路径，这里才落盘；不提供裸 writeFile，避免任意页面直接覆盖文件。 */
+        if(method == "saveFile" && !b.empty())
+        {
+            std::string bytes = base64_decode(b);
+            if(!mini_ele_write_file(path, bytes.data(), (int) bytes.size())) return JS_NULL;
+        }
+        return JS_NewString(ctx, path);
+    }
+    if(method == "readFile")
+    {
+        if(a.empty()) return JS_NULL;
+        char* fb = nullptr;
+        char* rh = nullptr;
+        int   flen = 0, fstatus = 0;
+        char  ferr[300] = {0};
+        std::string base = g_engine ? page_dir_of(g_engine) : std::string();
+        int rc = mini_ele_file_request(base.c_str(), a.c_str(), &fb, &flen, &fstatus, &rh, ferr,
+                                       (int) sizeof ferr);
+        if(rh) mini_ele_bytes_free(rh);
+        if(rc != 0)
+        {
+            if(fb) mini_ele_bytes_free(fb);
+            return JS_NULL;
+        }
+        std::string b64 = base64_encode((const unsigned char*) fb, flen);
+        if(fb) mini_ele_bytes_free(fb);
+        return JS_NewStringLen(ctx, b64.c_str(), b64.size());
+    }
+    if(method == "notify")
+    {
+        return JS_NewBool(ctx, mini_ele_notify(a.c_str(), b.c_str()));
+    }
+    if(method == "openExternal")
+    {
+        return JS_NewBool(ctx, mini_ele_open_external(a.c_str()));
+    }
+    /* 阶段17 第四十八片：窗口控制。真正的 SDL_Window 在 main.c，经 native_win
+     * 转发；--dump 没有窗口时回调整体为空，操作返回 false/0。 */
+    if(method.size() > 7 && method.compare(0, 7, "window.") == 0)
+    {
+        std::string op = method.substr(7);
+        int x = a.empty() ? 0 : atoi(a.c_str());
+        int y = b.empty() ? 0 : atoi(b.c_str());
+        bool on = (a == "true" || a == "1");
+        if(op == "open")
+        {
+            int w = 800, h = 600;
+            if(sscanf(b.c_str(), "%dx%d", &w, &h) != 2) { w = 800; h = 600; }
+            return JS_NewBool(ctx, mini_ele_spawn_window(a.c_str(), w, h) != 0);
+        }
+        if(op == "setSize") return JS_NewBool(ctx, mini_ele_window_op("setSize", x, y, nullptr) != 0);
+        if(op == "setPosition") return JS_NewBool(ctx, mini_ele_window_op("setPosition", x, y, nullptr) != 0);
+        if(op == "fullscreen") return JS_NewBool(ctx, mini_ele_window_op("fullscreen", on ? 1 : 0, 0, nullptr) != 0);
+        if(op == "setTitle") return JS_NewBool(ctx, mini_ele_window_op("setTitle", 0, 0, a.c_str()) != 0);
+        if(op == "isMaximized" || op == "isFullscreen")
+            return JS_NewBool(ctx, mini_ele_window_op(op.c_str(), 0, 0, nullptr) != 0);
+        if(op == "width" || op == "height")
+            return JS_NewInt32(ctx, mini_ele_window_op(op.c_str(), 0, 0, nullptr));
+        if(op == "minimize" || op == "maximize" || op == "restore" || op == "focus" || op == "close")
+            return JS_NewBool(ctx, mini_ele_window_op(op.c_str(), 0, 0, nullptr) != 0);
+        return JS_ThrowTypeError(ctx, "未知的 window 方法：%s", op.c_str());
+    }
+    return JS_ThrowTypeError(ctx, "未知的 native 方法：%s", method.c_str());
+}
+
+JSValue promise_with(JSContext* ctx, bool resolve, JSValueConst value)
+{
+    JSValue resolving[2];
+    JSValue promise = JS_NewPromiseCapability(ctx, resolving);
+    if(JS_IsException(promise)) return promise;
+
+    JSValue arg = JS_DupValue(ctx, value);
+    JSValue out = JS_Call(ctx, resolving[resolve ? 0 : 1], JS_UNDEFINED, 1, &arg);
+    if(JS_IsException(out)) std::fprintf(stderr, "[js] fetch：Promise 结算失败\n");
+    JS_FreeValue(ctx, out);
+    JS_FreeValue(ctx, arg);
+    JS_FreeValue(ctx, resolving[0]);
+    JS_FreeValue(ctx, resolving[1]);
+    return promise;
+}
+
+JSValue js_error_with(JSContext* ctx, const std::string& message)
+{
+    JSValue err = JS_NewError(ctx);
+    JS_DefinePropertyValueStr(ctx, err, "message", JS_NewString(ctx, message.c_str()), JS_PROP_WRITABLE);
+    return err;
+}
+
+JSValue response_get_status(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    js_response* r = response_of(this_val);
+    return JS_NewInt32(ctx, r ? r->status : 0);
+}
+
+JSValue response_get_ok(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    js_response* r = response_of(this_val);
+    return JS_NewBool(ctx, r && r->status >= 200 && r->status < 300);
+}
+
+JSValue response_get_status_text(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    js_response* r = response_of(this_val);
+    return JS_NewString(ctx, r ? r->status_text.c_str() : "");
+}
+
+JSValue response_get_url(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    js_response* r = response_of(this_val);
+    return JS_NewString(ctx, r ? r->url.c_str() : "");
+}
+
+/* 阶段26：Response.type / redirected。
+ * 浏览器里同源 fetch 的 type 是 "basic"；chobitsu 的 network 行会读它，
+ * 读不到就是 undefined，行里那一列空着。 */
+JSValue response_get_type(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    js_response* r = response_of(this_val);
+    return JS_NewString(ctx, r ? r->type.c_str() : "basic");
+}
+
+JSValue response_get_redirected(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    js_response* r = response_of(this_val);
+    return JS_NewBool(ctx, r && r->redirected);
+}
+
+/* headers.get(name)：名字大小写不敏感；同名多行按浏览器语义用 ", " 拼起来。 */
+JSValue headers_get(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int, JSValueConst* func_data)
+{
+    if(argc < 1) return JS_NULL;
+    std::string want = js_to_string(ctx, argv[0]);
+    for(auto& c : want) c = (char) ::tolower((unsigned char) c);
+
+    const char* raw = JS_ToCString(ctx, func_data[0]);
+    std::string text = raw ? raw : "";
+    if(raw) JS_FreeCString(ctx, raw);
+
+    std::string value;
+    size_t      pos = 0;
+    bool        first_line = true;
+    while(pos < text.size())
+    {
+        size_t end = text.find("\r\n", pos);
+        if(end == std::string::npos) end = text.size();
+        std::string line = text.substr(pos, end - pos);
+        pos = end + 2;
+        if(first_line) /* 只有 "HTTP/1.1 200 OK" 这种状态行才跳过 */
+        {
+            first_line = false;
+            if(line.compare(0, 5, "HTTP/") == 0) continue;
+        }
+        if(line.empty()) continue;
+        size_t colon = line.find(':');
+        if(colon == std::string::npos) continue;
+        std::string name = line.substr(0, colon);
+        for(auto& c : name) c = (char) ::tolower((unsigned char) c);
+        if(name != want) continue;
+        std::string v = line.substr(colon + 1);
+        while(!v.empty() && (v[0] == ' ' || v[0] == '\t')) v.erase(v.begin());
+        while(!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
+        if(!value.empty()) value += ", ";
+        value += v;
+    }
+    if(value.empty()) return JS_NULL;
+    return JS_NewString(ctx, value.c_str());
+}
+
+/* 阶段26 第三片：Headers 的 has / forEach。
+ *
+ * chobitsu 的 network 面板在收到 fetch 响应后会 `headers.forEach((v, k) => …)`
+ * 把响应头摊成对象，再用 `headers.get("Content-type")` 估 size；之前只挂了 get，
+ * forEach 缺失让它的 FetchRequest 在 then 回调里抛 "not a function"，
+ * 这条请求就只有一行空壳。magic 0 = has，magic 1 = forEach。 */
+JSValue headers_enumerate(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic,
+                          JSValueConst* func_data)
+{
+    const char* raw = JS_ToCString(ctx, func_data[0]);
+    std::string text = raw ? raw : "";
+    if(raw) JS_FreeCString(ctx, raw);
+
+    std::string want;
+    if(magic == 0)
+    {
+        if(argc < 1) return JS_FALSE;
+        want = js_to_string(ctx, argv[0]);
+        for(auto& c : want) c = (char) ::tolower((unsigned char) c);
+    } else if(argc < 1 || !JS_IsFunction(ctx, argv[0]))
+    {
+        return JS_ThrowTypeError(ctx, "headers.forEach 需要一个回调函数");
+    }
+
+    size_t pos = 0;
+    bool   first_line = true;
+    while(pos < text.size())
+    {
+        size_t end = text.find("\r\n", pos);
+        if(end == std::string::npos) end = text.size();
+        std::string line = text.substr(pos, end - pos);
+        pos = (end < text.size()) ? end + 2 : text.size();
+        if(first_line)
+        {
+            first_line = false;
+            if(line.compare(0, 5, "HTTP/") == 0) continue;
+        }
+        if(line.empty()) continue;
+        size_t colon = line.find(':');
+        if(colon == std::string::npos) continue;
+        std::string name  = line.substr(0, colon);
+        std::string value = line.substr(colon + 1);
+        while(!value.empty() && (value[0] == ' ' || value[0] == '\t')) value.erase(value.begin());
+        while(!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.pop_back();
+
+        std::string lower = name;
+        for(auto& c : lower) c = (char) ::tolower((unsigned char) c);
+        if(magic == 0)
+        {
+            if(lower == want) return JS_TRUE;
+            continue;
+        }
+        /* Fetch 的 header list 名字一律小写（Chrome 的 Headers.forEach 也这样）；
+         * chobitsu 的 network 行按 resHeaders["content-type"] 判类型，保留原大小写
+         * 会让 Type 列空着。值不动。 */
+        JSValue args[3] = {JS_NewString(ctx, value.c_str()), JS_NewString(ctx, lower.c_str()),
+                           JS_DupValue(ctx, this_val)};
+        JSValue ret = JS_Call(ctx, argv[0], JS_UNDEFINED, 3, args);
+        for(int i = 0; i < 3; ++i) JS_FreeValue(ctx, args[i]);
+        if(JS_IsException(ret))
+        {
+            JS_FreeValue(ctx, ret);
+            return JS_EXCEPTION;
+        }
+        JS_FreeValue(ctx, ret);
+    }
+    if(magic == 0) return JS_FALSE;
+    return JS_UNDEFINED;
+}
+
+JSValue response_get_headers(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    js_response* r = response_of(this_val);
+    JSValue      headers = JS_NewObject(ctx);
+    JSValue      raw = JS_NewString(ctx, r ? r->headers.c_str() : "");
+    JSValue      get = JS_NewCFunctionData(ctx, headers_get, 1, 0, 1, &raw);
+    JSValue      has = JS_NewCFunctionData(ctx, headers_enumerate, 1, 0, 1, &raw);
+    JSValue      each = JS_NewCFunctionData(ctx, headers_enumerate, 1, 1, 1, &raw);
+    JS_FreeValue(ctx, raw);
+    JS_SetPropertyStr(ctx, headers, "get", get);
+    JS_SetPropertyStr(ctx, headers, "has", has);
+    JS_SetPropertyStr(ctx, headers, "forEach", each);
+    return headers;
+}
+
+JSValue response_text(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    js_response* r = response_of(this_val);
+    JSValue      body = JS_NewString(ctx, r ? r->body.c_str() : "");
+    JSValue      p = promise_with(ctx, true, body);
+    JS_FreeValue(ctx, body);
+    return p;
+}
+
+JSValue response_array_buffer(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    js_response* r = response_of(this_val);
+    if(!r) return promise_with(ctx, false, js_error_with(ctx, "arrayBuffer：响应对象已释放"));
+    JSValue ab = JS_NewArrayBufferCopy(ctx,
+                                      reinterpret_cast<const uint8_t*>(r->body.data()),
+                                      r->body.size());
+    if(JS_IsException(ab)) return ab;
+    JSValue p = promise_with(ctx, true, ab);
+    JS_FreeValue(ctx, ab);
+    return p;
+}
+
+JSValue response_json(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    js_response* r = response_of(this_val);
+    if(!r) return promise_with(ctx, false, js_error_with(ctx, "json：响应对象已释放"));
+    if(r->body.empty())
+    {
+        JSValue err = js_error_with(ctx, "json：响应体为空");
+        JSValue p = promise_with(ctx, false, err);
+        JS_FreeValue(ctx, err);
+        return p;
+    }
+    JSValue parsed = JS_ParseJSON(ctx, r->body.c_str(), r->body.size(), "<response>");
+    if(JS_IsException(parsed))
+    {
+        JSValue exception = JS_GetException(ctx);
+        JSValue p = promise_with(ctx, false, exception);
+        JS_FreeValue(ctx, exception);
+        return p;
+    }
+    JSValue p = promise_with(ctx, true, parsed);
+    JS_FreeValue(ctx, parsed);
+    return p;
+}
+
+/* fetch(url, init) —— 同步取字节，立刻返回已结算的 Promise */
+JSValue js_fetch(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 1) return JS_ThrowTypeError(ctx, "fetch 需要 1 个参数（URL）");
+    std::string url;
+    if(JS_IsObject(argv[0]))
+    {
+        /* fetch(new Request(...))：取 request.url；没有 Request shim 时 axios 的 fetch
+         * 适配器连构造都过不去。 */
+        JSValue u = JS_GetPropertyStr(ctx, argv[0], "url");
+        if(JS_IsString(u)) url = js_to_string(ctx, u);
+        JS_FreeValue(ctx, u);
+        if(url.empty())
+        {
+            u = JS_GetPropertyStr(ctx, argv[0], "href");
+            if(JS_IsString(u)) url = js_to_string(ctx, u);
+            JS_FreeValue(ctx, u);
+        }
+    }
+    if(url.empty()) url = js_to_string(ctx, argv[0]);
+    if(url.empty()) return JS_ThrowTypeError(ctx, "fetch：URL 为空");
+
+    std::string method = "GET", headers, body, timeout_s, form_content_type;
+    bool        body_base64 = false;
+    int         timeout_ms = 10000;
+
+    JSValueConst init = JS_UNDEFINED;
+    if(argc > 1 && JS_IsObject(argv[1])) init = argv[1];
+    else if(JS_IsObject(argv[0])) init = argv[0];
+
+    if(JS_IsObject(init))
+    {
+        JSValue m = JS_GetPropertyStr(ctx, init, "method");
+        if(JS_IsException(m)) return m;
+        if(!JS_IsUndefined(m) && !JS_IsNull(m)) method = js_to_string(ctx, m);
+        JS_FreeValue(ctx, m);
+
+        JSValue b = JS_GetPropertyStr(ctx, init, "body");
+        if(JS_IsException(b)) return b;
+        if(!JS_IsUndefined(b) && !JS_IsNull(b))
+        {
+            JSValue enc = JS_GetPropertyStr(ctx, b, "_encode");
+            if(JS_IsFunction(ctx, enc))
+            {
+                JSValue er = JS_Call(ctx, enc, b, 0, nullptr);
+                if(JS_IsException(er))
+                {
+                    JS_FreeValue(ctx, enc);
+                    JS_FreeValue(ctx, b);
+                    JSValue ex = JS_GetException(ctx);
+                    JSValue p  = promise_with(ctx, false, ex);
+                    JS_FreeValue(ctx, ex);
+                    return p;
+                }
+                JSValue rb = JS_GetPropertyStr(ctx, er, "body");
+                if(JS_IsString(rb)) body = js_to_string(ctx, rb);
+                JS_FreeValue(ctx, rb);
+                JSValue ct = JS_GetPropertyStr(ctx, er, "contentType");
+                if(JS_IsString(ct)) form_content_type = js_to_string(ctx, ct);
+                JS_FreeValue(ctx, ct);
+                JSValue fl = JS_GetPropertyStr(ctx, er, "base64");
+                body_base64 = JS_ToBool(ctx, fl) != 0;
+                JS_FreeValue(ctx, fl);
+                JS_FreeValue(ctx, er);
+            }
+            else
+            {
+                body = js_to_string(ctx, b);
+            }
+            JS_FreeValue(ctx, enc);
+        }
+        JS_FreeValue(ctx, b);
+
+        JSValue h = JS_GetPropertyStr(ctx, init, "headers");
+        if(JS_IsException(h)) return h;
+        if(JS_IsObject(h))
+        {
+            JSPropertyEnum* tab = nullptr;
+            uint32_t        len = 0;
+            if(JS_GetOwnPropertyNames(ctx, &tab, &len, h, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0)
+            {
+                for(uint32_t i = 0; i < len; ++i)
+                {
+                    const char* key = JS_AtomToCString(ctx, tab[i].atom);
+                    JSValue     v = JS_GetProperty(ctx, h, tab[i].atom);
+                    std::string name = key ? key : "";
+                    if(key) JS_FreeCString(ctx, key);
+                    if(JS_IsException(v))
+                    {
+                        JS_FreeValue(ctx, JS_GetException(ctx));
+                        continue;
+                    }
+                    if(!JS_IsUndefined(v) && !JS_IsNull(v))
+                    {
+                        headers += name + ": " + js_to_string(ctx, v) + "\r\n";
+                    }
+                    JS_FreeValue(ctx, v);
+                }
+                JS_FreePropertyEnum(ctx, tab, len);
+            }
+        }
+        JS_FreeValue(ctx, h);
+
+        if(!form_content_type.empty())
+        {
+            std::string lower = headers;
+            for(char& c : lower) c = (char) std::tolower((unsigned char) c);
+            if(lower.find("content-type:") == std::string::npos)
+                headers += "Content-Type: " + form_content_type + "\r\n";
+        }
+
+        JSValue t = JS_GetPropertyStr(ctx, init, "timeoutMs");
+        if(JS_IsException(t)) return t;
+        if(!JS_IsUndefined(t) && !JS_IsNull(t))
+        {
+            int32_t ms = 0;
+            if(JS_ToInt32(ctx, &ms, t) == 0 && ms > 0) timeout_ms = ms;
+        }
+        JS_FreeValue(ctx, t);
+    }
+    if(timeout_ms > 60000) timeout_ms = 60000;
+    if(body_base64) body = base64_decode(body);
+
+    char* rbody = nullptr;
+    char* rheaders = nullptr;
+    int   rlen = 0, rstatus = 0;
+    char  err[600] = {0};
+
+    if(!g_engine || !g_engine->host || !g_engine->host->net_fetch)
+    {
+        JSValue e = js_error_with(ctx, "fetch 不可用（页面没有提供取字节的钩子）");
+        JSValue p = promise_with(ctx, false, e);
+        JS_FreeValue(ctx, e);
+        return p;
+    }
+
+    int rc = g_engine->host->net_fetch(g_engine->host->user, url.c_str(), method.c_str(), headers.c_str(),
+                                       body.c_str(), (int) body.size(), timeout_ms, &rbody, &rlen, &rstatus,
+                                       &rheaders, err, (int) sizeof err);
+
+    if(rc != 0)
+    {
+        std::string msg = err[0] ? err : "fetch 失败";
+        std::fprintf(stderr, "[net] %s -> %s\n", url.c_str(), msg.c_str());
+        if(rbody) g_engine->host->net_free(g_engine->host->user, rbody);
+        if(rheaders) g_engine->host->net_free(g_engine->host->user, rheaders);
+        JSValue e = js_error_with(ctx, msg);
+        JSValue p = promise_with(ctx, false, e);
+        JS_FreeValue(ctx, e);
+        return p;
+    }
+
+    js_response* r = new js_response();
+    r->url = url;
+    r->status = rstatus;
+    r->status_text = status_text_of(rstatus);
+    r->headers = rheaders ? rheaders : "";
+    r->body = rbody ? std::string(rbody, (size_t) (rlen > 0 ? rlen : 0)) : std::string();
+    if(rbody) g_engine->host->net_free(g_engine->host->user, rbody);
+    if(rheaders) g_engine->host->net_free(g_engine->host->user, rheaders);
+
+    JSValue obj = JS_NewObjectClass(ctx, g_response_class);
+    if(JS_IsException(obj))
+    {
+        delete r;
+        return obj;
+    }
+    JS_SetOpaque(obj, r);
+    JSValue p = promise_with(ctx, true, obj);
+    JS_FreeValue(ctx, obj);
+    return p;
+}
+
+/* `new Response(body, init)`：axios 的 fetch 适配器拿它把 fetch 结果补一个 url。
+ * QuickJS 没有内建 Response，引擎只给 fetch 返回内部对象，所以这里补一个最小构造器：
+ * body 支持字符串；init 若是**已有的响应对象**就整份复制（适配器正是这么用的），
+ * 否则读 init.status / statusText / headers / url。 */
+JSValue response_constructor(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    js_response* r = new js_response();
+
+    if(argc >= 2 && JS_IsObject(argv[1]))
+    {
+        js_response* src = response_of(argv[1]);
+        if(src)
+        {
+            r->body        = src->body;
+            r->status      = src->status;
+            r->status_text = src->status_text;
+            r->headers     = src->headers;
+            r->url         = src->url;
+            r->type        = src->type;
+            r->redirected  = src->redirected;
+        } else
+        {
+            JSValue v = JS_GetPropertyStr(ctx, argv[1], "status");
+            if(JS_IsNumber(v)) JS_ToInt32(ctx, &r->status, v);
+            JS_FreeValue(ctx, v);
+
+            v = JS_GetPropertyStr(ctx, argv[1], "statusText");
+            if(JS_IsString(v)) r->status_text = js_to_string(ctx, v);
+            JS_FreeValue(ctx, v);
+
+            v = JS_GetPropertyStr(ctx, argv[1], "url");
+            if(JS_IsString(v)) r->url = js_to_string(ctx, v);
+            JS_FreeValue(ctx, v);
+
+            v = JS_GetPropertyStr(ctx, argv[1], "headers");
+            if(JS_IsObject(v))
+            {
+                JSPropertyEnum* props = nullptr;
+                uint32_t         count = 0;
+                if(JS_GetOwnPropertyNames(ctx, &props, &count, v, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0)
+                {
+                    for(uint32_t i = 0; i < count; ++i)
+                    {
+                        JSValue hv = JS_GetProperty(ctx, v, props[i].atom);
+                        if(JS_IsString(hv))
+                        {
+                            const char* key = JS_AtomToCString(ctx, props[i].atom);
+                            if(key)
+                            {
+                                r->headers += std::string(key) + ": " + js_to_string(ctx, hv) + "\r\n";
+                                JS_FreeCString(ctx, key);
+                            }
+                        }
+                        JS_FreeValue(ctx, hv);
+                        JS_FreeAtom(ctx, props[i].atom);
+                    }
+                    js_free(ctx, props);
+                }
+            }
+            JS_FreeValue(ctx, v);
+        }
+    }
+
+    if(argc >= 1 && JS_IsString(argv[0])) r->body = js_to_string(ctx, argv[0]);
+    if(r->status == 0) r->status = 200;
+    if(r->status_text.empty()) r->status_text = status_text_of(r->status);
+
+    JSValue obj = JS_NewObjectClass(ctx, g_response_class);
+    if(JS_IsException(obj))
+    {
+        delete r;
+        return obj;
+    }
+    JS_SetOpaque(obj, r);
+    return obj;
+}
+
+JSValue response_clone(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    js_response* src = response_of(this_val);
+    JSValue      obj = JS_NewObjectClass(ctx, g_response_class);
+    if(JS_IsException(obj)) return obj;
+    js_response* r = new js_response();
+    if(src)
+    {
+        r->body = src->body;
+        r->status = src->status;
+        r->status_text = src->status_text;
+        r->headers = src->headers;
+        r->url = src->url;
+        r->type = src->type;
+        r->redirected = src->redirected;
+    }
+    JS_SetOpaque(obj, r);
+    return obj;
+}
+
+void define_response_class(JSContext* ctx)
+{
+    JSRuntime* rt = JS_GetRuntime(ctx);
+
+    JS_NewClassID(rt, &g_response_class);
+    JSClassDef def{};
+    def.class_name = "Response";
+    def.finalizer = response_finalizer;
+    JS_NewClass(rt, g_response_class, &def);
+
+    JSValue proto = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, proto, "text", JS_NewCFunction(ctx, response_text, "text", 0));
+    JS_SetPropertyStr(ctx, proto, "arrayBuffer",
+                      JS_NewCFunction(ctx, response_array_buffer, "arrayBuffer", 0));
+    JS_SetPropertyStr(ctx, proto, "json", JS_NewCFunction(ctx, response_json, "json", 0));
+    /* axios 的 fetch 适配器会 `new Response(body, init)` 包一层来补 url；补 clone
+     * 是顺手把"响应还能再读一次"的常见用法接上（body 已读完后 clone 给空文本）。 */
+    JS_SetPropertyStr(ctx, proto, "clone", JS_NewCFunction(ctx, response_clone, "clone", 0));
+
+    auto make_fn = [&](JSCFunctionMagic* fn, const char* name) {
+        return JS_NewCFunctionMagic(ctx, fn, name, 0, JS_CFUNC_generic_magic, 0);
+    };
+    auto define_accessor = [&](const char* name, JSCFunctionMagic* getter) {
+        JSAtom atom = JS_NewAtom(ctx, name);
+        JS_DefinePropertyGetSet(ctx, proto, atom, make_fn(getter, name), JS_UNDEFINED,
+                                JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+        JS_FreeAtom(ctx, atom);
+    };
+    define_accessor("status", response_get_status);
+    define_accessor("ok", response_get_ok);
+    define_accessor("statusText", response_get_status_text);
+    define_accessor("url", response_get_url);
+    define_accessor("type", response_get_type);
+    define_accessor("redirected", response_get_redirected);
+    define_accessor("headers", response_get_headers);
+
+    JS_SetClassProto(ctx, g_response_class, proto); /* 转移所有权，不用再 Free */
+}
+
+/* Promise 的回调不在 fetch() 里同步跑：QuickJS 把它们排进 job 队列，必须显式 drain，
+ * 否则 `fetch(...).then(fn)` 里的 fn 永远不会被调用（阶段13 第二片踩到）。
+ * 每帧有限额，避免一个自激的 then 链把一帧吃死。 */
+struct pending_rejection
+{
+    void*       promise;
+    std::string text;
+    std::string stack;
+};
+static std::vector<pending_rejection> g_pending_rejections;
+
+static void js_flush_rejections(js_engine* engine)
+{
+    for(const auto& rec : g_pending_rejections)
+    {
+        std::fprintf(stderr, "[js] 未处理的 Promise 拒绝：%s\n", rec.text.c_str());
+        console_push(engine, 2, "[js] 未处理的 Promise 拒绝：" + rec.text);
+        if(!rec.stack.empty()) std::fprintf(stderr, "[js]   %s\n", rec.stack.c_str());
+    }
+    g_pending_rejections.clear();
+}
+
+void drain_jobs(js_engine* engine, int budget)
+{
+    if(!engine || !engine->rt) return;
+    JSContext* ctx = nullptr;
+    int        n   = 0;
+    int        rc  = 0;
+    while(n < budget && (rc = JS_ExecutePendingJob(engine->rt, &ctx)) > 0) n++;
+
+    /* 动态 <link> 的 load：等本轮 job（监听器注册、Vite 的 preload 包装）跑完再派发，
+     * 否则 listener 还没挂上，事件白发一场。 */
+    if(!engine->pending_link_loads.empty())
+    {
+        std::vector<lxb_dom_node_t*> links;
+        links.swap(engine->pending_link_loads);
+        for(lxb_dom_node_t* link : links)
+        {
+            if(link && link->parent)
+                dispatch_event(engine, link, "load", 0, 0, 0, 0, false, false, nullptr, nullptr);
+        }
+    }
+    js_flush_rejections(engine);
+    /* QuickJS 的模块求值 / Promise 回调出错时，返回 -1 并把异常挂在 ctx 上；
+     * 此前这里只数成功的轮次，异常被静默丢掉——页面全白却没有一行日志，查不动。 */
+    if(rc < 0 && ctx)
+    {
+        JSValue exception = JS_GetException(ctx);
+        std::string detail = js_exception_text(ctx, exception);
+        std::fprintf(stderr, "[js] 异步任务出错：%s\n", detail.c_str());
+        console_push(engine, 2, "[js] 异步任务出错：" + detail);
+        JS_FreeValue(ctx, exception);
+    }
+}
+
+/* ======================= 阶段17 第六片：异步与观察者 =======================
+ *
+ * 三样东西，一条共同的"检查点"：
+ *   - `queueMicrotask(fn)`：排进 engine->microtasks，FIFO；
+ *   - `MutationObserver`：记录在 C 侧攒着，检查点里发一次回调（浏览器里也是微任务）；
+ *   - `CustomEvent` / `dispatchEvent`：同步派发，派发结束同样跑一次检查点。
+ * 检查点函数 `drain_microtasks` 取代了原来裸调的 `drain_jobs`：三层同一轮循环，
+ * 直到三边都空；轮数封顶防自激（和原来 drain_jobs 的 budget 一个道理）。
+ *
+ * 已知取舍（写进文档，不假装是规范）：
+ *   - `stopPropagation` / `prevented` 仍是**引擎级全局旗**（老实现就这样），
+ *     所以"监听器里再 dispatch 一个事件"会把外层事件的两个旗子一起清掉；
+ *   - observer 的 JS 壳被 C 侧强引用（engine->observers 里存一份 self），
+ *     页面里 new 出来又丢掉的 observer 要等引擎销毁才回收——换来的是回调期间对象绝不会悬空。
+ */
+
+/* ---- queueMicrotask ---- */
+
+JSValue js_queue_microtask(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 1 || !JS_IsFunction(ctx, argv[0])) return JS_UNDEFINED;
+    if(g_engine) g_engine->microtasks.push_back(JS_DupValue(ctx, argv[0]));
+    return JS_UNDEFINED;
+}
+
+/* ---- 变异记录 → JS 对象 ---- */
+
+static JSValue mut_record_to_js(JSContext* ctx, const mut_record& rec)
+{
+    JSValue obj = JS_NewObject(ctx);
+    const char* type = rec.kind == MUT_ATTRIBUTES   ? "attributes"
+                       : rec.kind == MUT_CHAR_DATA ? "characterData"
+                                                   : "childList";
+    JS_SetPropertyStr(ctx, obj, "type", JS_NewString(ctx, type));
+    JS_SetPropertyStr(ctx, obj, "target", wrap_element(ctx, rec.target));
+    if(rec.kind == MUT_CHILD_LIST)
+    {
+        JSValue added = JS_NewArray(ctx);
+        for(uint32_t i = 0; i < rec.added.size(); i++)
+            JS_SetPropertyUint32(ctx, added, i, wrap_element(ctx, rec.added[i]));
+        JS_SetPropertyStr(ctx, obj, "addedNodes", added);
+
+        JSValue removed = JS_NewArray(ctx);
+        for(uint32_t i = 0; i < rec.removed.size(); i++)
+            JS_SetPropertyUint32(ctx, removed, i, wrap_element(ctx, rec.removed[i]));
+        JS_SetPropertyStr(ctx, obj, "removedNodes", removed);
+    }
+    if(rec.kind == MUT_ATTRIBUTES)
+        JS_SetPropertyStr(ctx, obj, "attributeName", JS_NewString(ctx, rec.attr_name.c_str()));
+    if(rec.kind != MUT_CHILD_LIST)
+    {
+        /* 没要求 oldValue 时给 null（规范如此），而不是空串——空串是"真的原来是空" */
+        if(rec.has_old) JS_SetPropertyStr(ctx, obj, "oldValue", JS_NewStringLen(ctx, rec.old_value.c_str(), rec.old_value.size()));
+        else JS_SetPropertyStr(ctx, obj, "oldValue", JS_NULL);
+    }
+    return obj;
+}
+
+static JSValue mut_records_array(JSContext* ctx, std::vector<mut_record>& records)
+{
+    JSValue arr = JS_NewArray(ctx);
+    if(JS_IsException(arr)) return arr;
+    for(uint32_t i = 0; i < records.size(); i++)
+        JS_SetPropertyUint32(ctx, arr, i, mut_record_to_js(ctx, records[i]));
+    return arr;
+}
+
+/* 把攒下的记录发给各自的回调。返回"这一轮有没有真的发过"（drain_microtasks 靠它判收敛）。
+ * 回调里可能 disconnect / observe 别的节点，所以先拷一份指针快照，发之前再确认还在表里。 */
+bool mut_flush(js_engine* engine)
+{
+    if(!engine || !engine->ctx || engine->observers.empty()) return false;
+
+    std::vector<mut_observer*> list = engine->observers;
+    bool                       any  = false;
+    for(mut_observer* ob : list)
+    {
+        if(!ob || !ob->active || ob->pending.empty()) continue;
+        bool still_there = false;
+        for(mut_observer* live : engine->observers)
+            if(live == ob) still_there = true;
+        if(!still_there) continue;
+
+        std::vector<mut_record> batch;
+        batch.swap(ob->pending);
+
+        JSContext* ctx     = engine->ctx;
+        JSValue    records = mut_records_array(ctx, batch);
+        JSValue    cb      = JS_GetPropertyStr(ctx, ob->self, "__mocb");
+        JSValue    args[2] = {records, ob->self};
+        JSValue    result  = JS_Call(ctx, cb, ob->self, 2, args);
+        if(JS_IsException(result))
+        {
+            JSValue     exception = JS_GetException(ctx);
+            std::string detail    = js_exception_text(ctx, exception);
+            /* 回调异常不再只走 stderr：进 console 环形缓冲与运行日志，
+             * 这样 DevTools 面板和 %LOCALAPPDATA%\webglance\logs 都能看到现场。 */
+            console_push(engine, 2, "[js] MutationObserver 回调出错：" + detail);
+            JS_FreeValue(ctx, exception);
+        }
+        JS_FreeValue(ctx, result);
+        JS_FreeValue(ctx, cb);
+        JS_FreeValue(ctx, records);
+        any = true;
+    }
+    return any;
+}
+
+/* 检查点：变异回调 → queueMicrotask → Promise job，循环到三边都空。
+ * 之所以要循环：任何一层都可能再往里排新的（回调里又 queueMicrotask、.then 里又改 DOM）。 */
+void drain_microtasks(js_engine* engine)
+{
+    if(!engine || !engine->ctx) return;
+
+    for(int round = 0; round < 64; round++)
+    {
+        bool progress = false;
+
+        if(mut_flush(engine)) progress = true;
+
+        if(!engine->microtasks.empty())
+        {
+            std::vector<JSValue> batch;
+            batch.swap(engine->microtasks);
+            for(JSValue fn : batch)
+            {
+                JSValue result = JS_Call(engine->ctx, fn, JS_UNDEFINED, 0, nullptr);
+                if(JS_IsException(result))
+                {
+                    JSValue exception = JS_GetException(engine->ctx);
+                    std::fprintf(stderr, "[js] queueMicrotask 回调出错：%s\n",
+                                 js_exception_text(engine->ctx, exception).c_str());
+                    JS_FreeValue(engine->ctx, exception);
+                }
+                JS_FreeValue(engine->ctx, result);
+                JS_FreeValue(engine->ctx, fn);
+            }
+            progress = true;
+        }
+
+        drain_jobs(engine, 64);
+
+        if(!progress && engine->microtasks.empty()) break;
+    }
+}
+
+/* ======================= 阶段17 第十一片：Range / Selection =======================
+ * 只做"文档对象模型"这一层：边界点、文本串、删除/插入、选区容器。
+ * **不画高亮**：本工程的文本绘制是按 litehtml 的盒逐个画的，没有"每个字符的框"可查；
+ * 任意 DOM 选区的视觉高亮要等 litehtml 暴露行内盒，和 getClientRects 的多矩形是同一条欠账。
+ * 偏移口径与 selectionStart 一致（字符数据按码点、元素按子节点下标），UTF-16 差异见文档边界。 */
+
+static bool range_is_text(lxb_dom_node_t* n)
+{
+    return n && (n->type == LXB_DOM_NODE_TYPE_TEXT || n->type == LXB_DOM_NODE_TYPE_CDATA_SECTION);
+}
+
+static bool range_is_char(lxb_dom_node_t* n)
+{
+    return n && (n->type == LXB_DOM_NODE_TYPE_TEXT || n->type == LXB_DOM_NODE_TYPE_CDATA_SECTION ||
+                 n->type == LXB_DOM_NODE_TYPE_COMMENT || n->type == LXB_DOM_NODE_TYPE_PROCESSING_INSTRUCTION);
+}
+
+static std::string range_char_data(lxb_dom_node_t* n)
+{
+    if(!range_is_char(n)) return std::string();
+    lxb_dom_character_data_t* d = lxb_dom_interface_character_data(n);
+    if(!d || !d->data.data) return std::string();
+    return std::string(reinterpret_cast<const char*>(d->data.data), d->data.length);
+}
+
+static void range_set_char_data(lxb_dom_node_t* n, const std::string& s)
+{
+    if(!range_is_char(n)) return;
+    lxb_dom_character_data_t* d = lxb_dom_interface_character_data(n);
+    if(!d) return;
+    lxb_dom_character_data_replace(d, reinterpret_cast<const lxb_char_t*>(s.data()), s.size(), 0,
+                                  d->data.length);
+    mark_dirty(g_engine);
+}
+
+/* 码点下标 ↔ 字节下标（与输入框的 u8 口径一致） */
+static size_t range_cp_to_byte(const std::string& s, size_t cp)
+{
+    size_t i = 0, k = 0;
+    while(i < s.size() && k < cp)
+    {
+        unsigned char c = (unsigned char) s[i];
+        size_t        step = 1;
+        if((c & 0xE0) == 0xC0) step = 2;
+        else if((c & 0xF0) == 0xE0) step = 3;
+        else if((c & 0xF8) == 0xF0) step = 4;
+        if(i + step > s.size()) step = 1;
+        i += step;
+        k++;
+    }
+    return i;
+}
+
+static std::string range_cp_substr(const std::string& s, size_t start_cp, size_t end_cp)
+{
+    size_t a = range_cp_to_byte(s, start_cp);
+    size_t b = range_cp_to_byte(s, end_cp);
+    if(b < a) b = a;
+    return s.substr(a, b - a);
+}
+
+static size_t range_cp_len(lxb_dom_node_t* n)
+{
+    std::string s = range_char_data(n);
+    size_t      count = 0;
+    for(size_t i = 0; i < s.size();)
+    {
+        unsigned char c = (unsigned char) s[i];
+        size_t        step = 1;
+        if((c & 0xE0) == 0xC0) step = 2;
+        else if((c & 0xF0) == 0xE0) step = 3;
+        else if((c & 0xF8) == 0xF0) step = 4;
+        i += (i + step <= s.size()) ? step : 1;
+        count++;
+    }
+    return count;
+}
+
+static size_t range_node_len(lxb_dom_node_t* n)
+{
+    if(!n) return 0;
+    if(range_is_char(n)) return range_cp_len(n);
+    size_t count = 0;
+    for(lxb_dom_node_t* c = n->first_child; c; c = c->next) count++;
+    return count;
+}
+
+static size_t range_child_index(lxb_dom_node_t* n)
+{
+    size_t i = 0;
+    if(!n || !n->parent) return 0;
+    for(lxb_dom_node_t* c = n->parent->first_child; c && c != n; c = c->next) i++;
+    return i;
+}
+
+static void range_build_path(lxb_dom_node_t* n, std::vector<lxb_dom_node_t*>& path)
+{
+    for(lxb_dom_node_t* p = n; p; p = p->parent) path.insert(path.begin(), p);
+}
+
+/* 两个边界点的文档序：-1 = a 在前，0 = 同一点，1 = a 在后。
+ * 做法：比"从根到节点的路径"，路径分叉时看兄弟下标；祖孙关系时看祖先的 offset 落在哪个孩子之前。 */
+static int range_cmp_point(lxb_dom_node_t* a, size_t ao, lxb_dom_node_t* b, size_t bo)
+{
+    if(!a || !b) return 0;
+    if(a == b) return ao < bo ? -1 : (ao > bo ? 1 : 0);
+
+    std::vector<lxb_dom_node_t*> pa, pb;
+    range_build_path(a, pa);
+    range_build_path(b, pb);
+    size_t i = 0;
+    while(i < pa.size() && i < pb.size() && pa[i] == pb[i]) i++;
+    if(i == pa.size()) /* a 是 b 的祖先 */
+    {
+        size_t c = range_child_index(pb[i]);
+        return ao <= c ? -1 : 1;
+    }
+    if(i == pb.size()) /* b 是 a 的祖先 */
+    {
+        size_t c = range_child_index(pa[i]);
+        return bo <= c ? 1 : -1;
+    }
+    return range_child_index(pa[i]) < range_child_index(pb[i]) ? -1 : 1;
+}
+
+static lxb_dom_node_t* range_common_ancestor(lxb_dom_node_t* a, lxb_dom_node_t* b)
+{
+    if(!a || !b) return nullptr;
+    std::vector<lxb_dom_node_t*> pa, pb;
+    range_build_path(a, pa);
+    range_build_path(b, pb);
+    size_t i = 0;
+    lxb_dom_node_t* common = nullptr;
+    while(i < pa.size() && i < pb.size() && pa[i] == pb[i]) { common = pa[i]; i++; }
+    return common;
+}
+
+static size_t range_clamp(lxb_dom_node_t* n, size_t off)
+{
+    size_t len = range_node_len(n);
+    return off > len ? len : off;
+}
+
+static void range_collect_text(lxb_dom_node_t* root, std::vector<lxb_dom_node_t*>& out)
+{
+    if(!root) return;
+    if(range_is_text(root)) { out.push_back(root); return; }
+    for(lxb_dom_node_t* c = root->first_child; c; c = c->next) range_collect_text(c, out);
+}
+
+/* 一个文本节点落在区间里的那一段（local 起点/终点，码点）。返回 false = 不相交。 */
+static bool range_text_segment(const js_range& r, lxb_dom_node_t* t, size_t& from, size_t& to)
+{
+    size_t len = range_cp_len(t);
+    if(range_cmp_point(t, 0, r.end, r.end_off) >= 0) return false;
+    if(range_cmp_point(t, len, r.start, r.start_off) <= 0) return false;
+    from = (t == r.start) ? r.start_off : 0;
+    to   = (t == r.end) ? r.end_off : len;
+    if(from > len) from = len;
+    if(to > len) to = len;
+    if(to < from) to = from;
+    return to > from;
+}
+
+static std::string range_text(const js_range& r)
+{
+    std::string out;
+    if(!r.start || !r.end) return out;
+    lxb_dom_node_t* root = r.start;
+    while(root->parent) root = root->parent;
+    std::vector<lxb_dom_node_t*> texts;
+    range_collect_text(root, texts);
+    for(lxb_dom_node_t* t : texts)
+    {
+        if(range_cmp_point(t, 0, r.end, r.end_off) >= 0) break;
+        size_t from = 0, to = 0;
+        if(!range_text_segment(r, t, from, to)) continue;
+        out += range_cp_substr(range_char_data(t), from, to);
+    }
+    return out;
+}
+
+static void range_delete_impl(js_range& r)
+{
+    if(!r.start || !r.end) return;
+    lxb_dom_node_t* root = r.start;
+    while(root->parent) root = root->parent;
+
+    struct seg { lxb_dom_node_t* node; size_t from; size_t to; size_t len; };
+    std::vector<seg> segs;
+    std::vector<lxb_dom_node_t*> texts;
+    range_collect_text(root, texts);
+    for(lxb_dom_node_t* t : texts)
+    {
+        if(range_cmp_point(t, 0, r.end, r.end_off) >= 0) break;
+        size_t from = 0, to = 0;
+        if(!range_text_segment(r, t, from, to)) continue;
+        segs.push_back({t, from, to, range_cp_len(t)});
+    }
+    for(const seg& s : segs)
+    {
+        std::string data = range_char_data(s.node);
+        if(s.from == 0 && s.to >= s.len)
+        {
+            lxb_dom_node_t* parent = s.node->parent;
+            if(parent) { lxb_dom_node_remove(s.node); mark_dirty(g_engine); mut_note(g_engine, MUT_CHILD_LIST, parent, nullptr, s.node, nullptr, nullptr); }
+        }
+        else
+        {
+            range_set_char_data(s.node, range_cp_substr(data, 0, s.from) + range_cp_substr(data, s.to, s.len));
+        }
+    }
+    r.end = r.start;
+    r.end_off = r.start_off;
+}
+
+static void range_finalizer(JSRuntime*, JSValue val)
+{
+    js_range* r = static_cast<js_range*>(JS_GetOpaque(val, g_range_class));
+    delete r;
+}
+
+static js_range* this_range(JSContext* ctx, JSValueConst v)
+{
+    return static_cast<js_range*>(JS_GetOpaque2(ctx, v, g_range_class));
+}
+
+static lxb_dom_node_t* range_node_arg(JSContext* ctx, JSValueConst v)
+{
+    return static_cast<lxb_dom_node_t*>(JS_GetOpaque(v, g_element_class));
+}
+
+static JSValue range_object(JSContext* ctx, const js_range& r)
+{
+    JSValue obj = JS_NewObjectProtoClass(ctx, JS_GetClassProto(ctx, g_range_class), g_range_class);
+    if(JS_IsException(obj)) return obj;
+    js_range* copy = new js_range(r);
+    JS_SetOpaque(obj, copy);
+    return obj;
+}
+
+JSValue document_create_range(JSContext* ctx, JSValueConst, int, JSValueConst*)
+{
+    js_range r;
+    if(g_engine && g_engine->has_selection) r = g_engine->selection;
+    return range_object(ctx, r);
+}
+
+JSValue range_set_endpoint(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic)
+{
+    js_range* r = this_range(ctx, this_val);
+    if(!r) return JS_UNDEFINED;
+    lxb_dom_node_t* node = (argc >= 1) ? range_node_arg(ctx, argv[0]) : nullptr;
+    int64_t off = 0;
+    if(argc >= 2) JS_ToInt64(ctx, &off, argv[1]);
+    if(!node) return JS_ThrowTypeError(ctx, "Range 边界需要节点");
+
+    size_t len = range_node_len(node);
+    if(off < 0 || (size_t) off > len)
+        return throw_dom_exception(ctx, "IndexSizeError", "Range 偏移超出节点长度");
+    size_t u = (size_t) off;
+
+    if(magic == 0) /* start */
+    {
+        r->start = node;
+        r->start_off = u;
+        if(!r->end || range_cmp_point(r->start, r->start_off, r->end, r->end_off) > 0)
+        {
+            r->end = r->start;
+            r->end_off = r->start_off;
+        }
+    }
+    else
+    {
+        r->end = node;
+        r->end_off = u;
+        if(!r->start || range_cmp_point(r->start, r->start_off, r->end, r->end_off) > 0)
+        {
+            r->start = r->end;
+            r->start_off = r->end_off;
+        }
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue range_set_start(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    return range_set_endpoint(ctx, this_val, argc, argv, 0);
+}
+
+JSValue range_set_end(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    return range_set_endpoint(ctx, this_val, argc, argv, 1);
+}
+
+JSValue range_set_before_after(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic)
+{
+    js_range* r = this_range(ctx, this_val);
+    if(!r) return JS_UNDEFINED;
+    lxb_dom_node_t* node = (argc >= 1) ? range_node_arg(ctx, argv[0]) : nullptr;
+    if(!node || !node->parent) return throw_dom_exception(ctx, "InvalidNodeTypeError", "节点没有父节点");
+    size_t idx = range_child_index(node);
+    size_t use = (magic & 1) ? idx + 1 : idx; /* 偶数 before / 奇数 after */
+    if(magic < 2) /* setStartBefore / setStartAfter */
+    {
+        r->start = node->parent;
+        r->start_off = use;
+        if(!r->end || range_cmp_point(r->start, r->start_off, r->end, r->end_off) > 0)
+        { r->end = r->start; r->end_off = r->start_off; }
+    }
+    else /* setEndBefore / setEndAfter */
+    {
+        r->end = node->parent;
+        r->end_off = use;
+        if(!r->start || range_cmp_point(r->start, r->start_off, r->end, r->end_off) > 0)
+        { r->start = r->end; r->start_off = r->end_off; }
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue range_select_node(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    js_range* r = this_range(ctx, this_val);
+    if(!r) return JS_UNDEFINED;
+    lxb_dom_node_t* node = (argc >= 1) ? range_node_arg(ctx, argv[0]) : nullptr;
+    if(!node || !node->parent) return throw_dom_exception(ctx, "InvalidNodeTypeError", "节点没有父节点");
+    size_t idx = range_child_index(node);
+    r->start = node->parent;
+    r->start_off = idx;
+    r->end = node->parent;
+    r->end_off = idx + 1;
+    return JS_UNDEFINED;
+}
+
+JSValue range_select_node_contents(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    js_range* r = this_range(ctx, this_val);
+    if(!r) return JS_UNDEFINED;
+    lxb_dom_node_t* node = (argc >= 1) ? range_node_arg(ctx, argv[0]) : nullptr;
+    if(!node) return JS_ThrowTypeError(ctx, "selectNodeContents 需要节点");
+    r->start = node;
+    r->start_off = 0;
+    r->end = node;
+    r->end_off = range_node_len(node);
+    return JS_UNDEFINED;
+}
+
+JSValue range_collapse(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    js_range* r = this_range(ctx, this_val);
+    if(!r) return JS_UNDEFINED;
+    bool to_start = argc >= 1 ? JS_ToBool(ctx, argv[0]) > 0 : false;
+    if(to_start) { r->end = r->start; r->end_off = r->start_off; }
+    else { r->start = r->end; r->start_off = r->end_off; }
+    return JS_UNDEFINED;
+}
+
+JSValue range_clone(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    js_range* r = this_range(ctx, this_val);
+    if(!r) return JS_NULL;
+    return range_object(ctx, *r);
+}
+
+JSValue range_detach(JSContext* ctx, JSValueConst, int, JSValueConst*) { return JS_UNDEFINED; }
+
+JSValue range_to_string(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    js_range* r = this_range(ctx, this_val);
+    if(!r) return JS_NewString(ctx, "");
+    std::string s = range_text(*r);
+    return JS_NewStringLen(ctx, s.data(), s.size());
+}
+
+JSValue range_compare(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    js_range* a = this_range(ctx, this_val);
+    js_range* b = (argc >= 2) ? this_range(ctx, argv[1]) : nullptr;
+    if(!a || !b) return JS_ThrowTypeError(ctx, "compareBoundaryPoints 需要 Range");
+    int64_t how = 0;
+    JS_ToInt64(ctx, &how, argv[0]);
+    lxb_dom_node_t* n1 = nullptr;
+    size_t          o1 = 0;
+    lxb_dom_node_t* n2 = nullptr;
+    size_t          o2 = 0;
+    switch((int) how)
+    {
+    case 0: n1 = a->start; o1 = a->start_off; n2 = b->start; o2 = b->start_off; break;
+    case 1: n1 = a->start; o1 = a->start_off; n2 = b->end; o2 = b->end_off; break;
+    case 2: n1 = a->end; o1 = a->end_off; n2 = b->end; o2 = b->end_off; break;
+    case 3: n1 = a->end; o1 = a->end_off; n2 = b->start; o2 = b->start_off; break;
+    default: return throw_dom_exception(ctx, "NotSupportedError", "未知比较方式");
+    }
+    return JS_NewInt32(ctx, range_cmp_point(n1, o1, n2, o2));
+}
+
+JSValue range_delete_contents(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    js_range* r = this_range(ctx, this_val);
+    if(r) range_delete_impl(*r);
+    return JS_UNDEFINED;
+}
+
+JSValue range_clone_contents(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    js_range* r = this_range(ctx, this_val);
+    lxb_dom_document_t* doc = engine_document();
+    if(!r || !doc) return JS_NULL;
+    lxb_dom_document_fragment_t* frag = lxb_dom_document_create_document_fragment(doc);
+    if(!frag) return JS_NULL;
+    lxb_dom_node_t* frag_node = lxb_dom_interface_node(frag);
+
+    lxb_dom_node_t* root = r->start;
+    if(root) while(root->parent) root = root->parent;
+    std::vector<lxb_dom_node_t*> texts;
+    range_collect_text(root, texts);
+    for(lxb_dom_node_t* t : texts)
+    {
+        if(range_cmp_point(t, 0, r->end, r->end_off) >= 0) break;
+        size_t from = 0, to = 0;
+        if(!range_text_segment(*r, t, from, to)) continue;
+        std::string s = range_cp_substr(range_char_data(t), from, to);
+        lxb_dom_text_t* copy = lxb_dom_document_create_text_node(doc, reinterpret_cast<const lxb_char_t*>(s.data()), s.size());
+        if(copy) dom_insert(frag_node, lxb_dom_interface_node(copy), nullptr);
+    }
+    return wrap_element(ctx, frag_node);
+}
+
+JSValue range_extract_contents(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    JSValue frag = range_clone_contents(ctx, this_val, argc, argv);
+    js_range* r = this_range(ctx, this_val);
+    if(r) range_delete_impl(*r);
+    return frag;
+}
+
+JSValue range_insert_node(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    js_range* r = this_range(ctx, this_val);
+    if(!r || argc < 1) return JS_UNDEFINED;
+    lxb_dom_node_t* node = range_node_arg(ctx, argv[0]);
+    if(!node) return JS_ThrowTypeError(ctx, "insertNode 需要节点");
+    lxb_dom_node_t* container = r->start;
+    if(!container) return JS_UNDEFINED;
+
+    if(range_is_text(container))
+    {
+        lxb_dom_node_t* parent = container->parent;
+        if(!parent) return throw_dom_exception(ctx, "NotSupportedError", "文本节点没有父节点");
+        std::string data = range_char_data(container);
+        size_t off = r->start_off > range_cp_len(container) ? range_cp_len(container) : r->start_off;
+        std::string head = range_cp_substr(data, 0, off);
+        std::string tail = range_cp_substr(data, off, range_cp_len(container));
+        range_set_char_data(container, head);
+        lxb_dom_text_t* suffix = lxb_dom_document_create_text_node(engine_document(),
+            reinterpret_cast<const lxb_char_t*>(tail.data()), tail.size());
+        if(suffix) dom_insert(parent, lxb_dom_interface_node(suffix), container->next);
+        dom_insert(parent, node, suffix ? lxb_dom_interface_node(suffix) : container->next);
+        mark_dirty(g_engine);
+        r->start = parent;
+        r->start_off = range_child_index(node) + 1;
+        r->end = r->start;
+        r->end_off = r->start_off;
+    }
+    else
+    {
+        size_t off = r->start_off;
+        lxb_dom_node_t* ref = container->first_child;
+        for(size_t i = 0; i < off && ref; i++) ref = ref->next;
+        dom_insert(container, node, ref);
+        mark_dirty(g_engine);
+        r->start = container;
+        r->start_off = range_child_index(node) + 1;
+        r->end = r->start;
+        r->end_off = r->start_off;
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue range_surround_contents(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    js_range* r = this_range(ctx, this_val);
+    if(!r || argc < 1) return JS_UNDEFINED;
+    lxb_dom_node_t* fresh = range_node_arg(ctx, argv[0]);
+    if(!fresh) return JS_ThrowTypeError(ctx, "surroundContents 需要元素");
+    lxb_dom_node_t* common = range_common_ancestor(r->start, r->end);
+    if(!common || range_is_char(common))
+        return throw_dom_exception(ctx, "NotSupportedError", "选区横跨了不可分割的节点");
+    size_t a = (r->start == common) ? r->start_off : range_child_index(r->start);
+    size_t b = (r->end == common) ? r->end_off : range_child_index(r->end) + 1;
+    if(b < a) b = a;
+    lxb_dom_node_t* ref = common->first_child;
+    for(size_t i = 0; i < a && ref; i++) ref = ref->next;
+    lxb_dom_node_t* stop = common->first_child;
+    for(size_t i = 0; i < b && stop; i++) stop = stop->next;
+
+    dom_insert(common, fresh, ref);
+    lxb_dom_node_t* c = ref;
+    while(c && c != stop)
+    {
+        lxb_dom_node_t* next = c->next;
+        dom_insert(fresh, c, nullptr);
+        c = next;
+    }
+    mark_dirty(g_engine);
+    r->start = fresh;
+    r->start_off = 0;
+    r->end = fresh;
+    r->end_off = range_node_len(fresh);
+    return JS_UNDEFINED;
+}
+
+static lxb_dom_node_t* range_accessor_node(JSContext* ctx, JSValueConst this_val, int magic)
+{
+    js_range* r = this_range(ctx, this_val);
+    if(!r) return nullptr;
+    return magic == 0 ? r->start : (magic == 1 ? r->end : range_common_ancestor(r->start, r->end));
+}
+
+static JSValue range_get_container(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int magic)
+{
+    lxb_dom_node_t* n = range_accessor_node(ctx, this_val, magic);
+    return n ? wrap_element(ctx, n) : JS_NULL;
+}
+
+static JSValue range_get_offset(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int magic)
+{
+    js_range* r = this_range(ctx, this_val);
+    if(!r) return JS_NewInt32(ctx, 0);
+    return JS_NewInt32(ctx, (int) (magic == 0 ? r->start_off : r->end_off));
+}
+
+static JSValue range_get_collapsed(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    js_range* r = this_range(ctx, this_val);
+    if(!r || !r->start || !r->end) return JS_TRUE;
+    return JS_NewBool(ctx, range_cmp_point(r->start, r->start_off, r->end, r->end_off) == 0);
+}
+
+/* ---- Selection ---- */
+
+static js_engine* selection_engine(JSContext* ctx, JSValueConst this_val)
+{
+    return static_cast<js_engine*>(JS_GetOpaque2(ctx, this_val, g_selection_class));
+}
+
+static JSValue selection_object(JSContext* ctx)
+{
+    js_engine* e = g_engine;
+    if(!e) return JS_NULL;
+    if(!JS_IsUndefined(e->selection_obj)) return JS_DupValue(ctx, e->selection_obj);
+    JSValue obj = JS_NewObjectProtoClass(ctx, JS_GetClassProto(ctx, g_selection_class), g_selection_class);
+    if(JS_IsException(obj)) return obj;
+    JS_SetOpaque(obj, e);
+    e->selection_obj = JS_DupValue(ctx, obj);
+    return obj;
+}
+
+JSValue window_get_selection(JSContext* ctx, JSValueConst, int, JSValueConst*)
+{
+    return selection_object(ctx);
+}
+
+JSValue selection_get_root(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int magic)
+{
+    js_engine* e = selection_engine(ctx, this_val);
+    if(!e || !e->has_selection) return JS_NULL;
+    lxb_dom_node_t* n = (magic == 0) ? e->selection.start : (magic == 1 ? e->selection.end :
+                         range_common_ancestor(e->selection.start, e->selection.end));
+    return n ? wrap_element(ctx, n) : JS_NULL;
+}
+
+JSValue selection_get_offset(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int magic)
+{
+    js_engine* e = selection_engine(ctx, this_val);
+    if(!e || !e->has_selection) return JS_NewInt32(ctx, 0);
+    return JS_NewInt32(ctx, (int) (magic == 0 ? e->selection.start_off : e->selection.end_off));
+}
+
+JSValue selection_get_range_count(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    js_engine* e = selection_engine(ctx, this_val);
+    return JS_NewInt32(ctx, (e && e->has_selection) ? 1 : 0);
+}
+
+JSValue selection_get_collapsed(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    js_engine* e = selection_engine(ctx, this_val);
+    if(!e || !e->has_selection) return JS_TRUE;
+    return JS_NewBool(ctx, range_cmp_point(e->selection.start, e->selection.start_off,
+                                           e->selection.end, e->selection.end_off) == 0);
+}
+
+JSValue selection_get_type(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    js_engine* e = selection_engine(ctx, this_val);
+    if(!e || !e->has_selection) return JS_NewString(ctx, "None");
+    bool collapsed = range_cmp_point(e->selection.start, e->selection.start_off,
+                                     e->selection.end, e->selection.end_off) == 0;
+    return JS_NewString(ctx, collapsed ? "Caret" : "Range");
+}
+
+JSValue selection_to_string(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    js_engine* e = selection_engine(ctx, this_val);
+    if(!e || !e->has_selection) return JS_NewString(ctx, "");
+    std::string s = range_text(e->selection);
+    return JS_NewStringLen(ctx, s.data(), s.size());
+}
+
+JSValue selection_remove_all(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    js_engine* e = selection_engine(ctx, this_val);
+    if(e) { e->has_selection = false; e->selection = js_range(); }
+    return JS_UNDEFINED;
+}
+
+JSValue selection_add_range(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    js_engine* e = selection_engine(ctx, this_val);
+    js_range* r = (argc >= 1) ? this_range(ctx, argv[0]) : nullptr;
+    if(e && r) { e->selection = *r; e->has_selection = true; }
+    return JS_UNDEFINED;
+}
+
+JSValue selection_get_range_at(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    js_engine* e = selection_engine(ctx, this_val);
+    int64_t idx = 0;
+    if(argc >= 1) JS_ToInt64(ctx, &idx, argv[0]);
+    if(!e || !e->has_selection || idx != 0)
+        return throw_dom_exception(ctx, "IndexSizeError", "没有这个 Range");
+    return range_object(ctx, e->selection);
+}
+
+JSValue selection_collapse(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    js_engine* e = selection_engine(ctx, this_val);
+    if(!e) return JS_UNDEFINED;
+    lxb_dom_node_t* node = (argc >= 1) ? range_node_arg(ctx, argv[0]) : nullptr;
+    int64_t off = 0;
+    if(argc >= 2) JS_ToInt64(ctx, &off, argv[1]);
+    if(!node) return JS_ThrowTypeError(ctx, "collapse 需要节点");
+    size_t u = off < 0 ? 0 : (size_t) off;
+    if(u > range_node_len(node)) u = range_node_len(node);
+    e->selection.start = node;
+    e->selection.start_off = u;
+    e->selection.end = node;
+    e->selection.end_off = u;
+    e->has_selection = true;
+    return JS_UNDEFINED;
+}
+
+JSValue selection_collapse_edge(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int magic)
+{
+    js_engine* e = selection_engine(ctx, this_val);
+    if(!e || !e->has_selection) return JS_UNDEFINED;
+    if(magic == 0) { e->selection.end = e->selection.start; e->selection.end_off = e->selection.start_off; }
+    else { e->selection.start = e->selection.end; e->selection.start_off = e->selection.end_off; }
+    return JS_UNDEFINED;
+}
+
+JSValue selection_collapse_to_start(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    return selection_collapse_edge(ctx, this_val, argc, argv, 0);
+}
+
+JSValue selection_collapse_to_end(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    return selection_collapse_edge(ctx, this_val, argc, argv, 1);
+}
+
+JSValue selection_select_all_children(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    js_engine* e = selection_engine(ctx, this_val);
+    lxb_dom_node_t* node = (argc >= 1) ? range_node_arg(ctx, argv[0]) : nullptr;
+    if(!e || !node) return JS_UNDEFINED;
+    e->selection.start = node;
+    e->selection.start_off = 0;
+    e->selection.end = node;
+    e->selection.end_off = range_node_len(node);
+    e->has_selection = true;
+    return JS_UNDEFINED;
+}
+
+JSValue selection_delete_from_document(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    js_engine* e = selection_engine(ctx, this_val);
+    if(e && e->has_selection) range_delete_impl(e->selection);
+    return JS_UNDEFINED;
+}
+
+JSValue selection_contains_node(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    js_engine* e = selection_engine(ctx, this_val);
+    lxb_dom_node_t* node = (argc >= 1) ? range_node_arg(ctx, argv[0]) : nullptr;
+    if(!e || !e->has_selection || !node) return JS_FALSE;
+    int a = range_cmp_point(node, 0, e->selection.start, e->selection.start_off);
+    int b = range_cmp_point(node, range_node_len(node), e->selection.end, e->selection.end_off);
+    return JS_NewBool(ctx, a >= 0 && b <= 0);
+}
+
+/* 阶段17 第十三片：ResizeObserver / IntersectionObserver。
+ * 不走 C 注册表：两者本质都是"隔一段时间读几何再比一次"，而几何（getBoundingClientRect）
+ * 与视口（innerWidth/innerHeight）JS 侧已经读得到，用一段固定 JS 造类更省事，也不会给
+ * 每个引擎多出新的 C 结构。轮询 100 ms（不用 rAF：rAF 会逼着页面每帧重绘）。 */
+static void define_layout_observers(JSContext* ctx)
+{
+    static const char kSrc[] =
+        "(function(g){\n"
+        "  function schedule(fn, ms){ return setTimeout(fn, ms); }\n"
+        "  class ResizeObserver {\n"
+        "    constructor(cb){ if(typeof cb!=='function') throw new TypeError('callback must be a function');\n"
+        "      this._cb=cb; this._items=[]; this._timer=0; }\n"
+        "    observe(t){ if(!t) throw new TypeError('target must be an Element');\n"
+        "      for(var i=0;i<this._items.length;i++) if(this._items[i].t===t) return;\n"
+        "      this._items.push({t:t,w:-1,h:-1}); this._kick(); }\n"
+        "    unobserve(t){ this._items=this._items.filter(function(x){return x.t!==t;}); }\n"
+        "    disconnect(){ this._items=[]; }\n"
+        "    _kick(){ if(this._timer||!this._items.length) return; var self=this;\n"
+        "      this._timer=schedule(function(){ self._timer=0; self._tick(); },100); }\n"
+        "    _tick(){ if(!this._items.length) return; var es=[];\n"
+        "      for(var i=0;i<this._items.length;i++){ var it=this._items[i], r;\n"
+        "        try{ r=it.t.getBoundingClientRect(); }catch(e){ r={left:0,top:0,right:0,bottom:0,width:0,height:0}; }\n"
+        "        if(r.width!==it.w || r.height!==it.h){ it.w=r.width; it.h=r.height;\n"
+        "          es.push({target:it.t, contentRect:{x:r.left,y:r.top,left:r.left,top:r.top,right:r.right,bottom:r.bottom,width:r.width,height:r.height},\n"
+        "            borderBoxSize:[{inlineSize:r.width,blockSize:r.height}], contentBoxSize:[{inlineSize:r.width,blockSize:r.height}]}); } }\n"
+        "      if(es.length){ try{ this._cb(es,this); }catch(e){ schedule(function(){throw e;},0); } }\n"
+        "      this._kick(); }\n"
+        "  }\n"
+        "  function marginPx(v, base){ var t=String(v||'0px').trim(); if(t.slice(-1)==='%') return (parseFloat(t)||0)*base/100; return parseFloat(t)||0; }\n"
+        "  class IntersectionObserver {\n"
+        "    constructor(cb, opts){ if(typeof cb!=='function') throw new TypeError('callback must be a function');\n"
+        "      opts=opts||{}; this._cb=cb; this.root=opts.root||null; this.rootMargin=String(opts.rootMargin||'0px 0px 0px 0px');\n"
+        "      var th=opts.threshold; this.thresholds=(typeof th==='number')?[th]:(th&&th.length?Array.prototype.slice.call(th):[0]);\n"
+        "      this._items=[]; this._timer=0; }\n"
+        "    observe(t){ if(!t) throw new TypeError('target must be an Element');\n"
+        "      for(var i=0;i<this._items.length;i++) if(this._items[i].t===t) return;\n"
+        "      this._items.push({t:t,ratio:-1,hit:null}); this._kick(); }\n"
+        "    unobserve(t){ this._items=this._items.filter(function(x){return x.t!==t;}); }\n"
+        "    disconnect(){ this._items=[]; }\n"
+        "    takeRecords(){ return []; }\n"
+        "    _kick(){ if(this._timer||!this._items.length) return; var self=this;\n"
+        "      this._timer=schedule(function(){ self._timer=0; self._tick(); },100); }\n"
+        "    _rootRect(){ if(this.root){ try{ return this.root.getBoundingClientRect(); }catch(e){} }\n"
+        "      var w=g.innerWidth||document.documentElement.clientWidth||0, h=g.innerHeight||document.documentElement.clientHeight||0;\n"
+        "      return {left:0,top:0,right:w,bottom:h,width:w,height:h}; }\n"
+        "    _tick(){ if(!this._items.length) return; var rr=this._rootRect();\n"
+        "      var mg=this.rootMargin.split(/\\s+/); var mt=marginPx(mg[0]||'0px',rr.height), mr=marginPx(mg[1]||mg[0]||'0px',rr.width),\n"
+        "          mb=marginPx(mg[2]||mg[0]||'0px',rr.height), ml=marginPx(mg[3]||mg[1]||mg[0]||'0px',rr.width);\n"
+        "      var root={left:rr.left-ml, top:rr.top-mt, right:rr.right+mr, bottom:rr.bottom+mb, width:(rr.width+ml+mr), height:(rr.height+mt+mb)};\n"
+        "      var es=[];\n"
+        "      for(var i=0;i<this._items.length;i++){ var it=this._items[i], tr;\n"
+        "        try{ tr=it.t.getBoundingClientRect(); }catch(e){ tr={left:0,top:0,right:0,bottom:0,width:0,height:0}; }\n"
+        "        var iw=Math.max(0,Math.min(tr.right,root.right)-Math.max(tr.left,root.left));\n"
+        "        var ih=Math.max(0,Math.min(tr.bottom,root.bottom)-Math.max(tr.top,root.top));\n"
+        "        var area=tr.width*tr.height, ratio=(area>0)?(iw*ih)/area:0; if(ratio>0&&ratio<1e-6) ratio=0;\n"
+        "        var hit=ratio>0;\n"
+        "        if(hit!==it.hit || Math.abs(ratio-it.ratio)>1e-6){ it.hit=hit; it.ratio=ratio;\n"
+        "          es.push({target:it.t, isIntersecting:hit, intersectionRatio:ratio, time:Date.now(),\n"
+        "            rootBounds:{x:root.left,y:root.top,left:root.left,top:root.top,right:root.right,bottom:root.bottom,width:root.width,height:root.height},\n"
+        "            boundingClientRect:{x:tr.left,y:tr.top,left:tr.left,top:tr.top,right:tr.right,bottom:tr.bottom,width:tr.width,height:tr.height},\n"
+        "            intersectionRect:{x:Math.max(tr.left,root.left),y:Math.max(tr.top,root.top),width:iw,height:ih,\n"
+        "              left:Math.max(tr.left,root.left),top:Math.max(tr.top,root.top),right:Math.max(tr.left,root.left)+iw,bottom:Math.max(tr.top,root.top)+ih} }); } }\n"
+        "      if(es.length){ try{ this._cb(es,this); }catch(e){ schedule(function(){throw e;},0); } }\n"
+        "      this._kick(); }\n"
+        "  }\n"
+        "  g.ResizeObserver=ResizeObserver; g.IntersectionObserver=IntersectionObserver;\n"
+        "})(typeof globalThis!=='undefined'?globalThis:this);\n";
+
+    JSValue v = JS_Eval(ctx, kSrc, sizeof(kSrc) - 1, "<layout-observers>", JS_EVAL_TYPE_GLOBAL);
+    if(JS_IsException(v)) JS_FreeValue(ctx, v);
+}
+
+/* 阶段17 第十四片：Custom Elements + Shadow DOM（轻量版）。
+ * 做法：注册表、升级、生命周期回调、属性回调都在 JS 里；影子根用宿主里一个 div 当容器，
+ * 所以影子内容真的会参与布局与绘制，但样式不是封闭作用域（见 ROADMAP 边界）。
+ * 构造器升级时额外 `new ctor()` 复制自有字段：浏览器是"在既有节点上跑构造器"，
+ * QuickJS 的 C 构造器 stub 做不到，复制字段是这条路上最接近的近似。 */
+static void define_custom_elements(JSContext* ctx)
+{
+    static const char kSrc[] =
+        "(function(g){\n"
+        "  if(!g.document) return;\n"
+        "  var doc=g.document, defs=new Map(), waiters=new Map();\n"
+        "  var nativeCreate=doc.createElement;\n"
+        "  var nativeAppend=Element.prototype.appendChild, nativeInsert=Element.prototype.insertBefore;\n"
+        "  var nativeRemove=Element.prototype.removeChild, nativeReplace=Element.prototype.replaceChild;\n"
+        "  var nativeSet=Element.prototype.setAttribute, nativeUnset=Element.prototype.removeAttribute;\n"
+        "  function eachNode(root, fn){\n"
+        "    if(!root) return; if(root.nodeType===1) fn(root);\n"
+        "    var list; try{ list=root.querySelectorAll('*'); }catch(e){ list=[]; }\n"
+        "    for(var i=0;i<list.length;i++) fn(list[i]);\n"
+        "  }\n"
+        "  function fire(el, name){\n"
+        "    try{ if(typeof el[name]==='function') el[name](); }catch(e){ setTimeout(function(){throw e;},0); }\n"
+        "  }\n"
+        "  function connect(root){ eachNode(root, function(el){\n"
+        "    if(el.__ceU && el.isConnected && !el.__ceC){ el.__ceC=true; fire(el,'connectedCallback'); } }); }\n"
+        "  function disconnect(root){ eachNode(root, function(el){\n"
+        "    if(el.__ceU && el.__ceC){ el.__ceC=false; fire(el,'disconnectedCallback'); } }); }\n"
+        "  function attrChanged(el, name){\n"
+        "    if(!el.__ceU) return; var d=el.__ceDef; if(!d||!d.observed) return;\n"
+        "    var lower=String(name).toLowerCase(); if(d.observed.indexOf(lower)<0) return;\n"
+        "    var old=el.__ceAttr&&el.__ceAttr[lower]; el.__ceAttr=el.__ceAttr||{}; el.__ceAttr[lower]=el.getAttribute(name);\n"
+        "    var ov=(old===undefined?null:old), nv=el.getAttribute(name); if(nv===undefined) nv=null;\n"
+        "    try{ if(typeof el.attributeChangedCallback==='function') el.attributeChangedCallback(lower,ov,nv); }\n"
+        "      catch(e){ setTimeout(function(){throw e;},0); }\n"
+        "  }\n"
+        "  function upgradeNode(el){\n"
+        "    if(!el||el.nodeType!==1||el.__ceU) return false;\n"
+        "    var tag=String(el.tagName||'').toLowerCase(), d=defs.get(tag); if(!d) return false;\n"
+        "    try{ var tmp=new d.ctor(); if(tmp&&typeof tmp==='object'){\n"
+        "      var ks=Object.getOwnPropertyNames(tmp);\n"
+        "      for(var i=0;i<ks.length;i++){ var k=ks[i]; if(k==='constructor') continue;\n"
+        "        try{ el[k]=tmp[k]; }catch(e){} } } }catch(e){}\n"
+        "    try{ Object.setPrototypeOf(el, d.ctor.prototype); }catch(e){}\n"
+        "    try{ Object.defineProperty(el,'__ceU',{value:true,configurable:true}); }catch(e){ el.__ceU=true; }\n"
+        "    try{ Object.defineProperty(el,'__ceDef',{value:d,configurable:true}); }catch(e){ el.__ceDef=d; }\n"
+        "    if(el.isConnected){ el.__ceC=true; fire(el,'connectedCallback'); }\n"
+        "    return true;\n"
+        "  }\n"
+        "  var reg={\n"
+        "    define:function(name, ctor){\n"
+        "      name=String(name); if(name.indexOf('-')<0||name!==name.toLowerCase()) throw new TypeError('invalid custom element name');\n"
+        "      if(typeof ctor!=='function') throw new TypeError('constructor must be a function');\n"
+        "      if(defs.has(name)) throw new Error('custom element already defined: '+name);\n"
+        "      var d={name:name, ctor:ctor, observed:(ctor.observedAttributes||[]).map(function(x){return String(x).toLowerCase();})};\n"
+        "      defs.set(name,d);\n"
+        "      if(waiters.has(name)){ var ws=waiters.get(name); waiters.delete(name);\n"
+        "        for(var wi=0;wi<ws.length;wi++){ try{ ws[wi](ctor); }catch(e){} } }\n"
+        "      eachNode(doc, function(el){ if(String(el.tagName||'').toLowerCase()===name) upgradeNode(el); });\n"
+        "    },\n"
+        "    get:function(name){ var d=defs.get(String(name)); return d?d.ctor:undefined; },\n"
+        "    getName:function(ctor){ return undefined; },\n"
+        "    whenDefined:function(name){ name=String(name); var self=this; return new Promise(function(res){\n"
+        "      if(defs.has(name)){ res(defs.get(name).ctor); return; }\n"
+        "      if(!waiters.has(name)) waiters.set(name,[]); waiters.get(name).push(res); }); },\n"
+        "    upgrade:function(root){ eachNode(root||doc, upgradeNode); }\n"
+        "  };\n"
+        "  g.customElements=reg; g.CustomElementRegistry=function(){};\n"
+        "  doc.createElement=function(name){ var el=nativeCreate.call(doc,name); upgradeNode(el); return el; };\n"
+        "  Element.prototype.appendChild=function(n){ var r=nativeAppend.call(this,n); connect(n); return r; };\n"
+        "  Element.prototype.insertBefore=function(n,ref){ var r=nativeInsert.call(this,n,ref); connect(n); return r; };\n"
+        "  Element.prototype.replaceChild=function(n,o){ var r=nativeReplace.call(this,n,o); disconnect(o); connect(n); return r; };\n"
+        "  Element.prototype.removeChild=function(n){ var r=nativeRemove.call(this,n); disconnect(n); return r; };\n"
+        "  Element.prototype.remove=function(){ disconnect(this); var p=this.parentNode; if(p) nativeRemove.call(p,this); };\n"
+        "  Element.prototype.setAttribute=function(n,v){ var r; try{ r=nativeSet.call(this,n,v); }finally{ attrChanged(this,n); } return r; };\n"
+        "  Element.prototype.removeAttribute=function(n){ var r; try{ r=nativeUnset.call(this,n); }finally{ attrChanged(this,n); } return r; };\n"
+        "  function ShadowRoot(host, mode, box){ this.host=host; this.mode=mode; this._box=box; this.__isShadowRoot=true; }\n"
+        "  Object.defineProperty(ShadowRoot.prototype,'innerHTML',{get:function(){ return this._box.innerHTML; },\n"
+        "    set:function(v){ this._box.innerHTML=v; connect(this._box); }, configurable:true});\n"
+        "  ShadowRoot.prototype.appendChild=function(n){ return this._box.appendChild(n); };\n"
+        "  ShadowRoot.prototype.insertBefore=function(n,r){ return this._box.insertBefore(n,r); };\n"
+        "  ShadowRoot.prototype.removeChild=function(n){ return this._box.removeChild(n); };\n"
+        "  ShadowRoot.prototype.replaceChild=function(n,o){ return this._box.replaceChild(n,o); };\n"
+        "  ShadowRoot.prototype.querySelector=function(s){ return this._box.querySelector(s); };\n"
+        "  ShadowRoot.prototype.querySelectorAll=function(s){ return this._box.querySelectorAll(s); };\n"
+        "  ShadowRoot.prototype.getElementById=function(id){ return this._box.querySelector('#'+id); };\n"
+        "  Object.defineProperty(ShadowRoot.prototype,'children',{get:function(){ return this._box.children; }, configurable:true});\n"
+        "  Object.defineProperty(ShadowRoot.prototype,'childNodes',{get:function(){ return this._box.childNodes; }, configurable:true});\n"
+        "  Object.defineProperty(ShadowRoot.prototype,'firstChild',{get:function(){ return this._box.firstChild; }, configurable:true});\n"
+        "  Object.defineProperty(ShadowRoot.prototype,'lastChild',{get:function(){ return this._box.lastChild; }, configurable:true});\n"
+        "  g.ShadowRoot=ShadowRoot;\n"
+        "  if(!Element.prototype.attachShadow) Object.defineProperty(Element.prototype,'attachShadow',{value:function(init){\n"
+        "    init=init||{}; var mode=init.mode; if(mode!=='open'&&mode!=='closed') throw new TypeError('mode must be open or closed');\n"
+        "    if(this.__shadow) throw new Error('shadow root already attached');\n"
+        "    var box=nativeCreate.call(doc,'div'); box.setAttribute('data-shadow-host',String(this.tagName||'').toLowerCase());\n"
+        "    nativeAppend.call(this,box); var sr=new ShadowRoot(this,mode,box); this.__shadow=sr; if(mode==='open') this.__openShadow=sr; return sr;\n"
+        "  },writable:true,configurable:true});\n"
+        "  if(!Object.getOwnPropertyDescriptor(Element.prototype,'shadowRoot'))\n"
+        "    Object.defineProperty(Element.prototype,'shadowRoot',{get:function(){ return this.__openShadow||null; },configurable:true});\n"
+        "})(typeof globalThis!=='undefined'?globalThis:this);\n";
+    JSValue v = JS_Eval(ctx, kSrc, sizeof(kSrc) - 1, "<custom-elements>", JS_EVAL_TYPE_GLOBAL);
+    if(JS_IsException(v)) JS_FreeValue(ctx, v);
+}
+
+void define_range_classes(JSContext* ctx)
+{
+    JSRuntime* rt = JS_GetRuntime(ctx);
+
+    JSClassDef range_def = {};
+    range_def.class_name = "Range";
+    range_def.finalizer  = range_finalizer;
+    JS_NewClassID(rt, &g_range_class);
+    JS_NewClass(rt, g_range_class, &range_def);
+    JSValue range_proto = JS_NewObject(ctx);
+    JS_SetClassProto(ctx, g_range_class, range_proto);
+    JS_SetPropertyStr(ctx, range_proto, "setStart", JS_NewCFunction(ctx, range_set_start, "setStart", 2));
+    JS_SetPropertyStr(ctx, range_proto, "setEnd", JS_NewCFunction(ctx, range_set_end, "setEnd", 2));
+    JS_SetPropertyStr(ctx, range_proto, "setStartBefore", JS_NewCFunctionMagic(ctx, range_set_before_after, "setStartBefore", 1, JS_CFUNC_generic_magic, 0));
+    JS_SetPropertyStr(ctx, range_proto, "setStartAfter", JS_NewCFunctionMagic(ctx, range_set_before_after, "setStartAfter", 1, JS_CFUNC_generic_magic, 1));
+    JS_SetPropertyStr(ctx, range_proto, "setEndBefore", JS_NewCFunctionMagic(ctx, range_set_before_after, "setEndBefore", 1, JS_CFUNC_generic_magic, 2));
+    JS_SetPropertyStr(ctx, range_proto, "setEndAfter", JS_NewCFunctionMagic(ctx, range_set_before_after, "setEndAfter", 1, JS_CFUNC_generic_magic, 3));
+    JS_SetPropertyStr(ctx, range_proto, "selectNode", JS_NewCFunction(ctx, range_select_node, "selectNode", 1));
+    JS_SetPropertyStr(ctx, range_proto, "selectNodeContents", JS_NewCFunction(ctx, range_select_node_contents, "selectNodeContents", 1));
+    JS_SetPropertyStr(ctx, range_proto, "collapse", JS_NewCFunction(ctx, range_collapse, "collapse", 1));
+    JS_SetPropertyStr(ctx, range_proto, "cloneRange", JS_NewCFunction(ctx, range_clone, "cloneRange", 0));
+    JS_SetPropertyStr(ctx, range_proto, "detach", JS_NewCFunction(ctx, range_detach, "detach", 0));
+    JS_SetPropertyStr(ctx, range_proto, "toString", JS_NewCFunction(ctx, range_to_string, "toString", 0));
+    JS_SetPropertyStr(ctx, range_proto, "deleteContents", JS_NewCFunction(ctx, range_delete_contents, "deleteContents", 0));
+    JS_SetPropertyStr(ctx, range_proto, "cloneContents", JS_NewCFunction(ctx, range_clone_contents, "cloneContents", 0));
+    JS_SetPropertyStr(ctx, range_proto, "extractContents", JS_NewCFunction(ctx, range_extract_contents, "extractContents", 0));
+    JS_SetPropertyStr(ctx, range_proto, "insertNode", JS_NewCFunction(ctx, range_insert_node, "insertNode", 1));
+    JS_SetPropertyStr(ctx, range_proto, "surroundContents", JS_NewCFunction(ctx, range_surround_contents, "surroundContents", 1));
+    JS_SetPropertyStr(ctx, range_proto, "compareBoundaryPoints", JS_NewCFunction(ctx, range_compare, "compareBoundaryPoints", 2));
+
+    auto accessor = [&](JSValue proto_obj, const char* name, JSCFunctionMagic* getter, int magic) {
+        JSAtom atom = JS_NewAtom(ctx, name);
+        JS_DefinePropertyGetSet(ctx, proto_obj, atom,
+                                JS_NewCFunctionMagic(ctx, getter, name, 0, JS_CFUNC_generic_magic, magic),
+                                JS_UNDEFINED, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+        JS_FreeAtom(ctx, atom);
+    };
+
+    accessor(range_proto, "startContainer", range_get_container, 0);
+    accessor(range_proto, "endContainer", range_get_container, 1);
+    accessor(range_proto, "commonAncestorContainer", range_get_container, 2);
+    accessor(range_proto, "startOffset", range_get_offset, 0);
+    accessor(range_proto, "endOffset", range_get_offset, 1);
+    accessor(range_proto, "collapsed", range_get_collapsed, 0);
+
+    JSClassDef sel_def = {};
+    sel_def.class_name = "Selection";
+    JS_NewClassID(rt, &g_selection_class);
+    JS_NewClass(rt, g_selection_class, &sel_def);
+    JSValue sel_proto = JS_NewObject(ctx);
+    JS_SetClassProto(ctx, g_selection_class, sel_proto);
+    JS_SetPropertyStr(ctx, sel_proto, "removeAllRanges", JS_NewCFunction(ctx, selection_remove_all, "removeAllRanges", 0));
+    JS_SetPropertyStr(ctx, sel_proto, "addRange", JS_NewCFunction(ctx, selection_add_range, "addRange", 1));
+    JS_SetPropertyStr(ctx, sel_proto, "getRangeAt", JS_NewCFunction(ctx, selection_get_range_at, "getRangeAt", 1));
+    JS_SetPropertyStr(ctx, sel_proto, "collapse", JS_NewCFunction(ctx, selection_collapse, "collapse", 2));
+    JS_SetPropertyStr(ctx, sel_proto, "collapseToStart", JS_NewCFunction(ctx, selection_collapse_to_start, "collapseToStart", 0));
+    JS_SetPropertyStr(ctx, sel_proto, "collapseToEnd", JS_NewCFunction(ctx, selection_collapse_to_end, "collapseToEnd", 0));
+    JS_SetPropertyStr(ctx, sel_proto, "selectAllChildren", JS_NewCFunction(ctx, selection_select_all_children, "selectAllChildren", 1));
+    JS_SetPropertyStr(ctx, sel_proto, "deleteFromDocument", JS_NewCFunction(ctx, selection_delete_from_document, "deleteFromDocument", 0));
+    JS_SetPropertyStr(ctx, sel_proto, "containsNode", JS_NewCFunction(ctx, selection_contains_node, "containsNode", 2));
+    JS_SetPropertyStr(ctx, sel_proto, "toString", JS_NewCFunction(ctx, selection_to_string, "toString", 0));
+    accessor(sel_proto, "anchorNode", selection_get_root, 0);
+    accessor(sel_proto, "focusNode", selection_get_root, 1);
+    accessor(sel_proto, "anchorOffset", selection_get_offset, 0);
+    accessor(sel_proto, "focusOffset", selection_get_offset, 1);
+    accessor(sel_proto, "rangeCount", selection_get_range_count, 0);
+    accessor(sel_proto, "isCollapsed", selection_get_collapsed, 0);
+    accessor(sel_proto, "type", selection_get_type, 0);
+}
+
+/* ---- Event / CustomEvent ---- */
+
+static bool get_bool_prop(JSContext* ctx, JSValueConst obj, const char* name)
+{
+    JSValue v      = JS_GetPropertyStr(ctx, obj, name);
+    bool    result = JS_ToBool(ctx, v) > 0;
+    JS_FreeValue(ctx, v);
+    return result;
+}
+
+static std::string get_string_prop(JSContext* ctx, JSValueConst obj, const char* name)
+{
+    JSValue v      = JS_GetPropertyStr(ctx, obj, name);
+    std::string s  = js_to_string(ctx, v);
+    JS_FreeValue(ctx, v);
+    return s;
+}
+
+static JSValue new_event_object(JSContext* ctx, const std::string& type, JSValueConst detail, bool bubbles,
+                                bool cancelable)
+{
+    JSValue ev = JS_NewObject(ctx);
+    if(JS_IsException(ev)) return ev;
+    JS_SetPropertyStr(ctx, ev, "type", JS_NewStringLen(ctx, type.c_str(), type.size()));
+    if(JS_IsUndefined(detail)) JS_SetPropertyStr(ctx, ev, "detail", JS_NULL);
+    else JS_SetPropertyStr(ctx, ev, "detail", JS_DupValue(ctx, detail));
+    JS_SetPropertyStr(ctx, ev, "bubbles", JS_NewBool(ctx, bubbles));
+    JS_SetPropertyStr(ctx, ev, "cancelable", JS_NewBool(ctx, cancelable));
+    JS_SetPropertyStr(ctx, ev, "defaultPrevented", JS_FALSE);
+    JS_SetPropertyStr(ctx, ev, "stopPropagation",
+                      JS_NewCFunction(ctx, event_stop_propagation, "stopPropagation", 0));
+    JS_SetPropertyStr(ctx, ev, "preventDefault",
+                      JS_NewCFunction(ctx, event_prevent_default, "preventDefault", 0));
+    return ev;
+}
+
+/* `new CustomEvent(type, {detail, bubbles, cancelable})`；`new Event` 走同一个函数（没有 detail）。 */
+JSValue event_constructor(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    std::string type = (argc >= 1) ? js_to_string(ctx, argv[0]) : std::string();
+    JSValue     detail   = JS_UNDEFINED;
+    bool        bubbles  = false;
+    bool        cancelable = false;
+    if(argc >= 2 && JS_IsObject(argv[1]))
+    {
+        detail     = JS_GetPropertyStr(ctx, argv[1], "detail");
+        bubbles    = get_bool_prop(ctx, argv[1], "bubbles");
+        cancelable = get_bool_prop(ctx, argv[1], "cancelable");
+    }
+    JSValue ev = new_event_object(ctx, type, detail, bubbles, cancelable);
+    JS_FreeValue(ctx, detail);
+    return ev;
+}
+
+/* 同步派发：沿父链走（bubbles 为真才走），监听器按注册顺序调。
+ * 返回 true = 被 preventDefault 取消了（`dispatchEvent` 的返回值就是它的反）。 */
+bool dispatch_js_event(js_engine* engine, lxb_dom_node_t* target, JSValueConst ev)
+{
+    if(!engine || !engine->ctx || !target || !JS_IsObject(ev)) return false;
+
+    JSContext*  ctx     = engine->ctx;
+    std::string type    = get_string_prop(ctx, ev, "type");
+    bool        bubbles = get_bool_prop(ctx, ev, "bubbles");
+
+    engine->stop       = false;
+    engine->prevented  = false;
+    engine->cancelable = get_bool_prop(ctx, ev, "cancelable");
+
+    JS_SetPropertyStr(ctx, ev, "target", wrap_element(ctx, target));
+
+    for(lxb_dom_node_t* node = target; node && !engine->stop; node = bubbles ? node->parent : nullptr)
+    {
+        auto found = engine->listeners.find(node);
+        if(found == engine->listeners.end()) continue;
+        if(type == "click" && found->second.size() > 1)
+            std::fprintf(stderr, "[click] node type=%d listeners=%zu\n", (int) node->type, found->second.size());
+
+        JSValue current = wrap_element(ctx, node);
+        JS_SetPropertyStr(ctx, ev, "currentTarget", current);
+
+        for(const auto& listener : found->second)
+        {
+            if(listener.type != type) continue;
+            JS_SetPropertyStr(ctx, ev, "defaultPrevented", JS_NewBool(ctx, engine->prevented));
+            JSValue result = JS_Call(ctx, listener.fn, current, 1, &ev);
+            if(JS_IsException(result))
+            {
+                JSValue exception = JS_GetException(ctx);
+                std::string detail = js_exception_text(ctx, exception);
+                std::fprintf(stderr, "[js] %s 监听器出错：%s\n", type.c_str(), detail.c_str());
+                console_push(engine, 2, "[js] " + type + " 监听器出错：" + detail);
+                JS_FreeValue(ctx, exception);
+            }
+            JS_FreeValue(ctx, result);
+            if(engine->stop) break; /* stopPropagation：同一节点上剩下的监听器也别调 */
+        }
+    }
+
+    JS_SetPropertyStr(ctx, ev, "defaultPrevented", JS_NewBool(ctx, engine->prevented));
+    if(type == "click" && !engine->prevented) default_click_action(engine, target);
+    drain_microtasks(engine); /* 派发结束 = 一个 task 结束 */
+    return engine->prevented;
+}
+
+/* ---- label / radio / checkbox 的浏览器默认动作 ---- */
+
+static std::string node_local_name(lxb_dom_node_t* node)
+{
+    if(!node || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return std::string();
+    lxb_dom_element_t* el = as_element(node);
+    if(!el) return std::string();
+    size_t len = 0;
+    const lxb_char_t* name = lxb_dom_element_local_name(el, &len);
+    return name ? std::string(reinterpret_cast<const char*>(name), len) : std::string();
+}
+
+static lxb_dom_node_t* node_root(lxb_dom_node_t* node)
+{
+    while(node && node->parent) node = node->parent;
+    return node;
+}
+
+static lxb_dom_node_t* find_input_in_label(lxb_dom_node_t* node)
+{
+    if(!node) return nullptr;
+    if(node->type == LXB_DOM_NODE_TYPE_ELEMENT && node_local_name(node) == "input") return node;
+    for(lxb_dom_node_t* c = node->first_child; c; c = c->next)
+    {
+        if(lxb_dom_node_t* found = find_input_in_label(c)) return found;
+    }
+    return nullptr;
+}
+
+static lxb_dom_node_t* find_element_by_id(lxb_dom_node_t* node, const std::string& id)
+{
+    if(!node) return nullptr;
+    if(node->type == LXB_DOM_NODE_TYPE_ELEMENT && node_local_name(node) != "")
+    {
+        lxb_dom_element_t* el = as_element(node);
+        if(el && get_attr_string(el, "id") == id) return node;
+    }
+    for(lxb_dom_node_t* c = node->first_child; c; c = c->next)
+    {
+        if(lxb_dom_node_t* found = find_element_by_id(c, id)) return found;
+    }
+    return nullptr;
+}
+
+static lxb_dom_node_t* nearest_label(lxb_dom_node_t* node)
+{
+    for(lxb_dom_node_t* n = node; n; n = n->parent)
+        if(n->type == LXB_DOM_NODE_TYPE_ELEMENT && node_local_name(n) == "label") return n;
+    return nullptr;
+}
+
+static lxb_dom_node_t* label_control(lxb_dom_node_t* label)
+{
+    if(!label) return nullptr;
+    lxb_dom_element_t* el = as_element(label);
+    if(!el) return nullptr;
+    std::string for_id = get_attr_string(el, "for");
+    if(!for_id.empty())
+    {
+        lxb_dom_node_t* found = find_element_by_id(node_root(label), for_id);
+        return found ? find_input_in_label(found) : nullptr;
+    }
+    return find_input_in_label(label);
+}
+
+static bool input_checked(lxb_dom_node_t* node)
+{
+    lxb_dom_element_t* el = as_element(node);
+    return el && node_local_name(node) == "input" && has_attr(el, "checked");
+}
+
+static std::string input_type(lxb_dom_node_t* node)
+{
+    lxb_dom_element_t* el = as_element(node);
+    if(!el || node_local_name(node) != "input") return std::string();
+    std::string type = get_attr_string(el, "type");
+    return type.empty() ? "text" : type;
+}
+
+static bool set_checked_attr(lxb_dom_node_t* node, bool checked)
+{
+    lxb_dom_element_t* el = as_element(node);
+    if(!el || node_local_name(node) != "input") return false;
+    if(checked)
+    {
+        if(has_attr(el, "checked")) return false;
+        set_attr_string(el, "checked", "");
+        return true;
+    }
+    if(!has_attr(el, "checked")) return false;
+    remove_attr_string(el, "checked");
+    return true;
+}
+
+static void uncheck_radio_group(lxb_dom_node_t* target)
+{
+    lxb_dom_element_t* tel = as_element(target);
+    if(!tel) return;
+    std::string name = get_attr_string(tel, "name");
+    if(name.empty()) return;
+    lxb_dom_node_t* root = node_root(target);
+    if(!root) return;
+    std::vector<lxb_dom_node_t*> stack{ root };
+    while(!stack.empty())
+    {
+        lxb_dom_node_t* n = stack.back();
+        stack.pop_back();
+        if(n != target && n->type == LXB_DOM_NODE_TYPE_ELEMENT && node_local_name(n) == "input")
+        {
+            lxb_dom_element_t* iel = as_element(n);
+            if(iel && input_type(n) == "radio" && get_attr_string(iel, "name") == name) set_checked_attr(n, false);
+        }
+        for(lxb_dom_node_t* c = n->first_child; c; c = c->next) stack.push_back(c);
+    }
+}
+
+static void set_input_checked(lxb_dom_node_t* node, bool checked)
+{
+    if(input_type(node) == "radio" && checked) uncheck_radio_group(node);
+    if(set_checked_attr(node, checked)) mark_dirty(g_engine);
+}
+
+/* 浏览器 click 的默认动作：label 转发给内部控件，checkbox/radio 切换并补 input/change。
+ * 只处理 click；input/change 本身不能再触发默认动作，否则递归。 */
+static void default_click_action(js_engine* engine, lxb_dom_node_t* target)
+{
+    if(!engine || !target) return;
+    if(target->type == LXB_DOM_NODE_TYPE_ELEMENT && node_local_name(target) == "input")
+    {
+        lxb_dom_element_t* iel = as_element(target);
+        if(!iel || has_attr(iel, "disabled")) return;
+        std::string type = input_type(target);
+        if(type != "checkbox" && type != "radio") return;
+        bool checked = has_attr(iel, "checked");
+        if(type == "radio")
+        {
+            if(checked) return;
+            uncheck_radio_group(target);
+            checked = true;
+        }
+        else
+        {
+            checked = !checked; /* checkbox 是可逆开关 */
+        }
+        if(!set_checked_attr(target, checked)) return;
+        mark_dirty(engine);
+        dispatch_event(engine, target, "input", 0, 0, 0, 0, false, true, nullptr, nullptr);
+        dispatch_event(engine, target, "change", 0, 0, 0, 0, false, true, nullptr, nullptr);
+        return;
+    }
+
+    lxb_dom_node_t* label = nearest_label(target);
+    if(!label) return;
+    lxb_dom_node_t* control = label_control(label);
+    if(!control || control == target) return;
+    lxb_dom_element_t* cel = as_element(control);
+    if(cel && has_attr(cel, "disabled")) return;
+    /* 转发 click：控件自己的默认动作负责切换 checked 并发 input/change。 */
+    dispatch_event(engine, control, "click", 0, 0, 0, 0, false, true, nullptr, nullptr);
+}
+
+/* 阶段17 第十七片：`element.click()`。React/Ant 的测试与业务代码会直接调它，
+ * 浏览器语义是"派发一个冒泡、可取消的 click 事件"，不是 native 鼠标点击。 */
+JSValue element_click(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || !g_engine) return JS_UNDEFINED;
+
+    /* 阶段17 第三十六片：<input type=file>。Element Plus 的上传按钮就是
+     * 点一下隐藏 input；这里弹原生对话框，把路径写到 data-mini-file，
+     * 再补 input/change 两个事件，files 访问器按路径现造 File。 */
+    lxb_dom_element_t* element = as_element(node);
+    if(element)
+    {
+        size_t len = 0;
+        const lxb_char_t* tag = lxb_dom_element_local_name(element, &len);
+        if(tag && len == 5 && std::memcmp(tag, "input", 5) == 0 &&
+           get_attr_string(element, "type") == "file")
+        {
+            char path[4096] = {0};
+            bool multiple = has_attr(element, "multiple");
+            const char* test_path = std::getenv("WEBGLANCE_FILE_PICK");
+            int picked = 0;
+            if(test_path && test_path[0])
+            {
+                std::snprintf(path, sizeof path, "%s", test_path);
+                if(multiple)
+                {
+                    for(char* p = path; *p; ++p)
+                        if(*p == '|') *p = '\n';
+                }
+                picked = 1;
+            } else if(multiple)
+            {
+                std::string accept = get_attr_string(element, "accept");
+                picked = mini_ele_open_file_dialog_multi_accept(accept.c_str(), path, (int) sizeof path);
+            } else
+            {
+                std::string accept = get_attr_string(element, "accept");
+                picked = mini_ele_open_file_dialog_accept(0, accept.c_str(), nullptr, path,
+                                                           (int) sizeof path);
+            }
+            if(picked && path[0])
+            {
+                set_attr_string(element, "data-mini-file", path);
+                mark_dirty(g_engine);
+                JSValue ev = JS_NewObject(ctx);
+                JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, "input"));
+                JS_SetPropertyStr(ctx, ev, "bubbles", JS_TRUE);
+                JS_SetPropertyStr(ctx, ev, "cancelable", JS_FALSE);
+                dispatch_js_event(g_engine, node, ev);
+                JS_FreeValue(ctx, ev);
+                ev = JS_NewObject(ctx);
+                JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, "change"));
+                JS_SetPropertyStr(ctx, ev, "bubbles", JS_TRUE);
+                JS_SetPropertyStr(ctx, ev, "cancelable", JS_FALSE);
+                dispatch_js_event(g_engine, node, ev);
+                JS_FreeValue(ctx, ev);
+            }
+            return JS_UNDEFINED;
+        }
+    }
+
+    JSValue ev = new_event_object(ctx, "click", JS_UNDEFINED, true, true);
+    /* 浏览器语义里脚本 click 是主键点击：react-router 的 <Link> 明确判
+     * `event.button === 0`，缺这个字段会把整次导航当成"非左键"忽略。 */
+    JS_SetPropertyStr(ctx, ev, "button", JS_NewInt32(ctx, 0));
+    JS_SetPropertyStr(ctx, ev, "detail", JS_NewInt32(ctx, 1));
+    dispatch_js_event(g_engine, node, ev);
+    JS_FreeValue(ctx, ev);
+    return JS_UNDEFINED;
+}
+
+/* 阶段17 第四十五片：拖入文件落到 <input type=file> 或上传容器。
+ * 只看 input 自己、它的子树、以及 class 里带 upload/drop/dragger/file 的祖先，
+ * 避免"窗口任意位置一拖就选中第一个隐藏 input"。 */
+static lxb_dom_node_t* find_file_input_desc(lxb_dom_node_t* node, int depth)
+{
+    if(!node || depth > 12) return nullptr;
+    if(lxb_dom_node_type(node) == LXB_DOM_NODE_TYPE_ELEMENT)
+    {
+        lxb_dom_element_t* el = as_element(node);
+        size_t len = 0;
+        const lxb_char_t* tag = lxb_dom_element_local_name(el, &len);
+        if(tag && len == 5 && std::memcmp(tag, "input", 5) == 0 &&
+           get_attr_string(el, "type") == "file")
+            return node;
+    }
+    for(lxb_dom_node_t* c = lxb_dom_node_first_child(node); c; c = lxb_dom_node_next(c))
+    {
+        lxb_dom_node_t* hit = find_file_input_desc(c, depth + 1);
+        if(hit) return hit;
+    }
+    return nullptr;
+}
+
+static bool class_marks_upload(lxb_dom_node_t* node)
+{
+    if(!node || lxb_dom_node_type(node) != LXB_DOM_NODE_TYPE_ELEMENT) return false;
+    std::string cls = get_attr_string(as_element(node), "class");
+    for(char& c : cls) c = (char) std::tolower((unsigned char) c);
+    return cls.find("upload") != std::string::npos || cls.find("dropzone") != std::string::npos ||
+           cls.find("dragger") != std::string::npos || cls.find("file-drop") != std::string::npos;
+}
+
+bool js_drop_file_impl(js_engine* engine, lxb_dom_node_t* target, const char* path)
+{
+    if(!engine || !engine->ctx || !target || !path || !path[0]) return false;
+
+    lxb_dom_node_t* input = find_file_input_desc(target, 0);
+    if(!input)
+    {
+        for(lxb_dom_node_t* a = lxb_dom_node_parent(target); a; a = lxb_dom_node_parent(a))
+        {
+            if(class_marks_upload(a))
+            {
+                input = find_file_input_desc(a, 0);
+                break;
+            }
+        }
+    }
+    if(!input) return false;
+
+    if(set_attr_string(as_element(input), "data-mini-file", path)) mark_dirty(engine);
+
+    JSContext* ctx = engine->ctx;
+    JSValue ev = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, "input"));
+    JS_SetPropertyStr(ctx, ev, "bubbles", JS_TRUE);
+    JS_SetPropertyStr(ctx, ev, "cancelable", JS_FALSE);
+    dispatch_js_event(engine, input, ev);
+    JS_FreeValue(ctx, ev);
+    ev = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, ev, "type", JS_NewString(ctx, "change"));
+    JS_SetPropertyStr(ctx, ev, "bubbles", JS_TRUE);
+    JS_SetPropertyStr(ctx, ev, "cancelable", JS_FALSE);
+    dispatch_js_event(engine, input, ev);
+    JS_FreeValue(ctx, ev);
+    return true;
+}
+
+JSValue element_dispatch_event(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || argc < 1) return JS_FALSE;
+    return JS_NewBool(ctx, !dispatch_js_event(g_engine, node, argv[0]));
+}
+
+JSValue document_dispatch_event(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* root = doc_root_node();
+    if(!root || argc < 1) return JS_FALSE;
+    return JS_NewBool(ctx, !dispatch_js_event(g_engine, root, argv[0]));
+}
+
+/* 阶段17 第四十六片：document.execCommand('copy')。只做页面选区复制；
+ * 没有选区返回 false，不回退到"复制整个页面"。 */
+JSValue document_exec_command(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 1) return JS_FALSE;
+    std::string cmd = js_to_string(ctx, argv[0]);
+    for(char& c : cmd) c = (char) std::tolower((unsigned char) c);
+    if(cmd != "copy") return JS_FALSE;
+
+    char text[8192] = {0};
+    int n = js_selection_text(g_engine, text, (int) sizeof text);
+    if(n <= 0) return JS_FALSE;
+    return JS_NewBool(ctx, mini_ele_clipboard_set(text) != 0);
+}
+
+/* VueUse 的 useWindowFocus 在 setup 里直接 `window.document.hasFocus()`；
+ * 没有这个方法会把整个 layout setup 打断（报 "not a function"）。 */
+JSValue document_has_focus(JSContext* ctx, JSValueConst, int, JSValueConst*)
+{
+    return JS_TRUE;
+}
+
+/* ---- MutationObserver ---- */
+
+static mut_observer* this_observer(JSContext* ctx, JSValueConst this_val)
+{
+    return static_cast<mut_observer*>(JS_GetOpaque2(ctx, this_val, g_observer_class));
+}
+
+static void observer_finalizer(JSRuntime* rt, JSValue val)
+{
+    mut_observer* ob = static_cast<mut_observer*>(JS_GetOpaque(val, g_observer_class));
+    if(!ob) return;
+    if(ob->engine)
+    {
+        std::vector<mut_observer*>& list = ob->engine->observers;
+        for(size_t i = 0; i < list.size();)
+        {
+            if(list[i] == ob) list.erase(list.begin() + (ptrdiff_t) i);
+            else i++;
+        }
+    }
+    /* callback 是对象自己的属性，随对象一起释放；这里只回收 C 记账。 */
+    delete ob;
+}
+
+/* `new MutationObserver(callback)`。壳是普通对象 + opaque（与 classList 同一套做法），
+ * 回调与 self 由 C 侧持有强引，见本段开头"已知取舍"。 */
+JSValue observer_constructor(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 1 || !JS_IsFunction(ctx, argv[0]))
+        return JS_ThrowTypeError(ctx, "MutationObserver 需要一个回调函数");
+
+    JSValue obj = JS_NewObjectProtoClass(ctx, JS_GetClassProto(ctx, g_observer_class), g_observer_class);
+    if(JS_IsException(obj)) return obj;
+
+    /* 回调挂在对象自己的属性上（C 侧不另持引用，见 mut_observer 的注释） */
+    JS_SetPropertyStr(ctx, obj, "__mocb", JS_DupValue(ctx, argv[0]));
+
+    mut_observer* ob = new mut_observer();
+    ob->engine       = g_engine;
+    ob->self         = JS_DupValue(ctx, obj);
+    JS_SetOpaque(obj, ob);
+
+    if(ob->engine) ob->engine->observers.push_back(ob);
+    return obj;
+}
+
+JSValue observer_observe(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    mut_observer* ob = this_observer(ctx, this_val);
+    if(!ob || argc < 1) return JS_UNDEFINED;
+
+    lxb_dom_node_t* target = this_element(ctx, argv[0]);
+    if(!target)
+    {
+        /* document 目标：Vite 的 modulepreload polyfill 会 observe(document,{subtree:true})；
+         * 不认它就抛 TypeError，整个模块在 Vue 之前就停住，页面全白。 */
+        JSValue isdoc = JS_GetPropertyStr(ctx, argv[0], "__miniDocument");
+        bool    doc   = JS_ToBool(ctx, isdoc) > 0;
+        JS_FreeValue(ctx, isdoc);
+        if(doc) target = doc_root_node();
+    }
+    if(!target) return JS_ThrowTypeError(ctx, "observe 的第一个参数必须是元素");
+
+    /* 选项是按**目标**存的：同一节点再次 observe 就是更新它自己那份；
+     * 不同节点各带各的（早先写成 observer 全局一份，第二次 observe 会把第一套冲掉）。 */
+    mut_target entry;
+    entry.node = target;
+    if(argc >= 2 && JS_IsObject(argv[1]))
+    {
+        entry.child_list = get_bool_prop(ctx, argv[1], "childList");
+        entry.attributes = get_bool_prop(ctx, argv[1], "attributes");
+        entry.char_data  = get_bool_prop(ctx, argv[1], "characterData");
+        entry.subtree    = get_bool_prop(ctx, argv[1], "subtree");
+        entry.old_value  = get_bool_prop(ctx, argv[1], "attributeOldValue") ||
+                          get_bool_prop(ctx, argv[1], "characterDataOldValue");
+    }
+
+    bool updated = false;
+    for(mut_target& mt : ob->targets)
+    {
+        if(mt.node == target)
+        {
+            mt       = entry;
+            updated  = true;
+            break;
+        }
+    }
+    if(!updated) ob->targets.push_back(entry);
+    ob->active = true;
+    return JS_UNDEFINED;
+}
+
+JSValue observer_disconnect(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    mut_observer* ob = this_observer(ctx, this_val);
+    if(!ob) return JS_UNDEFINED;
+    ob->targets.clear();
+    ob->pending.clear();
+    ob->active = false;
+    if(ob->engine)
+    {
+        std::vector<mut_observer*>& list = ob->engine->observers;
+        for(size_t i = 0; i < list.size();)
+        {
+            if(list[i] == ob) list.erase(list.begin() + (ptrdiff_t) i);
+            else i++;
+        }
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue observer_take_records(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    mut_observer* ob = this_observer(ctx, this_val);
+    if(!ob) return JS_NewArray(ctx);
+    std::vector<mut_record> batch;
+    batch.swap(ob->pending);
+    return mut_records_array(ctx, batch);
+}
+
+void define_observer_class(JSContext* ctx)
+{
+    JSRuntime* rt = JS_GetRuntime(ctx);
+
+    JS_NewClassID(rt, &g_observer_class);
+    JSClassDef def{};
+    def.class_name = "MutationObserver";
+    def.finalizer  = observer_finalizer;
+    JS_NewClass(rt, g_observer_class, &def);
+
+    JSValue proto = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, proto, "observe", JS_NewCFunction(ctx, observer_observe, "observe", 2));
+    JS_SetPropertyStr(ctx, proto, "disconnect", JS_NewCFunction(ctx, observer_disconnect, "disconnect", 0));
+    JS_SetPropertyStr(ctx, proto, "takeRecords",
+                      JS_NewCFunction(ctx, observer_take_records, "takeRecords", 0));
+    JS_SetClassProto(ctx, g_observer_class, proto);
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue ctor = JS_NewCFunction2(ctx, observer_constructor, "MutationObserver", 1, JS_CFUNC_constructor, 0);
+    JS_SetPropertyStr(ctx, ctor, "prototype", JS_GetClassProto(ctx, g_observer_class));
+    JS_SetPropertyStr(ctx, global, "MutationObserver", ctor);
+    JS_FreeValue(ctx, global);
+}
+
+} // namespace
+
+/* 阶段23 第一片：给页面层/主循环读日志的只读出口。idx 从 0（最旧）开始。 */
+int js_console_count(js_engine* e)
+{
+    return e ? (int) e->console_lines.size() : 0;
+}
+
+int js_console_line(js_engine* e, int idx, char* out, int cap, int* level)
+{
+    if(!e || !out || cap <= 0 || idx < 0 || idx >= (int) e->console_lines.size()) return 0;
+    const auto& rec = e->console_lines[(size_t) idx];
+    int         n   = (int) rec.text.size();
+    if(n > cap - 1) n = cap - 1;
+    memcpy(out, rec.text.data(), (size_t) n);
+    out[n] = '\0';
+    if(level) *level = rec.level;
+    return 1;
+}
+
+void js_console_clear(js_engine* e)
+{
+    if(!e) return;
+    e->console_lines.clear();
+    e->console_version++;
+}
+
+/* 阶段27：宿主写日志（崩溃提示走这条）。与 console.* 共用同一套 600 行环形缓冲。 */
+void js_console_push(js_engine* e, int level, const char* text)
+{
+    if(!e || !text) return;
+    mini_ele::console_push(e, level, std::string(text));
+}
+
+unsigned js_console_version(js_engine* e)
+{
+    return e ? e->console_version : 0;
+}
+
+bool js_drop_file(js_engine* engine, lxb_dom_node_t* target, const char* path)
+{
+    return js_drop_file_impl(engine, target, path);
+}
+
+int js_selection_text(js_engine* engine, char* out, int cap)
+{
+    if(!engine || !out || cap <= 0 || !engine->has_selection) return 0;
+    std::string s = range_text(engine->selection);
+    int n = (int) s.size();
+    if(n > cap - 1) n = cap - 1;
+    std::memcpy(out, s.data(), (size_t) n);
+    out[n] = 0;
+    return n;
+}
+
+/* location / history 的最小实现：只保证库能读、能调。真正的地址状态在
+ * 阶段33 的 history 真栈里（定义见 split_document_url 之后）。 */
+static JSValue location_noop(JSContext*, JSValueConst, int, JSValueConst*)
+{
+    return JS_UNDEFINED;
+}
+
+/* 阶段17 第十六片：模块顶层抛错时 QuickJS 把错误塞进模块求值 Promise，不经过
+ * JS_ExecutePendingJob 的返回值，日志里只剩一句“执行了 N 段脚本”。挂宿主拒绝跟踪，
+ * 至少把原因打出来（只看未处理的，正常被 catch 的不刷屏）。 */
+/* 阶段17 第二十一片：QuickJS 在 reject 当刻就回调 is_handled=false；浏览器要等到本轮
+ * 微任务跑完才报未处理。Ant 的 validateFields 会在同一轮 job 里挂 catch，按旧写法会误报。
+ * 这里先记下 promise 身份与文本，等 drain_jobs 跑完再统一打印；期间挂上的 catch 会按
+ * 同一个 promise 指针把记录删掉。 */
+static void js_promise_rejection(JSContext* ctx, JSValueConst promise, JSValueConst reason, bool is_handled,
+                                 void*)
+{
+    void* key = JS_VALUE_GET_PTR(promise);
+    if(is_handled)
+    {
+        for(size_t i = 0; i < g_pending_rejections.size(); i++)
+        {
+            if(g_pending_rejections[i].promise == key)
+            {
+                g_pending_rejections.erase(g_pending_rejections.begin() + (ptrdiff_t) i);
+                break;
+            }
+        }
+        return;
+    }
+    pending_rejection rec;
+    rec.promise = key;
+    rec.text    = js_exception_text(ctx, reason);
+    JSValue stack = JS_GetPropertyStr(ctx, reason, "stack");
+    if(JS_IsString(stack)) rec.stack = js_to_string(ctx, stack);
+    JS_FreeValue(ctx, stack);
+    g_pending_rejections.push_back(std::move(rec));
+}
+
+/* 阶段17 第十七片：URL 的最小实现。react-router 的 hash history 用
+ * `new URL(path, location.origin/href)` 做 encodeLocation；没有全局 URL 时路由初始化
+ * 直接 ReferenceError。只覆盖路由用到的 href/pathname/search/hash/origin/protocol。 */
+/* 阶段17 第二十二片：axios 1.x 在浏览器里优先走 fetch 适配器，但适配器会 `new Headers` /
+ * `new Request`。引擎只有原生 fetch，没有这几个构造器，axios 直接抛一个空错误，页面停在
+ * 加载态。这里补最小可用的 Headers / Request / AbortController / URLSearchParams。 */
+static void install_web_api_shim(JSContext* ctx)
+{
+    static const char kSrc[] = R"JS(
+(function (g) {
+  function def(obj, name, fn) {
+    Object.defineProperty(obj, name, { value: fn, enumerable: false, writable: true, configurable: true });
+  }
+
+  function Headers(init) {
+    var self = this;
+    def(self, 'get', function (name) {
+      var v = self[String(name).toLowerCase()];
+      return v === undefined ? null : v;
+    });
+    def(self, 'set', function (name, value) {
+      self[String(name).toLowerCase()] = String(value);
+    });
+    def(self, 'append', function (name, value) {
+      var k = String(name).toLowerCase(), old = self[k];
+      self[k] = old === undefined ? String(value) : old + ', ' + String(value);
+    });
+    def(self, 'has', function (name) {
+      return self[String(name).toLowerCase()] !== undefined;
+    });
+    def(self, 'delete', function (name) {
+      delete self[String(name).toLowerCase()];
+    });
+    def(self, 'forEach', function (fn) {
+      Object.keys(self).forEach(function (k) { fn(self[k], k, self); });
+    });
+    def(self, 'entries', function () {
+      var out = [];
+      Object.keys(self).forEach(function (k) { out.push([k, self[k]]); });
+      return out[Symbol.iterator]();
+    });
+    def(self, 'keys', function () {
+      return Object.keys(self)[Symbol.iterator]();
+    });
+    def(self, 'values', function () {
+      var out = [];
+      Object.keys(self).forEach(function (k) { out.push(self[k]); });
+      return out[Symbol.iterator]();
+    });
+    if (typeof Symbol !== 'undefined' && Symbol.iterator)
+      def(self, Symbol.iterator, function () { return self.entries(); });
+    if (init && typeof init.forEach === 'function') init.forEach(function (v, k) { self.set(k, v); });
+    else if (init && typeof init === 'object') Object.keys(init).forEach(function (k) { self.set(k, init[k]); });
+  }
+
+  function Request(input, init) {
+    init = init || {};
+    this.url = typeof input === 'string' ? input : ((input && (input.url || input.href)) || '');
+    this.method = String(init.method || (input && input.method) || 'GET').toUpperCase();
+    this.headers = new Headers(init.headers || (input && input.headers));
+    this.body = init.body !== undefined ? init.body : (input && input.body);
+    this.signal = init.signal || (input && input.signal) || null;
+    this.credentials = init.credentials || 'same-origin';
+    this.mode = init.mode || 'cors';
+    this.cache = init.cache || 'default';
+    this.redirect = init.redirect || 'follow';
+    this.referrer = init.referrer || 'about:client';
+    this.integrity = init.integrity || '';
+    this.keepalive = !!init.keepalive;
+  }
+  def(Request.prototype, 'clone', function () {
+    return new Request(this.url, { method: this.method, headers: this.headers, body: this.body, signal: this.signal });
+  });
+  def(Request.prototype, 'text', function () { return Promise.resolve(String(this.body === undefined ? '' : this.body)); });
+
+  function AbortSignal() {
+    this.aborted = false;
+    this.reason = undefined;
+    def(this, '_ls', []);
+    def(this, 'addEventListener', function (type, fn) { if (type === 'abort' && fn) this._ls.push(fn); });
+    def(this, 'removeEventListener', function (type, fn) {
+      var i = this._ls.indexOf(fn);
+      if (i >= 0) this._ls.splice(i, 1);
+    });
+    def(this, 'throwIfAborted', function () { if (this.aborted) throw this.reason || new Error('AbortError'); });
+  }
+
+  function AbortController() {
+    this.signal = new AbortSignal();
+    def(this, 'abort', function (reason) {
+      if (this.signal.aborted) return;
+      this.signal.aborted = true;
+      this.signal.reason = reason || new Error('AbortError');
+      this.signal._ls.slice().forEach(function (fn) { try { fn({ type: 'abort', target: this.signal }); } catch (e) {} }, this);
+    });
+  }
+
+  /* @pureadmin/utils 的 getSvgInfo 与 @iconify/vue/dist/offline 的 addIcon 用
+   * `new DOMParser().parseFromString(rawSvg, 'image/svg+xml')` 取 svg 的 viewBox 和 innerHTML。
+   * 引擎没有 DOMParser，本地菜单图标注册直接 ReferenceError，layout 模块 import 失败整页空白。
+   * 这里只实现它们用到的子集：querySelector('svg' / 'parsererror')、getAttribute、innerHTML。 */
+  function SvgNode(attrs, inner) {
+    var self = this;
+    self._attrs = attrs;
+    self.innerHTML = inner;
+    self.textContent = '';
+    self.tagName = 'svg';
+    def(self, 'getAttribute', function (name) {
+      var v = self._attrs[String(name).toLowerCase()];
+      return v === undefined ? null : v;
+    });
+    def(self, 'hasAttribute', function (name) {
+      return self._attrs[String(name).toLowerCase()] !== undefined;
+    });
+  }
+
+  function DOMParser() {}
+
+  def(DOMParser.prototype, 'parseFromString', function (text) {
+    var source = String(text || '');
+    var match = /<svg\b([^>]*)>([\s\S]*?)<\/svg>/i.exec(source);
+    var node = null;
+    if (match) {
+      var attrs = {};
+      var re = /([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+      var m;
+      while ((m = re.exec(match[1]))) {
+        var key = m[1].toLowerCase();
+        if (key === 'svg') continue;
+        attrs[key] = m[2] !== undefined ? m[2] : (m[3] !== undefined ? m[3] : (m[4] !== undefined ? m[4] : ''));
+      }
+      node = new SvgNode(attrs, match[2]);
+    }
+    return {
+      documentElement: node,
+      querySelector: function (sel) {
+        if (sel === 'parsererror') return null;
+        if (sel === 'svg') return node;
+        return null;
+      },
+      querySelectorAll: function (sel) {
+        var hit = this.querySelector(sel);
+        return hit ? [hit] : [];
+      }
+    };
+  });
+
+  if (!g.DOMParser) g.DOMParser = DOMParser;
+
+  function URLSearchParams(init) {    def(this, '_p', []);
+    var self = this;
+    def(self, 'append', function (k, v) { self._p.push([String(k), String(v)]); });
+    def(self, 'set', function (k, v) {
+      k = String(k); v = String(v);
+      var i = self._p.findIndex(function (e) { return e[0] === k; });
+      if (i >= 0) self._p[i][1] = v; else self._p.push([k, v]);
+    });
+    def(self, 'get', function (k) {
+      k = String(k);
+      for (var i = 0; i < self._p.length; i++) if (self._p[i][0] === k) return self._p[i][1];
+      return null;
+    });
+    def(self, 'getAll', function (k) {
+      k = String(k);
+      return self._p.filter(function (e) { return e[0] === k; }).map(function (e) { return e[1]; });
+    });
+    def(self, 'has', function (k) { return self.getAll(k).length > 0; });
+    def(self, 'delete', function (k) { k = String(k); self._p = self._p.filter(function (e) { return e[0] !== k; }); });
+    def(self, 'toString', function () {
+      return self._p.map(function (e) { return encodeURIComponent(e[0]) + '=' + encodeURIComponent(e[1]); }).join('&');
+    });
+    def(self, 'forEach', function (fn) { self._p.forEach(function (e) { fn(e[1], e[0], self); }); });
+    def(self, 'entries', function () { return self._p.slice()[Symbol.iterator](); });
+    def(self, 'keys', function () { return self._p.map(function (e) { return e[0]; })[Symbol.iterator](); });
+    def(self, 'values', function () { return self._p.map(function (e) { return e[1]; })[Symbol.iterator](); });
+    if (typeof init === 'string') {
+      init.replace(/^\?/, '').split('&').forEach(function (part) {
+        if (!part) return;
+        var i = part.indexOf('='), k = i < 0 ? part : part.slice(0, i), v = i < 0 ? '' : part.slice(i + 1);
+        self.append(decodeURIComponent(k), decodeURIComponent(v));
+      });
+    } else if (init && typeof init === 'object') {
+      Object.keys(init).forEach(function (k) { self.append(k, init[k]); });
+    }
+  }
+
+  /* 阶段17 第二十七片：XMLHttpRequest 的最小实现。
+   * axios 1.x 在浏览器里优先走 XHR 适配器；没有 XMLHttpRequest 时它退到 fetch，
+   * 但 fetch 路径对 `responseType`、上传进度、`getAllResponseHeaders` 的支持更薄。
+   * 这里只做后台页真正会用的一圈：open / send / abort / setRequestHeader /
+   * getResponseHeader / getAllResponseHeaders / onreadystatechange + load/error/loadend。
+   * 请求仍然同步走 __miniRequest，事件在 send() 返回前派发（与 fetch 的同步口径一致）。 */
+  function XMLHttpRequest() {
+    var self = this;
+    self.readyState = 0;
+    self.status = 0;
+    self.statusText = '';
+    self.responseText = '';
+    self.response = '';
+    self.responseType = '';
+    self.responseURL = '';
+    self.timeout = 0;
+    self.withCredentials = false;
+    self._method = 'GET';
+    self._url = '';
+    self._async = true;
+    self._headers = {};
+    self._rawHeaders = '';
+    self._listeners = {};
+    self._aborted = false;
+    def(self, 'addEventListener', function (type, fn) {
+      type = String(type);
+      (self._listeners[type] || (self._listeners[type] = [])).push(fn);
+    });
+    def(self, 'removeEventListener', function (type, fn) {
+      var ls = self._listeners[String(type)] || [], i = ls.indexOf(fn);
+      if (i >= 0) ls.splice(i, 1);
+    });
+    def(self, '_event', function (type) {
+      return { type: type, target: self, currentTarget: self, loaded: 0, total: 0, lengthComputable: false };
+    });
+    def(self, 'dispatchEvent', function (ev) {
+      if (!ev || !ev.type) return true;
+      self._emit(ev.type, ev);
+      return true;
+    });
+    self.upload = {
+      addEventListener: function (type, fn) {
+        (self._listeners['upload:' + String(type)] || (self._listeners['upload:' + String(type)] = [])).push(fn);
+      },
+      removeEventListener: function (type, fn) {
+        var ls = self._listeners['upload:' + String(type)] || [], i = ls.indexOf(fn);
+        if (i >= 0) ls.splice(i, 1);
+      },
+      _emit: function (type, ev) {
+        ev = ev || self._event(type);
+        ev.type = type;
+        ev.target = self.upload;
+        ev.currentTarget = self.upload;
+        var handler = self.upload['on' + type];
+        if (typeof handler === 'function') { try { handler.call(self.upload, ev); } catch (e) {} }
+        var ls = (self._listeners['upload:' + type] || []).slice();
+        for (var j = 0; j < ls.length; j++) { try { ls[j].call(self.upload, ev); } catch (e) {} }
+      }
+    };
+    def(self, '_emit', function (type, ev) {
+      ev = ev || self._event(type);
+      ev.type = type;
+      ev.target = ev.target || self;
+      var handler = self['on' + type];
+      if (typeof handler === 'function') { try { handler.call(self, ev); } catch (e) {} }
+      var ls = (self._listeners[type] || []).slice();
+      for (var i = 0; i < ls.length; i++) { try { ls[i].call(self, ev); } catch (e) {} }
+    });
+  }
+  def(XMLHttpRequest.prototype, 'open', function (method, url, async) {
+    this._method = String(method || 'GET').toUpperCase();
+    this._url = String(url || '');
+    this._async = async !== false;
+    this._headers = {};
+    this.status = 0;
+    this.statusText = '';
+    this.responseText = '';
+    this.response = '';
+    this.readyState = 1;
+    this._emit('readystatechange');
+  });
+  def(XMLHttpRequest.prototype, 'setRequestHeader', function (name, value) {
+    var k = String(name);
+    this._headers[k] = this._headers[k] === undefined ? String(value) : this._headers[k] + ', ' + String(value);
+  });
+  def(XMLHttpRequest.prototype, 'getResponseHeader', function (name) {
+    var want = String(name).toLowerCase(), text = this._rawHeaders || '', pos = 0;
+    while (pos < text.length) {
+      var end = text.indexOf('\r\n', pos);
+      if (end < 0) end = text.length;
+      var line = text.slice(pos, end);
+      pos = end + 2;
+      if (/^HTTP\//.test(line)) continue;
+      var colon = line.indexOf(':');
+      if (colon < 0) continue;
+      if (line.slice(0, colon).toLowerCase() === want) {
+        return line.slice(colon + 1).replace(/^\s+|\s+$/g, '');
+      }
+    }
+    return null;
+  });
+  def(XMLHttpRequest.prototype, 'getAllResponseHeaders', function () {
+    var text = this._rawHeaders || '', out = '', pos = 0;
+    while (pos < text.length) {
+      var end = text.indexOf('\r\n', pos);
+      if (end < 0) end = text.length;
+      var line = text.slice(pos, end);
+      pos = end + 2;
+      if (!line || /^HTTP\//.test(line)) continue;
+      var c = line.indexOf(':');
+      if (c > 0) line = line.slice(0, c).toLowerCase() + line.slice(c);
+      out += line + '\r\n';
+    }
+    return out;
+  });
+  def(XMLHttpRequest.prototype, 'overrideMimeType', function () {});
+  def(XMLHttpRequest.prototype, 'abort', function () {
+    if (this._aborted || this.readyState === 4) return;
+    this._aborted = true;
+    this.status = 0;
+    this.readyState = 4;
+    this._emit('readystatechange');
+    this._emit('abort');
+    this._emit('loadend');
+  });
+  def(XMLHttpRequest.prototype, 'send', function (body) {
+    var self = this, headers = '';
+    if (self.readyState !== 1) throw new Error('XMLHttpRequest.send: readyState 不是 OPENED');
+    self._aborted = false;
+    self._emit('loadstart');
+    if (self.upload) self.upload._emit('loadstart');
+    var text = body === undefined || body === null ? '' : String(body);
+    var contentType = null, bodyBase64 = false;
+    if (body && typeof body._encode === 'function') {
+      var enc = body._encode();
+      text = enc.body;
+      contentType = enc.contentType;
+      bodyBase64 = !!enc.base64;
+    }
+    if (contentType && self._headers['Content-Type'] === undefined && self._headers['content-type'] === undefined)
+      self._headers['Content-Type'] = contentType;
+    Object.keys(self._headers).forEach(function (k) { headers += k + ': ' + self._headers[k] + '\r\n'; });
+    var r = __miniRequest(self._method, self._url, headers, text, self.timeout || 10000, bodyBase64);
+
+    self.responseURL = r.url || self._url;
+    self._rawHeaders = r.headers || '';
+    if (r.error) {
+      if (self.upload) { self.upload._emit('error'); self.upload._emit('loadend'); }
+      self.status = 0;
+      self.statusText = '';
+      self.readyState = 4;
+      self._emit('readystatechange');
+      self._emit('error');
+      self._emit('loadend');
+      return;
+    }
+    if (self.upload) {
+      /* 宿主是一次同步请求，没有真实字节流；这里发一个 100% 的 progress，
+       * 让 Element Plus 的上传进度条能走完，而不是永远停在 0。 */
+      var total = text.length;
+      var pev = self._event('progress');
+      pev.lengthComputable = true;
+      pev.loaded = total;
+      pev.total = total;
+      self.upload._emit('progress', pev);
+      self.upload._emit('load');
+      self.upload._emit('loadend');
+    }
+    self.status = r.status || 0;
+    self.statusText = r.statusText || '';
+    /* 阶段26 第四片：补齐 HEADERS_RECEIVED(2) 与 LOADING(3)。
+     * 以前这里直接 1 -> 4，chobitsu 的 XhrRequest 监听 `readyState === 2` 去取
+     * Content-Type 与全部响应头，跳过去它就永远收不到 headersReceived，
+     * network 面板只剩一句"网络错误"。宿主仍是一次同步请求，所以 2/3 是
+     * 响应到手之后连着派发的，语义与浏览器一致（只是没有真流式间隔）。 */
+    self.readyState = 2;
+    self._emit('readystatechange');
+    self.readyState = 3;
+    self._emit('readystatechange');
+    self.responseText = r.body || '';
+    self.readyState = 4;
+    if (String(self.responseType).toLowerCase() === 'json') {
+      try { self.response = self.responseText ? JSON.parse(self.responseText) : null; }
+      catch (e) { self.response = null; }
+    } else {
+      self.response = self.responseText;
+    }
+    self._emit('readystatechange');
+    self._emit('load');
+    self._emit('loadend');
+  });
+  XMLHttpRequest.UNSENT = 0;
+  XMLHttpRequest.OPENED = 1;
+  XMLHttpRequest.HEADERS_RECEIVED = 2;
+  XMLHttpRequest.LOADING = 3;
+  XMLHttpRequest.DONE = 4;
+  XMLHttpRequest.prototype.UNSENT = 0;
+  XMLHttpRequest.prototype.OPENED = 1;
+  XMLHttpRequest.prototype.HEADERS_RECEIVED = 2;
+  XMLHttpRequest.prototype.LOADING = 3;
+  XMLHttpRequest.prototype.DONE = 4;
+
+  /* 阶段17 第二十八片：TextEncoder / TextDecoder / Blob / File / FormData /
+   * FileReader。上传、下载、图片预览、`new Blob()` 构造在后台页里到处都是，
+   * 这些缺失时组件库会直接 ReferenceError 或 `[object Object]`。
+   *
+   * 这里不做流（ReadableStream）、不做真正的二进制文件句柄；Blob 内部先用
+   * UTF-8 文本承载，够覆盖 JSON/CSV/文本上传与 data URL 预览。 */
+  function utf8Encode(str) {
+    var s = String(str), out = [];
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) {
+        var d = s.charCodeAt(i + 1);
+        if (d >= 0xDC00 && d <= 0xDFFF) {
+          c = 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00);
+          i++;
+        }
+      }
+      if (c < 0x80) out.push(c);
+      else if (c < 0x800) out.push(0xC0 | (c >> 6), 0x80 | (c & 63));
+      else if (c < 0x10000) out.push(0xE0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+      else out.push(0xF0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+    }
+    return out;
+  }
+  function utf8Decode(bytes) {
+    var s = '', i = 0, n = bytes.length;
+    while (i < n) {
+      var b = bytes[i++];
+      if (b < 0x80) s += String.fromCharCode(b);
+      else if (b >= 0xC0 && b < 0xE0) {
+        var c1 = bytes[i++] & 63;
+        s += String.fromCharCode(((b & 31) << 6) | c1);
+      } else if (b >= 0xE0 && b < 0xF0) {
+        var c2 = bytes[i++] & 63, c3 = bytes[i++] & 63;
+        s += String.fromCharCode(((b & 15) << 12) | (c2 << 6) | c3);
+      } else if (b >= 0xF0) {
+        var c4 = bytes[i++] & 63, c5 = bytes[i++] & 63, c6 = bytes[i++] & 63;
+        var cp = ((b & 7) << 18) | (c4 << 12) | (c5 << 6) | c6;
+        cp -= 0x10000;
+        s += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 1023));
+      }
+    }
+    return s;
+  }
+  function toBytes(input) {
+    if (!input) return [];
+    if (input instanceof Uint8Array) return input;
+    if (typeof ArrayBuffer !== 'undefined' && input instanceof ArrayBuffer) return new Uint8Array(input);
+    if (input.buffer && typeof input.byteLength === 'number') {
+      return new Uint8Array(input.buffer, input.byteOffset || 0, input.byteLength);
+    }
+    return [];
+  }
+
+  function TextEncoder() {}
+  def(TextEncoder.prototype, 'encode', function (text) {
+    return new Uint8Array(utf8Encode(text));
+  });
+  def(TextEncoder.prototype, 'encodeInto', function (text, dest) {
+    var bytes = utf8Encode(text), n = Math.min(bytes.length, dest.length);
+    for (var i = 0; i < n; i++) dest[i] = bytes[i];
+    return { read: text.length, written: n };
+  });
+
+  function TextDecoder(label, options) {
+    this.encoding = (label || 'utf-8').toLowerCase();
+    this.fatal = !!(options && options.fatal);
+    this.ignoreBOM = !!(options && options.ignoreBOM);
+  }
+  def(TextDecoder.prototype, 'decode', function (input) {
+    if (!input) return '';
+    return utf8Decode(toBytes(input));
+  });
+
+  function Blob(parts, options) {
+    parts = parts || [];
+    options = options || {};
+    this._parts = [];
+    this._isBlob = true;
+    this.type = String(options.type || '').toLowerCase();
+    for (var i = 0; i < parts.length; i++) {
+      var p = parts[i];
+      if (p && p._isBlob) this._parts.push(p._text());
+      else if (p && typeof p === 'object' && p.buffer) this._parts.push(utf8Decode(toBytes(p)));
+      else this._parts.push(String(p));
+    }
+    this.size = utf8Encode(this._text()).length;
+  }
+  def(Blob.prototype, '_text', function () { return this._parts.join(''); });
+  def(Blob.prototype, 'text', function () { return Promise.resolve(this._text()); });
+  def(Blob.prototype, 'arrayBuffer', function () {
+    var bytes = new Uint8Array(utf8Encode(this._text()));
+    return Promise.resolve(bytes.buffer);
+  });
+  def(Blob.prototype, 'slice', function (start, end, type) {
+    var s = this._text();
+    start = start === undefined ? 0 : Math.max(0, start | 0);
+    end = end === undefined ? s.length : Math.max(start, end | 0);
+    return new Blob([s.slice(start, end)], { type: type || this.type });
+  });
+  def(Blob.prototype, 'stream', function () { throw new Error('Blob.stream 暂不支持'); });
+
+  function File(parts, name, options) {
+    Blob.call(this, parts, options);
+    this.name = String(name || '');
+    this.lastModified = options && options.lastModified ? options.lastModified : Date.now();
+  }
+  File.prototype = Object.create(Blob.prototype);
+  File.prototype.constructor = File;
+
+  function FormData() {
+    this._entries = [];
+    this._isFormData = true;
+  }
+  def(FormData.prototype, 'append', function (name, value, filename) {
+    this._entries.push({ name: String(name), value: value, filename: filename });
+  });
+  def(FormData.prototype, 'set', function (name, value, filename) {
+    name = String(name);
+    var found = false;
+    for (var i = 0; i < this._entries.length; i++) {
+      if (this._entries[i].name === name) {
+        if (!found) { this._entries[i].value = value; this._entries[i].filename = filename; found = true; }
+        else { this._entries.splice(i--, 1); }
+      }
+    }
+    if (!found) this.append(name, value, filename);
+  });
+  def(FormData.prototype, 'get', function (name) {
+    name = String(name);
+    for (var i = 0; i < this._entries.length; i++) if (this._entries[i].name === name) return this._entries[i].value;
+    return null;
+  });
+  def(FormData.prototype, 'getAll', function (name) {
+    name = String(name);
+    return this._entries.filter(function (e) { return e.name === name; }).map(function (e) { return e.value; });
+  });
+  def(FormData.prototype, 'has', function (name) {
+    name = String(name);
+    return this._entries.some(function (e) { return e.name === name; });
+  });
+  def(FormData.prototype, 'delete', function (name) {
+    name = String(name);
+    this._entries = this._entries.filter(function (e) { return e.name !== name; });
+  });
+  def(FormData.prototype, 'forEach', function (fn) {
+    this._entries.forEach(function (e) { fn(e.value, e.name, this); }, this);
+  });
+  def(FormData.prototype, 'entries', function () {
+    return this._entries.map(function (e) { return [e.name, e.value]; })[Symbol.iterator]();
+  });
+  def(FormData.prototype, 'keys', function () {
+    return this._entries.map(function (e) { return e.name; })[Symbol.iterator]();
+  });
+  def(FormData.prototype, 'values', function () {
+    return this._entries.map(function (e) { return e.value; })[Symbol.iterator]();
+  });
+  if (typeof Symbol !== 'undefined' && Symbol.iterator)
+    def(FormData.prototype, Symbol.iterator, function () { return this.entries(); });
+  def(FormData.prototype, '_encode', function () {
+    var boundary = '----webglance-' + Date.now().toString(16) + '-' + Math.floor(Math.random() * 1e9).toString(16);
+    var lines = [];
+    this._entries.forEach(function (e) {
+      lines.push('--' + boundary);
+      var filename = e.filename || (e.value && e.value.name) || '';
+      var disp = 'Content-Disposition: form-data; name="' + e.name + '"';
+      if (filename) disp += '; filename="' + filename + '"';
+      lines.push(disp);
+      if (e.value && e.value.path) {
+        lines.push('Content-Type: ' + (e.value.type || 'application/octet-stream'));
+        lines.push('');
+        var bin = atob(__miniReadFile(String(e.value.path)));
+        lines.push(bin);
+      } else if (e.value && e.value._isBlob) {
+        lines.push('Content-Type: ' + (e.value.type || 'application/octet-stream'));
+        lines.push('');
+        lines.push(e.value._text());
+      } else {
+        lines.push('');
+        lines.push(String(e.value));
+      }
+    });
+    lines.push('--' + boundary + '--');
+    lines.push('');
+    /* multipart 里有二进制文件，JS 字符串经 QuickJS 转 C 会按 UTF-8 重编码
+     * （PNG 的 0x89 变成 c2 89）。这里先 btoa 成 ASCII，C 侧再解码。 */
+    return { body: btoa(lines.join('\r\n')), contentType: 'multipart/form-data; boundary=' + boundary, base64: true };
+  });
+
+  function FileReader() {
+    this.readyState = 0;
+    this.result = null;
+    this.error = null;
+    this._listeners = {};
+    this.onloadstart = null;
+    this.onload = null;
+    this.onerror = null;
+    this.onloadend = null;
+    this.onabort = null;
+  }
+  def(FileReader.prototype, 'addEventListener', function (type, fn) {
+    type = String(type);
+    (this._listeners[type] || (this._listeners[type] = [])).push(fn);
+  });
+  def(FileReader.prototype, 'removeEventListener', function (type, fn) {
+    var ls = this._listeners[String(type)] || [], i = ls.indexOf(fn);
+    if (i >= 0) ls.splice(i, 1);
+  });
+  def(FileReader.prototype, '_emit', function (type) {
+    var ev = { type: type, target: this };
+    var h = this['on' + type];
+    if (typeof h === 'function') { try { h.call(this, ev); } catch (e) {} }
+    (this._listeners[type] || []).slice().forEach(function (fn) { try { fn.call(this, ev); } catch (e) {} }, this);
+  });
+  def(FileReader.prototype, '_read', function (blob, kind) {
+    var self = this;
+    self.readyState = 1;
+    self._emit('loadstart');
+    try {
+      var text = blob && blob._isBlob ? blob._text() : String(blob === undefined ? '' : blob);
+      var type = blob && blob.type ? blob.type : 'text/plain';
+      if (blob && blob.path) {
+        var b64 = __miniReadFile(String(blob.path));
+        if (kind === 'dataurl') {
+          self.result = 'data:' + type + ';base64,' + b64;
+        } else if (kind === 'arraybuffer') {
+          var bin = atob(b64);
+          var ab = new Uint8Array(bin.length);
+          for (var i = 0; i < bin.length; i++) ab[i] = bin.charCodeAt(i);
+          self.result = ab.buffer;
+        } else {
+          self.result = atob(b64);
+        }
+      } else if (kind === 'text') self.result = text;
+      else if (kind === 'arraybuffer') {
+        var bytes = new Uint8Array(utf8Encode(text));
+        self.result = bytes.buffer;
+      } else {
+        self.result = 'data:' + type + ';base64,' + btoa(utf8Encode(text).map(function (b) {
+          return String.fromCharCode(b);
+        }).join(''));
+      }
+      self.readyState = 2;
+      self._emit('load');
+      self._emit('loadend');
+    } catch (e) {
+      self.error = e;
+      self.readyState = 2;
+      self._emit('error');
+      self._emit('loadend');
+    }
+  });
+  def(FileReader.prototype, 'readAsText', function (blob) { this._read(blob, 'text'); });
+  def(FileReader.prototype, 'readAsDataURL', function (blob) { this._read(blob, 'dataurl'); });
+  def(FileReader.prototype, 'readAsArrayBuffer', function (blob) { this._read(blob, 'arraybuffer'); });
+  def(FileReader.prototype, 'abort', function () {
+    if (this.readyState === 2) return;
+    this.readyState = 2;
+    this._emit('abort');
+    this._emit('loadend');
+  });
+
+  function btoa(input) {
+    var s = String(input), out = '';
+    for (var i = 0; i < s.length; i += 3) {
+      var c1 = s.charCodeAt(i), c2 = i + 1 < s.length ? s.charCodeAt(i + 1) : -1,
+          c3 = i + 2 < s.length ? s.charCodeAt(i + 2) : -1;
+      var e1 = c1 >> 2, e2 = ((c1 & 3) << 4) | ((c2 < 0 ? 0 : c2) >> 4),
+          e3 = c2 < 0 ? 64 : (((c2 & 15) << 2) | ((c3 < 0 ? 0 : c3) >> 6)),
+          e4 = c3 < 0 ? 64 : (c3 & 63);
+      out += 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'[e1] +
+             'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'[e2] +
+             (e3 === 64 ? '=' : 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'[e3]) +
+             (e4 === 64 ? '=' : 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'[e4]);
+    }
+    return out;
+  }
+  function atob(input) {
+    var s = String(input).replace(/[\s=]/g, '');
+    var alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    var out = '';
+    for (var i = 0; i < s.length; i += 4) {
+      var a = alphabet.indexOf(s[i]), b = alphabet.indexOf(s[i + 1]),
+          c = alphabet.indexOf(s[i + 2]), d = alphabet.indexOf(s[i + 3]);
+      out += String.fromCharCode((a << 2) | (b >> 4));
+      if (c >= 0) out += String.fromCharCode(((b & 15) << 4) | (c >> 2));
+      if (d >= 0) out += String.fromCharCode(((c & 3) << 6) | d);
+    }
+    return out;
+  }
+
+  if (!g.TextEncoder) g.TextEncoder = TextEncoder;
+  if (!g.TextDecoder) g.TextDecoder = TextDecoder;
+  if (!g.Blob) g.Blob = Blob;
+  if (!g.File) g.File = File;
+  if (!g.FormData) g.FormData = FormData;
+  if (!g.FileReader) g.FileReader = FileReader;
+  if (!g.btoa) g.btoa = btoa;
+  if (!g.atob) g.atob = atob;
+
+  if (!g.XMLHttpRequest) g.XMLHttpRequest = XMLHttpRequest;
+
+  /* 阶段24 第一片：WebSocket 占位。
+   * 宿主还没做 WebSocket 握手（在差距清单②里），但 `typeof WebSocket` 必须存在：
+   * Eruda 的 Network 面板会 `WebSocket.prototype` 取常量并包一层，
+   * 构造器缺失时它整个 bundle 在模块初始化阶段就抛
+   * `cannot read property 'prototype' of undefined`，连 Console 都进不去。
+   * 这里给一个"连上就失败"的最小实现：状态机、常量、on<type> 与
+   * addEventListener 都在，连接时异步派发 error + close，页面能照常降级。 */
+  function ws_fire(self, type, extra) {
+    var ev = { type: type, target: self, currentTarget: self, timeStamp: 0 };
+    if (extra) { for (var k in extra) ev[k] = extra[k]; }
+    ev.preventDefault = function () {};
+    ev.stopPropagation = function () {};
+    var handler = self['on' + type];
+    if (typeof handler === 'function') { try { handler.call(self, ev); } catch (e) { console.error(e); } }
+    var list = self.__ws_listeners[type];
+    if (list) {
+      list = list.slice();
+      for (var i = 0; i < list.length; i++) {
+        try { list[i].call(self, ev); } catch (e2) { console.error(e2); }
+      }
+    }
+  }
+
+  function WebSocket(url, protocols) {
+    var self = this;
+    self.url = String(url == null ? '' : url);
+    self.protocol = '';
+    self.extensions = '';
+    self.bufferedAmount = 0;
+    self.binaryType = 'blob';
+    self.readyState = 0;
+    self.onopen = null; self.onmessage = null; self.onerror = null; self.onclose = null;
+    self.__ws_listeners = {};
+    if (protocols !== undefined) self.protocol = String(protocols && protocols.length ? protocols[0] : protocols);
+    setTimeout(function () {
+      self.readyState = 3;
+      ws_fire(self, 'error', { message: 'WebSocket 暂不支持（宿主未实现握手）' });
+      ws_fire(self, 'close', { code: 1006, reason: 'WebSocket 暂不支持（宿主未实现握手）', wasClean: false });
+    }, 0);
+  }
+  def(WebSocket.prototype, 'addEventListener', function (type, fn) {
+    var list = this.__ws_listeners[type] || (this.__ws_listeners[type] = []);
+    list.push(fn);
+  });
+  def(WebSocket.prototype, 'removeEventListener', function (type, fn) {
+    var list = this.__ws_listeners[type];
+    if (!list) return;
+    for (var i = 0; i < list.length; i++) { if (list[i] === fn) { list.splice(i, 1); return; } }
+  });
+  def(WebSocket.prototype, 'dispatchEvent', function (ev) {
+    ws_fire(this, ev && ev.type ? ev.type : '', ev);
+    return true;
+  });
+  def(WebSocket.prototype, 'send', function () {
+    throw new Error('WebSocket.send: 连接未建立（宿主未实现 WebSocket）');
+  });
+  def(WebSocket.prototype, 'close', function () {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    ws_fire(this, 'close', { code: 1000, reason: '', wasClean: true });
+  });
+  WebSocket.CONNECTING = 0; WebSocket.OPEN = 1; WebSocket.CLOSING = 2; WebSocket.CLOSED = 3;
+  WebSocket.prototype.CONNECTING = 0; WebSocket.prototype.OPEN = 1;
+  WebSocket.prototype.CLOSING = 2; WebSocket.prototype.CLOSED = 3;
+  if (!g.WebSocket) g.WebSocket = WebSocket;
+
+  if (g.navigator && !g.navigator.clipboard) {
+    g.navigator.clipboard = {
+      writeText: function (text) {
+        try { return Promise.resolve(__miniClipboard('write', String(text == null ? '' : text))); }
+        catch (e) { return Promise.reject(e); }
+      },
+      readText: function () {
+        try { return Promise.resolve(__miniClipboard('read')); }
+        catch (e) { return Promise.reject(e); }
+      }
+    };
+  }
+
+  if (!g.miniEle) {
+    g.miniEle = {
+      invoke: function (method, a, b) {
+        try {
+          return Promise.resolve(__miniNative(method,
+            a == null ? '' : String(a), b == null ? '' : String(b)));
+        } catch (e) {
+          return Promise.reject(e);
+        }
+      },
+      openFile: function (defaultName) { return this.invoke('openFile', defaultName || ''); },
+      saveFile: function (defaultName, base64) { return this.invoke('saveFile', defaultName || '', base64 || ''); },
+      download: function (url, defaultName) { return this.invoke('download', url || '', defaultName || ''); },
+      readFile: function (path) { return this.invoke('readFile', path || ''); },
+      notify: function (title, body) { return this.invoke('notify', title || '', body || ''); },
+      openExternal: function (url) { return this.invoke('openExternal', url || ''); },
+      openWindow: function (url, w, h) {
+        return this.invoke('window.open', url || '', (w || 800) + 'x' + (h || 600));
+      },
+      windowMinimize: function () { return this.invoke('window.minimize'); },      windowMaximize: function () { return this.invoke('window.maximize'); },
+      windowRestore: function () { return this.invoke('window.restore'); },
+      windowFocus: function () { return this.invoke('window.focus'); },
+      windowFullscreen: function (on) { return this.invoke('window.fullscreen', on ? '1' : '0'); },
+      windowClose: function () { return this.invoke('window.close'); },
+      windowSetSize: function (w, h) { return this.invoke('window.setSize', w, h); },
+      windowSetPosition: function (x, y) { return this.invoke('window.setPosition', x, y); },
+      windowSetTitle: function (title) { return this.invoke('window.setTitle', title || ''); },
+      windowIsMaximized: function () { return this.invoke('window.isMaximized'); },
+      windowIsFullscreen: function () { return this.invoke('window.isFullscreen'); },
+      windowWidth: function () { return this.invoke('window.width'); },
+      windowHeight: function () { return this.invoke('window.height'); },
+      platform: __miniNative('platform'),
+      version: __miniNative('version')
+    };
+  }
+
+  /* 阶段22 第一片：标准 `<a download>`。捕获阶段先拦下来，避免默认动作；
+   * 相对地址用 URL shim 折成绝对地址，本地文件与 http(s) 都由原生层处理。 */
+  if (!g.__miniDownloadBound && g.document && g.document.addEventListener) {
+    g.__miniDownloadBound = true;
+    g.document.addEventListener('click', function (e) {
+      var a = e.target && e.target.closest ? e.target.closest('a[download]') : null;
+      if (!a) return;
+      var href = a.getAttribute('href') || '';
+      if (!href || href.charAt(0) === '#') return;
+      var absolute = href;
+      try { absolute = new URL(href, (g.location && g.location.href) || '').href; } catch (_) {}
+      if (e.preventDefault) e.preventDefault();
+      var name = a.getAttribute('download') || '';
+      try {
+        g.miniEle.download(absolute, name).then(function (path) {
+          var ev = new CustomEvent('miniele-download', { detail: { ok: true, path: path } });
+          g.document.dispatchEvent(ev);
+        }, function (err) {
+          var ev = new CustomEvent('miniele-download', { detail: { ok: false, error: String(err) } });
+          g.document.dispatchEvent(ev);
+        });
+      } catch (err) {
+        var ev = new CustomEvent('miniele-download', { detail: { ok: false, error: String(err) } });
+        g.document.dispatchEvent(ev);
+      }
+    }, true);
+  }
+
+  if (!g.Headers) g.Headers = Headers;
+  if (!g.Request) g.Request = Request;
+  if (!g.AbortController) g.AbortController = AbortController;
+  if (!g.AbortSignal) g.AbortSignal = AbortSignal;
+  if (!g.URLSearchParams) g.URLSearchParams = URLSearchParams;
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+)JS";
+    JSValue v = JS_Eval(ctx, kSrc, sizeof(kSrc) - 1, "<web-api-shim>", JS_EVAL_TYPE_GLOBAL);
+    if(JS_IsException(v))
+    {
+        JSValue e = JS_GetException(ctx);
+        std::fprintf(stderr, "[js] web API shim 安装失败：%s\n", js_exception_text(ctx, e).c_str());
+        JS_FreeValue(ctx, e);
+    }
+    JS_FreeValue(ctx, v);
+}
+
+static void install_url_shim(JSContext* ctx)
+{
+    static const char kSrc[] = R"JS(
+(function (g) {
+  if (typeof g.URL !== 'undefined') return;
+  function parse(s) {
+    var hash = '', search = '', pathname = '', origin = '', protocol = '';
+    var h = s.indexOf('#');
+    if (h >= 0) { hash = s.slice(h); s = s.slice(0, h); }
+    var q = s.indexOf('?');
+    if (q >= 0) { search = s.slice(q); s = s.slice(0, q); }
+    var m = /^([a-z][a-z0-9+.-]*:)(\/\/[^\/]*)?(.*)$/i.exec(s);
+    if (m) {
+      protocol = m[1];
+      origin = m[1] + (m[2] || '');
+      pathname = m[3] || '';
+    } else {
+      pathname = s;
+    }
+    return { protocol: protocol, origin: origin, pathname: pathname, search: search, hash: hash };
+  }
+  function MiniURL(href, base) {
+    var s = String(href);
+    if (base !== undefined && base !== null) {
+      base = String(base);
+      var b = parse(base);
+      if (s.charAt(0) === '#') s = b.origin + b.pathname + b.search + s;
+      else if (s.charAt(0) === '?') s = b.origin + b.pathname + s;
+      else if (s.charAt(0) === '/' && !/^[a-z][a-z0-9+.-]*:/i.test(s)) s = b.origin + s;
+      else if (!/^[a-z][a-z0-9+.-]*:/i.test(s)) {
+        var dir = b.pathname.slice(0, b.pathname.lastIndexOf('/') + 1);
+        s = b.origin + dir + s;
+      }
+    }
+    this.href = s;
+    var p = parse(s);
+    this.protocol = p.protocol;
+    this.origin = p.origin;
+    this.pathname = p.pathname;
+    this.search = p.search;
+    this.hash = p.hash;
+  }
+  MiniURL.prototype.toString = function () { return this.href; };
+  MiniURL.prototype.toJSON = function () { return this.href; };
+  MiniURL.createObjectURL = function (obj) {
+    if (obj && obj.path) return 'mini-file:///' + String(obj.path).replace(/\\/g, '/');
+    return 'mini-file:///';
+  };
+  MiniURL.revokeObjectURL = function () {};
+  g.URL = MiniURL;
+})(globalThis);
+)JS";
+    JSValue v = JS_Eval(ctx, kSrc, sizeof(kSrc) - 1, "<url-shim>", JS_EVAL_TYPE_GLOBAL);
+    if(JS_IsException(v))
+    {
+        JSValue e = JS_GetException(ctx);
+        std::fprintf(stderr, "[js] URL shim 安装失败：%s\n", js_to_string(ctx, e).c_str());
+        JS_FreeValue(ctx, e);
+    }
+    JS_FreeValue(ctx, v);
+}
+
+/* 阶段26 第二片：`<a>` 的 URL 拆解。
+ *
+ * 浏览器里 `document.createElement("a")` 写个 href，就能读 protocol/host/hostname/
+ * port/pathname/search/hash/origin——这是"相对地址折绝对"的通用手段。Eruda 的
+ * chobitsu 在 `fullUrl()` 里正是这么干：
+ *     var x = document.createElement("a"); x.href = url;
+ *     return x.protocol + "//" + x.host + x.pathname + x.search + x.hash;
+ * 这四个属性全是 undefined 时，拼出来就是 "undefined//undefinedundefinedundefined"，
+ * network 面板里那行 URL 也就成了 undefined。
+ *
+ * 做法：在 Element.prototype 上补 8 个 getter（href 本身**不动**，仍是属性原值），
+ * 取值时把 href 按 document.baseURI/location.href 折成绝对再做拆分。基址来自
+ * host->page_url，阶段26 第一片已经把它补成绝对路径。 */
+static void install_element_url_shim(JSContext* ctx)
+{
+    static const char kSrc[] = R"JS(
+(function (g) {
+  if (!g.document || !g.Element || !g.Element.prototype || !g.Element.prototype.getAttribute) return;
+  function baseUrl() {
+    if (g.document.baseURI) return String(g.document.baseURI);
+    if (g.location && g.location.href) return String(g.location.href);
+    return 'file:///';
+  }
+  function splitAbs(s) {
+    s = String(s == null ? '' : s);
+    var m = /^([a-zA-Z][a-zA-Z0-9+.\-]*:)/.exec(s);
+    var protocol = m ? m[1] : '';
+    var rest = m ? s.slice(protocol.length) : s;
+    var host = '', pathname = rest;
+    if (rest.slice(0, 2) === '//') {
+      var end = rest.indexOf('/', 2);
+      if (end < 0) end = rest.length;
+      host = rest.slice(2, end);
+      pathname = rest.slice(end);
+    }
+    var hash = '', search = '';
+    var h = pathname.indexOf('#');
+    if (h >= 0) { hash = pathname.slice(h); pathname = pathname.slice(0, h); }
+    var q = pathname.indexOf('?');
+    if (q >= 0) { search = pathname.slice(q); pathname = pathname.slice(0, q); }
+    var hostname = host, port = '';
+    var c = host.lastIndexOf(':');
+    if (c > 0) { hostname = host.slice(0, c); port = host.slice(c + 1); }
+    var origin = protocol === 'file:' ? protocol + '//' : protocol + (host ? '//' + host : '');
+    return { protocol: protocol, host: host, hostname: hostname, port: port,
+             pathname: pathname, search: search, hash: hash, origin: origin };
+  }
+  function normalize(p) {
+    p = p.replace(/\\/g, '/');
+    var keep = [], segs = p.split('/');
+    for (var i = 0; i < segs.length; i++) {
+      var s = segs[i];
+      if (s === '' && i > 0 && i < segs.length - 1) continue;
+      if (s === '.' && i > 0) { if (i === segs.length - 1) keep.push(''); continue; }
+      if (s === '..' && keep.length > 1) { keep.pop(); if (i === segs.length - 1) keep.push(''); continue; }
+      keep.push(s);
+    }
+    return keep.join('/');
+  }
+  function absolute(raw) {
+    raw = String(raw == null ? '' : raw).replace(/^\s+|\s+$/g, '');
+    if (!raw) return baseUrl();
+    if (/^[a-zA-Z][a-zA-Z0-9+.\-]*:/.test(raw)) return raw;
+    var b = splitAbs(baseUrl());
+    var o = b.origin;
+    if (raw.charAt(0) === '#') return o + b.pathname + b.search + raw;
+    if (raw.charAt(0) === '?') return o + b.pathname + raw;
+    if (raw.slice(0, 2) === '//') return b.protocol + raw;
+    if (raw.charAt(0) === '/') return o + normalize(raw);
+    var dir = b.pathname.slice(0, b.pathname.lastIndexOf('/') + 1);
+    if (!dir) dir = '/';
+    return o + normalize(dir + raw);
+  }
+  function hrefOf(el) {
+    var raw = el.getAttribute('href');
+    return raw == null ? '' : String(raw);
+  }
+  var parts = ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin'];
+  for (var i = 0; i < parts.length; i++) {
+    (function (name) {
+      try {
+        Object.defineProperty(g.Element.prototype, name, {
+          configurable: true, enumerable: true,
+          get: function () {
+            var abs = absolute(hrefOf(this));
+            var p = splitAbs(abs);
+            var v = p[name];
+            return v === undefined ? '' : v;
+          }
+        });
+      } catch (e) {}
+    })(parts[i]);
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+)JS";
+    JSValue v = JS_Eval(ctx, kSrc, sizeof(kSrc) - 1, "<element-url-shim>", JS_EVAL_TYPE_GLOBAL);
+    if(JS_IsException(v))
+    {
+        JSValue e = JS_GetException(ctx);
+        std::fprintf(stderr, "[js] 元素 URL shim 安装失败：%s\n", js_to_string(ctx, e).c_str());
+        JS_FreeValue(ctx, e);
+    }
+    JS_FreeValue(ctx, v);
+}
+
+/* 阶段17 第十七片：matchMedia 的最小实现。Ant Design 的 responsiveObserver 在
+ * `register()` 里对每个断点调用 `window.matchMedia(...)` 并挂 listener；没有它
+ * 组件树在第一帧就抛 `not a function`。桌面后台只按固定 1100 宽排版，这里恒 matches=false，
+ * listener 是空实现（不需要真的响应窗口缩放）。 */
+/* 阶段24 第二片：`CSS.supports()` / `CSS.escape()` 的最小实现。
+ * supports 一律 false：我们确实没实现特性查询，返回 true 会让库走进"支持"分支去用
+ * 它没有的能力；escape 按规范做"标识符转义"（首字符数字要转成 \XX，特殊字符加反斜杠）。 */
+JSValue css_supports(JSContext*, JSValueConst, int, JSValueConst*) { return JS_FALSE; }
+
+JSValue css_escape_fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    std::string s = argc >= 1 ? js_to_string(ctx, argv[0]) : "";
+    std::string out;
+    for(size_t i = 0; i < s.size(); i++)
+    {
+        unsigned char c = (unsigned char) s[i];
+        bool ident = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-' ||
+                     (c >= '0' && c <= '9') || c >= 0x80;
+        bool bad_first = (i == 0 && c >= '0' && c <= '9');
+        if(ident && !bad_first) { out.push_back((char) c); continue; }
+        char buf[8];
+        std::snprintf(buf, sizeof buf, "\\%02x ", c);
+        out += buf;
+    }
+    return JS_NewString(ctx, out.c_str());
+}
+
+JSValue window_match_media(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    std::string query = argc >= 1 ? js_to_string(ctx, argv[0]) : "";
+    JSValue mql = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, mql, "media", JS_NewString(ctx, query.c_str()));
+    JS_SetPropertyStr(ctx, mql, "matches", JS_FALSE);
+    JS_SetPropertyStr(ctx, mql, "onchange", JS_NULL);
+    JS_SetPropertyStr(ctx, mql, "addListener", JS_NewCFunction(ctx, location_noop, "addListener", 1));
+    JS_SetPropertyStr(ctx, mql, "removeListener", JS_NewCFunction(ctx, location_noop, "removeListener", 1));
+    JS_SetPropertyStr(ctx, mql, "addEventListener", JS_NewCFunction(ctx, location_noop, "addEventListener", 2));
+    JS_SetPropertyStr(ctx, mql, "removeEventListener",
+                      JS_NewCFunction(ctx, location_noop, "removeEventListener", 2));
+    JS_SetPropertyStr(ctx, mql, "dispatchEvent", JS_NewCFunction(ctx, location_noop, "dispatchEvent", 1));
+    return mql;
+}
+
+/* 阶段30：把文档 URL 拆成 location 的各个字段。只做 URL 的最小子集——
+ * scheme + authority + path + query + fragment，够路由与 eruda 用；
+ * 不做百分号解码（浏览器 location.pathname 也是编码后的原样）。 */
+struct url_parts
+{
+    std::string protocol;
+    std::string origin;
+    std::string host;
+    std::string hostname;
+    std::string port;
+    std::string pathname;
+    std::string search;
+    std::string hash;
+};
+
+static url_parts split_document_url(const std::string& input)
+{
+    url_parts p;
+    std::string s = input;
+
+    size_t hash_pos = s.find('#');
+    if(hash_pos != std::string::npos)
+    {
+        p.hash = s.substr(hash_pos);
+        s.resize(hash_pos);
+    }
+    size_t query_pos = s.find('?');
+    if(query_pos != std::string::npos)
+    {
+        p.search = s.substr(query_pos);
+        s.resize(query_pos);
+    }
+
+    size_t scheme_end = s.find("://");
+    size_t colon      = s.find(':');
+    if(scheme_end != std::string::npos && colon != std::string::npos && colon <= scheme_end)
+    {
+        p.protocol = s.substr(0, colon + 1);
+        std::string rest = s.substr(scheme_end + 3);
+        size_t slash = rest.find('/');
+        std::string authority = slash == std::string::npos ? rest : rest.substr(0, slash);
+        p.host = authority;
+        p.hostname = authority;
+        size_t port = authority.rfind(':');
+        if(port != std::string::npos && port + 1 < authority.size())
+        {
+            bool digits = true;
+            for(size_t i = port + 1; i < authority.size(); i++)
+                if(authority[i] < '0' || authority[i] > '9') digits = false;
+            if(digits) { p.hostname = authority.substr(0, port); p.port = authority.substr(port + 1); }
+        }
+        p.origin  = p.protocol + "//" + p.host;
+        p.pathname = slash == std::string::npos ? "/" : rest.substr(slash);
+    }
+    else if(colon != std::string::npos)
+    {
+        /* about:blank / data:… 这类没有 authority 的 URL */
+        p.protocol = s.substr(0, colon + 1);
+        p.pathname = s.substr(colon + 1);
+        p.origin   = p.protocol;
+    }
+    else
+    {
+        p.pathname = s;
+    }
+    if(p.pathname.empty()) p.pathname = "/";
+    return p;
+}
+
+/* ---- 阶段33：location / history 的地址状态 ------------------------------------
+ *
+ * 目标：SPA 的 hash / web history 不再只写 `history.state`，而是真的维护一份
+ * 地址栈——`pushState/replaceState` 改 href，`back/forward/go` 回到对应条目并
+ * 派发 `popstate` / `hashchange`；`location.assign/replace` 走同一套。
+ *
+ * 边界：本工程是**单文档**页面，`assign` 到另一个 pathname（另一个 HTML）
+ * 不会去加载新文档，只在 console 里报一句“跨文档导航暂不支持”。同文档的
+ * path/query/hash 变化（pushState 也允许改 path）都按栈处理。
+ */
+
+static std::string url_strip_hash(const std::string& s)
+{
+    size_t pos = s.find('#');
+    return pos == std::string::npos ? s : s.substr(0, pos);
+}
+
+static std::string url_strip_query_hash(const std::string& s)
+{
+    size_t pos = s.find_first_of("?#");
+    return pos == std::string::npos ? s : s.substr(0, pos);
+}
+
+/* 折 "." / ".." / 重复斜杠，保留开头与结尾的 "/" */
+static std::string url_normalize_path(const std::string& path)
+{
+    const bool leading  = !path.empty() && path[0] == '/';
+    const bool trailing = !path.empty() && path[path.size() - 1] == '/';
+    std::vector<std::string> segs;
+    std::string              cur;
+    for(size_t i = 0; i <= path.size(); i++)
+    {
+        char c = (i < path.size()) ? path[i] : '/';
+        if(c == '/')
+        {
+            if(cur.empty() || cur == ".") { /* 跳过 */ }
+            else if(cur == "..") { if(!segs.empty()) segs.pop_back(); }
+            else segs.push_back(cur);
+            cur.clear();
+        }
+        else cur += c;
+    }
+    std::string out;
+    if(leading) out = "/";
+    for(size_t i = 0; i < segs.size(); i++)
+    {
+        if(i) out += "/";
+        out += segs[i];
+    }
+    if(trailing && !out.empty() && out[out.size() - 1] != '/') out += "/";
+    return out.empty() ? "/" : out;
+}
+
+/* 把相对 spec 折成绝对 URL。只处理 URL 的最小集合（scheme/authority/path/query/fragment）。 */
+static std::string url_join_absolute(const std::string& base, const std::string& spec)
+{
+    if(spec.empty()) return base;
+    if(spec[0] == '#') return url_strip_hash(base) + spec;
+    if(spec[0] == '?')
+    {
+        std::string b = url_strip_query_hash(base);
+        return b + spec;
+    }
+
+    /* 带 scheme 的绝对地址原样穿过（file:///、http://、about: 等） */
+    size_t colon = spec.find(':');
+    if(colon != std::string::npos)
+    {
+        bool scheme = colon > 0 && std::isalpha((unsigned char) spec[0]);
+        for(size_t i = 1; scheme && i < colon; i++)
+        {
+            char c = spec[i];
+            if(!(std::isalnum((unsigned char) c) || c == '+' || c == '-' || c == '.')) scheme = false;
+        }
+        if(scheme) return spec;
+    }
+
+    url_parts bp = split_document_url(base);
+    std::string rest = spec;
+    std::string hash;
+    std::string query;
+    size_t hash_pos = rest.find('#');
+    if(hash_pos != std::string::npos)
+    {
+        hash = rest.substr(hash_pos);
+        rest.resize(hash_pos);
+    }
+    size_t query_pos = rest.find('?');
+    if(query_pos != std::string::npos)
+    {
+        query = rest.substr(query_pos);
+        rest.resize(query_pos);
+    }
+
+    std::string path;
+    if(rest.empty())
+    {
+        path = bp.pathname;
+        if(query.empty()) query = bp.search;
+    }
+    else if(rest[0] == '/')
+    {
+        path = rest;
+    }
+    else
+    {
+        size_t slash = bp.pathname.rfind('/');
+        std::string dir = (slash == std::string::npos) ? "/" : bp.pathname.substr(0, slash + 1);
+        path = dir + rest;
+    }
+    path = url_normalize_path(path);
+
+    std::string origin = bp.origin;
+    if(origin.empty()) origin = bp.protocol; /* about: / data: 这类没有 authority */
+    return origin + path + query + hash;
+}
+
+static bool url_same_document(const std::string& a, const std::string& b)
+{
+    url_parts pa = split_document_url(a);
+    url_parts pb = split_document_url(b);
+    return pa.protocol == pb.protocol && pa.host == pb.host && pa.pathname == pb.pathname;
+}
+
+static void history_free_entry(js_engine* e, js_engine::js_history_entry& entry)
+{
+    if(e && e->ctx) JS_FreeValue(e->ctx, entry.state);
+    entry.state = JS_UNDEFINED;
+}
+
+/* 把 page_href/page_search/page_hash 之外的非访问器字段同步到 location 对象。 */
+static void sync_location_props(js_engine* e)
+{
+    if(!e || !e->ctx || JS_IsUndefined(e->location_obj)) return;
+    url_parts p = split_document_url(e->page_href);
+    JSContext* ctx = e->ctx;
+    JS_SetPropertyStr(ctx, e->location_obj, "protocol", JS_NewString(ctx, p.protocol.c_str()));
+    JS_SetPropertyStr(ctx, e->location_obj, "origin", JS_NewString(ctx, p.origin.c_str()));
+    JS_SetPropertyStr(ctx, e->location_obj, "pathname", JS_NewString(ctx, p.pathname.c_str()));
+    JS_SetPropertyStr(ctx, e->location_obj, "host", JS_NewString(ctx, p.host.c_str()));
+    JS_SetPropertyStr(ctx, e->location_obj, "hostname", JS_NewString(ctx, p.hostname.c_str()));
+    JS_SetPropertyStr(ctx, e->location_obj, "port", JS_NewString(ctx, p.port.c_str()));
+}
+
+static void location_apply_href(js_engine* e, const std::string& href)
+{
+    if(!e) return;
+    e->page_href   = href;
+    url_parts parts = split_document_url(href);
+    e->page_search = parts.search;
+    e->page_hash   = parts.hash;
+    sync_location_props(e);
+}
+
+static void fire_nav_event(js_engine* e, const char* type, JSValueConst state,
+                           const std::string& old_url, const std::string& new_url)
+{
+    if(!e || !e->ctx) return;
+    JSContext* ctx = e->ctx;
+    JSValue ev = new_event_object(ctx, type, JS_UNDEFINED, false, false);
+    if(JS_IsException(ev))
+    {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return;
+    }
+    if(!JS_IsUndefined(state)) JS_SetPropertyStr(ctx, ev, "state", JS_DupValue(ctx, state));
+    JS_SetPropertyStr(ctx, ev, "oldURL", JS_NewString(ctx, old_url.c_str()));
+    JS_SetPropertyStr(ctx, ev, "newURL", JS_NewString(ctx, new_url.c_str()));
+    dispatch_js_event(e, doc_root_node(), ev);
+    JS_FreeValue(ctx, ev);
+}
+
+static void history_move_to(js_engine* e, int target)
+{
+    if(!e) return;
+    if(target < 0 || target >= (int) e->history_entries.size() || target == e->history_index) return;
+    std::string old_href = e->page_href;
+    e->history_index = target;
+    location_apply_href(e, e->history_entries[(size_t) target].url);
+
+    JSValue state = e->history_entries[(size_t) target].state;
+    fire_nav_event(e, "popstate", state, old_href, e->page_href);
+    url_parts po = split_document_url(old_href);
+    url_parts pn = split_document_url(e->page_href);
+    if(po.hash != pn.hash) fire_nav_event(e, "hashchange", JS_UNDEFINED, old_href, e->page_href);
+}
+
+static JSValue history_get_state(JSContext* ctx, JSValueConst, int, JSValueConst*)
+{
+    if(!g_engine || g_engine->history_entries.empty()) return JS_NULL;
+    int idx = g_engine->history_index;
+    if(idx < 0 || idx >= (int) g_engine->history_entries.size()) return JS_NULL;
+    return JS_DupValue(ctx, g_engine->history_entries[(size_t) idx].state);
+}
+
+static JSValue history_get_length(JSContext* ctx, JSValueConst, int, JSValueConst*)
+{
+    int local = g_engine ? (int) g_engine->history_entries.size() : 1;
+    if(g_engine && g_engine->host && g_engine->host->history_length)
+    {
+        int doc = g_engine->host->history_length(g_engine->host->user);
+        if(doc > 0) local = doc + local - 1;
+    }
+    return JS_NewInt32(ctx, local);
+}
+
+static JSValue history_push_state(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(!g_engine) return JS_UNDEFINED;
+    js_engine* e = g_engine;
+    std::string spec;
+    if(argc >= 3 && !JS_IsNull(argv[2]) && !JS_IsUndefined(argv[2])) spec = js_to_string(ctx, argv[2]);
+    std::string href = spec.empty() ? e->page_href : url_join_absolute(e->page_href, spec);
+
+    /* 丢掉当前位置之后的条目 */
+    while((int) e->history_entries.size() > e->history_index + 1)
+    {
+        history_free_entry(e, e->history_entries.back());
+        e->history_entries.pop_back();
+    }
+    js_engine::js_history_entry entry;
+    entry.state = (argc >= 1) ? JS_DupValue(ctx, argv[0]) : JS_NULL;
+    entry.url   = href;
+    e->history_entries.push_back(std::move(entry));
+    e->history_index = (int) e->history_entries.size() - 1;
+    location_apply_href(e, href);
+    return JS_UNDEFINED;
+}
+
+static JSValue history_replace_state(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(!g_engine || g_engine->history_entries.empty()) return JS_UNDEFINED;
+    js_engine* e = g_engine;
+    std::string spec;
+    if(argc >= 3 && !JS_IsNull(argv[2]) && !JS_IsUndefined(argv[2])) spec = js_to_string(ctx, argv[2]);
+    std::string href = spec.empty() ? e->page_href : url_join_absolute(e->page_href, spec);
+    int idx = e->history_index;
+    if(idx < 0 || idx >= (int) e->history_entries.size()) return JS_UNDEFINED;
+    history_free_entry(e, e->history_entries[(size_t) idx]);
+    e->history_entries[(size_t) idx].state = (argc >= 1) ? JS_DupValue(ctx, argv[0]) : JS_NULL;
+    e->history_entries[(size_t) idx].url   = href;
+    location_apply_href(e, href);
+    return JS_UNDEFINED;
+}
+
+/* 阶段35：先在本页 history 栈里走；越界时把 delta 交给宿主（跨文档回退）。 */
+static void history_go_delta(js_engine* e, int delta)
+{
+    if(!e || delta == 0) return;
+    int target = e->history_index + delta;
+    int local  = (int) e->history_entries.size();
+    if(target >= 0 && target < local)
+    {
+        history_move_to(e, target);
+        return;
+    }
+    if(e->host && e->host->request_history_go)
+    {
+        int host_delta = (target < 0) ? target : (target - (local - 1));
+        if(host_delta != 0) e->host->request_history_go(e->host->user, host_delta);
+    }
+}
+
+static JSValue history_go(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(!g_engine) return JS_UNDEFINED;
+    int delta = 0;
+    if(argc >= 1 && !JS_IsUndefined(argv[0]))
+    {
+        int32_t v = 0;
+        JS_ToInt32(ctx, &v, argv[0]);
+        delta = (int) v;
+    }
+    if(delta != 0) history_go_delta(g_engine, delta);
+    return JS_UNDEFINED;
+}
+
+static JSValue history_back(JSContext* ctx, JSValueConst, int, JSValueConst*)
+{
+    if(g_engine)
+    {
+        if(g_engine->history_index > 0) history_move_to(g_engine, g_engine->history_index - 1);
+        else history_go_delta(g_engine, -1);
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue history_forward(JSContext* ctx, JSValueConst, int, JSValueConst*)
+{
+    if(g_engine)
+    {
+        if(g_engine->history_index + 1 < (int) g_engine->history_entries.size())
+            history_move_to(g_engine, g_engine->history_index + 1);
+        else history_go_delta(g_engine, 1);
+    }
+    return JS_UNDEFINED;
+}
+
+/* 同文档地址变化：push=true 追加一条，false 替换当前条目。 */
+static bool location_navigate(js_engine* e, const std::string& spec, bool replace, bool fire_events)
+{
+    if(!e) return false;
+    std::string href = spec.empty() ? e->page_href : url_join_absolute(e->page_href, spec);
+    if(!url_same_document(e->page_href, href))
+    {
+        /* 阶段34：跨文档交给宿主重建页面（主循环下一帧 load_page）。 */
+        if(e->host && e->host->request_navigation &&
+           e->host->request_navigation(e->host->user, href.c_str(), replace ? 1 : 0))
+            return true;
+        console_push(e, 2, "[location] 跨文档导航暂不支持：" + href);
+        return false;
+    }
+    std::string old_href = e->page_href;
+    url_parts old_parts = split_document_url(old_href);
+    url_parts new_parts = split_document_url(href);
+
+    if(replace)
+    {
+        if(!e->history_entries.empty())
+        {
+            history_free_entry(e, e->history_entries[(size_t) e->history_index]);
+            e->history_entries[(size_t) e->history_index].state = JS_NULL;
+            e->history_entries[(size_t) e->history_index].url   = href;
+        }
+    }
+    else
+    {
+        while((int) e->history_entries.size() > e->history_index + 1)
+        {
+            history_free_entry(e, e->history_entries.back());
+            e->history_entries.pop_back();
+        }
+        js_engine::js_history_entry entry;
+        entry.state = JS_NULL;
+        entry.url   = href;
+        e->history_entries.push_back(std::move(entry));
+        e->history_index = (int) e->history_entries.size() - 1;
+    }
+    location_apply_href(e, href);
+    if(fire_events && old_parts.hash != new_parts.hash)
+        fire_nav_event(e, "hashchange", JS_UNDEFINED, old_href, e->page_href);
+    return true;
+}
+
+static JSValue location_assign(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc >= 1) location_navigate(g_engine, js_to_string(ctx, argv[0]), false, true);
+    return JS_UNDEFINED;
+}
+
+static JSValue location_replace(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc >= 1) location_navigate(g_engine, js_to_string(ctx, argv[0]), true, true);
+    return JS_UNDEFINED;
+}
+
+/* 阶段34：重载交宿主重读当前文档；没有宿主钩子时诚实报一句。 */
+static JSValue location_reload(JSContext* ctx, JSValueConst, int, JSValueConst*)
+{
+    if(g_engine)
+    {
+        if(g_engine->host && g_engine->host->request_reload &&
+           g_engine->host->request_reload(g_engine->host->user))
+            return JS_UNDEFINED;
+        console_push(g_engine, 2, "[location] reload 暂不支持（宿主没有重载能力）");
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue location_get_href(JSContext* ctx, JSValueConst, int, JSValueConst*)
+{
+    return JS_NewString(ctx, g_engine ? g_engine->page_href.c_str() : "");
+}
+
+static JSValue location_set_href(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc >= 1) location_navigate(g_engine, js_to_string(ctx, argv[0]), false, true);
+    return JS_UNDEFINED;
+}
+
+static JSValue location_get_search(JSContext* ctx, JSValueConst, int, JSValueConst*)
+{
+    return JS_NewString(ctx, g_engine ? g_engine->page_search.c_str() : "");
+}
+
+static JSValue location_set_search(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(!g_engine || argc < 1) return JS_UNDEFINED;
+    std::string v = js_to_string(ctx, argv[0]);
+    if(!v.empty() && v[0] != '?') v = "?" + v;
+    std::string base = url_strip_query_hash(g_engine->page_href);
+    location_navigate(g_engine, base + v + g_engine->page_hash, false, true);
+    return JS_UNDEFINED;
+}
+
+static JSValue location_get_hash(JSContext* ctx, JSValueConst, int, JSValueConst*)
+{
+    return JS_NewString(ctx, g_engine ? g_engine->page_hash.c_str() : "");
+}
+
+static JSValue location_set_hash(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(!g_engine || argc < 1) return JS_UNDEFINED;
+    std::string v = js_to_string(ctx, argv[0]);
+    std::string h;
+    if(v.empty()) h.clear();
+    else h = (v[0] == '#') ? v : ("#" + v);
+    std::string base = url_strip_hash(g_engine->page_href);
+    location_navigate(g_engine, base + h, false, true);
+    return JS_UNDEFINED;
+}
+
+/* 阶段34：页面层点 `<a>` 时调这里。同文档按 location 语义走；跨文档交给宿主。 */
+bool js_engine_request_navigation(js_engine* engine, const char* spec, int replace)
+{
+    if(!engine || !spec || !spec[0]) return false;
+    return location_navigate(engine, std::string(spec), replace != 0, true);
+}
+
+/* 阶段36/37：`<a target="_blank">`。先按当前文档折成绝对地址，交给宿主；
+ * 宿主接受就返回 true，主循环下一帧在活动标签右侧插入新标签并载入。
+ * 本地 file:/// 与 http(s) 都走同一条新标签路径（页面加载器已支持网络文档）。 */
+bool js_engine_request_new_tab(js_engine* engine, const char* spec)
+{
+    if(!engine || !spec || !spec[0]) return false;
+    std::string href = url_join_absolute(engine->page_href, std::string(spec));
+    if(href.rfind("file:///", 0) != 0 && href.compare(0, 7, "http://") != 0 &&
+       href.compare(0, 8, "https://") != 0)
+    {
+        console_push(engine, 2, "[window.open] 只支持 file:/// 或 http(s) 新标签：" + href);
+        return false;
+    }
+    if(engine->host && engine->host->request_new_tab &&
+       engine->host->request_new_tab(engine->host->user, href.c_str()))
+        return true;
+    console_push(engine, 2, "[window.open] 宿主没有新标签能力：" + href);
+    return false;
+}
+
+bool js_engine_get_href(js_engine* engine, char* out, int cap)
+{
+    if(!engine || !out || cap <= 0) return false;
+    snprintf(out, (size_t) cap, "%s", engine->page_href.c_str());
+    return out[0] != '\0';
+}
+
+js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, int viewport_height,
+                            const js_host* host)
+{
+    if(!document) return nullptr;
+
+    js_engine* engine = new js_engine();
+    engine->doc       = document;
+    engine->width     = viewport_width;
+    engine->height    = viewport_height;
+    engine->host      = host;
+
+    engine->rt  = JS_NewRuntime();
+    engine->ctx = JS_NewContext(engine->rt);
+    if(!engine->rt || !engine->ctx)
+    {
+        std::fprintf(stderr, "[js] QuickJS 运行时创建失败，脚本与事件都不可用\n");
+        js_engine_destroy(engine);
+        return nullptr;
+    }
+    /* 阶段24 诊断：WEBGLANCE_DIAG=1 时装上中断钩子，给"脚本挂死"兜一条看得见的出路。
+     * 正常运行时 g_diag_on=false，钩子从不返回 1，与没有它等价。 */
+    if(getenv("WEBGLANCE_DIAG") != NULL)
+    {
+        g_diag_on           = true;
+        g_diag_deadline_ms  = diag_monotonic_ms() + 1e9; /* 没 arm 之前等于不限制 */
+        JS_SetInterruptHandler(engine->rt, diag_interrupt_handler, nullptr);
+        std::fprintf(stderr, "[js] 已启用脚本超时中断钩子（WEBGLANCE_DIAG）\n");
+    }
+
+    /* 阶段17 第三片：ESM。opaque 传引擎自己——模块归一化要的是"页面目录"，
+     * 那是页面身份的一部分（script_base_dir 从 host->page_url 剥出来）。 */
+    JS_SetModuleLoaderFunc(engine->rt, mini_ele_module_normalize, mini_ele_module_load, engine);
+    JS_SetHostPromiseRejectionTracker(engine->rt, js_promise_rejection, nullptr);
+
+    /* 阶段19 第一片：WAMR 宿主 + WebAssembly 全局。必须在跑任何页面脚本之前装好，
+     * 否则页面里的 `WebAssembly` 直接是 undefined。 */
+    engine->wasm = mini_ele::wasm_host_create(engine->ctx);
+    mini_ele::wasm_install_webassembly(engine->ctx, engine->wasm);
+
+    g_engine = engine;
+
+    /* 阶段17 第七片：页面里的 <template> 内容在 Lexbor 的 content 片段里，先登记进旁表 */
+    collect_template_fragments(engine, lxb_dom_interface_node(&engine->doc->dom_document));
+
+    /* 阶段13 第一片：先把库读进来。读失败/没有钩子就是空库——页面照常跑，只是存不住东西 */
+    if(host && host->storage_read)
+    {
+        std::vector<char> buf((size_t) kStorageCap + 1, 0);
+        size_t            n = host->storage_read(host->user, buf.data(), kStorageCap);
+        if(n > 0) storage_parse(std::string(buf.data(), n), &engine->storage);
+        if(n >= (size_t) kStorageCap)
+            std::fprintf(stderr, "[storage] 库超过 %d 字节，尾部没读进来\n", kStorageCap);
+    }
+
+    define_element_class(engine->ctx);
+    define_classlist_class(engine->ctx); /* 阶段17 第五片：classList（DOMTokenList） */
+    define_style_class(engine->ctx);
+    define_canvas_class(engine->ctx);   /* 阶段14：canvas 2D */
+    define_response_class(engine->ctx); /* 阶段13 第二片：fetch 的 Response */
+    define_dom_ctors(engine->ctx);      /* 阶段17 第二片：HTMLElement / SVGElement 等占位构造器 */
+
+    JSContext* ctx    = engine->ctx;
+    JSValue    global = JS_GetGlobalObject(ctx);
+    JS_SetPropertyStr(ctx, global, "innerWidth", JS_NewInt32(ctx, viewport_width));
+    JS_SetPropertyStr(ctx, global, "innerHeight", JS_NewInt32(ctx, viewport_height));
+
+    JSValue console = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, console, "log", JS_NewCFunction(ctx, console_log, "log", 1));
+    JS_SetPropertyStr(ctx, console, "info", JS_NewCFunction(ctx, console_log, "info", 1));
+    JS_SetPropertyStr(ctx, console, "warn", JS_NewCFunction(ctx, console_warn, "warn", 1));
+    JS_SetPropertyStr(ctx, console, "error", JS_NewCFunction(ctx, console_error, "error", 1));
+    JS_SetPropertyStr(ctx, global, "console", console);
+
+    /* 阶段7：定时器。只是往队列里排，真正执行靠主循环每帧 js_tick（R12：没有自己的循环） */
+    JS_SetPropertyStr(ctx, global, "setTimeout", JS_NewCFunction(ctx, timer_set_timeout, "setTimeout", 2));
+    JS_SetPropertyStr(ctx, global, "clearTimeout", JS_NewCFunction(ctx, timer_clear_timeout, "clearTimeout", 1));
+    /* 阶段13 第三片：setInterval / clearInterval（clearInterval 和 clearTimeout 同一套标记） */
+    JS_SetPropertyStr(ctx, global, "setInterval", JS_NewCFunction(ctx, timer_set_interval, "setInterval", 2));
+    JS_SetPropertyStr(ctx, global, "clearInterval", JS_NewCFunction(ctx, timer_clear_timeout, "clearInterval", 1));
+    JS_SetPropertyStr(ctx, global, "requestAnimationFrame",
+                      JS_NewCFunction(ctx, timer_request_frame, "requestAnimationFrame", 1));
+    JS_SetPropertyStr(ctx, global, "cancelAnimationFrame",
+                      JS_NewCFunction(ctx, timer_cancel_frame, "cancelAnimationFrame", 1));
+
+    /* 阶段17 第十片：getComputedStyle（元素的计算样式快照；只给宿主真有的字段） */
+    JS_SetPropertyStr(ctx, global, "getComputedStyle",
+                      JS_NewCFunction(ctx, document_get_computed_style, "getComputedStyle", 1));
+
+    /* 阶段17 第六片：queueMicrotask + 两个事件构造器 + MutationObserver。
+     * 三者共用同一条检查点（drain_microtasks），所以注册也放一处。 */
+    JS_SetPropertyStr(ctx, global, "queueMicrotask",
+                      JS_NewCFunction(ctx, js_queue_microtask, "queueMicrotask", 1));
+    JS_SetPropertyStr(ctx, global, "Event",
+                      JS_NewCFunction2(ctx, event_constructor, "Event", 1, JS_CFUNC_constructor, 0));
+    JS_SetPropertyStr(ctx, global, "CustomEvent",
+                      JS_NewCFunction2(ctx, event_constructor, "CustomEvent", 1, JS_CFUNC_constructor, 0));
+    define_observer_class(ctx);
+
+    /* 阶段17 第十一片：Range / Selection */
+    define_range_classes(ctx);
+    /* 阶段17 第十三片：ResizeObserver / IntersectionObserver */
+    define_layout_observers(ctx);
+    JS_SetPropertyStr(ctx, global, "getSelection",
+                      JS_NewCFunction(ctx, window_get_selection, "getSelection", 0));
+
+    JSValue document_obj = JS_NewObject(ctx);
+    /* 阶段17 第十六片：document 是普通对象、没有元素 opaque；MutationObserver 要认它，
+     * 这里放一个不可枚举的内部标记，observe() 见到它就把目标落到文档根节点。 */
+    JS_DefinePropertyValueStr(ctx, document_obj, "__miniDocument", JS_TRUE, 0);
+    {
+        lxb_dom_node_t* html = document_element();
+        lxb_dom_node_t* head = html ? query_by_tag(html, "head") : nullptr;
+        JS_SetPropertyStr(ctx, document_obj, "head", wrap_element(ctx, head));
+    }
+    JS_SetPropertyStr(ctx, document_obj, "readyState", JS_NewString(ctx, "complete"));
+    /* React 先探 `'oninput' in document`，探到就直接认为 input 事件可用；
+     * 探不到才会走 createElement + setAttribute 的慢路径。两条都补齐。 */
+    static const char* k_doc_handler_slots[] = {"oninput", "onchange", "onclick", "onkeyup", "onkeydown", "onfocus", "onblur", "onsubmit", "onload", "onerror", "onhashchange", "onpopstate"};
+    for(const char* slot : k_doc_handler_slots) JS_SetPropertyStr(ctx, document_obj, slot, JS_NULL);
+    JS_SetPropertyStr(ctx, document_obj, "nodeType", JS_NewInt32(ctx, 9));
+    JS_SetPropertyStr(ctx, document_obj, "nodeName", JS_NewString(ctx, "#document"));
+    JS_SetPropertyStr(ctx, document_obj, "compatMode", JS_NewString(ctx, "CSS1Compat"));
+    /* React Router 的 hash history 默认 `document.defaultView.history`；document 是普通
+     * 对象，不补这一条，`history` 就取在 undefined 上。 */
+    JS_SetPropertyStr(ctx, document_obj, "defaultView", JS_DupValue(ctx, global));
+    JS_SetPropertyStr(ctx, document_obj, "getElementById",
+                      JS_NewCFunction(ctx, document_get_element_by_id, "getElementById", 1));
+    JS_SetPropertyStr(ctx, document_obj, "querySelector",
+                      JS_NewCFunction(ctx, document_query_selector, "querySelector", 1));
+    JS_SetPropertyStr(ctx, document_obj, "querySelectorAll",
+                      JS_NewCFunction(ctx, document_query_selector_all, "querySelectorAll", 1));
+    /* 阶段17 第四片：几个别名（老库里有直接调这些名字的） */
+    JS_SetPropertyStr(ctx, document_obj, "getElementsByClassName",
+                      JS_NewCFunction(ctx, document_query_selector_all_by_class,
+                                      "getElementsByClassName", 1));
+    JS_SetPropertyStr(ctx, document_obj, "getElementsByTagName",
+                      JS_NewCFunction(ctx, document_query_selector_all_by_tag,
+                                      "getElementsByTagName", 1));
+    /* 阶段17 第七片：按视口坐标取最深元素 */
+    JS_SetPropertyStr(ctx, document_obj, "elementFromPoint",
+                      JS_NewCFunction(ctx, document_element_from_point, "elementFromPoint", 2));
+    JS_SetPropertyStr(ctx, document_obj, "elementsFromPoint",
+                      JS_NewCFunction(ctx, document_elements_from_point, "elementsFromPoint", 2));
+    JS_SetPropertyStr(ctx, document_obj, "execCommand",
+                      JS_NewCFunction(ctx, document_exec_command, "execCommand", 3));
+    JS_SetPropertyStr(ctx, document_obj, "caretPositionFromPoint",
+                      JS_NewCFunction(ctx, document_caret_position_from_point, "caretPositionFromPoint", 2));
+    /* 阶段17 第二片：节点工厂 */
+    JS_SetPropertyStr(ctx, document_obj, "createElement",
+                      JS_NewCFunction(ctx, document_create_element, "createElement", 1));
+    JS_SetPropertyStr(ctx, document_obj, "createElementNS",
+                      JS_NewCFunction(ctx, document_create_element_ns, "createElementNS", 2));
+    JS_SetPropertyStr(ctx, document_obj, "createTextNode",
+                      JS_NewCFunction(ctx, document_create_text_node, "createTextNode", 1));
+    JS_SetPropertyStr(ctx, document_obj, "createComment",
+                      JS_NewCFunction(ctx, document_create_comment, "createComment", 1));
+    JS_SetPropertyStr(ctx, document_obj, "createDocumentFragment",
+                      JS_NewCFunction(ctx, document_create_document_fragment,
+                                      "createDocumentFragment", 0));
+    /* 阶段17 第十一片 */
+    JS_SetPropertyStr(ctx, document_obj, "createRange",
+                      JS_NewCFunction(ctx, document_create_range, "createRange", 0));
+    JS_SetPropertyStr(ctx, document_obj, "getSelection",
+                      JS_NewCFunction(ctx, window_get_selection, "getSelection", 0));
+    JS_SetPropertyStr(ctx, document_obj, "addEventListener",
+                      JS_NewCFunction(ctx, document_add_event_listener, "addEventListener", 2));
+    JS_SetPropertyStr(ctx, document_obj, "hasFocus",
+                      JS_NewCFunction(ctx, document_has_focus, "hasFocus", 0));
+    JS_SetPropertyStr(ctx, document_obj, "removeEventListener",
+                      JS_NewCFunction(ctx, document_remove_event_listener, "removeEventListener", 2));
+    /* 阶段17 第六片：document.dispatchEvent（目标是文档根节点，事件沿父链根本没有上一级） */
+    JS_SetPropertyStr(ctx, document_obj, "dispatchEvent",
+                      JS_NewCFunction(ctx, document_dispatch_event, "dispatchEvent", 1));
+    {
+        /* 阶段15：document.title —— 读写都落到 DOM 的 <title> 上，窗口标题由主循环每帧比对 */
+        JSAtom atom = JS_NewAtom(ctx, "title");
+        JS_DefinePropertyGetSet(ctx, document_obj, atom,
+                                JS_NewCFunctionMagic(ctx, document_get_title, "title", 0,
+                                                     JS_CFUNC_generic_magic, 0),
+                                JS_NewCFunctionMagic(ctx, document_set_title, "title", 1,
+                                                     JS_CFUNC_generic_magic, 0),
+                                JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+        JS_FreeAtom(ctx, atom);
+    }
+    {
+        /* 阶段17 第二十三片：document.cookie（js-cookie 的登录态） */
+        JSAtom atom = JS_NewAtom(ctx, "cookie");
+        JS_DefinePropertyGetSet(ctx, document_obj, atom,
+                                JS_NewCFunctionMagic(ctx, document_get_cookie, "cookie", 0,
+                                                     JS_CFUNC_generic_magic, 0),
+                                JS_NewCFunctionMagic(ctx, document_set_cookie, "cookie", 1,
+                                                     JS_CFUNC_generic_magic, 0),
+                                JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+        JS_FreeAtom(ctx, atom);
+    }
+    {
+        JSAtom atom = JS_NewAtom(ctx, "scrollingElement");
+        JS_DefinePropertyGetSet(ctx, document_obj, atom,
+                                JS_NewCFunctionMagic(ctx, document_get_scrolling_element, "scrollingElement",
+                                                     0, JS_CFUNC_generic_magic, 0),
+                                JS_UNDEFINED, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+        JS_FreeAtom(ctx, atom);
+    }
+    {
+        JSAtom atom = JS_NewAtom(ctx, "documentElement");
+        JS_DefinePropertyGetSet(ctx, document_obj, atom,
+                                JS_NewCFunctionMagic(ctx, document_get_document_element, "documentElement", 0,
+                                                     JS_CFUNC_generic_magic, 0),
+                                JS_UNDEFINED, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+        JS_FreeAtom(ctx, atom);
+    }
+    {
+        JSAtom atom = JS_NewAtom(ctx, "body");
+        JS_DefinePropertyGetSet(ctx, document_obj, atom,
+                                JS_NewCFunctionMagic(ctx, document_get_body, "body", 0, JS_CFUNC_generic_magic, 0),
+                                JS_UNDEFINED, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+        JS_FreeAtom(ctx, atom);
+    }
+    {
+        JSAtom atom = JS_NewAtom(ctx, "activeElement");
+        JS_DefinePropertyGetSet(ctx, document_obj, atom,
+                                JS_NewCFunctionMagic(ctx, document_get_active_element, "activeElement", 0,
+                                                     JS_CFUNC_generic_magic, 0),
+                                JS_UNDEFINED, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+        JS_FreeAtom(ctx, atom);
+    }
+    JS_SetPropertyStr(ctx, global, "document", document_obj);
+    if(g_engine) g_engine->document_obj = JS_DupValue(ctx, document_obj);
+
+    /* 阶段17 第十四片：Custom Elements + Shadow DOM（必须在 document 注册之后） */
+    define_custom_elements(ctx);
+
+    /* 阶段13 第一片：localStorage。两个库对象形态一致（五个方法 + length），
+     * window 是 global 的别名，这样 `window.localStorage` 也能用。
+     * 阶段13 第三片起同时挂 sessionStorage（同一套 API，不落盘、不跨页面）。 */
+    engine->storage_obj = make_storage_object(ctx, false);
+    engine->session_obj = make_storage_object(ctx, true);
+    JS_SetPropertyStr(ctx, global, "localStorage", JS_DupValue(ctx, engine->storage_obj));
+    JS_SetPropertyStr(ctx, global, "sessionStorage", JS_DupValue(ctx, engine->session_obj));
+
+    /* 阶段13 第三片：`window.addEventListener` 就是"文档节点上的监听器"——
+     * 本工程没有真正的 Window 对象，但 storage 事件按规范派发在 window 上，
+     * 脚本里最自然的写法也是 window.addEventListener('storage', …)，所以给它一对别名。 */
+    JS_SetPropertyStr(ctx, global, "addEventListener",
+                      JS_NewCFunction(ctx, document_add_event_listener, "addEventListener", 2));
+    JS_SetPropertyStr(ctx, global, "removeEventListener",
+                      JS_NewCFunction(ctx, document_remove_event_listener, "removeEventListener", 2));
+    /* Vite 的 __vitePreload 动态 import 失败时会 `window.dispatchEvent(new Event('vite:preloadError'))`；
+     * 没有 dispatchEvent，异常在 preloadError 分发处就变成另一个 TypeError，真正的 import 原因被吞掉。 */
+    JS_SetPropertyStr(ctx, global, "dispatchEvent",
+                      JS_NewCFunction(ctx, document_dispatch_event, "dispatchEvent", 1));
+
+    /* 库身份与"代"：storage 事件靠它们判断"是不是同一个库"、"别人写过没有" */
+    if(host && host->storage_ident)
+    {
+        char ibuf[1024] = {0};
+        if(host->storage_ident(host->user, ibuf, (int) sizeof ibuf) > 0) engine->store_ident = ibuf;
+    }
+    if(host && host->storage_stamp) engine->store_stamp = host->storage_stamp(host->user);
+
+    g_engines.push_back(engine);
+
+    /* 阶段13 第二片：fetch。同步取字节、立刻结算 Promise；同步请求期间 UI 会冻住（R12 的取舍）。 */
+    JS_SetPropertyStr(ctx, global, "fetch", JS_NewCFunction(ctx, js_fetch, "fetch", 2));
+    /* 阶段17 第二十七片：XHR 的同步取字节出口，只给下面的 web-api shim 用。 */
+    JS_SetPropertyStr(ctx, global, "__miniRequest",
+                      JS_NewCFunction(ctx, js_mini_request, "__miniRequest", 5));
+    /* 阶段17 第三十三片：原生桥的同步出口。 */
+    JS_SetPropertyStr(ctx, global, "__miniNative",
+                      JS_NewCFunction(ctx, js_mini_native, "__miniNative", 3));
+    /* 阶段17 第三十六片：FileReader 的本地文件字节出口（base64）。 */
+    JS_SetPropertyStr(ctx, global, "__miniReadFile",
+                      JS_NewCFunction(ctx, js_read_file_base64, "__miniReadFile", 1));
+    /* axios 的 fetch 适配器探测/包装 Response；引擎内部有响应类但没暴露构造器。 */
+    JS_SetPropertyStr(ctx, global, "Response",
+                      JS_NewCFunction2(ctx, response_constructor, "Response", 1, JS_CFUNC_constructor, 0));
+
+    /* 阶段17 第七片：window 的滚动读数与两个动词（window 是 global 的别名，
+     * 所以挂在 global 上就等于挂在 window 上）。`scrollX` 恒 0——本工程没有横向页面滚动。 */
+    {
+        JSAtom atom = JS_NewAtom(ctx, "scrollY");
+        JS_DefinePropertyGetSet(ctx, global, atom, JS_NewCFunction(ctx, window_get_scroll_y, "scrollY", 0),
+                                JS_UNDEFINED, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+        JS_FreeAtom(ctx, atom);
+
+        atom = JS_NewAtom(ctx, "pageYOffset");
+        JS_DefinePropertyGetSet(ctx, global, atom, JS_NewCFunction(ctx, window_get_scroll_y, "pageYOffset", 0),
+                                JS_UNDEFINED, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+        JS_FreeAtom(ctx, atom);
+
+        atom = JS_NewAtom(ctx, "scrollX");
+        JS_DefinePropertyGetSet(ctx, global, atom, JS_NewCFunction(ctx, window_get_scroll_x, "scrollX", 0),
+                                JS_UNDEFINED, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+        JS_FreeAtom(ctx, atom);
+
+        atom = JS_NewAtom(ctx, "pageXOffset");
+        JS_DefinePropertyGetSet(ctx, global, atom, JS_NewCFunction(ctx, window_get_scroll_x, "pageXOffset", 0),
+                                JS_UNDEFINED, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+        JS_FreeAtom(ctx, atom);
+
+        JS_SetPropertyStr(ctx, global, "scrollTo",
+                          JS_NewCFunctionMagic(ctx, window_scroll, "scrollTo", 2,
+                                               JS_CFUNC_generic_magic, 0));
+        JS_SetPropertyStr(ctx, global, "scrollBy",
+                          JS_NewCFunctionMagic(ctx, window_scroll, "scrollBy", 2,
+                                               JS_CFUNC_generic_magic, 1));
+        JS_SetPropertyStr(ctx, global, "open",
+                          JS_NewCFunction(ctx, window_open, "open", 3));
+        /* 阶段36：新标签总是按 noopener 处理——跨 QuickJS 上下文没有可用的
+         * WindowProxy，这里显式给 null，页面里 `if (window.opener)` 的判断
+         * 与浏览器 noopener 一致，不会因为属性缺失而摸到 undefined。 */
+        JS_SetPropertyStr(ctx, global, "opener", JS_NULL);
+    }
+
+    /* 阶段17 第十六片：navigator。Element Plus 顶层就用 window.navigator.userAgent 做
+     * Firefox/Android 判定，缺了它整个模块在挂载前就抛错。只给库真正会读的字段，
+     * 不伪造浏览器身份：UA 里写明 WebGlance。 */
+    {
+        JSValue nav = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, nav, "userAgent",
+                          JS_NewString(ctx,
+                                       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                       "(KHTML, like Gecko) WebGlance/0.1 Safari/537.36"));
+        JS_SetPropertyStr(ctx, nav, "platform", JS_NewString(ctx, "Win32"));
+        JS_SetPropertyStr(ctx, nav, "language", JS_NewString(ctx, "zh-CN"));
+        JS_SetPropertyStr(ctx, nav, "languages",
+                          JS_NewArray(ctx)); /* 下面补元素，保持插入序 */
+        JSValue langs = JS_GetPropertyStr(ctx, nav, "languages");
+        JS_SetPropertyUint32(ctx, langs, 0, JS_NewString(ctx, "zh-CN"));
+        JS_SetPropertyUint32(ctx, langs, 1, JS_NewString(ctx, "zh"));
+        JS_SetPropertyUint32(ctx, langs, 2, JS_NewString(ctx, "en"));
+        JS_FreeValue(ctx, langs);
+        JS_SetPropertyStr(ctx, nav, "maxTouchPoints", JS_NewInt32(ctx, 0));
+        JS_SetPropertyStr(ctx, nav, "hardwareConcurrency", JS_NewInt32(ctx, 4));
+        JS_SetPropertyStr(ctx, nav, "onLine", JS_TRUE);
+        JS_SetPropertyStr(ctx, global, "navigator", nav);
+    }
+
+    JS_SetPropertyStr(ctx, global, "matchMedia",
+                      JS_NewCFunction(ctx, window_match_media, "matchMedia", 1));
+
+    /* 阶段24 第一片：screen。Eruda 的 Info 面板第一屏就拼 `screen.width * screen.height`，
+     * 缺失时整个 bundle 在模块初始化阶段 ReferencesError。宿主拿不到显示器物理尺寸，
+     * 用视口尺寸近似（桌面壳里两者通常接近），色深按 24 位给。 */
+    {
+        JSValue scr = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, scr, "width", JS_NewInt32(ctx, viewport_width));
+        JS_SetPropertyStr(ctx, scr, "height", JS_NewInt32(ctx, viewport_height));
+        JS_SetPropertyStr(ctx, scr, "availWidth", JS_NewInt32(ctx, viewport_width));
+        JS_SetPropertyStr(ctx, scr, "availHeight", JS_NewInt32(ctx, viewport_height));
+        JS_SetPropertyStr(ctx, scr, "colorDepth", JS_NewInt32(ctx, 24));
+        JS_SetPropertyStr(ctx, scr, "pixelDepth", JS_NewInt32(ctx, 24));
+        JS_SetPropertyStr(ctx, global, "screen", scr);
+        JS_SetPropertyStr(ctx, global, "devicePixelRatio", JS_NewFloat64(ctx, 1.0));
+        JS_SetPropertyStr(ctx, global, "outerWidth", JS_NewInt32(ctx, viewport_width));
+        JS_SetPropertyStr(ctx, global, "outerHeight", JS_NewInt32(ctx, viewport_height));
+    }
+
+    /* 阶段24 第二片：`CSS` 全局。Eruda 的安全区检测写的是
+     * `CSS.supports('padding-bottom: env(safe-area-inset-bottom)')`，没有这个对象时
+     * bundle 初始化直接 ReferenceError。我们**不 vendoring** 语法校验器：supports()
+     * 一律返回 false（诚实降级——不支持就当不支持，走库里的 else 分支），
+     * escape() 只做规范要求的最小转义（标识符首字符与特殊字符）。 */
+    {
+        JSValue css = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, css, "supports", JS_NewCFunction(ctx, css_supports, "supports", 1));
+        JS_SetPropertyStr(ctx, css, "escape", JS_NewCFunction(ctx, css_escape_fn, "escape", 1));
+        JS_SetPropertyStr(ctx, global, "CSS", css);
+    }
+
+    /* 阶段17 第十六片：location / history。Vue Router 的 web history 与一部分库会直接读
+     * window.location、调用 history.pushState；没有它们时 SPA 会在路由初始化前抛
+     * "history is not defined"。
+     * 阶段33：不再是“只写 state”的占位实现——地址状态落到 history 真栈，
+     * pushState/replaceState 改 href，back/forward/go 派发 popstate/hashchange。 */
+    {
+        char url[2048] = {0};
+        if(engine->host && engine->host->document_url)
+            engine->host->document_url(engine->host->user, url, (int) sizeof url);
+        else if(engine->host && engine->host->page_url)
+            engine->host->page_url(engine->host->user, url, (int) sizeof url);
+
+        url_parts parts = split_document_url(url);
+        engine->page_href   = url;
+        engine->page_search = parts.search;
+        if(engine->page_hash.empty() && !parts.hash.empty()) engine->page_hash = parts.hash;
+        engine->history_entries.clear();
+        {
+            js_engine::js_history_entry entry;
+            entry.state = JS_NULL;
+            entry.url   = engine->page_href;
+            engine->history_entries.push_back(std::move(entry));
+            engine->history_index = 0;
+        }
+
+        JSValue loc = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, loc, "protocol", JS_NewString(ctx, parts.protocol.c_str()));
+        JS_SetPropertyStr(ctx, loc, "origin", JS_NewString(ctx, parts.origin.c_str()));
+        JS_SetPropertyStr(ctx, loc, "pathname", JS_NewString(ctx, parts.pathname.c_str()));
+        {
+            JSAtom atom = JS_NewAtom(ctx, "href");
+            JS_DefinePropertyGetSet(ctx, loc, atom,
+                                    JS_NewCFunction(ctx, location_get_href, "href", 0),
+                                    JS_NewCFunction(ctx, location_set_href, "href", 1),
+                                    JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+            JS_FreeAtom(ctx, atom);
+        }
+        {
+            JSAtom atom = JS_NewAtom(ctx, "search");
+            JS_DefinePropertyGetSet(ctx, loc, atom,
+                                    JS_NewCFunction(ctx, location_get_search, "search", 0),
+                                    JS_NewCFunction(ctx, location_set_search, "search", 1),
+                                    JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+            JS_FreeAtom(ctx, atom);
+        }
+        {
+            JSAtom atom = JS_NewAtom(ctx, "hash");
+            JS_DefinePropertyGetSet(ctx, loc, atom,
+                                    JS_NewCFunction(ctx, location_get_hash, "hash", 0),
+                                    JS_NewCFunction(ctx, location_set_hash, "hash", 1),
+                                    JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+            JS_FreeAtom(ctx, atom);
+        }
+        JS_SetPropertyStr(ctx, loc, "host", JS_NewString(ctx, parts.host.c_str()));
+        JS_SetPropertyStr(ctx, loc, "hostname", JS_NewString(ctx, parts.hostname.c_str()));
+        JS_SetPropertyStr(ctx, loc, "port", JS_NewString(ctx, parts.port.c_str()));
+        JS_SetPropertyStr(ctx, loc, "reload",
+                          JS_NewCFunction(ctx, location_reload, "reload", 0));
+        JS_SetPropertyStr(ctx, loc, "assign",
+                          JS_NewCFunction(ctx, location_assign, "assign", 1));
+        JS_SetPropertyStr(ctx, loc, "replace",
+                          JS_NewCFunction(ctx, location_replace, "replace", 1));
+        JS_SetPropertyStr(ctx, global, "location", loc);
+        engine->location_obj = JS_DupValue(ctx, loc);
+
+        JSValue hist = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, hist, "scrollRestoration", JS_NewString(ctx, "auto"));
+        JS_SetPropertyStr(ctx, hist, "pushState",
+                          JS_NewCFunction(ctx, history_push_state, "pushState", 3));
+        JS_SetPropertyStr(ctx, hist, "replaceState",
+                          JS_NewCFunction(ctx, history_replace_state, "replaceState", 3));
+        JS_SetPropertyStr(ctx, hist, "back", JS_NewCFunction(ctx, history_back, "back", 0));
+        JS_SetPropertyStr(ctx, hist, "forward", JS_NewCFunction(ctx, history_forward, "forward", 0));
+        JS_SetPropertyStr(ctx, hist, "go", JS_NewCFunction(ctx, history_go, "go", 1));
+        {
+            JSAtom atom = JS_NewAtom(ctx, "state");
+            JS_DefinePropertyGetSet(ctx, hist, atom,
+                                    JS_NewCFunction(ctx, history_get_state, "state", 0),
+                                    JS_UNDEFINED,
+                                    JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+            JS_FreeAtom(ctx, atom);
+        }
+        {
+            JSAtom atom = JS_NewAtom(ctx, "length");
+            JS_DefinePropertyGetSet(ctx, hist, atom,
+                                    JS_NewCFunction(ctx, history_get_length, "length", 0),
+                                    JS_UNDEFINED,
+                                    JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+            JS_FreeAtom(ctx, atom);
+        }
+        JS_SetPropertyStr(ctx, global, "history", hist);
+    }
+
+    JS_SetPropertyStr(ctx, global, "window", JS_DupValue(ctx, global));
+    JS_SetPropertyStr(ctx, global, "self", JS_DupValue(ctx, global));
+    JS_SetPropertyStr(ctx, global, "top", JS_DupValue(ctx, global));
+    JS_SetPropertyStr(ctx, global, "parent", JS_DupValue(ctx, global));
+    JS_SetPropertyStr(ctx, global, "Image",
+                      JS_NewCFunction2(ctx, image_constructor, "Image", 2, JS_CFUNC_constructor, 0));
+    JS_SetPropertyStr(ctx, global, "__miniClipboard",
+                      JS_NewCFunction(ctx, js_mini_clipboard, "__miniClipboard", 2));
+    install_web_api_shim(ctx);
+    install_url_shim(ctx);
+    install_element_url_shim(ctx);
+    JS_FreeValue(ctx, global);
+
+    return engine;
+}
+
+void js_engine_set_initial_hash(js_engine* engine, const char* hash)
+{
+    if(!engine || !hash || !hash[0]) return;
+    std::string h = hash;
+    if(h[0] != '#') h = "#" + h;
+    engine->page_hash = h;
+    engine->page_href = url_strip_hash(engine->page_href) + h;
+    if(!engine->history_entries.empty())
+        engine->history_entries[(size_t) engine->history_index].url = engine->page_href;
+    if(engine->ctx) sync_location_props(engine);
+}
+
+void js_engine_destroy(js_engine* engine)
+{
+    if(!engine) return;
+
+    if(engine->ctx)
+    {
+        if(!JS_IsUndefined(engine->iter_factory))
+        {
+            JS_FreeValue(engine->ctx, engine->iter_factory);
+            engine->iter_factory = JS_UNDEFINED;
+        }
+        if(!JS_IsUndefined(engine->selection_obj))
+        {
+            JS_FreeValue(engine->ctx, engine->selection_obj);
+            engine->selection_obj = JS_UNDEFINED;
+        }
+
+        for(auto& entry : engine->listeners)
+        {
+            for(auto& listener : entry.second)
+            {
+                JS_FreeValue(engine->ctx, listener.fn);
+            }
+        }
+        engine->listeners.clear();
+
+        for(auto& t : engine->timers)
+        {
+            JS_FreeValue(engine->ctx, t.fn);
+        }
+        engine->timers.clear();
+
+        /* 阶段33：history 栈里每条 state 都是引擎持有的 JS 值 */
+        for(auto& entry : engine->history_entries) JS_FreeValue(engine->ctx, entry.state);
+        engine->history_entries.clear();
+
+        /* 阶段12 第二片：包装对象缓存（键是 DOM 节点指针，值是我们持有的那份引用） */
+        for(auto& kv : engine->wrappers)
+        {
+            JS_FreeValue(engine->ctx, kv.second);
+        }
+        engine->wrappers.clear();
+        if(!JS_IsUndefined(engine->document_obj))
+        {
+            JS_FreeValue(engine->ctx, engine->document_obj);
+            engine->document_obj = JS_UNDEFINED;
+        }
+
+        /* 阶段14：2D 上下文对象（每个 canvas 一个，值也是我们持有的那份引用） */
+        for(auto& kv : engine->canvas_ctxs)
+        {
+            JS_FreeValue(engine->ctx, kv.second);
+        }
+        engine->canvas_ctxs.clear();
+
+        /* 阶段13 第一片：localStorage 对象（global 上那份是它的 dup，各自释放）
+         * 阶段13 第三片：sessionStorage 同理 */
+        if(!JS_IsUndefined(engine->storage_obj)) JS_FreeValue(engine->ctx, engine->storage_obj);
+        engine->storage_obj = JS_UNDEFINED;
+        if(!JS_IsUndefined(engine->session_obj)) JS_FreeValue(engine->ctx, engine->session_obj);
+        engine->session_obj = JS_UNDEFINED;
+        engine->wrappers.clear();
+
+        /* 阶段17 第六片：还没跑的 queueMicrotask 函数、以及所有 observer。
+         * observer 只放 self 的引用（回调是对象自己的属性），finalizer 负责删 C 记账。 */
+        for(JSValue fn : engine->microtasks) JS_FreeValue(engine->ctx, fn);
+        engine->microtasks.clear();
+        for(mut_observer* ob : engine->observers)
+        {
+            if(!ob) continue;
+            ob->engine = nullptr;               /* finalizer 别再回头改这张表 */
+            JS_FreeValue(engine->ctx, ob->self); /* refcount 归零 → finalizer 删 ob */
+        }
+        engine->observers.clear();
+    }
+
+    /* 阶段13 第三片：先退出"同库页面"名单，之后谁写库都不会再找到这台引擎 */
+    for(size_t i = 0; i < g_engines.size(); i++)
+    {
+        if(g_engines[i] == engine)
+        {
+            g_engines.erase(g_engines.begin() + (std::ptrdiff_t) i);
+            break;
+        }
+    }
+
+    if(g_engine == engine) g_engine = nullptr;
+
+    /* 阶段17 第四片：选择器 parser 先放掉（`lxb_css_parser_destroy` **不会**顺带销毁
+     * 选择器模块，所以必须单独调一次 `selectors_destroy`，顺序不能反）。 */
+    if(engine->css_parser)
+    {
+        lxb_css_parser_t* parser = static_cast<lxb_css_parser_t*>(engine->css_parser);
+        lxb_css_parser_selectors_destroy(parser);
+        lxb_css_parser_destroy(parser, true);
+        engine->css_parser = nullptr;
+    }
+    if(engine->css_matcher)
+    {
+        lxb_selectors_destroy(static_cast<lxb_selectors_t*>(engine->css_matcher), true);
+        engine->css_matcher = nullptr;
+    }
+
+    if(engine->ctx)
+    {
+        if(!JS_IsUndefined(engine->document_obj))
+        {
+            JS_FreeValue(engine->ctx, engine->document_obj);
+            engine->document_obj = JS_UNDEFINED;
+        }
+        if(!JS_IsUndefined(engine->location_obj))
+        {
+            JS_FreeValue(engine->ctx, engine->location_obj);
+            engine->location_obj = JS_UNDEFINED;
+        }
+        for(JSValue &m : engine->entry_modules) JS_FreeValue(engine->ctx, m);
+        engine->entry_modules.clear();
+        engine->module_defs.clear();
+        /* 阶段19 第一片：先放 host（它只清 ctx opaque），再 JS_FreeContext；
+         * Module/Instance 的 finalizer 依赖的类 ID 是文件级全局，不受 host 释放影响。 */
+        if(engine->wasm)
+        {
+            mini_ele::wasm_host_destroy(engine->wasm);
+            engine->wasm = nullptr;
+        }
+        JS_FreeContext(engine->ctx);
+    }
+    if(engine->rt) JS_FreeRuntime(engine->rt);
+
+    /* 阶段14：画布位图按 DOM 节点指针记账，DOM 一销毁指针就悬空——必须跟着这台引擎清掉。
+     * （页面销毁的顺序是 js_engine_destroy → lexbor_free_document，所以这里节点还活着。） */
+    canvas_forget_document(engine->doc);
+
+    delete engine;
+}
+
+bool js_run_document_scripts(js_engine* engine)
+{
+    if(!engine || !engine->ctx) return false;
+
+    g_engine = engine;
+    engine->dirty = false;
+
+    std::vector<script_block> scripts;
+    collect_scripts(lxb_dom_interface_node(&engine->doc->dom_document), scripts);
+    if(scripts.empty()) return false;
+
+    std::string base_dir    = script_base_dir(engine);
+    JSContext*  ctx         = engine->ctx;
+    int         executed    = 0;
+    int         external_ok = 0;
+    int         module_ok   = 0;
+    int         inline_n    = 0;
+    int         skipped     = 0;
+
+    /* 浏览器语义（这才是"兼容性最好"的根据）：
+     *   classic <script>      按文档顺序**当场**执行；
+     *   <script type="module"> 是 deferred —— 默认排在文档解析之后、且全部排在 classic 之后，
+     *                          module 内部仍按文档顺序（同一个顺序）。
+     * 所以这里分两趟：先 classic，再 module。不这么分的话，一个 module 写在前面就会抢在
+     * 后面的 classic 之前跑，与浏览器相反（Vue + 传统插件的混合页面立刻翻车）。 */
+    /* 阶段17 第七片：import map 先登记（浏览器要求它排在所有模块之前；这里模块本来就在第二趟，
+     * 所以一次性先扫完全部 importmap 就与浏览器等价）。外链 importmap 不做（规范也禁止 src）。 */
+    for(const auto& script : scripts)
+    {
+        if(!script.importmap) continue;
+        if(script.external)
+        {
+            std::fprintf(stderr, "[js] 跳过外链 import map（规范不允许 src）：%s\n", script.src.c_str());
+            continue;
+        }
+        parse_import_map(engine, script.code);
+    }
+
+    std::vector<const script_block*> classic;
+    std::vector<const script_block*> modules;
+    for(const auto& script : scripts)
+    {
+        if(script.importmap) continue; /* 只登记，不执行 */
+        (script.module ? modules : classic).push_back(&script);
+    }
+
+    for(int pass = 0; pass < 2; pass++)
+    {
+        const std::vector<const script_block*>& list = pass == 0 ? classic : modules;
+        for(const script_block* pscript : list)
+        {
+            const script_block& script = *pscript;
+
+            std::string code = script.code;
+            if(script.external)
+            {
+                /* 阶段17 第九片：网络脚本走 WinHTTP，本地脚本仍走文件读取（同一个取字节入口）。 */
+                char* body     = nullptr;
+                int   len      = 0;
+                char  err[512] = {0};
+                int   rc = fetch_script_bytes(base_dir, script.src, &body, &len, err, (int) sizeof err);
+                if(rc != 0)
+                {
+                    const bool absolute_url = script.src.compare(0, 7, "http://") == 0 ||
+                                              script.src.compare(0, 8, "https://") == 0;
+                    skipped++;
+                    std::fprintf(stderr, "[js] 外链脚本读取失败（%s）：%s%s\n",
+                                 script.src.c_str(), err[0] ? err : "未知原因",
+                                 (base_dir.empty() && !absolute_url) ? "（页面目录为空，相对路径解析不了）" : "");
+                    if(body) mini_ele_bytes_free(body);
+                    continue;
+                }
+                if(body && len > 0) code.assign(body, (size_t) len);
+                if(body) mini_ele_bytes_free(body);
+                external_ok++;
+            }
+            if(code.empty()) continue;
+
+            executed++;
+            JSValue result;
+            if(script.module)
+            {
+                /* 模块名就是绝对路径或绝对 URL（QuickJS 拿它当模块缓存的键）；内联模块给个不撞的名字。 */
+                std::string name;
+                const bool  http_base = base_dir.compare(0, 7, "http://") == 0 ||
+                                       base_dir.compare(0, 8, "https://") == 0;
+                if(!script.external)
+                    name = base_dir + "/<inline-module-" + std::to_string(++inline_n) + ">";
+                else if(script.src.compare(0, 7, "http://") == 0 || script.src.compare(0, 8, "https://") == 0)
+                    name = script.src;
+                else if(http_base)
+                {
+                    /* 阶段41：网络文档里的入口模块也必须按 URL 解析。不能用 path_resolve：
+                     * 它会把 "http://" 里的双斜杠折成单斜杠，模块名变成 "http:/..."，
+                     * loader 随后按本地文件读，整个入口模块永远加载不出来。 */
+                    name = url_resolve(base_dir + "/", script.src);
+                }
+                else
+                {
+                    name = path_resolve(base_dir, script.src);
+                    /* 与 loader 同一口径：站根路径（/static/js/...）要接上页面目录，
+                     * 否则入口模块登记在 "/static/..." 名下，路由 chunk import 时 loader
+                     * 拿 "C:/..." 查表落空，同一份文件会被编译执行第二遍。 */
+                    if(!name.empty() && (name[0] == '/' || name[0] == '\\'))
+                    {
+                        std::string dir = script_base_dir(g_engine);
+                        if(!dir.empty()) name = dir + name;
+                    }
+                }
+                result = JS_Eval(ctx, code.c_str(), code.size(), name.c_str(),
+                                 JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+                if(JS_IsException(result))
+                {
+                    /* 编译错误直接交给下面的统一错误处理。 */
+                }
+                else
+                {
+                    JSModuleDef* m = static_cast<JSModuleDef*>(JS_VALUE_GET_PTR(result));
+                    if(g_engine)
+                    {
+                        /* 先登记再执行：执行期间 import 回本文件时 loader 能命中同一份。 */
+                        g_engine->module_defs[name] = m;
+                        g_engine->entry_modules.push_back(result);
+                        result = JS_EvalFunction(ctx, JS_DupValue(ctx, result));
+                    }
+                    else
+                    {
+                        JSValue module_obj = result;
+                        result              = JS_EvalFunction(ctx, JS_DupValue(ctx, module_obj));
+                        JS_FreeValue(ctx, module_obj);
+                    }
+                }
+                module_ok++;
+            }
+            else
+            {
+                result = JS_Eval(ctx, code.c_str(), code.size(),
+                                 script.external ? script.src.c_str() : "<script>", JS_EVAL_TYPE_GLOBAL);
+            }
+            if(JS_IsException(result))
+            {
+                JSValue exception = JS_GetException(ctx);
+                std::string detail = js_exception_text(ctx, exception);
+                std::fprintf(stderr, "[js] %s执行出错：%s\n", script.module ? "模块" : "脚本", detail.c_str());
+                console_push(engine, 2, "[js] " + std::string(script.module ? "模块" : "脚本") +
+                                           "执行出错：" + detail);
+                JS_FreeValue(ctx, exception);
+            }
+            JS_FreeValue(ctx, result);
+        }
+    }
+
+    /* 阶段13 第二片：脚本里 fetch 已经结算过 Promise，把微任务跑一次——
+     * 让 .then() 里的 DOM 改动在本次 render 之前就到位（和浏览器"脚本结束后跑微任务"一致）。 */
+    drain_microtasks(engine);
+
+    std::fprintf(stderr,
+                 "[js] 执行了 %d 段脚本（classic %d / module %d，其中外链 %d），DOM 变更 = %s，已注册监听器 %d 个\n",
+                 executed, executed - module_ok, module_ok, external_ok, engine->dirty ? "是" : "否",
+                 (int) engine->listeners.size());
+    if(skipped) std::fprintf(stderr, "[js] 跳过 %d 段脚本（读取失败 / 非 2xx，原因见上）\n", skipped);
+
+    return engine->dirty;
+}
+
+/* 阶段24：在全局作用域求值一段源码（DevTools 注入 eruda.js）。语义与页面脚本一致：
+ * 例外打日志 + 进控制台环形缓冲，求值完把微任务跑一次（eruda.init 里有 Promise 链）。
+ * 返回 true 只表示"没有抛异常"，返回值的 JS 对象一律丢掉。 */
+bool js_eval_global(js_engine* engine, const char* code, size_t len, const char* name)
+{
+    if(!engine || !engine->ctx || !code || len == 0) return false;
+    g_engine       = engine;
+    engine->dirty  = false;
+    JSContext* ctx = engine->ctx;
+    JSValue    result = JS_Eval(ctx, code, len, name ? name : "<eval>", JS_EVAL_TYPE_GLOBAL);
+    if(JS_IsException(result))
+    {
+        JSValue     exception = JS_GetException(ctx);
+        std::string detail    = js_exception_text(ctx, exception);
+        std::fprintf(stderr, "[js] %s 求值出错：%s\n", name ? name : "<eval>", detail.c_str());
+        console_push(engine, 2, "[devtools] 求值出错：" + detail);
+        JS_FreeValue(ctx, exception);
+        JS_FreeValue(ctx, result);
+        return false;
+    }
+    JS_FreeValue(ctx, result);
+    drain_microtasks(engine);
+    return true;
+}
+
+/* 阶段12 第三片：页面层改了 DOM（输入框打字）时把标记置起来。
+ * 与 js_take_dirty 成对，不要在这里做任何释放动作。 */
+void js_mark_dirty(js_engine* engine)
+{
+    if(engine) engine->dirty = true;
+}
+
+void js_set_viewport(js_engine* engine, int width, int height)
+{
+    if(!engine || !engine->ctx) return;
+    engine->width  = width;
+    engine->height = height;
+
+    JSValue global = JS_GetGlobalObject(engine->ctx);
+    JS_SetPropertyStr(engine->ctx, global, "innerWidth", JS_NewInt32(engine->ctx, width));
+    JS_SetPropertyStr(engine->ctx, global, "innerHeight", JS_NewInt32(engine->ctx, height));
+    JS_FreeValue(engine->ctx, global);
+}
+
+/* 阶段12 第二片：清掉包装对象缓存。每次 DOM 重建后调用——
+ * 重建时可能有节点被删，缓存里留着它们的指针就是悬空引用。JS 自己持有的包装对象
+ * 不受影响（那是各自的引用计数），只是下一次取到的是新对象（身份不再与旧对象相同）。 */
+void js_purge_wrappers(js_engine* engine)
+{
+    if(!engine || !engine->ctx) return;
+    for(auto& kv : engine->wrappers)
+    {
+        JS_FreeValue(engine->ctx, kv.second);
+    }
+    engine->wrappers.clear();
+}
+
+bool dispatch_event(js_engine* engine, lxb_dom_node_t* target, const char* type, int client_x, int client_y,
+                    int button, int delta_y, bool has_delta, bool bubbles, bool* prevented_out,
+                    const js_key_event* key = nullptr)
+{
+    if(!engine || !engine->ctx || !target) return false;
+
+    JSContext* ctx = engine->ctx;
+    engine->stop      = false;
+    engine->prevented = false;
+    engine->cancelable = true; /* 旧派发路径（鼠标/键盘/滚动）保持可取消 */
+
+    JSValue event = JS_NewObject(ctx);
+    if(JS_IsException(event))
+    {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return false;
+    }
+    JS_SetPropertyStr(ctx, event, "type", JS_NewString(ctx, type));
+    JS_SetPropertyStr(ctx, event, "target", wrap_element(ctx, target));
+    JS_SetPropertyStr(ctx, event, "clientX", JS_NewInt32(ctx, client_x));
+    JS_SetPropertyStr(ctx, event, "clientY", JS_NewInt32(ctx, client_y));
+    JS_SetPropertyStr(ctx, event, "button", JS_NewInt32(ctx, button));
+    if(has_delta)
+    {
+        /* 阶段7：wheel 只给纵向（本工程没有横向滚动）。deltaMode 0 = 像素 */
+        JS_SetPropertyStr(ctx, event, "deltaY", JS_NewInt32(ctx, delta_y));
+        JS_SetPropertyStr(ctx, event, "deltaX", JS_NewInt32(ctx, 0));
+        JS_SetPropertyStr(ctx, event, "deltaMode", JS_NewInt32(ctx, 0));
+    }
+    if(key)
+    {
+        /* 阶段12：键盘字段按 DOM 的习惯摊平（shiftKey/ctrlKey/altKey/metaKey/repeat），
+         * 另外给 keyCode/which 兼容老脚本（两者同值：本工程不做 keypress 的 charCode 区分） */
+        JS_SetPropertyStr(ctx, event, "key", JS_NewString(ctx, key->key ? key->key : ""));
+        JS_SetPropertyStr(ctx, event, "keyCode", JS_NewInt32(ctx, key->key_code));
+        JS_SetPropertyStr(ctx, event, "which", JS_NewInt32(ctx, key->key_code));
+        JS_SetPropertyStr(ctx, event, "shiftKey", JS_NewBool(ctx, (key->mods & 1) != 0));
+        JS_SetPropertyStr(ctx, event, "ctrlKey", JS_NewBool(ctx, (key->mods & 2) != 0));
+        JS_SetPropertyStr(ctx, event, "altKey", JS_NewBool(ctx, (key->mods & 4) != 0));
+        JS_SetPropertyStr(ctx, event, "metaKey", JS_NewBool(ctx, (key->mods & 8) != 0));
+        JS_SetPropertyStr(ctx, event, "repeat", JS_NewBool(ctx, key->repeat != 0));
+    }
+    JS_SetPropertyStr(ctx, event, "stopPropagation",
+                      JS_NewCFunction(ctx, event_stop_propagation, "stopPropagation", 0));
+    JS_SetPropertyStr(ctx, event, "preventDefault",
+                      JS_NewCFunction(ctx, event_prevent_default, "preventDefault", 0));
+
+    bool called = false;
+
+    for(lxb_dom_node_t* node = target; node && !engine->stop; node = bubbles ? node->parent : nullptr)
+    {
+        auto found = engine->listeners.find(node);
+        JSValue current = wrap_element(ctx, node);
+        JS_SetPropertyStr(ctx, event, "currentTarget", current);
+
+        if(found != engine->listeners.end())
+        {
+            for(const auto& listener : found->second)
+            {
+                if(listener.type != type) continue;
+
+                JS_SetPropertyStr(ctx, event, "defaultPrevented", JS_NewBool(ctx, engine->prevented));
+
+                JSValue result = JS_Call(ctx, listener.fn, current, 1, &event);
+                if(JS_IsException(result))
+                {
+                    JSValue exception = JS_GetException(ctx);
+                    std::fprintf(stderr, "[js] %s 监听器出错：%s\n", type,
+                                 js_exception_text(ctx, exception).c_str());
+                    console_push(g_engine, 2, std::string("[js] ") + type + " 监听器出错：" +
+                                               js_exception_text(ctx, exception));
+                    JS_FreeValue(ctx, exception);
+                }
+                JS_FreeValue(ctx, result);
+                called = true;
+            }
+        }
+
+        /* 阶段17 第四十二片：元素原型上的 `on<type>` 槽位（onload/onerror 等）
+         * 也要在派发时执行。之前只跑 addEventListener 注册的监听器，`img.onload = fn`
+         * 这种最常见写法永远是死代码。 */
+        {
+            std::string slot = "on";
+            slot += type;
+            JSValue handler = JS_GetPropertyStr(ctx, current, slot.c_str());
+            if(JS_IsFunction(ctx, handler))
+            {
+                JS_SetPropertyStr(ctx, event, "defaultPrevented", JS_NewBool(ctx, engine->prevented));
+                JSValue result = JS_Call(ctx, handler, current, 1, &event);
+                if(JS_IsException(result))
+                {
+                    JSValue exception = JS_GetException(ctx);
+                    std::fprintf(stderr, "[js] %s on-handler 出错：%s\n", type,
+                                 js_exception_text(ctx, exception).c_str());
+                    console_push(g_engine, 2, std::string("[js] ") + type + " on-handler 出错：" +
+                                               js_exception_text(ctx, exception));
+                    JS_FreeValue(ctx, exception);
+                }
+                JS_FreeValue(ctx, result);
+                called = true;
+            }
+            JS_FreeValue(ctx, handler);
+        }
+    }
+
+    /* 阶段17 第二片：事件处理里改的响应式状态要在**本次派发**里就落到 DOM。
+     * 浏览器是"每个 task 结束跑一次微任务"，Vue 的调度器（`Promise.then(flushJobs)`）就挂在这条上；
+     * 不在这里 drain，点一下按钮要等下一帧 js_tick 才看到 DOM 变，卡一帧。
+     * 阶段17 第六片：这里升级成完整检查点（MutationObserver 回调 + queueMicrotask + Promise job）。 */
+    drain_microtasks(engine);
+
+    if(type == "click" && !engine->prevented) default_click_action(engine, target);
+    if(prevented_out) *prevented_out = engine->prevented;
+    JS_FreeValue(ctx, event);
+    return called;
+}
+
+bool js_dispatch(js_engine* engine, lxb_dom_node_t* target, const char* type, int client_x, int client_y,
+                 int button)
+{
+    return dispatch_event(engine, target, type, client_x, client_y, button, 0, false, true, nullptr);
+}
+
+bool js_dispatch_wheel(js_engine* engine, lxb_dom_node_t* target, int client_x, int client_y, int delta_y,
+                       bool* prevented)
+{
+    bool dummy = false;
+    return dispatch_event(engine, target, "wheel", client_x, client_y, 0, delta_y, true, true,
+                          prevented ? prevented : &dummy);
+}
+
+bool js_dispatch_simple(js_engine* engine, lxb_dom_node_t* target, const char* type)
+{
+    return dispatch_event(engine, target, type, 0, 0, 0, 0, false, true, nullptr);
+}
+
+/* 阶段10：容器滚动的 scroll。**不冒泡**（浏览器语义），只在容器自己身上跑监听器。 */
+bool js_dispatch_scroll(js_engine* engine, lxb_dom_node_t* target)
+{
+    return dispatch_event(engine, target, "scroll", 0, 0, 0, 0, false, false, nullptr);
+}
+
+/* 阶段12：键盘。keydown / keyup 都冒泡（浏览器语义），所以挂在元素上的监听器
+ * 也能收到——只要事件的目标链对着（当前是 document 根，焦点链做在下一片）。 */
+bool js_dispatch_key(js_engine* engine, lxb_dom_node_t* target, int down, const js_key_event* info,
+                     bool* prevented)
+{
+    bool dummy = false;
+    const char* type = down ? "keydown" : "keyup";
+    return dispatch_event(engine, target, type, 0, 0, 0, 0, false, true,
+                          prevented ? prevented : &dummy, info);
+}
+
+/* 阶段12 第二片：focus / blur。浏览器里这两个事件**不冒泡**（冒泡版本是 focusin/focusout，
+ * 本工程暂不做），所以只跑目标节点自己的监听器。 */
+bool js_dispatch_focus(js_engine* engine, lxb_dom_node_t* target, const char* type)
+{
+    return dispatch_event(engine, target, type, 0, 0, 0, 0, false, false, nullptr);
+}
+
+/* ---------------------------------------------------------------- 阶段7：定时器 */
+JSValue timer_set_timeout(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(!g_engine || argc < 1 || !JS_IsFunction(ctx, argv[0]))
+    {
+        std::fprintf(stderr, "[js] setTimeout 需要 (function, 毫秒)\n");
+        return JS_NewInt32(ctx, 0);
+    }
+    int32_t ms = 0;
+    if(argc >= 2) JS_ToInt32(ctx, &ms, argv[1]);
+    if(ms < 0) ms = 0;
+
+    js_timer t;
+    t.id        = g_engine->next_timer_id++;
+    t.due       = g_engine->now_rel + (double) ms;
+    t.fn        = JS_DupValue(ctx, argv[0]);
+    t.raf       = false;
+    t.born_tick = g_engine->tick_id;
+    g_engine->timers.push_back(t);
+    return JS_NewInt32(ctx, t.id);
+}
+
+JSValue timer_set_interval(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(!g_engine || argc < 1 || !JS_IsFunction(ctx, argv[0]))
+    {
+        std::fprintf(stderr, "[js] setInterval 需要 (function, 毫秒)\n");
+        return JS_NewInt32(ctx, 0);
+    }
+    int32_t ms = 0;
+    if(argc >= 2) JS_ToInt32(ctx, &ms, argv[1]);
+    if(ms < 1) ms = 1; /* 浏览器也把 0 当 1ms；再小就会饿死主循环 */
+
+    js_timer t;
+    t.id        = g_engine->next_timer_id++;
+    t.due       = g_engine->now_rel + (double) ms;
+    t.fn        = JS_DupValue(ctx, argv[0]);
+    t.raf       = false;
+    t.born_tick = g_engine->tick_id;
+    t.period    = ms;
+    g_engine->timers.push_back(t);
+    return JS_NewInt32(ctx, t.id);
+}
+
+JSValue timer_clear_timeout(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(!g_engine || argc < 1) return JS_UNDEFINED;
+    int32_t id = 0;
+    JS_ToInt32(ctx, &id, argv[0]);
+    for(auto& t : g_engine->timers)
+    {
+        /* 不立刻 free：万一正处在这条定时器的回调里，值还被栈引用着 */
+        if(t.id == id && !t.dead)
+        {
+            t.dead = true;
+            break;
+        }
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue timer_request_frame(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(!g_engine || argc < 1 || !JS_IsFunction(ctx, argv[0]))
+    {
+        std::fprintf(stderr, "[js] requestAnimationFrame 需要 (function)\n");
+        return JS_NewInt32(ctx, 0);
+    }
+    js_timer t;
+    t.id        = g_engine->next_timer_id++;
+    t.due       = g_engine->now_rel; /* 本帧末尾就到期：下一次 tick 一定跑到它 */
+    t.fn        = JS_DupValue(ctx, argv[0]);
+    t.raf       = true;
+    t.born_tick = g_engine->tick_id;
+    g_engine->timers.push_back(t);
+    return JS_NewInt32(ctx, t.id);
+}
+
+JSValue timer_cancel_frame(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    return timer_clear_timeout(ctx, JS_UNDEFINED, argc, argv); /* 语义一致：按 id 撤销 */
+}
+
+/* 取一个"到期的定时器"（rAF 优先，和浏览器一致：先跑帧回调再跑定时器）。
+ * 取出来就从队列里摘掉，回调里再注册新定时器也不会把迭代器搞坏。 */
+bool take_due_timer(js_engine* engine, bool want_raf, js_timer* out)
+{
+    double now = engine->now_rel;
+    for(size_t i = 0; i < engine->timers.size(); i++)
+    {
+        js_timer& t = engine->timers[i];
+        if(t.dead)
+        {
+            JS_FreeValue(engine->ctx, t.fn);
+            engine->timers.erase(engine->timers.begin() + (std::ptrdiff_t) i);
+            i--;
+            continue;
+        }
+        if(t.raf != want_raf) continue;
+        if(t.due > now) continue;
+        /* 同一个 tick 里注册的定时器不许本帧再跑：rAF 回调里再 requestAnimationFrame
+         * 会立刻又到期，不挡的话一帧能跑 64 次（阶段7 窗口态实测：帧数 3 秒涨到 8128） */
+        if(t.born_tick == engine->tick_id) continue;
+
+        *out = t;
+        engine->timers.erase(engine->timers.begin() + (std::ptrdiff_t) i);
+        return true;
+    }
+    return false;
+}
+
+int js_tick(js_engine* engine, double now_ms)
+{
+    if(!engine || !engine->ctx) return 0;
+
+    if(!engine->clock_started)
+    {
+        engine->clock_started = true;
+        engine->clock_base    = now_ms;
+    }
+    engine->now_rel = now_ms - engine->clock_base;
+    engine->tick_id++; /* 本帧的编号：定时器登记的 born_tick 和它相同就不在本帧跑 */
+    g_engine        = engine;
+
+    /* 阶段13 第三片：每 16 帧（约 0.25 秒）问一次"库文件被别人写过没有"。
+     * 文件不存在/不支持就什么都不做；代价是一次 stat，没有文件读取。 */
+    if((engine->poll_count++ & 15) == 0) storage_poll_external(engine);
+
+    int  executed = 0;
+    const int kMaxPerTick = 64; /* 防止 callback 里再排 callback 造成死循环 */
+
+    while(executed < kMaxPerTick)
+    {
+        js_timer t;
+        if(!take_due_timer(engine, true, &t)) break;
+
+        JSContext* ctx  = engine->ctx;
+        JSValue    args[1];
+        int        argc = 0;
+        if(t.raf)
+        {
+            args[0] = JS_NewFloat64(ctx, engine->now_rel);
+            argc    = 1;
+        }
+        JSValue result = JS_Call(ctx, t.fn, JS_UNDEFINED, argc, argc ? args : nullptr);
+        if(JS_IsException(result))
+        {
+            JSValue exception = JS_GetException(ctx);
+            std::string detail = js_exception_text(ctx, exception);
+            std::fprintf(stderr, "[js] %s 回调出错：%s\n", t.raf ? "requestAnimationFrame" : "setTimeout",
+                         detail.c_str());
+            console_push(engine, 2, std::string("[js] ") + (t.raf ? "requestAnimationFrame" : "setTimeout") +
+                                       " 回调出错：" + detail);
+            JS_FreeValue(ctx, exception);
+        }
+        JS_FreeValue(ctx, result);
+        JS_FreeValue(ctx, t.fn);
+        executed++;
+    }
+
+    while(executed < kMaxPerTick)
+    {
+        js_timer t;
+        if(!take_due_timer(engine, false, &t)) break;
+
+        JSValue result = JS_Call(engine->ctx, t.fn, JS_UNDEFINED, 0, nullptr);
+        if(JS_IsException(result))
+        {
+            JSValue exception = JS_GetException(engine->ctx);
+            std::string detail = js_exception_text(engine->ctx, exception);
+            std::fprintf(stderr, "[js] setTimeout 回调出错：%s\n", detail.c_str());
+            console_push(engine, 2, "[js] setTimeout 回调出错：" + detail);
+            JSValue stack = JS_GetPropertyStr(engine->ctx, exception, "stack");
+            if(JS_IsString(stack)) std::fprintf(stderr, "[js]   %s\n", JS_ToCString(engine->ctx, stack));
+            JS_FreeValue(engine->ctx, stack);
+            JS_FreeValue(engine->ctx, exception);
+        }
+        JS_FreeValue(engine->ctx, result);
+
+        /* 阶段13 第三片：setInterval —— 跑完再排下一次（id 不变，clearInterval 才认得它）。
+         * 注意 push_back 之后再 free 会把还被队列引用的值放掉，所以这里分两种情况。 */
+        if(t.period >= 0 && !t.dead)
+        {
+            t.due       = engine->now_rel + (double) t.period;
+            t.born_tick = engine->tick_id;
+            engine->timers.push_back(t);
+        }
+        else
+        {
+            JS_FreeValue(engine->ctx, t.fn);
+        }
+        executed++;
+    }
+
+    /* 阶段13 第二片：定时器回调里也可能有 fetch().then(...)，微任务要在本帧内跑掉。
+     * 阶段17 第六片：一个宏任务结束 = 一次完整检查点（含 MutationObserver 回调与 queueMicrotask）。 */
+    drain_microtasks(engine);
+
+    return executed;
+}
+
+bool js_text_of(js_engine* engine, const char* id, char* out, int cap)
+{
+    if(out && cap > 0) out[0] = '\0';
+    if(!engine || !out || cap <= 0 || !id) return false;
+
+    /* 阶段15 第三片：跟着 engine 的文档走，不再回落 doc_root_node()（那读的是 g_engine，
+     * 多标签下可能是另一个标签的文档）。 */
+    if(!engine->doc) return false;
+    lxb_dom_node_t* root = lxb_dom_interface_node(&engine->doc->dom_document);
+    lxb_dom_node_t* node = find_by_id(root, id);
+    if(!node) return false;
+
+    /* 阶段8 收尾修：零分配读取（lxb_dom_node_text_content 会在 DOM 池里新建文本节点） */
+    std::string s;
+    mini_ele::lexbor_node_text(node, s);
+    if((int) s.size() >= cap) s.resize((size_t) cap - 1);
+    std::memcpy(out, s.c_str(), s.size());
+    out[s.size()] = '\0';
+    return true;
+}
+bool js_take_dirty(js_engine* engine)
+{
+    if(!engine) return false;
+    bool v        = engine->dirty;
+    engine->dirty = false;
+    return v;
+}
+
+size_t js_memory_bytes(js_engine* engine)
+{
+    if(!engine || !engine->rt) return 0;
+    JSMemoryUsage mu;
+    std::memset(&mu, 0, sizeof(mu));
+    JS_ComputeMemoryUsage(engine->rt, &mu);
+    return (size_t) (mu.malloc_size > 0 ? mu.malloc_size : 0);
+}
+
+} // namespace mini_ele

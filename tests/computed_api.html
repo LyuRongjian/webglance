@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>webglance 阶段17 第十片：getComputedStyle</title>
+<style>
+  body { margin: 16px; font-size: 14px; color: #222; }
+  .title { font-size: 18px; font-weight: bold; margin-bottom: 6px; }
+  #summary { font-size: 16px; font-weight: bold; color: #0a6; margin: 8px 0; }
+  .row { margin: 2px 0; }
+  .fail { color: #c00; }
+  #box {
+    display: flex; color: #123456; background-color: rgb(255, 0, 0);
+    font-size: 20px; padding: 4px 6px; border: 2px solid #000;
+    width: 200px; height: 40px; margin-top: 10px;
+    position: relative; left: 5px; z-index: 3; visibility: visible;
+    text-align: center; line-height: 30px;
+  }
+  #styled {
+    display: inline-block; color: #0a6; font-size: 12px;
+    margin-left: 7px; padding-right: 9px;
+  }
+</style>
+</head>
+<body>
+<div class="title">阶段17 第十片：getComputedStyle</div>
+<div id="summary">运行中…</div>
+<div id="box">box</div>
+<div id="styled">styled</div>
+<div id="out"></div>
+
+<script>
+let pass = 0, fail = 0;
+const rows = [];
+function ok(name, cond, extra) {
+  if (cond) { pass++; rows.push(['ok', name, '']); }
+  else { fail++; rows.push(['fail', name, extra || '']); }
+}
+
+const box = document.getElementById('box');
+const cs = getComputedStyle(box);
+
+ok('A1 返回对象', cs && typeof cs === 'object', typeof cs);
+ok('A2 display = flex', cs.display === 'flex', cs.display);
+ok('A3 color = rgb(18, 52, 86)', cs.color === 'rgb(18, 52, 86)', cs.color);
+ok('A4 backgroundColor = rgb(255, 0, 0)', cs.backgroundColor === 'rgb(255, 0, 0)', cs.backgroundColor);
+ok('A5 fontSize = 20px', cs.fontSize === '20px', cs.fontSize);
+ok('A6 width = 200px', cs.width === '200px', cs.width);
+ok('A7 height = 40px', cs.height === '40px', cs.height);
+ok('A8 paddingLeft = 6px', cs.paddingLeft === '6px', cs.paddingLeft);
+ok('A9 paddingTop = 4px', cs.paddingTop === '4px', cs.paddingTop);
+ok('A10 marginTop = 10px', cs.marginTop === '10px', cs.marginTop);
+ok('A11 borderTopWidth = 2px', cs.borderTopWidth === '2px', cs.borderTopWidth);
+ok('A12 position = relative', cs.position === 'relative', cs.position);
+ok('A13 left = 5px', cs.left === '5px', cs.left);
+ok('A14 zIndex = 3', cs.zIndex === '3', cs.zIndex);
+ok('A15 textAlign = center', cs.textAlign === 'center', cs.textAlign);
+ok('A16 lineHeight = 30px', cs.lineHeight === '30px', cs.lineHeight);
+ok('A17 getPropertyValue("font-size") 同口径', cs.getPropertyValue('font-size') === cs.fontSize,
+   cs.getPropertyValue('font-size'));
+ok('A18 未支持属性给空串（font-family）', cs.getPropertyValue('font-family') === '',
+   JSON.stringify(cs.getPropertyValue('font-family')));
+ok('A19 未知属性给空串', cs.getPropertyValue('no-such-prop') === '', JSON.stringify(cs.getPropertyValue('no-such-prop')));
+
+box.style.color = '#ff0000';
+ok('B1 快照：旧对象仍是旧颜色', cs.color === 'rgb(18, 52, 86)', cs.color);
+const cs2 = getComputedStyle(box);
+ok('B2 重新读拿到新颜色', cs2.color === 'rgb(255, 0, 0)', cs2.color);
+
+const empty = getComputedStyle(document.getElementById('out'));
+ok('C1 无内联样式元素也能读', empty && empty.display !== undefined, empty.display);
+
+/* D 组：值完全来自 <style> 规则（不走内联覆盖，证明宿主那条路是通的） */
+const styled = getComputedStyle(document.getElementById('styled'));
+ok('D1 样式表 display = inline-block', styled.display === 'inline-block', styled.display);
+ok('D2 样式表 color = rgb(0, 170, 102)', styled.color === 'rgb(0, 170, 102)', styled.color);
+ok('D3 样式表 fontSize = 12px', styled.fontSize === '12px', styled.fontSize);
+ok('D4 样式表 marginLeft = 7px', styled.marginLeft === '7px', styled.marginLeft);
+
+/* E 组：litehtml 没实现的两项按"渲染事实"给初始值，而不是空串 */
+ok('E1 opacity = 1（不支持，渲染上就是 1）', cs.opacity === '1', cs.opacity);
+ok('E2 transform = none（不支持变换）', cs.transform === 'none', cs.transform);
+
+for (const r of rows) {
+  const div = document.createElement('div');
+  div.className = 'row' + (r[0] === 'fail' ? ' fail' : '');
+  div.textContent = (r[0] === 'fail' ? 'FAIL ' : 'ok   ') + r[1] + (r[2] ? '  → ' + r[2] : '');
+  document.getElementById('out').appendChild(div);
+}
+document.getElementById('summary').textContent = '通过 ' + pass + ' 项，失败 ' + fail + ' 项';
+console.log('[computed] 汇总：通过 ' + pass + ' 项，失败 ' + fail + ' 项');
+</script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>s30 location</title>
+<style>body{font-family:"Microsoft YaHei";padding:16px}</style>
+</head>
+<body>
+<h1>s30 location 字段</h1>
+<div id="out">waiting…</div>
+<script>
+var L = window.location;
+var fields = ['href', 'protocol', 'origin', 'pathname', 'search', 'hash', 'host', 'hostname', 'port'];
+var line = '[loc] ' + fields.map(function (k) { return k + '=' + L[k]; }).join(' ');
+document.getElementById('out').textContent = line;
+console.log(line);
+var u = new URL(L.href);
+console.log('[loc] URL pathname=' + u.pathname + ' search=' + u.search + ' hash=' + u.hash + ' origin=' + u.origin);
+</script>
+</body>
+</html>

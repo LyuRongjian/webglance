@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>s32 devtools toggle</title></head>
+<body>
+<h1>s32 devtools toggle</h1>
+<p>载入后反复 hide/show，观察 MutationObserver 回调是否报错。</p>
+<script>
+setTimeout(function () { if (window.eruda) { eruda.hide(); console.log('[s32] hide'); } }, 1500);
+setTimeout(function () { if (window.eruda) { eruda.show(); console.log('[s32] show'); } }, 1800);
+setTimeout(function () { if (window.eruda) { eruda.hide(); console.log('[s32] hide2'); } }, 2200);
+setTimeout(function () { if (window.eruda) { eruda.show(); console.log('[s32] show2'); } }, 2500);
+</script>
+</body>
+</html>

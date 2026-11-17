@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>devtools scroll</title>
+<style>body{font:14px/1.6 Consolas,monospace;margin:12px}</style></head>
+<body>
+<pre id="out">pending</pre>
+<script>
+for (var i = 0; i < 120; ++i) {
+  console.log('SCROLL-MARK line-' + (i < 10 ? '00' : i < 100 ? '0' : '') + i);
+}
+console.error('SCROLL-MARK tail-error');
+document.getElementById('out').textContent = '已写入 121 行，滚轮应能往回翻';
+</script>
+</body></html>

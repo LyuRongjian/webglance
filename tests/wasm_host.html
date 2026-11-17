@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>wasm host</title>
+<style>body{font:16px sans-serif;margin:24px} #out{white-space:pre-wrap;line-height:1.5}</style>
+</head><body>
+<div id="out">pending</div>
+<script>
+var A = new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,127,1,127,3,2,1,0,7,7,1,3,97,100,100,0,0,10,9,1,7,0,32,0,32,1,106,11]);
+var I = new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,2,14,1,3,101,110,118,6,100,111,117,98,108,101,0,0,3,2,1,0,7,7,1,3,114,117,110,0,1,10,11,1,9,0,32,0,16,0,65,1,106,11]);
+var M = new Uint8Array([0,97,115,109,1,0,0,0,5,4,1,1,1,2,7,10,1,6,109,101,109,111,114,121,2,0]);
+var BAD = new Uint8Array([1,2,3,4]);
+var lines = [], pass = 0, fail = 0;
+function check(name, actual, expected) {
+  var ok = actual === expected;
+  if (ok) pass++; else fail++;
+  lines.push((ok ? 'OK   ' : 'FAIL ') + name + ' = ' + actual + (ok ? '' : '（期望 ' + expected + '）'));
+}
+function safe(fn) { try { return fn(); } catch (e) { return 'throw:' + e.name + ':' + e.message; } }
+
+check('typeof WebAssembly', typeof WebAssembly, 'object');
+check('validate 正常模块', WebAssembly.validate(A), true);
+check('validate 损坏字节', WebAssembly.validate(BAD), false);
+
+var mod = new WebAssembly.Module(A);
+var inst = new WebAssembly.Instance(mod);
+check('Module.exports 数量', WebAssembly.Module.exports(mod).length, 1);
+check('Module.exports[0].name', WebAssembly.Module.exports(mod)[0].name, 'add');
+check('add(2,3)', inst.exports.add(2, 3), 5);
+check('add(-7,1)', inst.exports.add(-7, 1), -6);
+
+var mem = new WebAssembly.Instance(new WebAssembly.Module(M));
+var b0 = mem.exports.memory.buffer;
+check('memory bytes', b0.byteLength, 65536);
+check('buffer 同一对象', mem.exports.memory.buffer === b0, true);
+check('grow 返回旧页数', mem.exports.memory.grow(1), 1);
+check('memory bytes after grow', mem.exports.memory.buffer.byteLength, 131072);
+check('旧 buffer 已 detach', safe(function () { return b0.byteLength; }), 0);
+check('grow 超上限返回 -1', mem.exports.memory.grow(100), -1);
+
+var imp = new WebAssembly.Instance(new WebAssembly.Module(I), { env: { double: function (x) { return x * 2; } } });
+check('Module.imports 数量', WebAssembly.Module.imports(new WebAssembly.Module(I)).length, 1);
+check('导入函数 run(21)', imp.exports.run(21), 43);
+
+document.getElementById('out').textContent = lines.join('\n') + '\n[wasm] 汇总：通过 ' + pass + ' 项，失败 ' + fail + ' 项';
+
+(async function () {
+  try {
+    var amod = await WebAssembly.compile(A);
+    var ai = await WebAssembly.instantiate(amod);
+    check('async instantiate add(4,5)', ai.exports.add(4, 5), 9);
+    var r = await WebAssembly.instantiate(I, { env: { double: function (x) { return x * 2; } } });
+    check('async instantiate run(10)', r.instance.exports.run(10), 21);
+    document.getElementById('out').textContent = lines.join('\n') + '\n[wasm] 汇总：通过 ' + pass + ' 项，失败 ' + fail + ' 项';
+  } catch (e) {
+    document.getElementById('out').textContent = lines.join('\n') + '\nasync_err=' + e;
+  }
+})();
+</script>
+</body></html>

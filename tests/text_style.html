@@ -1,0 +1,56 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; padding: 20px; background: #ffffff; font-family: "Microsoft YaHei"; }
+  .row { display: inline-block; margin: 12px 0 0 18px; font-size: 24px; color: #222222; }
+  .base { letter-spacing: normal; }
+  .wide { letter-spacing: 4px; }
+  .tight { letter-spacing: -1px; }
+  .shadow { text-shadow: 3px 3px 0 #e53935; }
+  .blur { text-shadow: 0 2px 4px rgba(0,0,0,0.35); }
+  #out { margin-top: 16px; font-size: 13px; color: #333333; white-space: pre; }
+</style>
+</head>
+<body>
+  <span id="a" class="row base">字距测试 ABC</span>
+  <span id="b" class="row wide">字距测试 ABC</span>
+  <span id="c" class="row tight">字距测试 ABC</span>
+  <span id="d" class="row shadow">阴影文字</span>
+  <span id="e" class="row blur">柔影文字</span>
+  <pre id="out"></pre>
+<script>
+(function(){
+  var pass = 0, fail = 0;
+  function ok(cond, msg){
+    if (cond) pass++; else { fail++; console.log('[text] FAIL ' + msg); }
+  }
+  var a = document.getElementById('a');
+  var b = document.getElementById('b');
+  var c = document.getElementById('c');
+  var d = document.getElementById('d');
+  var e = document.getElementById('e');
+  var wa = a.getBoundingClientRect().width;
+  var wb = b.getBoundingClientRect().width;
+  var wc = c.getBoundingClientRect().width;
+  console.log('[text] widths ' + Math.round(wa) + ' / ' + Math.round(wb) + ' / ' + Math.round(wc));
+  ok(wb > wa + 12, '4px spacing wider');
+  ok(wc < wa - 3, '-1px spacing narrower');
+  var ca = getComputedStyle(a).letterSpacing;
+  var cb = getComputedStyle(b).letterSpacing;
+  var cc = getComputedStyle(c).letterSpacing;
+  console.log('[text] spacing ' + ca + ' / ' + cb + ' / ' + cc);
+  ok(cb === '4px', 'computed letterSpacing 4px');
+  ok(cc === '-1px', 'computed letterSpacing -1px');
+  var sd = getComputedStyle(d).textShadow;
+  var se = getComputedStyle(e).textShadow;
+  console.log('[text] shadow ' + sd + ' / ' + se);
+  ok(sd.indexOf('3px') >= 0, 'hard shadow preserved');
+  ok(se.indexOf('4px') >= 0 && se.indexOf('rgba') >= 0, 'blur shadow preserved');
+  document.getElementById('out').textContent = '[text] 汇总：通过 ' + pass + ' 项，失败 ' + fail + ' 项';
+  console.log('[text] 汇总：通过 ' + pass + ' 项，失败 ' + fail + ' 项');
+})();
+</script>
+</body>
+</html>

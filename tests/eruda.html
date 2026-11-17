@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>阶段24 验收：Eruda DevTools</title>
+<style>
+  body { margin: 0; padding: 24px 28px; font-family: "Microsoft YaHei", sans-serif; color: #1f2328; background: #ffffff; }
+  h1 { font-size: 20px; margin: 0 0 10px; }
+  p.lead { color: #57606a; font-size: 13px; margin: 0 0 18px; }
+  .card { border: 1px solid #d0d7de; border-radius: 8px; padding: 14px 16px; margin-bottom: 14px; }
+  .card h2 { font-size: 15px; margin: 0 0 10px; }
+  table { border-collapse: collapse; width: 420px; }
+  th, td { border: 1px solid #d0d7de; padding: 6px 10px; font-size: 13px; text-align: left; }
+  th { background: #f6f8fa; }
+  button { padding: 6px 14px; font-size: 13px; border: 1px solid #1f6feb; background: #1f6feb; color: #fff; border-radius: 6px; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 10px; background: #dafbe1; color: #1a7f37; font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>阶段24 验收页：Eruda DevTools</h1>
+<p class="lead">这一页自己**不引 eruda**——面板完全靠外壳注入（窗口里按 F12，或启动加 <code>--devtools</code>）。
+下面三层内容分别给 elements 面板当树、给 console 面板当日志。</p>
+
+<div class="card" id="panel-a">
+  <h2>第一层：一段列表</h2>
+  <ul id="list">
+    <li class="row" data-k="1">第一行 <span>span 子节点</span></li>
+    <li class="row" data-k="2">第二行</li>
+    <li class="row" data-k="3">第三行</li>
+  </ul>
+  <span class="badge">badge</span>
+</div>
+
+<div class="card" id="panel-b">
+  <h2>第二层：一张表</h2>
+  <table id="grid">
+    <thead><tr><th>键</th><th>值</th></tr></thead>
+    <tbody>
+      <tr><td>alpha</td><td>1</td></tr>
+      <tr><td>beta</td><td>2</td></tr>
+    </tbody>
+  </table>
+  <button id="btn" type="button">点我（会写一条日志）</button>
+</div>
+
+<script>
+  /* 日志用异步打点：面板是外壳在页面脚本跑完之后才注入的，
+   * 同步 console.log 早于 eruda 接管（与浏览器"DevTools 打开前不记录"同侧），
+   * 所以这里用 setTimeout 让每一条都落在面板已经接管之后。 */
+  var steps = [
+    { t: 200,  level: 'log',   text: 'E24 第一条日志（string）' },
+    { t: 400,  level: 'log',   text: 'E24 第二条日志（对象）', obj: { name: 'webglance', ver: '0.1.0', eruda: '3.4.3' } },
+    { t: 600,  level: 'warn',  text: 'E24 一条 warn：只为看颜色' },
+    { t: 800,  level: 'error', text: 'E24 一条 error（带 Error 对象）', err: new Error('演示用错误') }
+  ];
+  steps.forEach(function (s) {
+    setTimeout(function () {
+      if (s.level === 'warn') { console.warn(s.text); return; }
+      if (s.level === 'error') { console.error(s.text, s.err); return; }
+      if (s.obj) { console.log(s.text, s.obj); return; }
+      console.log(s.text);
+    }, s.t);
+  });
+
+  document.getElementById('btn').addEventListener('click', function () {
+    console.log('E24 按钮被点了');
+  });
+
+  /* 窗口态取证：把每一次真实鼠标点击的目标与坐标打出来。
+   * 用来判断"点 Eruda 面板的 tab 没反应"到底是点击没进页面，还是进了但落偏了。 */
+  document.addEventListener('click', function (e) {
+    var t = e.target || {};
+    console.log('E24 CLICK target=' + (t.className || t.tagName || '?') + ' @' + e.clientX + ',' + e.clientY);
+  }, true);
+
+  /* 验收脚本：带 #elements 打开时自动切到 elements 面板，
+   * 让离屏导出也能取到"元素树真的画出来"的证据。
+   * 必须点 tab（.luna-tab-item）来切：`eruda.get('elements').show()` 只显示那一块，
+   * 不会把 console 收起来，两层面板会叠着。 */
+  setTimeout(function () {
+    if (location.hash === '#elements') {
+      var items = document.querySelectorAll('.luna-tab-item');
+      for (var i = 0; i < items.length; i++) {
+        if ((items[i].textContent || '').trim() === 'elements') {
+          console.log('E24 切到 elements 面板');
+          items[i].click();
+          break;
+        }
+      }
+      /* 再往下走一层：选中 body，把它的展开箭头点开，让树里真的出现页面元素。
+       * 只有一棵 "html → head…/body…" 的折叠树看不出"能不能用"，展开到 body 的
+       * 真实子节点（h1 / p / div / script）才是 elements 面板可用的证据。 */
+      setTimeout(function () {
+        var tool = window.eruda && eruda.get('elements');
+        if (!tool) return;
+        try {
+          tool.select(document.body);
+          console.log('E24 已选中 body');
+        } catch (e) { console.log('E24 select(body) 出错：' + e); }
+        /* 展开 body：走 luna 的节点项 API（和点展开箭头同一条路径），
+         * 比在 DOM 里猜箭头类名稳——箭头的类名是 compName 生成的，换个版本就变。 */
+        try {
+          var rootItem = tool._domViewer;
+          var kids = rootItem.childNodeDomViewers || [];
+          for (var k = 0; k < kids.length; k++) {
+            if (kids[k].options && kids[k].options.node === document.body) {
+              kids[k].expand();
+              console.log('E24 已展开 body');
+              break;
+            }
+          }
+        } catch (e) { console.log('E24 展开 body 出错：' + e); }
+      }, 700);
+    }
+  }, 1200);
+</script>
+</body>
+</html>

@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段17 第五片：属性家族（classList / dataset / attributes / outerHTML / insertAdjacentHTML）</title>
+<style>
+  body { margin: 0; font-family: "Microsoft YaHei"; background: #fbfbfb; }
+  #bar { background: #1f2937; color: #ffffff; padding: 10px 14px; font-size: 14px; }
+  #page { padding: 12px 14px; }
+  h2 { font-size: 15px; margin: 0 0 6px 0; color: #1f2937; }
+  li { font-size: 14px; margin: 3px 0; }
+  .box { margin: 6px 14px 0 14px; padding: 7px 10px; background: #efefef; font-size: 12px;
+         color: #1f2937; line-height: 1.55; }
+  #tbox { margin: 6px 0; padding: 8px 10px; background: #e8f0fe; font-size: 13px; }
+  #empty { margin: 6px 0; padding: 8px 10px; background: #fff7e0; font-size: 13px; }
+  #host { margin: 8px 0; padding: 8px 10px; background: #f2e8ff; font-size: 13px; }
+  #tail { margin: 8px 0; padding: 8px 10px; background: #e9f7ef; font-size: 13px; }
+</style>
+</head>
+<body>
+<div id="bar">阶段17 第五片：classList / dataset / attributes / outerHTML / insertAdjacentHTML</div>
+
+<div class="box" id="out1">（属性存在性与空值）</div>
+<div class="box" id="out2">（classList 与 dataset）</div>
+<div class="box" id="out3">（outerHTML / insertAdjacent）</div>
+
+<div id="page">
+  <h2>被改的元素</h2>
+  <div id="tbox" class="a b" data-k="v" data-num="7" title="" data-flag>带属性的盒子</div>
+  <div id="empty" data-e="">空值属性（data-e=""）</div>
+  <div id="host">宿主<span id="mid">中</span>尾</div>
+  <ul id="list"><li id="li1">甲</li><li>乙</li></ul>
+</div>
+
+<script>
+  var ok = 0, bad = 0, fails = [];
+  function t(name, cond, extra) {
+    if (cond) { ok++; }
+    else { bad++; fails.push(name); }
+    return cond;
+  }
+
+  var tbox = document.getElementById('tbox');
+  var empty = document.getElementById('empty');
+
+  /* ---- 一、属性存在性：有但空值 ≠ 没有 ---- */
+  t('A1 data-e="" 读成空串而不是 null', empty.getAttribute('data-e') === '',
+    JSON.stringify(empty.getAttribute('data-e')));
+  t('A2 没有的属性读成 null', empty.getAttribute('nope') === null,
+    String(empty.getAttribute('nope')));
+  t('A3 hasAttribute("data-e") 真', empty.hasAttribute('data-e') === true,
+    String(empty.hasAttribute('data-e')));
+  t('A4 hasAttribute("nope") 假', empty.hasAttribute('nope') === false,
+    String(empty.hasAttribute('nope')));
+  t('A5 title="" 读成空串', tbox.getAttribute('title') === '',
+    JSON.stringify(tbox.getAttribute('title')));
+
+  /* attributes / getAttributeNames：个数与名字一致（顺序按文档里写的来） */
+  var attrs = tbox.attributes;
+  var names = tbox.getAttributeNames();
+  t('A6 attributes.length = 6', attrs.length === 6, attrs.length);
+  t('A7 getAttributeNames 与 attributes 个数一致', names.length === attrs.length,
+    names.length + '/' + attrs.length);
+  var sawDataK = false, sawClass = false;
+  for (var i = 0; i < attrs.length; i++) {
+    if (attrs[i].name === 'data-k' && attrs[i].value === 'v') sawDataK = true;
+    if (attrs[i].name === 'class') sawClass = true;
+  }
+  t('A8 attributes 里能按名找到 data-k="v"', sawDataK, sawDataK);
+  t('A9 attributes 里能按名找到 class', sawClass, sawClass);
+
+  /* toggleAttribute：只翻转"在不在"，不管值。
+   * 注意 JS 的参数是**先算完再传**——把带副作用的调用同时写进 cond 和 extra 会跑两遍，
+   * 一遍加上、一遍摘掉，断言就假失败了（这一版吃过一次）。所以结果先存变量。 */
+  var tg1 = empty.toggleAttribute('hidden');
+  t('A10 toggleAttribute("hidden") 加上并返 true', tg1 === true, String(tg1));
+  t('A11 加上了 hasAttribute("hidden") 为真', empty.hasAttribute('hidden') === true,
+    String(empty.hasAttribute('hidden')));
+  var tg2 = empty.toggleAttribute('hidden', false);
+  t('A12 toggleAttribute("hidden", false) 去掉并返 false', tg2 === false, String(tg2));
+  t('A13 去掉后 hasAttribute("hidden") 为假', empty.hasAttribute('hidden') === false,
+    String(empty.hasAttribute('hidden')));
+
+  var line1 = '属性 ' + (ok + ' 项通过，' + bad + ' 项失败') + (bad ? '：' + fails.join(' / ') : '');
+  document.getElementById('out1').textContent = line1;
+  console.log('[attrs] ' + line1);
+
+  /* ---- 二、classList（必须是"活"的：当场读写 class 属性） ---- */
+  var cl = tbox.classList;
+  t('B1 length = 2', cl.length === 2, cl.length);
+  t('B2 item(0) = "a"', cl.item(0) === 'a', String(cl.item(0)));
+  t('B3 contains("b") 真', cl.contains('b') === true, String(cl.contains('b')));
+  t('B4 contains("zz") 假', cl.contains('zz') === false, String(cl.contains('zz')));
+  cl.add('c', 'd');
+  t('B5 add("c","d") 后 length = 4', cl.length === 4, cl.length);
+  cl.remove('b');
+  t('B6 remove("b") 后 length = 3 且 contains("b") 假',
+    cl.length === 3 && cl.contains('b') === false, cl.length + '/' + cl.contains('b'));
+  var tgA = cl.toggle('a');
+  t('B7 toggle("a") 拿掉并返 false', tgA === false, String(tgA));
+  t('B8 toggle("a", true) 加回并返 true', cl.toggle('a', true) === true, 'n/a');
+  t('B9 replace("c","cc") 返 true 且含 cc', cl.replace('c', 'cc') === true && cl.contains('cc'),
+    String(cl.contains('cc')));
+  t('B10 value / toString 与 className 一致',
+    cl.value === tbox.className && String(cl) === tbox.className, cl.value);
+  cl.value = 'p q';
+  t('B11 写 classList.value 落到 className', tbox.className === 'p q', tbox.className);
+  /* 活视图：绕开 classList 直接改 className，classList 必须立刻看见 */
+  tbox.className = 'r s';
+  t('B12 外部改 className 后 classList 立刻看见', cl.contains('r') && cl.length === 2,
+    cl.length + '/' + cl.contains('r'));
+
+  /* ---- 三、dataset（Proxy：读就查属性、写就设属性） ---- */
+  t('C1 dataset.k = "v"', tbox.dataset.k === 'v', String(tbox.dataset.k));
+  t('C2 dataset.num = "7"', tbox.dataset.num === '7', String(tbox.dataset.num));
+  t('C3 裸属性 data-flag 读成空串', tbox.dataset.flag === '', JSON.stringify(tbox.dataset.flag));
+  tbox.dataset.fooBar = 'hello';
+  t('C4 写 dataset.fooBar 落到 data-foo-bar',
+    tbox.getAttribute('data-foo-bar') === 'hello', String(tbox.getAttribute('data-foo-bar')));
+  t('C5 写完立刻读回来', tbox.dataset.fooBar === 'hello', String(tbox.dataset.fooBar));
+  t('C6 "fooBar" in dataset 为真', ('fooBar' in tbox.dataset) === true,
+    String('fooBar' in tbox.dataset));
+  var keys = Object.keys(tbox.dataset);
+  t('C7 Object.keys(dataset) 只数 data-*（k/num/flag/fooBar 共 4）', keys.length === 4, keys.length);
+  delete tbox.dataset.fooBar;
+  t('C8 delete dataset.fooBar 之后属性没了',
+    tbox.getAttribute('data-foo-bar') === null && ('fooBar' in tbox.dataset) === false,
+    String(tbox.getAttribute('data-foo-bar')));
+
+  var line2 = 'classList / dataset ' + (ok + ' 项通过，' + bad + ' 项失败') +
+              (bad ? '：' + fails.join(' / ') : '');
+  document.getElementById('out2').textContent = line2;
+  console.log('[attrs] ' + line2);
+
+  /* ---- 四、outerHTML 读 ---- */
+  tbox.setAttribute('title', 'a"b&c');
+  var outer = tbox.outerHTML;
+  t('D1 outerHTML 以 <div 开头、</div> 结尾',
+    outer.indexOf('<div') === 0 && outer.lastIndexOf('</div>') === outer.length - 6,
+    outer.length);
+  t('D2 outerHTML 带 data-k="v"', outer.indexOf('data-k="v"') >= 0, 'n/a');
+  t('D3 属性值里的 " 与 & 被转义', outer.indexOf('a&quot;b&amp;c') >= 0, 'n/a');
+  t('D4 outerHTML 含子文本', outer.indexOf('带属性的盒子') >= 0, 'n/a');
+  var mid = document.getElementById('mid');
+  t('D5 行内元素的 outerHTML = <span id="mid">中</span>',
+    mid.outerHTML === '<span id="mid">中</span>', mid.outerHTML);
+
+  /* ---- 五、outerHTML 写：替换自己 ---- */
+  var holder = document.createElement('div');
+  holder.id = 'holderOld';
+  holder.textContent = '旧';
+  document.getElementById('page').appendChild(holder);
+  holder.outerHTML = '<p id="holderNew">新</p>';
+  var fresh = document.getElementById('holderNew');
+  t('E1 写 outerHTML 后新元素在、旧元素没了',
+    fresh !== null && document.getElementById('holderOld') === null,
+    fresh ? fresh.nodeName : 'null');
+  t('E2 替换后的元素内容 = "新"', fresh && fresh.textContent === '新',
+    fresh ? fresh.textContent : 'null');
+
+  /* ---- 六、insertAdjacentHTML 四个位置 ---- */
+  var host = document.getElementById('host');
+  var before = host.childNodes.length;
+  host.insertAdjacentHTML('beforebegin', '<span id="bb">前</span>');
+  host.insertAdjacentHTML('afterbegin', '<span id="ab">头</span>');
+  host.insertAdjacentHTML('beforeend', '<span id="be">尾</span>');
+  host.insertAdjacentHTML('afterend', '<span id="ae">后</span>');
+  var bb = document.getElementById('bb'), ab = document.getElementById('ab');
+  var be = document.getElementById('be'), ae = document.getElementById('ae');
+  t('F1 beforebegin 插到自己前面', bb !== null && bb.nextSibling === host,
+    bb ? (bb.nextSibling ? bb.nextSibling.nodeName : 'null') : 'null');
+  t('F2 afterbegin 成为第一个子节点', ab !== null && host.firstChild === ab,
+    host.firstChild ? host.firstChild.nodeName : 'null');
+  t('F3 beforeend 成为最后一个子节点', be !== null && host.lastChild === be,
+    host.lastChild ? host.lastChild.nodeName : 'null');
+  t('F4 afterend 插到自己后面', ae !== null && host.nextSibling === ae,
+    host.nextSibling ? host.nextSibling.nodeName : 'null');
+  t('F5 beforebegin + afterbegin 各加一个子节点（3 → 5）', host.childNodes.length === before + 2,
+    before + ' -> ' + host.childNodes.length);
+
+  /* insertAdjacentText：同一套位置规则，插的是文本节点 */
+  var cnt = host.childNodes.length;
+  host.insertAdjacentText('beforeend', '尾巴文字');
+  t('F6 insertAdjacentText 加了文本节点', host.childNodes.length === cnt + 1,
+    cnt + ' -> ' + host.childNodes.length);
+  t('F7 文本进了 textContent', host.textContent.indexOf('尾巴文字') >= 0, host.textContent);
+
+  /* 非法位置：不插、不炸 */
+  var cnt2 = host.childNodes.length;
+  host.insertAdjacentHTML('nope', '<span id="n1">不该出现</span>');
+  t('F8 非法位置不插入', host.childNodes.length === cnt2 && document.getElementById('n1') === null,
+    cnt2 + ' -> ' + host.childNodes.length);
+
+  var line3 = 'outerHTML / insertAdjacent ' + (ok + ' 项通过，' + bad + ' 项失败') +
+              (bad ? '：' + fails.join(' / ') : '');
+  document.getElementById('out3').textContent = line3;
+  console.log('[attrs] ' + line3);
+  console.log('[attrs] 汇总：' + ok + ' 项断言通过，' + bad + ' 项失败' +
+              (bad ? '（' + fails.join(' / ') + '）' : ''));
+
+  document.documentElement.scrollTop = 0;
+</script>
+</body>
+</html>

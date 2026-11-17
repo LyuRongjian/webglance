@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段12 键盘事件验收</title>
+<style>
+  * { margin: 0; padding: 0; }
+  body { background: #FFFFFF; font-family: "Microsoft YaHei"; }
+  #hdr { background: #1F2329; color: #E8EAED; padding: 10px 18px; }
+  #hdr .t { font-size: 15px; font-weight: bold; }
+  #hdr .r { font-size: 13px; color: #9AA4B2; margin-top: 6px; }
+  #hdr .r b { color: #8AB4F8; font-weight: normal; }
+  .sec { margin: 14px 18px; }
+  .big { font-size: 34px; color: #4A90E2; }
+  .row { font-size: 13px; color: #333333; margin-top: 8px; }
+  .note { font-size: 12px; color: #666666; line-height: 20px; }
+  .key { display: inline-block; background: #F1F3F5; color: #1F2329; font-size: 12px;
+         padding: 3px 8px; margin: 3px 4px 0 0; border-radius: 4px; }
+</style>
+</head>
+<body>
+<div id="hdr">
+  <div class="t">阶段12：键盘事件（keydown / keyup）</div>
+  <div class="r">最近按键 <b id="last">（还没按）</b> ｜ keyCode <b id="code">-</b></div>
+  <div class="r">修饰键 shift <b id="ms">0</b> ctrl <b id="mc">0</b> alt <b id="ma">0</b> ｜ 按下 <b id="dn">0</b> 次 / 抬起 <b id="up">0</b> 次</div>
+  <div class="r">Enter 上挂了 preventDefault：已阻止 <b id="pv">0</b> 次（页面里仍能收到，拦的只是默认行为）</div>
+</div>
+
+<div class="sec">
+  <div class="big" id="big">?</div>
+  <div class="row">上面这个大字符来自 <b>event.key</b>；keyCode 来自宿主换算的 DOM 老编号。</div>
+</div>
+
+<div class="sec">
+  <div class="row">事件顺序（每按一次键）：keydown → （输入法/字符）→ keyup。本页两个监听器都挂在 document 上，靠冒泡收到。</div>
+  <div class="note" style="margin-top:10px">
+    可以试这些：字母 / 数字 / Enter（会触发 preventDefault 计数）/ Backspace / 方向键 / F1~F12 / 空格。
+    外壳自己的快捷键不投给页面：F5 重载、Ctrl+O 打开、Ctrl+Q 退出。
+  </div>
+  <div style="margin-top:10px">
+    <span class="key">a ~ z</span><span class="key">0 ~ 9</span><span class="key">Enter</span>
+    <span class="key">Escape</span><span class="key">Backspace</span><span class="key">Tab</span>
+    <span class="key">ArrowUp/Down/Left/Right</span><span class="key">Home/End</span>
+    <span class="key">PageUp/PageDown</span><span class="key">F1 ~ F12</span><span class="key">空格</span>
+  </div>
+</div>
+
+<div class="sec">
+  <div class="row" id="log">最近 8 次：</div>
+</div>
+
+<script>
+  var nDown = 0, nUp = 0, nPv = 0, hist = [];
+
+  function paint(e) {
+    document.getElementById('last').textContent = e.type + ' "' + e.key + '"';
+    document.getElementById('code').textContent = e.keyCode;
+    document.getElementById('big').textContent = (e.key === ' ' ? '␠' : e.key);
+    document.getElementById('ms').textContent = e.shiftKey ? 1 : 0;
+    document.getElementById('mc').textContent = e.ctrlKey ? 1 : 0;
+    document.getElementById('ma').textContent = e.altKey ? 1 : 0;
+    document.getElementById('dn').textContent = nDown;
+    document.getElementById('up').textContent = nUp;
+  }
+
+  document.addEventListener('keydown', function (e) {
+    nDown = nDown + 1;
+    if (e.key === 'Enter') { e.preventDefault(); nPv = nPv + 1; }
+    document.getElementById('pv').textContent = nPv;
+    paint(e);
+    hist.push('↓' + e.key);
+    if (hist.length > 8) hist.shift();
+    document.getElementById('log').textContent = '最近 8 次：' + hist.join('  ');
+  });
+
+  document.addEventListener('keyup', function (e) {
+    nUp = nUp + 1;
+    paint(e);
+    hist.push('↑' + e.key);
+    if (hist.length > 8) hist.shift();
+    document.getElementById('log').textContent = '最近 8 次：' + hist.join('  ');
+  });
+</script>
+</body>
+</html>

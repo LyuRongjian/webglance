@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段13：fetch（本地文件 + WinHTTP）</title>
+<style>
+  body { margin: 0; font-family: "Microsoft YaHei"; background: #f4f6fa; }
+  #bar  { background: #1F2329; color: #e6e8ec; padding: 10px 16px; font-size: 15px; }
+  #wrap { padding: 16px; }
+  #out  { background: #ffffff; border: 1px solid #d5dbe5; padding: 12px 14px;
+          font-size: 14px; line-height: 24px; color: #2b3038; white-space: pre-line; }
+  .hint { margin-top: 12px; font-size: 13px; color: #6b7280; }
+</style>
+</head>
+<body>
+<div id="bar">阶段13 第二片：fetch（本地文件 + WinHTTP，同步取字节）</div>
+<div id="wrap">
+  <div id="out">（脚本未执行）</div>
+  <div class="hint">本地那几条不依赖网络：相对路径按页面目录读；http 那条需要 127.0.0.1:8123 上有静态服务器，
+    没起的时候会显示 offline，不算失败。</div>
+</div>
+<script>
+var out = document.getElementById('out');
+var lines = [];
+function say(s) { lines.push(s); out.textContent = lines.join('\n'); }
+
+/* 1. 本地文件（相对路径，按页面目录解析） */
+fetch('fetch_data.json').then(function(r) {
+  say('本地文件：status = ' + r.status + '，ok = ' + r.ok + '，statusText = ' + r.statusText);
+  return r.json();
+}).then(function(j) {
+  say('本地 JSON：n = ' + j.n + '，s = ' + j.s + '，arr[2] = ' + j.arr[2] + '，cn = ' + j.cn);
+}).catch(function(e) {
+  say('本地 JSON 出错：' + e.message);
+});
+
+/* 2. 文本读法 + 响应头 */
+fetch('fetch_data.json').then(function(r) {
+  say('响应头 content-type = ' + r.headers.get('Content-Type'));
+  return r.text();
+}).then(function(t) {
+  say('text() 长度 = ' + t.length + '，开头 = ' + t.substring(0, 20));
+}).catch(function(e) {
+  say('text() 出错：' + e.message);
+});
+
+/* 3. 不存在的文件 → Promise 被 reject（不是静默成功） */
+fetch('no_such_file.json').then(function(r) {
+  say('不存在的文件：竟然成功了 status = ' + r.status);
+}).catch(function(e) {
+  say('不存在的文件：rejected = yes（' + e.message.substring(0, 40) + '…）');
+});
+
+/* 4. http（WinHTTP 路径）。没有服务器时显示 offline，不算失败 */
+fetch('http://127.0.0.1:8123/fetch_data.json', { timeoutMs: 3000 }).then(function(r) {
+  say('http：status = ' + r.status + '，url = ' + r.url);
+  return r.json();
+}).then(function(j) {
+  say('http JSON：n = ' + j.n + '（WinHTTP 读回来的）');
+}).catch(function(e) {
+  say('http：offline（' + e.message.substring(0, 40) + '…）');
+});
+
+/* 5. POST：把一段 JSON 发回去（服务器只回固定内容，验证方法体真的发出去了） */
+fetch('http://127.0.0.1:8123/echo', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: '{"hello":"world"}',
+  timeoutMs: 3000
+}).then(function(r) {
+  say('POST：status = ' + r.status);
+}).catch(function(e) {
+  say('POST：offline');
+});
+
+/* 6. file:// 绝对写法（对本地文件也要认） */
+fetch('file:///fetch_data.json').then(function(r) {
+  say('file:// 写法：status = ' + r.status);
+}).catch(function(e) {
+  say('file:// 写法失败：' + e.message.substring(0, 40));
+});
+</script>
+</body>
+</html>

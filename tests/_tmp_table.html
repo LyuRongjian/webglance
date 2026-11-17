@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>table probe</title>
+<style>
+body { margin: 20px; font: 16px sans-serif; }
+table { border-collapse: collapse; margin-bottom: 24px; }
+td, th { border: 1px solid #333; padding: 6px 10px; }
+</style></head>
+<body>
+<p>1. auto + no colgroup</p>
+<table id="t1"><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>a1</td><td>b1</td></tr><tr><td>a2</td><td>b2</td></tr></tbody></table>
+
+<p>2. fixed + colgroup widths</p>
+<table id="t2" style="table-layout:fixed;width:600px">
+<colgroup><col style="width:200px"><col style="width:400px"></colgroup>
+<thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>a1</td><td>b1</td></tr><tr><td>a2</td><td>b2</td></tr></tbody></table>
+
+<p>3. tbody only, auto</p>
+<table id="t3"><tbody><tr><td>a1</td><td>b1</td></tr></tbody></table>
+
+<p>4. width attr only</p>
+<table id="t4" width="600"><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>a1</td><td>b1</td></tr></tbody></table>
+
+<p>5. fixed + width, no colgroup</p>
+<table id="t5" style="table-layout:fixed;width:600px"><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>a1</td><td>b1</td></tr></tbody></table>
+
+<p>6. fixed + width, th position relative</p>
+<table id="t6" style="table-layout:fixed;width:600px"><thead><tr><th style="position:relative">A</th><th style="position:relative">B</th></tr></thead><tbody><tr><td style="position:relative">a1</td><td style="position:relative">b1</td></tr></tbody></table>
+</body></html>

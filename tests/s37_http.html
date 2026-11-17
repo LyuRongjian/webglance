@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>阶段37 HTTP 顶层文档</title>
+<link rel="stylesheet" href="s37_http.css">
+<script src="s37_http.js"></script>
+</head>
+<body>
+<h1 id="h1">阶段37 HTTP 顶层文档</h1>
+<p id="loc">location: 计算中</p>
+<p id="ext">external script: 等待</p>
+<p id="fetch">fetch: 等待</p>
+<img id="pic" src="s37_pixel.png" width="48" height="48" alt="pixel">
+<p>
+<a id="toB" href="s37_http_b.html?from=a">A → B（同标签）</a>
+</p>
+<p>
+<a id="blank" href="s37_http_b.html?from=blank" target="_blank">A → B（target=_blank）</a>
+</p>
+<script>
+document.getElementById('loc').textContent =
+  'location: ' + location.href + ' | search=' + location.search + ' | length=' + history.length;
+document.getElementById('ext').textContent = 'external script: ' + (window.__s37_ext || '未执行');
+fetch('s37_data.json').then(function (r) { return r.text(); }).then(function (t) {
+  document.getElementById('fetch').textContent = 'fetch: ' + t;
+  window.__s37_fetch = true;
+});
+</script>
+</body>
+</html>

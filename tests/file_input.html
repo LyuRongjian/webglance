@@ -1,0 +1,45 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>File input</title>
+<style>
+body{font-family:"Microsoft YaHei";font-size:15px;padding:16px;background:#f6f7f9}
+#out{white-space:pre-wrap;line-height:1.6;margin-top:12px}
+#preview{border:1px solid #ddd;margin-top:10px;width:64px;height:64px}
+</style>
+</head>
+<body>
+<h1>&lt;input type=file&gt; + object URL</h1>
+<input id="f" type="file" accept="image/*">
+<img id="preview" width="64" height="64">
+<div id="out">running…</div>
+<script>
+var pass = 0, fail = 0, lines = [];
+function ok(name, cond, detail) {
+  if (cond) { pass++; lines.push("[OK] " + name); }
+  else { fail++; lines.push("[FAIL] " + name + " :: " + (detail || "")); }
+}
+var input = document.getElementById("f");
+input.addEventListener("change", function () {
+  var f = input.files[0];
+  ok("files 长度 1", input.files.length === 1, input.files.length);
+  ok("文件名", f && f.name === "logo.svg", f && f.name);
+  ok("MIME 类型", f && f.type === "image/svg+xml", f && f.type);
+  ok("文件大小", f && f.size > 100, f && f.size);
+  var url = URL.createObjectURL(f);
+  ok("object URL 前缀", url.indexOf("mini-file:///") === 0, url);
+  document.getElementById("preview").src = url;
+  ok("预览 img.src", String(document.getElementById("preview").src).indexOf("logo.svg") >= 0,
+     document.getElementById("preview").src);
+  var reader = new FileReader();
+  reader.onload = function () {
+    ok("FileReader data URL", String(reader.result).indexOf("data:image/svg+xml;base64,") === 0,
+       String(reader.result).slice(0, 40));
+  };
+  reader.readAsDataURL(f);
+  document.getElementById("out").textContent = lines.join("\n") +
+    "\n\n[file] 汇总：通过 " + pass + " 项，失败 " + fail + " 项";
+});
+input.click();
+</script>
+</body>
+</html>

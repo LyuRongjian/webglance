@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>s29 source probe</title>
+</head>
+<body>
+<h1>阶段29：sources 面板取源码探针</h1>
+<pre id="out"></pre>
+<script>
+function say(s){ document.getElementById('out').textContent += s + "\n"; console.log(s); }
+say("location.href = " + location.href);
+var xhr = new XMLHttpRequest();
+xhr.open('GET', location.href, true);
+xhr.onreadystatechange = function(){
+  if(xhr.readyState === 4){
+    say("XHR readyState=4 status=" + xhr.status + " len=" + (xhr.responseText||'').length);
+    say("XHR head=" + JSON.stringify((xhr.responseText||'').substr(0,60)));
+  }
+};
+xhr.send(null);
+fetch(location.href).then(function(r){
+  say("fetch status=" + r.status);
+  return r.text();
+}).then(function(t){
+  say("fetch len=" + t.length + " head=" + JSON.stringify(t.substr(0,60)));
+}).catch(function(e){
+  say("fetch error=" + e);
+});
+</script>
+</body>
+</html>

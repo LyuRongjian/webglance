@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>wasm host ext</title>
+<style>body{font:16px sans-serif;margin:24px} #out{white-space:pre-wrap;line-height:1.5}</style>
+</head><body>
+<div id="out">pending</div>
+<script>
+var MEM = new Uint8Array([0,97,115,109,1,0,0,0,1,11,2,96,1,127,1,127,96,2,127,127,0,2,16,1,3,101,110,118,6,109,101,109,111,114,121,2,1,1,2,3,3,2,0,1,7,27,3,6,109,101,109,111,114,121,2,0,5,114,101,97,100,56,0,0,6,119,114,105,116,101,56,0,1,10,19,2,7,0,32,0,45,0,0,11,9,0,32,0,32,1,58,0,0,11]);
+var MEMDATA = new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,2,16,1,3,101,110,118,6,109,101,109,111,114,121,2,1,1,2,3,2,1,0,7,18,2,6,109,101,109,111,114,121,2,0,5,114,101,97,100,56,0,0,10,9,1,7,0,32,0,45,0,0,11,11,7,1,0,65,16,11,1,42]);
+var GLOBAL = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,13,1,3,101,110,118,4,98,97,115,101,3,127,1,3,2,1,0,7,15,2,4,98,97,115,101,3,0,4,98,117,109,112,0,0,10,13,1,11,0,35,0,65,1,106,36,0,35,0,11]);
+var TABLE = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,14,1,3,101,110,118,3,116,98,108,1,112,1,1,2,3,3,2,0,0,7,24,3,3,116,98,108,1,0,6,97,110,115,119,101,114,0,0,5,99,97,108,108,48,0,1,10,14,2,4,0,65,7,11,7,0,65,0,17,0,0,11]);
+
+var lines = [], pass = 0, fail = 0;
+function check(name, actual, expected) {
+  var ok = actual === expected;
+  if (ok) pass++; else fail++;
+  lines.push((ok ? 'OK   ' : 'FAIL ') + name + ' = ' + actual + (ok ? '' : '（期望 ' + expected + '）'));
+}
+function safe(fn) { try { return fn(); } catch (e) { return 'throw:' + e.name + ':' + e.message; } }
+function flush() {
+  document.getElementById('out').textContent = lines.join('\n') + '\n[wasm-ext] 汇总：通过 ' + pass + ' 项，失败 ' + fail + ' 项';
+}
+
+/* 独立 Memory / Table / Global */
+var m0 = new WebAssembly.Memory({initial: 1, maximum: 3});
+check('standalone Memory bytes', m0.buffer.byteLength, 65536);
+check('standalone Memory grow 旧页数', m0.grow(1), 1);
+check('standalone Memory grow 后字节', m0.buffer.byteLength, 131072);
+check('standalone Memory 超上限', m0.grow(9), -1);
+
+var t0 = new WebAssembly.Table({element: 'anyfunc', initial: 2, maximum: 4});
+check('standalone Table length', t0.length, 2);
+check('standalone Table 初始 null', t0.get(0), null);
+var f0 = function () { return 1; };
+t0.set(0, f0);
+check('standalone Table set/get 同一函数', t0.get(0) === f0, true);
+check('standalone Table grow', t0.grow(1), 2);
+check('standalone Table grow 后 length', t0.length, 3);
+
+var g0 = new WebAssembly.Global({value: 'i32', mutable: true}, 3);
+check('standalone Global 初值', g0.value, 3);
+g0.value = 7;
+check('standalone Global 写后读', g0.value, 7);
+check('immutable Global 赋值报错', safe(function () {
+  var c = new WebAssembly.Global({value: 'i32'}, 1);
+  c.value = 2;
+}), 'throw:TypeError:不可变 Global 不能赋值');
+
+/* memory 导入：宿主预填 + 模块 data 段重放 + wasm 写回宿主 */
+var hostMem = new WebAssembly.Memory({initial: 1, maximum: 2});
+var hv = new Uint8Array(hostMem.buffer);
+hv[0] = 1; hv[1] = 2;
+var mimp = new WebAssembly.Instance(new WebAssembly.Module(MEM), {env: {memory: hostMem}});
+check('导入 memory read8(0)', mimp.exports.read8(0), 1);
+check('导入 memory read8(1)', mimp.exports.read8(1), 2);
+mimp.exports.write8(0, 99);
+check('wasm 写回 JS memory', new Uint8Array(hostMem.buffer)[0], 99);
+check('导出 memory 与导入同一块', new Uint8Array(mimp.exports.memory.buffer)[0], 99);
+
+var hostMem2 = new WebAssembly.Memory({initial: 1, maximum: 2});
+var md = new WebAssembly.Instance(new WebAssembly.Module(MEMDATA), {env: {memory: hostMem2}});
+check('data 段在宿主预填后仍生效', md.exports.read8(16), 42);
+
+/* global 导入：值拷贝初值 + instantiate 后活引用 */
+var gimp = new WebAssembly.Global({value: 'i32', mutable: true}, 10);
+var gi = new WebAssembly.Instance(new WebAssembly.Module(GLOBAL), {env: {base: gimp}});
+check('导入 global 初值', gimp.value, 10);
+check('bump 返回', gi.exports.bump(), 11);
+check('wasm 写 global 同步 JS', gimp.value, 11);
+gimp.value = 20;
+check('JS 写 global 同步 wasm', gi.exports.bump(), 21);
+check('导出 global 读同一块', gi.exports.base.value, 21);
+
+/* table 导入：JS 侧 set 本模块函数后 call_indirect 能调用 */
+var timp = new WebAssembly.Table({element: 'anyfunc', initial: 1, maximum: 2});
+var ti = new WebAssembly.Instance(new WebAssembly.Module(TABLE), {env: {tbl: timp}});
+check('导入 table length', timp.length, 1);
+check('导入 table 初始 null', timp.get(0), null);
+check('table 模块 answer', ti.exports.answer(), 7);
+check('call_indirect 空表 -> trap', safe(function () { return ti.exports.call0(); }).indexOf('throw:RuntimeError:') === 0, true);
+timp.set(0, ti.exports.answer);
+check('table.set 后 get 同一包装', timp.get(0) === ti.exports.answer, true);
+check('call_indirect 返回', ti.exports.call0(), 7);
+check('导出 table 同一视图', ti.exports.tbl.length, 1);
+
+flush();
+
+/* instantiateStreaming：fetch 同步返回已 fulfilled 的 Response */
+(async function () {
+  try {
+    var r = await WebAssembly.instantiateStreaming(fetch('add.wasm'), {});
+    check('streaming add(1,2)', r.instance.exports.add(1, 2), 3);
+    check('streaming 返回 module', r.module instanceof WebAssembly.Module, true);
+  } catch (e) {
+    fail++; lines.push('FAIL streaming: ' + e);
+  }
+  flush();
+})();
+</script>
+</body></html>

@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>File drop</title>
+<style>
+html,body{margin:0;padding:0;font-family:"Microsoft YaHei";font-size:15px}
+.dropzone{position:absolute;left:0;top:0;width:360px;height:180px;box-sizing:border-box;
+  border:2px dashed #8ab4f8;background:#f3f7ff;padding:18px}
+.dropzone .hint{font-size:13px;color:#5f6368}
+#out{margin-top:12px;line-height:1.6}
+</style>
+</head>
+<body>
+<div class="dropzone" id="zone">
+  <div>把文件拖到这里</div>
+  <div class="hint">dropzone / upload 容器</div>
+  <input type="file" id="f" accept="image/*" style="display:none">
+  <div id="out">等待拖入…</div>
+</div>
+<script>
+var input = document.getElementById('f');
+var out = document.getElementById('out');
+input.addEventListener('change', function () {
+  var f = input.files && input.files[0];
+  out.textContent = f ? ('已收到：' + f.name + ' / ' + f.type + ' / ' + f.size) : 'change 但没有 file';
+});
+</script>
+</body>
+</html>

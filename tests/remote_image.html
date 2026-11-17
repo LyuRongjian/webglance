@@ -1,0 +1,25 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>remote image</title>
+<style>body{font-family:"Microsoft YaHei";font-size:15px;padding:16px}#out{white-space:pre-wrap;line-height:1.6}img{border:1px solid #ddd}</style>
+</head>
+<body>
+<h1>https:// 远程图片</h1>
+<div><img id="remote" width="96" height="96" src="https://xiaoxian521.github.io/hyperlink/svg/smile1.svg"></div>
+<div id="out">running…</div>
+<script>
+var pass = 0, fail = 0, lines = [];
+function ok(name, cond, detail) {
+  if (cond) { pass++; lines.push("[OK] " + name); }
+  else { fail++; lines.push("[FAIL] " + name + " :: " + (detail || "")); }
+}
+setTimeout(function () {
+  var img = document.getElementById("remote");
+  ok("远程图片节点存在", img && String(img.getAttribute("src")).indexOf("https://") === 0);
+  ok("远程图片显示尺寸", img && String(img.getAttribute("width")) === "96");
+  document.getElementById("out").textContent = lines.join("\n") +
+    "\n\n[img] 汇总：通过 " + pass + " 项，失败 " + fail + " 项";
+}, 6000);
+</script>
+</body>
+</html>

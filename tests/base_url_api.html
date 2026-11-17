@@ -1,0 +1,46 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Base URL</title>
+<style>body{font-family:"Microsoft YaHei";font-size:15px;padding:16px}#out{white-space:pre-wrap;line-height:1.6}</style>
+</head>
+<body>
+<h1>--base-url 相对请求</h1>
+<div id="out">running…</div>
+<script>
+var pass = 0, fail = 0, lines = [];
+function ok(name, cond, detail) {
+  if (cond) { pass++; lines.push("[OK] " + name); }
+  else { fail++; lines.push("[FAIL] " + name + " :: " + (detail || "")); }
+}
+function render() {
+  document.getElementById("out").textContent = lines.join("\n") +
+    "\n\n[base] 汇总：通过 " + pass + " 项，失败 " + fail + " 项";
+}
+var x = new XMLHttpRequest();
+x.open("GET", "/xhr?from=base", false);
+x.send();
+ok("XHR 相对 /xhr status=200", x.status === 200, "status=" + x.status + " body=" + x.responseText);
+var j = null;
+try { j = JSON.parse(x.responseText); } catch (e) {}
+ok("XHR 相对路径落到 /xhr", j && j.path.indexOf("/xhr") === 0, j && j.path);
+
+var y = new XMLHttpRequest();
+y.open("GET", "/xhr?from=base2", false);
+y.setRequestHeader("X-Test", "base2");
+y.send();
+ok("XHR 第二个根路径 status=200", y.status === 200, "status=" + y.status);
+
+fetch("/xhr?from=fetch", { headers: { "X-Test": "fetch-base" } }).then(function (res) {
+  ok("fetch 相对 /xhr status=200", res.status === 200, "status=" + res.status);
+  return res.json();
+}).then(function (body) {
+  ok("fetch 相对路径落到 /xhr", body.path.indexOf("/xhr") === 0, body.path);
+  ok("fetch 请求头透传", body["x-test"] === "fetch-base", body["x-test"]);
+  render();
+}).catch(function (e) {
+  ok("fetch 相对请求失败", false, String(e));
+  render();
+});
+</script>
+</body>
+</html>

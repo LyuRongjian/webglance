@@ -1,0 +1,44 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>execCommand copy</title>
+<style>body{font-family:"Microsoft YaHei";font-size:15px;padding:16px;background:#f6f7f9}#out{white-space:pre-wrap;line-height:1.6}</style>
+</head>
+<body>
+<h1>document.execCommand('copy')</h1>
+<div id="t">复制这段选中文本：webglance execCommand 46</div>
+<div id="out">running…</div>
+<script>
+var pass = 0, fail = 0, lines = [];
+function ok(name, cond, detail) {
+  if (cond) { pass++; lines.push("[OK] " + name); }
+  else { fail++; lines.push("[FAIL] " + name + " :: " + (detail || "")); }
+}
+function finish() {
+  document.getElementById('out').textContent = lines.join("\n") +
+    "\n\n[execCommand] 汇总：通过 " + pass + " 项，失败 " + fail + " 项";
+}
+ok("execCommand 是函数", typeof document.execCommand === "function");
+var old = "";
+navigator.clipboard.readText().then(function (t) {
+  old = t || "";
+  var r = document.createRange();
+  r.selectNodeContents(document.getElementById('t'));
+  var s = getSelection();
+  s.removeAllRanges();
+  s.addRange(r);
+  var copied = document.execCommand('copy');
+  ok("copy 返回 true", copied === true, copied);
+  return navigator.clipboard.readText();
+}).then(function (text) {
+  ok("剪贴板含选中文本", text.indexOf("webglance execCommand 46") >= 0, text);
+  return navigator.clipboard.writeText(old);
+}).then(function () {
+  ok("恢复原剪贴板", true);
+  finish();
+}).catch(function (e) {
+  ok("链路完成", false, String(e));
+  finish();
+});
+</script>
+</body>
+</html>

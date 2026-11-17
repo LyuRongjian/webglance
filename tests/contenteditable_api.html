@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>webglance 阶段17 第十二片：contenteditable / 表单约束</title>
+<style>
+  body { margin: 16px; font-size: 14px; color: #222; }
+  .title { font-size: 18px; font-weight: bold; margin-bottom: 6px; }
+  #summary { font-size: 16px; font-weight: bold; color: #0a6; margin: 8px 0; }
+  .row { margin: 2px 0; }
+  .fail { color: #c00; }
+</style>
+</head>
+<body>
+<div class="title">阶段17 第十二片：contenteditable / 表单约束</div>
+<div id="summary">运行中…</div>
+<div id="ed" contenteditable="true">editable text</div>
+<div id="ed2" contenteditable="">empty attr</div>
+<div id="ed3" contenteditable="plaintext-only">plain only</div>
+<div id="ed4" contenteditable="false">not editable</div>
+<div id="plain">plain div</div>
+<input id="ro" readonly value="fix">
+<input id="dis" disabled value="off">
+<input id="ml" maxlength="3" value="ab">
+<textarea id="ta">line1
+line2</textarea>
+<div id="out"></div>
+
+<script>
+let pass = 0, fail = 0;
+const rows = [];
+function ok(name, cond, extra) {
+  if (cond) { pass++; rows.push(['ok', name, '']); }
+  else { fail++; rows.push(['fail', name, extra || '']); }
+}
+
+/* A：contentEditable 访问器 */
+const ed = document.getElementById('ed');
+const ed2 = document.getElementById('ed2');
+const ed3 = document.getElementById('ed3');
+const ed4 = document.getElementById('ed4');
+const plain = document.getElementById('plain');
+ok('A1 contenteditable="true" → contentEditable 是 "true"', ed.contentEditable === 'true', ed.contentEditable);
+ok('A2 isContentEditable 是 true', ed.isContentEditable === true, ed.isContentEditable);
+ok('A3 空属性 contenteditable="" → 归一成 "true"', ed2.contentEditable === 'true', ed2.contentEditable);
+ok('A4 空属性 isContentEditable 也是 true', ed2.isContentEditable === true, ed2.isContentEditable);
+ok('A5 plaintext-only 算可编辑', ed3.isContentEditable === true, ed3.isContentEditable);
+ok('A6 contenteditable="false" 不算可编辑', ed4.isContentEditable === false, ed4.isContentEditable);
+ok('A7 没有属性 → contentEditable 是 "inherit"', plain.contentEditable === 'inherit', plain.contentEditable);
+ok('A8 没有属性 isContentEditable 是 false', plain.isContentEditable === false, plain.isContentEditable);
+ok('A9 getAttribute("contenteditable") 读到 true', ed.getAttribute('contenteditable') === 'true', ed.getAttribute('contenteditable'));
+
+/* B：布尔属性（Lexbor 的 value 是 NULL，修复后 getAttribute 应该给空串） */
+const ro = document.getElementById('ro');
+const dis = document.getElementById('dis');
+ok('B1 readonly 属性存在（getAttribute 返回空串）', ro.getAttribute('readonly') === '', JSON.stringify(ro.getAttribute('readonly')));
+ok('B2 readonly 输入框 value 仍是 fix', ro.value === 'fix', ro.value);
+ok('B3 disabled 属性存在', dis.getAttribute('disabled') === '', JSON.stringify(dis.getAttribute('disabled')));
+ok('B4 disabled 输入框 value 仍是 off', dis.value === 'off', dis.value);
+
+/* C：表单剩余约束的属性面 */
+const ml = document.getElementById('ml');
+const ta = document.getElementById('ta');
+ok('C1 maxlength 读得到', ml.getAttribute('maxlength') === '3', ml.getAttribute('maxlength'));
+ok('C2 textarea 的标签名大写', ta.tagName === 'TEXTAREA', ta.tagName);
+ok('C3 textarea 文本里有两行', ta.textContent.indexOf('\n') >= 0, JSON.stringify(ta.textContent));
+ok('C4 readonly 的 tabIndex 仍在（可聚焦但不可改）', ro.tabIndex === 0, ro.tabIndex);
+
+/* D：contenteditable 的内容可以正常读 / 改 */
+ok('D1 contenteditable 初值', ed.textContent === 'editable text', ed.textContent);
+ed.textContent = 'changed';
+ok('D2 textContent 写回后读得到', ed.textContent === 'changed', ed.textContent);
+const r = document.createRange();
+r.selectNodeContents(ed);
+ok('D3 Range 能选 contenteditable 整棵内容', r.toString() === 'changed', r.toString());
+
+/* 输出 */
+const out = document.getElementById('out');
+for (const [st, name, extra] of rows) {
+  const d = document.createElement('div');
+  d.className = 'row' + (st === 'fail' ? ' fail' : '');
+  d.textContent = (st === 'ok' ? '通过  ' : '失败  ') + name + (extra ? '（' + extra + '）' : '');
+  out.appendChild(d);
+}
+document.getElementById('summary').textContent =
+  '通过 ' + pass + ' 项，失败 ' + fail + ' 项';
+document.getElementById('summary').style.color = fail ? '#c00' : '#0a6';
+</script>
+</body>
+</html>

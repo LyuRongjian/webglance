@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段17 第一片：外链 script</title>
+<style>
+  body { margin: 0; font-family: "Microsoft YaHei"; background: #ffffff; }
+  #bar { background: #1F2329; color: #e6e8ec; padding: 10px 16px; font-size: 15px; }
+  .row { margin: 14px 20px; font-size: 15px; color: #1c2028; }
+  .hint { margin: 14px 20px; font-size: 13px; color: #6b7280; }
+</style>
+</head>
+<body>
+<div id="bar">阶段17 第一片：外链 &lt;script src&gt; 按文档顺序执行</div>
+<div class="row" id="r1">（外链脚本还没跑）</div>
+<div class="row" id="r2">（内联脚本还没跑）</div>
+<div class="hint">页面里三段脚本：先外链、再内联、最后一段 type="module"（ESM 未接入，只在 stderr 留一条跳过日志）</div>
+
+<script src="script_src_lib.js"></script>
+
+<script>
+document.getElementById("r2").textContent = "内联脚本读到：" + (globalThis.__s17 || "（没读到）");
+</script>
+
+<script type="module">import "./script_src_lib.js";</script>
+</body>
+</html>

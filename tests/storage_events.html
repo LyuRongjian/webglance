@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段13：sessionStorage 与 storage 事件</title>
+<style>
+  body { margin: 0; font-family: "Microsoft YaHei"; background: #f4f6fa; }
+  #bar  { background: #1F2329; color: #e6e8ec; padding: 10px 16px; font-size: 15px; }
+  #wrap { padding: 14px 16px; }
+  .card { background: #ffffff; border: 1px solid #d5dbe5; padding: 10px 14px;
+          margin-bottom: 12px; font-size: 14px; line-height: 23px; color: #2b3038; }
+  .ttl  { font-size: 13px; color: #1F2329; font-weight: bold; margin-bottom: 4px; }
+  #log  { white-space: pre-line; font-family: Consolas; font-size: 13px; color: #374151;
+          background: #f8fafc; border: 1px dashed #cbd5e1; padding: 8px 10px; line-height: 22px; }
+  .hint { font-size: 12px; color: #6b7280; line-height: 20px; }
+</style>
+</head>
+<body>
+<div id="bar">阶段13 第三片：sessionStorage 与 storage 事件</div>
+<div id="wrap">
+  <div class="card">
+    <div class="ttl">① sessionStorage（只活在本窗口）</div>
+    <div id="sess">（脚本未执行）</div>
+  </div>
+  <div class="card">
+    <div class="ttl">② 本页每秒往 localStorage 写一条 beat</div>
+    <div id="beat">（脚本未执行）</div>
+  </div>
+  <div class="card">
+    <div class="ttl">③ 收到别的窗口的 storage 事件</div>
+    <div id="ev">（还没收到）</div>
+    <div id="log"></div>
+  </div>
+  <div class="hint">同一个目录 = 同一个库。开两个窗口（两个进程）指向同一页：谁写 localStorage，
+    另一个窗口就收到一条 storage；自己写的那条自己收不到（和浏览器一致）。
+    sessionStorage 不落盘、也不跨窗口，所以两边各写各的。</div>
+</div>
+<script>
+var sessEl = document.getElementById('sess');
+var beatEl = document.getElementById('beat');
+var evEl   = document.getElementById('ev');
+var logEl  = document.getElementById('log');
+
+/* 1. sessionStorage：写两条，然后核对 localStorage 里确实没有它们 */
+var tag = String(Math.floor(Math.random() * 1000000));
+sessionStorage.setItem('sess_a', 'only-this-window');
+sessionStorage.setItem('sess_b', '2');
+sessEl.textContent = '本窗口代号 ' + tag + '；sessionStorage：' + sessionStorage.length + ' 条（sess_a / sess_b）；' +
+  'localStorage 里有没有 sess_a：' + (localStorage.getItem('sess_a') === null ? '没有（正确，它不落盘）' : '有（错误）');
+
+/* 2. 心跳：每秒写一次 localStorage，另一个窗口会收到事件 */
+var n = 0;
+beatEl.textContent = '本页已写 0 次；localStorage.length = ' + localStorage.length;
+setInterval(function() {
+  n++;
+  localStorage.setItem('beat', String(n));
+  beatEl.textContent = '本页已写 ' + n + ' 次；localStorage.length = ' + localStorage.length;
+}, 1000);
+
+/* 3. 事件日志：不发给自己，所以这里只会看到**另一侧**写的值 */
+var cnt = 0, lines = [];
+window.addEventListener('storage', function(e) {
+  cnt++;
+  var area = (e.storageArea === localStorage) ? 'localStorage' : 'sessionStorage';
+  var line = '#' + cnt + '  ' + e.key + ' : ' +
+             (e.oldValue === null ? 'null' : e.oldValue) + ' → ' +
+             (e.newValue === null ? 'null' : e.newValue) + '   [' + area + ']';
+  lines.unshift(line);
+  while (lines.length > 5) lines.pop();
+  evEl.textContent  = '收到 storage 事件：' + cnt + ' 次';
+  logEl.textContent = lines.join('\n');
+});
+</script>
+</body>
+</html>

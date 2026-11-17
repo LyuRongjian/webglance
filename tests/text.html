@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段16 第一片：Unicode 文本输入与码点光标</title>
+<style>
+  body { margin: 0; font-family: "Microsoft YaHei"; background: #f4f6fa; }
+  #bar  { background: #1F2329; color: #e6e8ec; padding: 10px 16px; font-size: 15px; }
+  #wrap { padding: 16px; }
+  .row  { margin-bottom: 10px; font-size: 14px; color: #3a3f47; }
+  #ti, #t2 { display: inline-block; width: 320px; height: 30px; padding: 4px 8px;
+          border: 1px solid #b9c0cc; background: #ffffff; font-size: 15px; color: #1c2028; }
+  #ro   { margin-top: 14px; padding: 10px 12px; background: #ffffff; border: 1px solid #d5dbe5;
+          font-size: 14px; line-height: 26px; color: #2b3038; }
+  .hint { margin-top: 12px; font-size: 13px; color: #6b7280; line-height: 24px; }
+</style>
+</head>
+<body>
+<div id="bar">阶段16 第一片：中文 / emoji 走 TEXT_INPUT，光标按码点走</div>
+<div id="wrap">
+  <div class="row">输入框（点一下或按 Tab 进入，可以切中文输入法直接打）：</div>
+  <input id="ti" type="text" value="你好ab">
+  <div class="row" style="margin-top:12px">第二个输入框（Tab 到这里，change 在上一个框发）：</div>
+  <input id="t2" type="text">
+  <div id="ro">
+    <div id="l1">值：你好ab</div>
+    <div id="l2">光标（码点）：4 / 值长度：4</div>
+    <div id="l3">input 事件：0 次</div>
+    <div id="l4">change 事件：0 次</div>
+  </div>
+  <div class="hint">
+    中文、全角标点、emoji 都从 SDL 的 TEXT_INPUT 进来；Backspace / Delete 删的是**一个码点**（不是三个字节），← → 也按码点跨。<br>
+    打开中文输入法打字时，组合串（拼音）画在光标处、带蓝色下划线，提交后才进 DOM；候选窗贴着光标。
+  </div>
+</div>
+<script>
+var ti = document.getElementById('ti');
+var l1 = document.getElementById('l1');
+var l2 = document.getElementById('l2');
+var l3 = document.getElementById('l3');
+var l4 = document.getElementById('l4');
+var nInput = 0, nChange = 0;
+
+function paint() {
+  l1.textContent = '值：' + ti.value;
+  /* selectionStart 是码点下标；value.length 是 UTF-16 码元数——中文两者相同，emoji 会不同 */
+  l2.textContent = '光标（码点）：' + ti.selectionStart + ' / 值长度：' + ti.value.length;
+  l3.textContent = 'input 事件：' + nInput + ' 次';
+  l4.textContent = 'change 事件：' + nChange + ' 次';
+}
+
+ti.addEventListener('input', function () { nInput++; paint(); });
+ti.addEventListener('keyup', function () { paint(); });
+ti.addEventListener('change', function () { nChange++; paint(); });
+ti.addEventListener('focus', function () { paint(); });
+ti.addEventListener('blur', function () { paint(); });
+
+ti.focus();
+paint();
+</script>
+</body>
+</html>

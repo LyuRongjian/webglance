@@ -1,0 +1,24 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>window open</title>
+<style>body{font-family:"Microsoft YaHei";font-size:15px;padding:16px;background:#f6f7f9}#out{white-space:pre-wrap;line-height:1.7}</style>
+</head>
+<body>
+<h1>多窗口出口</h1>
+<div id="out">running…</div>
+<script>
+var pass = 0, fail = 0, lines = [];
+function ok(name, cond, detail) {
+  if (cond) { pass++; lines.push("[OK] " + name); }
+  else { fail++; lines.push("[FAIL] " + name + " :: " + (detail || "")); }
+}
+ok("window.open 是函数", typeof window.open === "function");
+ok("miniEle.openWindow 是函数", typeof miniEle.openWindow === "function");
+ok("空 URL 返回 null", window.open('') === null);
+ok("about:blank 返回 null", window.open('about:blank') === null);
+ok("hash 路由返回 null", window.open('#/welcome') === null);
+document.getElementById('out').textContent = lines.join("\n") +
+  "\n\n[window-open] 汇总：通过 " + pass + " 项，失败 " + fail + " 项";
+</script>
+</body>
+</html>

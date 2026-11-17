@@ -1,0 +1,254 @@
+﻿<#!
+  阶段17 第三十四片：Windows 便携包。
+  用法（在项目根或任意目录）：
+    powershell -ExecutionPolicy Bypass -File tools\package.ps1
+    powershell ... -File tools\package.ps1 -SkipBuild
+  产物：
+    build\dist\webglance.exe
+    build\dist\index.html
+    build\dist\app\pure-admin\...
+    build\dist\README.txt
+    build\webglance-0.1.0-win64.zip
+#>
+param(
+    [string] $OutDir = "build\dist",
+    [switch] $SkipBuild
+)
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+$build = Join-Path $root "build"
+$exe = Join-Path $build "webglance.exe"
+$stage = if ([System.IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $root $OutDir }
+$version = "0.1.0"
+# Windows PowerShell 5.1 没有 utf8BOM 枚举；UTF8 在 5.1 本身就带 BOM，pwsh 7 用 utf8BOM。
+$utf8BomEnc = if ($PSVersionTable.PSVersion.Major -ge 6) { 'utf8BOM' } else { 'UTF8' }
+$zip = Join-Path $build "webglance-$version-win64.zip"
+
+if (-not $SkipBuild) {
+    $mingw = Join-Path $root "codeblocks-25.03mingw-nosetup\MinGW\bin"
+    if (Test-Path -LiteralPath $mingw) { $env:PATH = "$mingw;$env:PATH" }
+    $cmake = (Get-Command cmake -ErrorAction SilentlyContinue).Source
+    if (-not $cmake) { $cmake = "C:\Program Files\CMake\bin\cmake.exe" }
+    if (-not (Test-Path -LiteralPath $cmake)) { throw "找不到 cmake" }
+    & $cmake --build $build
+    if ($LASTEXITCODE -ne 0) { throw "cmake build 失败（exit=$LASTEXITCODE）" }
+}
+if (-not (Test-Path -LiteralPath $exe)) { throw "找不到 $exe，先构建" }
+
+if (Test-Path -LiteralPath $stage) {
+    Remove-Item -LiteralPath $stage -Recurse -Force
+}
+New-Item -ItemType Directory -Path $stage | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $stage "app") | Out-Null
+
+Copy-Item -LiteralPath $exe -Destination (Join-Path $stage "webglance.exe")
+Copy-Item -LiteralPath (Join-Path $root "index.html") -Destination (Join-Path $stage "index.html")
+
+$pure = Join-Path $root "tests\corpus\pure-admin-thin\dist"
+if (Test-Path -LiteralPath $pure) {
+    Copy-Item -LiteralPath $pure -Destination (Join-Path $stage "app\pure-admin") -Recurse
+    # 便携包里的 demo 预置登录态，双击后 #/welcome 不再被踢回登录页。
+    # 不改 corpus 本身：seed 只注入 build\dist 这一份副本。
+    $demoIndex = Join-Path $stage "app\pure-admin\index.html"
+    if (Test-Path -LiteralPath $demoIndex) {
+        $html = [System.IO.File]::ReadAllText($demoIndex, [System.Text.Encoding]::UTF8)
+        if ($html.IndexOf('id="demo-seed"') -lt 0) {
+            $seed = @'
+<script id="demo-seed">try{document.cookie="multiple-tabs=true; path=/";localStorage.setItem("user-info",JSON.stringify({avatar:"",username:"admin",nickname:"admin",roles:["admin"],permissions:["*:*:*"],refreshToken:"mock-refresh",expires:"2026/12/31 00:00:00"}));}catch(e){}</script>
+'@
+            $html = $html.Replace("</head>", $seed + "</head>")
+            [System.IO.File]::WriteAllText($demoIndex, $html, (New-Object System.Text.UTF8Encoding $false))
+        }
+    }
+} else {
+    Write-Warning "缺少 pure-admin dist，跳过演示后台"
+}
+
+$server = Join-Path $root "tests\xhr_server.py"
+if (Test-Path -LiteralPath $server) {
+    New-Item -ItemType Directory -Path (Join-Path $stage "server") | Out-Null
+    Copy-Item -LiteralPath $server -Destination (Join-Path $stage "server\xhr_server.py")
+}
+
+$readme = @"
+webglance $version（Windows x64 便携版 / 未签名）
+
+这是 litehtml + Lexbor + QuickJS + SDL3 的桌面 HTML 壳，不是浏览器。
+双击 webglance.exe 加载同目录 index.html；命令行：
+
+  webglance.exe --html app\pure-admin\index.html --hash "#/login"
+
+装进当前用户（开始菜单 + 卸载项，不抢默认浏览器）：
+  powershell -ExecutionPolicy Bypass -File install.ps1
+  powershell -ExecutionPolicy Bypass -File install.ps1 -DesktopShortcut
+卸载：开始菜单快捷方式 / 设置里的 webglance，或运行安装目录的 uninstall.ps1。
+
+演示后台已预置登录态，离线可直接进欢迎页：
+  webglance.exe --html app\pure-admin\index.html --hash "#/welcome"
+
+需要走 mock 登录/接口时，先起本地服务（需要 Python）：
+  python server\xhr_server.py 8123
+再带请求基准启动：
+  webglance.exe --html app\pure-admin\index.html --base-url http://127.0.0.1:8123 --hash "#/login"
+
+分发说明：
+  - 本包未做 Authenticode 签名，Windows SmartScreen 可能提示“未知发布者”；
+  - 依赖系统自带的 UCRT（Windows 10/11 已有），不需要安装 VC++ 运行库；
+  - 第三方许可证见 licenses\ 与 THIRD_PARTY_NOTICES.txt；
+  - 安装器只写 HKCU 和当前用户目录，不需要管理员权限；
+  - 安装目录带 .webglance-install 标记，安装器不会清空无标记的非空目录。
+
+已支持子集：Vue/React + 常见组件库后台页的布局/样式/图标/表单/XHR/图片（PNG/JPEG/
+SVG/WebP、data URI、http(s)）；WebAssembly（WAMR 解释器，validate/compile/instantiate、
+导出函数/内存、函数导入、SIMD、GC）；原生桥 miniEle（openFile/saveFile/readFile/
+download/notify/openExternal/platform/version、窗口控制、window.open 一窗一进程）。
+
+DevTools：F12 打开 Eruda 3.4.3 面板（console / elements / network / resources /
+sources / info / snippets / settings）。面板随页面一起跑，可看 DOM 树、console 日志、
+本地存储、页面信息；F12 再按一次收起。Ctrl+Shift+D 是轻量日志抽屉（阶段23 的 Clay
+抽屉，滚轮翻页、Esc 关闭）。宿主侧 console 环形缓冲（600 行）与无头导出仍在：
+webglance.exe --html page.html --dump out.png --dump-log
+（打印 [console:级别] 文本）。离屏直开面板：加 --devtools。日志只在内存，进程退出即丢。
+
+明确不支持：真正的 HTTP 服务器、CORS/Cookie 安全模型、单进程多窗口与 WindowProxy、
+完整 WebGL/音视频、PDF、扩展。细节见 README/ARCHITECTURE。
+"@
+$readme | Set-Content -LiteralPath (Join-Path $stage "README.txt") -Encoding $utf8BomEnc
+
+# 便携包自带安装器；解压后 install.ps1 会把当前目录当作安装源。
+Copy-Item -LiteralPath (Join-Path $root "tools\install.ps1") -Destination (Join-Path $stage "install.ps1") -Force
+
+# 分发时带上第三方许可证原文；不把 deps/ 整个塞进包里。
+$licDir = Join-Path $stage "licenses"
+New-Item -ItemType Directory -Path $licDir | Out-Null
+$licenseMap = @(
+    @('deps\litehtml\LICENSE', 'litehtml-LICENSE.txt'),
+    @('deps\lexbor\LICENSE', 'lexbor-LICENSE.txt'),
+    @('deps\lexbor\NOTICE', 'lexbor-NOTICE.txt'),
+    @('deps\quickjs\LICENSE', 'quickjs-LICENSE.txt'),
+    @('deps\SDL3\LICENSE.txt', 'SDL3-LICENSE.txt'),
+    @('deps\olive.c\LICENSE', 'olive.c-LICENSE.txt'),
+    @('deps\clay\LICENSE.md', 'clay-LICENSE.txt'),
+    @('deps\nanosvg\LICENSE.txt', 'nanosvg-LICENSE.txt'),
+    @('deps\wamr\LICENSE', 'WAMR-LICENSE.txt'),
+    @('deps\simde\COPYING', 'SIMDe-COPYING.txt')
+)
+foreach($m in $licenseMap) {
+    $src = Join-Path $root $m[0]
+    if (Test-Path -LiteralPath $src) {
+        Copy-Item -LiteralPath $src -Destination (Join-Path $licDir $m[1]) -Force
+    }
+}
+@'
+puff 2.3 (zlib inflate, deps\puff) -- zlib license
+Copyright (C) 2002-2013 Mark Adler, all rights reserved
+https://github.com/madler/zlib/tree/develop/contrib/puff
+
+This software is provided 'as-is', without any express or implied
+warranty.  In no event will the author be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+
+Mark Adler    madler@alumni.caltech.edu
+'@ | Set-Content -LiteralPath (Join-Path $licDir "puff-zlib-LICENSE.txt") -Encoding $utf8BomEnc
+@'
+canvas_ity v1.00 -- ISC license
+Copyright (c) 2022 Andrew Kensler
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+'@ | Set-Content -LiteralPath (Join-Path $licDir "canvas_ity-LICENSE.txt") -Encoding $utf8BomEnc
+@'
+stb_image / stb_truetype / stb_image_write -- public domain
+https://github.com/nothings/stb
+
+The stb libraries are dual-licensed: public domain (Unlicense) or MIT.
+webglance uses them under the public domain option. The full notice and
+license text is in the header of each stb_*.h source file.
+'@ | Set-Content -LiteralPath (Join-Path $licDir "stb-NOTICE.txt") -Encoding $utf8BomEnc
+@'
+eruda -- MIT License
+Copyright (c) 2016-present liriliri
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+'@ | Set-Content -LiteralPath (Join-Path $licDir "eruda-LICENSE.txt") -Encoding $utf8BomEnc
+@'
+webglance 第三方组件与许可证
+==========================
+
+本包不包含完整源码，只包含编译后的 webglance.exe 与运行所需资源。
+下列组件编译进了 exe；许可证原文在 licenses\ 目录。
+
+- litehtml            BSD-3-Clause        https://github.com/litehtml/litehtml
+- Lexbor              Apache-2.0          https://github.com/lexbor/lexbor
+- QuickJS (quickjs-ng) MIT                https://github.com/quickjs-ng/quickjs
+- SDL3                zlib                https://github.com/libsdl-org/SDL
+- olive.c             MIT                 https://github.com/tsoding/olive.c
+- Clay                zlib/libpng         https://github.com/nicbarker/clay
+- nanosvg             zlib                https://github.com/memononen/nanosvg
+- canvas_ity          ISC                 https://github.com/a-e-k/canvas_ity
+- WAMR (wasm-micro-runtime) Apache-2.0 WITH LLVM-exception
+                                          https://github.com/bytecodealliance/wasm-micro-runtime
+- SIMDe                MIT                 https://github.com/simd-everywhere/simde
+- puff 2.3 (inflate)   zlib                https://github.com/madler/zlib/tree/develop/contrib/puff
+- eruda                MIT                 https://github.com/liriliri/eruda
+- stb_image 等        Public Domain/MIT   https://github.com/nothings/stb
+
+webglance 自身的源代码与资源不因本包授予任何额外许可；使用前请遵守各组件许可证。
+'@ | Set-Content -LiteralPath (Join-Path $stage "THIRD_PARTY_NOTICES.txt") -Encoding $utf8BomEnc
+
+"webglance $version`r`nWindows x64`r`nbuilt $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" |
+    Set-Content -LiteralPath (Join-Path $stage "VERSION.txt") -Encoding $utf8BomEnc
+
+# 打包前先验一遍 exe 能加载默认页并出图
+# Windows PowerShell 5.1 会把原生 exe 的 stderr 当成 NativeCommandError，临时放宽 EAP。
+$oldEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+& $exe --html (Join-Path $stage "index.html") --dump (Join-Path $stage "smoke.png") --width 900 --height 700 --settle 2000 *> (Join-Path $build "_pack_smoke.log")
+$smokeExit = $LASTEXITCODE
+$ErrorActionPreference = $oldEap
+if ($smokeExit -ne 0) { throw "打包冒烟失败（exit=$smokeExit）" }
+Remove-Item -LiteralPath (Join-Path $stage "smoke.png") -Force
+
+if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -CompressionLevel Optimal
+$zipItem = Get-Item -LiteralPath $zip
+"打包完成：$($zipItem.FullName)  $([math]::Round($zipItem.Length / 1MB, 2)) MB"
+"目录：$stage"

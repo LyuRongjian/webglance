@@ -1,0 +1,42 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>box shadow</title>
+<style>
+body{margin:0;padding:20px;font-family:"Microsoft YaHei";font-size:14px;background:#fff;color:#222}
+h1{font-size:18px;margin:0 0 6px 0}
+.box{width:120px;height:60px;background:#fff;border:2px solid #ddd;margin:18px 0 44px 20px;
+     box-shadow:0 8px 12px rgba(0,0,0,0.35)}
+.ring{width:100px;height:40px;background:#fff;border:2px solid #ddd;margin:18px 0 34px 20px;
+      box-shadow:0 0 0 4px rgba(33,150,243,0.8)}
+.inset{width:100px;height:30px;background:#fff;border:2px solid #ddd;margin:0 0 12px 20px;
+       box-shadow:inset 0 2px 4px rgba(0,0,0,0.2)}
+.none{width:100px;height:30px;background:#fff;border:2px solid #ddd;margin:0 0 12px 20px;
+      box-shadow:none}
+#out{white-space:pre-wrap;line-height:1.7}
+</style>
+</head>
+<body>
+<h1>box-shadow 子集</h1>
+<div class="box" id="box"></div>
+<div class="ring" id="ring"></div>
+<div class="inset" id="inset"></div>
+<div class="none" id="none"></div>
+<div id="out">running…</div>
+<script>
+var pass=0, fail=0, lines=[];
+function ok(n,c,d){ if(c){pass++;lines.push("[OK] "+n);} else {fail++;lines.push("[FAIL] "+n+" :: "+(d||""));} }
+setTimeout(function(){
+  var bs=getComputedStyle(document.getElementById('box')).boxShadow;
+  var rs=getComputedStyle(document.getElementById('ring')).boxShadow;
+  var is=getComputedStyle(document.getElementById('inset')).boxShadow;
+  var ns=getComputedStyle(document.getElementById('none')).boxShadow;
+  ok("外阴影读回", !!bs && bs.indexOf("8px") >= 0 && bs.indexOf("12px") >= 0, bs);
+  ok("扩散阴影读回", !!rs && rs.indexOf("4px") >= 0 && rs.indexOf("rgba") >= 0, rs);
+  ok("inset 原值保留", !!is && is.indexOf("inset") >= 0, is);
+  ok("none 原值保留", ns === "none", ns);
+  lines.push("汇总：通过 "+pass+" 项，失败 "+fail+" 项");
+  document.getElementById('out').textContent = lines.join("\n");
+}, 160);
+</script>
+</body>
+</html>

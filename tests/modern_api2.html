@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>阶段17 第八片：elementsFromPoint / caret / classList 迭代 / tagName / import scopes</title>
+<style>
+  body { margin: 0; padding: 14px 16px; background: #12161c; color: #e6edf3;
+         font-family: "Microsoft YaHei", sans-serif; font-size: 13px; }
+  h1 { font-size: 17px; margin: 0 0 6px 0; color: #ffffff; }
+  .sub { color: #8b98a8; margin-bottom: 10px; }
+  #board { background: #1b222b; border: 1px solid #2c3947; padding: 10px 12px;
+           border-radius: 6px; margin-bottom: 10px; line-height: 26px; }
+  #board b { color: #7ec8ff; }
+  #log { color: #9fe6a0; font-size: 12px; line-height: 16.5px; }
+  #probe { position: absolute; left: 560px; top: 104px; width: 190px; height: 74px;
+           background: #2d3f56; border: 1px solid #3d5674; }
+  #probe span { position: absolute; left: 6px; top: 6px; }
+  #ed { width: 300px; background: #202a35; color: #e6edf3; border: 1px solid #3d5674; padding: 3px 6px; }
+  #cls { background: #33283c; padding: 2px 8px; display: inline-block; }
+  #tagbox { background: #24303c; padding: 2px 8px; display: inline-block; }
+  #tall { height: 1000px; }
+</style>
+</head>
+<body>
+<h1>阶段17 第八片 · elementsFromPoint / caretPositionFromPoint / classList 迭代 / tagName / import scopes</h1>
+<div class="sub">经典脚本断几何与集合，模块脚本断 scopes 解析与归一化缓存（同一个模块两次动态 import 拿到同一份导出）。</div>
+
+<div id="board">
+  <b>命中区</b> <span id="probe"><span id="probeText">探针</span></span><br>
+  <b>编辑框</b> <input id="ed" value="abcdef"><br>
+  <b>类名区</b> <span id="cls" class="alpha beta">token</span> |
+  <b>标签区</b> <div id="tagbox">tag</div><br>
+  <b>读数</b> <span id="out">等待断言</span>
+</div>
+
+<div id="log"></div>
+
+
+<script type="importmap">{"imports":{"mymod":"./modern_mod.js"},"scopes":{"./sub/":{"scoped":"./modern_mod.js"}}}</script>
+
+<script>
+var pass = 0, fail = 0;
+function t(name, cond, extra)
+{
+    if(cond) { pass++; }
+    else { fail++; }
+    var s = (cond ? "OK  " : "FAIL") + " " + name + (extra ? "  [" + extra + "]" : "");
+    var line = document.createElement("div");
+    line.textContent = s;
+    document.getElementById("log").appendChild(line);
+    if(!cond) console.log("[modern2] 失败：" + s);
+}
+function containsNode(a, b) { while(b) { if(b === a) return true; b = b.parentNode; } return false; }
+window.__t = t;
+window.__counts = function() { return "通过 " + pass + " 项，失败 " + fail + " 项"; };
+
+/* ---------------- A. document.elementsFromPoint ---------------- */
+var probe = document.getElementById("probe");
+var pr = probe.getBoundingClientRect();
+var stack = document.elementsFromPoint(pr.left + 20, pr.top + 20);
+t("A1 返回数组", Array.isArray(stack), String(Array.isArray(stack)));
+t("A2 首项与 elementFromPoint 一致", stack.length > 0 &&
+  stack[0] === document.elementFromPoint(pr.left + 20, pr.top + 20),
+  stack[0] ? String(stack[0].id) : "empty");
+t("A3 链上包含命中的探针", stack.some(function(e) { return e === probe; }), "n=" + stack.length);
+t("A4 祖先按由内向外排（body 在探针之后）",
+  stack.findIndex(function(e) { return e === probe; }) <
+  stack.findIndex(function(e) { return e && e.tagName === "BODY"; }),
+  "probe@" + stack.findIndex(function(e) { return e === probe; }) +
+  " body@" + stack.findIndex(function(e) { return e && e.tagName === "BODY"; }));
+var blankStack = document.elementsFromPoint(890, 670);
+t("A5 空白处给数组且不抛", Array.isArray(blankStack), "n=" + blankStack.length);
+
+/* ---------------- B. document.caretPositionFromPoint ---------------- */
+var ed = document.getElementById("ed");
+var er = ed.getBoundingClientRect();
+var pLeft  = document.caretPositionFromPoint(er.left + 8, er.top + 10);
+var pRight = document.caretPositionFromPoint(er.right - 8, er.top + 10);
+t("B1 编辑框里给 CaretPosition", pLeft !== null && pLeft !== undefined, String(pLeft));
+t("B2 带 offsetNode 与数字 offset", pLeft && pLeft.offsetNode !== null && typeof pLeft.offset === "number",
+  pLeft ? "offset=" + pLeft.offset : "null");
+t("B3 靠右的 offset 更大", pLeft && pRight && pRight.offset > pLeft.offset,
+  (pLeft ? pLeft.offset : "?") + " → " + (pRight ? pRight.offset : "?"));
+t("B4 右端落在文本末尾附近", pRight && pRight.offset >= 5, pRight ? "offset=" + pRight.offset : "null");
+var pBlank = document.caretPositionFromPoint(890, 670);
+t("B5 空白处不抛（null 或 offset 0）", pBlank === null || (pBlank && pBlank.offset === 0),
+  pBlank ? "offset=" + pBlank.offset : "null");
+
+/* ---------------- C. classList 迭代协议 ---------------- */
+var cls = document.getElementById("cls");
+var list = cls.classList;
+var spread = [...list];
+t("C1 展开 classList 拿到词", spread.length === 2 && spread[0] === "alpha" && spread[1] === "beta",
+  spread.join("|"));
+var vit = list.values();
+var v1 = vit.next(), v2 = vit.next(), v3 = vit.next();
+t("C2 values().next() 依次给词", v1.value === "alpha" && v2.value === "beta" && v3.done === true,
+  v1.value + "/" + v2.value + "/done=" + v3.done);
+var kit = list.keys();
+var k1 = kit.next();
+t("C3 keys() 给下标（数字）", k1.value === 0 && typeof k1.value === "number", "k=" + k1.value);
+var eit = list.entries();
+var e1 = eit.next(), e2 = eit.next();
+t("C4 entries() 给 [下标,词]", Array.isArray(e1.value) && e1.value[0] === 0 && e1.value[1] === "alpha" &&
+  e2.value[0] === 1 && e2.value[1] === "beta", JSON.stringify(e1.value) + JSON.stringify(e2.value));
+var seen = [];
+list.forEach(function(v, i, self) { seen.push(v + "@" + i + (self === list ? "*" : "")); });
+t("C5 forEach 给 (词, 下标, list)", seen.join(",") === "alpha@0*,beta@1*", seen.join(","));
+list.add("gamma");
+var after = [...list];
+t("C6 迭代器读的是活视图", after.length === 3 && after[2] === "gamma", after.join("|"));
+
+/* ---------------- D. tagName 大小写 ---------------- */
+var tagbox = document.getElementById("tagbox");
+t("D1 HTML 元素 tagName 大写", tagbox.tagName === "DIV", String(tagbox.tagName));
+t("D2 nodeName 同为大写", tagbox.nodeName === "DIV", String(tagbox.nodeName));
+var made = document.createElement("span");
+t("D3 createElement 出来的 tagName 也大写", made.tagName === "SPAN", String(made.tagName));
+
+document.getElementById("out").textContent = "同步部分已断完";
+</script>
+
+<script type="module">
+import { scopedTag, scopedTwice } from "./sub/scope_parent.js";
+import { tag, twice } from "mymod";
+
+window.__t("E1 scopes 命中：子目录模块的裸名映射生效", scopedTag === "mod-ok", scopedTag);
+window.__t("E2 scopes 下来的函数可用", scopedTwice === 14, String(scopedTwice));
+window.__t("E3 顶层 imports 仍回落可用", tag === "mod-ok", tag);
+window.__t("E4 顶层 imports 的函数可用", twice(21) === 42, String(twice(21)));
+
+Promise.all([import("mymod"), import("mymod"), import("./sub/scope_parent.js")]).then(function (m) {
+    window.__t("E5 同一 spec 两次动态 import 是同一模块对象", m[0] === m[1], String(m[0] === m[1]));
+    window.__t("E6 动态 import 子目录模块拿到同一份导出", m[2].scopedTag === "mod-ok" &&
+      m[2].scopedTwice === 14, String(m[2].scopedTwice));
+    window.__t("G1 汇总计数自洽", true, window.__counts());
+    console.log("[modern2] 汇总：" + window.__counts());
+    document.getElementById("out").textContent = window.__counts();
+}).catch(function (e) {
+    window.__t("E5 同一 spec 两次动态 import 是同一模块对象", false, String(e));
+    console.log("[modern2] 汇总：" + window.__counts());
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>probe2</title></head>
+<body><pre id="o">…</pre>
+<script>
+var out = [];
+out.push('typeof Element = ' + (typeof Element));
+out.push('Element.prototype 有 = ' + (typeof Element !== 'undefined' && Element.prototype ? 'yes' : 'no'));
+out.push('location.href = ' + (typeof location !== 'undefined' ? location.href : '(无 location)'));
+out.push('location.origin = ' + (typeof location !== 'undefined' ? location.origin : '-'));
+out.push('typeof URL = ' + (typeof URL));
+try { out.push('new URL(rel, base).href = ' + new URL('net_panel.json', location.href).href); } catch (e) { out.push('URL 抛：' + e.message); }
+try {
+  var d = Object.getOwnPropertyDescriptor(Element.prototype, 'href');
+  out.push('href 描述符 configurable=' + (d && d.configurable) + ' get=' + (d && typeof d.get));
+} catch (e) { out.push('描述符抛：' + e.message); }
+out.push('document.baseURI = ' + (document.baseURI || '(空)'));
+document.getElementById('o').textContent = out.join('\n');
+console.log('[p2] ' + out.join(' | '));
+</script></body></html>

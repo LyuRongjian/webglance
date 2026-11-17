@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>s29 sources panel</title>
+<style>
+  body { font-family: "Microsoft YaHei"; background: #f5f6f8; margin: 0; padding: 18px; }
+  h1 { font-size: 20px; }
+  .note { color: #666; font-size: 13px; }
+</style>
+</head>
+<body>
+<h1>阶段29：sources 面板取源码</h1>
+<p class="note">eruda 就绪后点 sources tab（走 DevTools.showTool，会隐藏 console），画面应铺满本文件全部源码，而不是 "Sorry, unable to fetch source code:("。</p>
+<div id="state" class="note">waiting for eruda…</div>
+<script>
+var tries = 0;
+var timer = setInterval(function () {
+  tries++;
+  if (window.eruda && eruda.get) {
+    clearInterval(timer);
+    try {
+      var all = document.querySelectorAll('*'), tab = null;
+      for (var i = 0; i < all.length; i++) {
+        if (all[i].children.length === 0 && (all[i].textContent || '').trim() === 'sources') { tab = all[i]; break; }
+      }
+      if (tab) {
+        tab.click();
+        document.getElementById('state').textContent = 'sources tab clicked (try ' + tries + ')';
+        console.log('[s29] sources tab clicked');
+      } else {
+        eruda.get('sources').show();
+        document.getElementById('state').textContent = 'sources shown without tab (try ' + tries + ')';
+        console.log('[s29] sources shown without tab');
+      }
+    } catch (e) {
+      document.getElementById('state').textContent = 'show failed: ' + e;
+      console.log('[s29] show failed: ' + e);
+    }
+  } else if (tries > 24) {
+    clearInterval(timer);
+    document.getElementById('state').textContent = 'eruda not found';
+    console.log('[s29] eruda not found');
+  }
+}, 250);
+</script>
+</body>
+</html>

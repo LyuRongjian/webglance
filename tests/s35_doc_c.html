@@ -1,0 +1,26 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>阶段35 C</title>
+<style>
+body{font-family:"Microsoft YaHei";margin:16px;background:#fdf3e7}
+button{font-size:18px;padding:10px 16px;margin:4px;border:2px solid #743;background:#fff;border-radius:6px}
+pre{background:#fff;border:1px solid #aaa;padding:10px;height:130px;overflow:auto}
+</style></head><body>
+<h1>阶段35 · C</h1>
+<p>href=<span id="href"></span></p>
+<p>search=<b id="search"></b>　hash=<b id="hash"></b>　length=<b id="len"></b></p>
+<p><button id="back">back</button><button id="forward">forward</button>
+<button id="go-2">go(-2)</button><button id="go2">go(+2)</button></p>
+<pre id="log">init</pre>
+<script>
+function log(s){ var p=document.getElementById('log'); p.textContent += "\n"+s; }
+document.getElementById('href').textContent=location.href;
+document.getElementById('search').textContent=location.search;
+document.getElementById('hash').textContent=location.hash;
+document.getElementById('len').textContent=history.length;
+addEventListener('popstate',function(e){ log('popstate state='+JSON.stringify(e.state)); });
+document.getElementById('back').onclick=function(){ log('back'); history.back(); };
+document.getElementById('forward').onclick=function(){ log('forward'); history.forward(); };
+document.getElementById('go-2').onclick=function(){ log('go -2'); history.go(-2); };
+document.getElementById('go2').onclick=function(){ log('go +2'); history.go(2); };
+log('ready len='+history.length);
+</script></body></html>

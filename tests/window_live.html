@@ -1,0 +1,18 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>window live</title>
+<style>body{font-family:"Microsoft YaHei";font-size:18px;padding:24px}</style>
+</head>
+<body>
+<h1>窗口控制 live</h1>
+<div id="out">waiting…</div>
+<script>
+setTimeout(function () {
+  miniEle.windowSetTitle("WebGlance window-live");
+  miniEle.windowMaximize().then(function (v) {
+    document.getElementById('out').textContent = 'maximize=' + v;
+  });
+}, 900);
+</script>
+</body>
+</html>

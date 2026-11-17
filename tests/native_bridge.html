@@ -1,0 +1,35 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>native bridge</title>
+<style>body{font-family:"Microsoft YaHei";font-size:15px;padding:16px}#out{white-space:pre-wrap;line-height:1.6}</style>
+</head>
+<body>
+<h1>原生桥 miniEle</h1>
+<div id="out">running…</div>
+<script>
+var pass = 0, fail = 0, lines = [];
+function ok(name, cond, detail) {
+  if (cond) { pass++; lines.push("[OK] " + name); }
+  else { fail++; lines.push("[FAIL] " + name + " :: " + (detail || "")); }
+}
+ok("miniEle 存在", typeof miniEle === "object");
+ok("invoke 是函数", typeof miniEle.invoke === "function");
+ok("platform", miniEle.platform === "windows", miniEle.platform);
+ok("version", typeof miniEle.version === "string" && miniEle.version.length > 0, miniEle.version);
+ok("openFile 是函数", typeof miniEle.openFile === "function");
+ok("saveFile 是函数", typeof miniEle.saveFile === "function");
+ok("notify 是函数", typeof miniEle.notify === "function");
+ok("openExternal 是函数", typeof miniEle.openExternal === "function");
+
+Promise.all([
+  miniEle.invoke("version").then(function (v) { ok("invoke(version) resolve", v === miniEle.version, v); },
+                                 function (e) { ok("invoke(version) resolve", false, String(e)); }),
+  miniEle.invoke("nope").then(function () { ok("未知方法 reject", false, "resolved"); },
+                              function () { ok("未知方法 reject", true); })
+]).then(function () {
+  document.getElementById("out").textContent = lines.join("\n") +
+    "\n\n[native] 汇总：通过 " + pass + " 项，失败 " + fail + " 项";
+});
+</script>
+</body>
+</html>

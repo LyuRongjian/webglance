@@ -1,0 +1,5 @@
+# 本仓库刻意混用 CRLF 与 LF：page_litehtml.cpp / main.c / tests\input.html 是 CRLF，
+# js_dom.* / page.h / render_olive.* / tray_icon.* / tests\text.html 是 LF。
+# 这条规矩决定了 PowerShell 写文件时必须逐文件选编码与换行（见 RULES 与工作约定），
+# 所以 git 一律不做换行转换，按字节存原样。
+* -text

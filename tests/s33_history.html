@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>s33 history</title></head>
+<body>
+<h1>s33 history / location</h1>
+<p>验证 pushState/replaceState/back/forward/go 与 assign/replace。</p>
+<script>
+var events = [];
+window.addEventListener('popstate', function (e) {
+  events.push('popstate:' + JSON.stringify(e.state));
+});
+window.addEventListener('hashchange', function (e) {
+  var o = e.oldURL.indexOf('#') >= 0 ? e.oldURL.slice(e.oldURL.indexOf('#')) : '';
+  var n = e.newURL.indexOf('#') >= 0 ? e.newURL.slice(e.newURL.indexOf('#')) : '';
+  events.push('hashchange:' + o + '->' + n);
+});
+function hashes(u) {
+  var i = u.indexOf('#');
+  return i >= 0 ? u.slice(i) : '';
+}
+function dump(tag) {
+  console.log('[hist] ' + tag
+    + ' href=' + location.href
+    + ' hash=' + location.hash
+    + ' search=' + location.search
+    + ' pathname=' + location.pathname
+    + ' len=' + history.length
+    + ' state=' + JSON.stringify(history.state)
+    + ' events=' + JSON.stringify(events));
+}
+
+dump('init');
+history.pushState({ p: 1 }, '', '#/one');
+dump('push1');
+history.pushState({ p: 2 }, '', '#/two');
+dump('push2');
+history.back();
+dump('back');
+history.forward();
+dump('forward');
+history.go(-2);
+dump('go-2');
+history.replaceState({ p: 3 }, '', '#/three');
+dump('replaceState');
+location.assign('#/four');
+dump('assign');
+location.replace('#/five');
+dump('locationReplace');
+location.search = '?q=1';
+dump('search');
+location.hash = '#/six';
+dump('hash');
+location.href = location.href.split('#')[0] + '#/seven';
+dump('hrefSet');
+location.hash = '';
+dump('hashClear');
+location.assign('other.html');
+dump('crossDoc');
+console.log('[hist] done');
+</script>
+</body>
+</html>

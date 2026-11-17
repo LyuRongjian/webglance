@@ -1,0 +1,36 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Multiple file input</title>
+<style>
+body{font-family:"Microsoft YaHei";font-size:15px;padding:16px;background:#f6f7f9}
+#out{white-space:pre-wrap;line-height:1.6}
+</style>
+</head>
+<body>
+<h1>&lt;input type=file multiple&gt;</h1>
+<input id="f" type="file" multiple>
+<div id="out">running…</div>
+<script>
+var pass = 0, fail = 0, lines = [];
+function ok(name, cond, detail) {
+  if (cond) { pass++; lines.push("[OK] " + name); }
+  else { fail++; lines.push("[FAIL] " + name + " :: " + (detail || "")); }
+}
+var input = document.getElementById("f");
+input.addEventListener("change", function () {
+  var fs = input.files;
+  ok("files 长度 2", fs.length === 2, fs.length);
+  ok("第一个文件名", fs[0] && fs[0].name === "logo.svg", fs[0] && fs[0].name);
+  ok("第二个文件名", fs[1] && fs[1].name === "favicon.ico", fs[1] && fs[1].name);
+  ok("两个大小都 > 0", fs[0] && fs[0].size > 0 && fs[1] && fs[1].size > 0,
+     (fs[0] && fs[0].size) + "/" + (fs[1] && fs[1].size));
+  ok("object URL 各自可用",
+     String(URL.createObjectURL(fs[0])).indexOf("mini-file:///") === 0 &&
+     String(URL.createObjectURL(fs[1])).indexOf("mini-file:///") === 0);
+  document.getElementById("out").textContent = lines.join("\n") +
+    "\n\n[multiple] 汇总：通过 " + pass + " 项，失败 " + fail + " 项";
+});
+input.click();
+</script>
+</body>
+</html>
