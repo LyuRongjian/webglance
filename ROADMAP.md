@@ -65,7 +65,7 @@
 
 ## 阶段 3：主流前端高频缺口
 
-- 外部 `@font-face`，woff2 解压与字体加载；
+- 外部 `@font-face` 加载（内联 woff2 解码已完成）；
 - `position: sticky`；
 - `box-shadow` / `filter` / 基础 transition/animation；
 - iframe 渲染与嵌入；
@@ -99,4 +99,4 @@
 - 版本与发布说明；
 - 性能基线（启动、首屏、常驻内存、包体）。
 
-验收：便携包和安装包都能在干净目录运行；崩溃报告能定位到 `webglance.map`；包体不超过约定上限。
+验收：便携包和安装包都能在干净目录运行；崩溃报告能定位到 `webglance.map`；包体不超过 20 MB。

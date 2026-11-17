@@ -5,8 +5,9 @@
  * 引擎不认 @font-face 时，带 `font-family:luna-dom-viewer-icon` 的箭头就退化成
  * 系统字体的豆腐块（实测宽 6px），既不好看、命中区也只剩 6px，点不动树。
  *
- * 范围：只做"页面内联的 data URI"，格式支持 ttf/otf（sfnt 原样）与 woff（zlib 表）。
- * 不做：外部 url（要网络栈与缓存）、woff2（要 Brotli）、unicode-range、变体字体。
+ * 范围：只做"页面内联的 data URI"，格式支持 ttf/otf（sfnt 原样）、woff（zlib 表）
+ * 与 woff2（阶段44，复用 Google woff2 + Brotli 解码器）。
+ * 不做：外部 url（要网络栈与缓存）、unicode-range、变体字体。
  * 遇到不支持的来源一律打一条 stderr 后跳过，绝不把坏字节塞给 stb_truetype。 */
 
 #include "font_face.h"
@@ -19,6 +20,8 @@
 #include <map>
 #include <string>
 #include <vector>
+
+#include <woff2/decode.h>
 
 /* puff.h 没有 extern "C" 守卫，但 puff.c 是按 C 编的，这里补上 */
 extern "C" {
@@ -257,6 +260,23 @@ bool woff_to_sfnt(const unsigned char *woff, size_t len, std::vector<unsigned ch
     return true;
 }
 
+/* 阶段44：WOFF2 → sfnt。用 Google woff2 的解码器（Brotli 由它内部调用），
+ * 不自己实现 woff2 的 glyf/loca 变换。上限 64 MB，防止压缩炸弹。 */
+bool woff2_to_sfnt(const unsigned char *data, size_t len, std::vector<unsigned char> &out)
+{
+    if(len < 4 || memcmp(data, "wOF2", 4) != 0) return false;
+
+    std::string decoded;
+    woff2::WOFF2StringOut writer(&decoded);
+    writer.SetMaxSize(64u * 1024u * 1024u);
+    if(!woff2::ConvertWOFF2ToTTF(reinterpret_cast<const uint8_t *>(data), len, &writer)) return false;
+    if(writer.Size() < 12) return false;
+
+    decoded.resize(writer.Size());
+    out.assign(decoded.begin(), decoded.end());
+    return true;
+}
+
 /* 从 `url(...)` 的值里取 data URI 的字节；返回 0=不是内联、1=成功、-1=不支持 */
 int data_uri_to_bytes(const std::string &url_value, std::vector<unsigned char> &bytes, std::string &kind)
 {
@@ -276,11 +296,8 @@ int data_uri_to_bytes(const std::string &url_value, std::vector<unsigned char> &
     if(semi != std::string::npos) subtype = subtype.substr(0, semi);
 
     if(subtype.find("woff2") != std::string::npos)
-    {
         kind = "woff2";
-        return -1;
-    }
-    if(subtype.find("woff") != std::string::npos)
+    else if(subtype.find("woff") != std::string::npos)
         kind = "woff";
     else if(subtype.find("ttf") != std::string::npos || subtype.find("truetype") != std::string::npos)
         kind = "ttf";
@@ -427,12 +444,19 @@ int font_face_scan_css(const char *css, size_t len)
             }
             if(rc < 0)
             {
-                report_skip(family, kind == "woff2" ? "woff2 需要 Brotli，未支持" : "data URI 解不开");
+                report_skip(family, kind == "woff2" ? "data URI 里的 woff2 为空或坏" : "data URI 解不开");
                 continue;
             }
 
             std::vector<unsigned char> sfnt;
-            if(kind == "woff")
+            if(kind == "woff2")
+            {
+                if(!woff2_to_sfnt(bytes.data(), bytes.size(), sfnt))
+                {
+                    report_skip(family, "woff2 解码失败");
+                    continue;
+                }
+            } else if(kind == "woff")
             {
                 if(!woff_to_sfnt(bytes.data(), bytes.size(), sfnt))
                 {

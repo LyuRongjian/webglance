@@ -1,5 +1,10 @@
 # 第三方依赖版本记录（规矩 R7：锁定版本、记录来源）
 
+> **依赖策略（2026-11-18 起）**：新增能力优先复用轻量、成熟、许可证兼容的开源实现，
+> 不再默认从头自研；只有找不到合适库、或集成成本明显高于收益时才自己写。
+> 便携包（zip）体积上限放宽到 **20 MB**，当前约 9 MB。新依赖必须记录来源、版本、
+> 许可证、编译后体积增量与选型理由。
+
 构建期不联网。**2026-11-14 起第三方源码改走 git 子模块**（`.gitmodules`，7 个），
 `stb` 与 `canvas_ity` 两个小件仍以文件入库（理由见文末「阶段16 收尾」一节）。
 阶段21 的多头文件库 SIMDe（v0.8.2）也以文件入库（`deps/simde`，469 个文件），
@@ -17,6 +22,8 @@
 | WAMR | `deps/wamr/` | https://github.com/bytecodealliance/wasm-micro-runtime | submodule @ `25bd7eb6`（tag `WAMR-2.4.5`） | 2026-11-16 | Apache-2.0 WITH LLVM-exception；阶段19 接入、阶段20 扩展为解释器 + FAST_INTERP + REF_TYPES，阶段21 再开 SIMD（SIMDe）与 GC；构建选项与补丁见文末「阶段19」「阶段20」「阶段21」 |
 | SIMDe | `deps/simde/` | https://github.com/simd-everywhere/simde | v0.8.2（vendored，删 `.git`/测试/CI） | 2026-11-17 | MIT；只保留 `simde/` 头文件、`COPYING`、`README.md`（469 文件、8,577,938 字节）；WAMR Fast 解释器在 Windows 上的 SIMD 实现靠它 |
 | puff | `deps/puff/` | https://github.com/madler/zlib（`contrib/puff/`，raw.githubusercontent.com） | 2.3（21 Jan 2013，文件入库） | 2026-11-17 | zlib 许可（Mark Adler）；`puff.c` 37,891 字节 + `puff.h` 1,415 字节；阶段25 用来把 Eruda 图标字体的 WOFF1 `GSUB` 表 inflate 回 sfnt（只吃裸 deflate，zlib 头由 `font_face.cpp` 自己剥） |
+| woff2 | `deps/woff2/` | https://github.com/google/woff2 | `master`（2026-11-18 浅克隆，文件入库） | 2026-11-18 | MIT；只保留 decoder 需要的 `include/woff2/decode.h`、`output.h` 与 `src/{table_tags,variable_length,woff2_common,woff2_dec,woff2_out}` 及头文件；不引入 encoder、CLI、测试 |
+| Brotli | `deps/woff2/brotli/` | https://github.com/google/brotli | submodule `db24a98aed38a16de78cc05ca15cdd8dc2a0d92d`（文件入库） | 2026-11-18 | MIT；只保留 `c/include/brotli` + `c/common` + `c/dec`，不编 `c/enc`、CLI、测试；供 woff2 解码使用。裁剪后 `deps/woff2` 共 49 文件、898,415 字节 |
 | stb_truetype.h | `deps/stb/` | https://github.com/nothings/stb | `master`（文件入库） | 2026-11-13 | Public Domain |
 | stb_image.h | `deps/stb/` | https://github.com/nothings/stb | `master`（文件入库） | 2026-11-13 | Public Domain |
 | stb_image_write.h | `deps/stb/` | https://github.com/nothings/stb | `master`（文件入库） | 2026-11-13 | 仅用于调试帧导出 |
@@ -1257,8 +1264,8 @@ zlib 许可，Mark Adler）。**没有**引入 zlib 本体：只用到 `puff()` 
 
 体积：`build\mini-ele.exe` 12,420,110 → **12,458,510** 字节（+38,400，占 15 MiB 的 79.2%）。
 
-边界：只支持内联 `data:` URI 的 ttf/otf/woff；**外部 `url()` 字体文件与 woff2（Brotli）
-明确不支持**（woff2 需要 Brotli 解码器，另立一片再说）。
+边界：只支持内联 `data:` URI 的 ttf/otf/woff；**阶段44 已补 woff2（Google woff2 + Brotli decoder）**；
+外部 `url()` 字体文件仍不支持（要接网络加载与缓存，另立一片）。
 
 ## 阶段26：Network 面板数据源（没有引入新第三方）
 
@@ -1457,3 +1464,23 @@ vendored 源码。`puff()` 仍只做一次性裸 deflate，gzip 头 / trailer �
 `build/dist` 46 文件 14,986,865 字节。
 
 > 注：本仓库的 `deps/litehtml` 是未初始化子模块（gitlink `5ab3370`）。阶段39 的 `web_color.cpp` / `css_properties.cpp` 改动在本地 vendored 工作树生效，构建与打包都使用这棵工作树；父仓库提交不包含这两文件的文件级 diff。
+
+## 阶段44（内联 WOFF2 字体）：引入 Google woff2 + Brotli decoder
+
+按 2026-11-18 的依赖策略，woff2 不自己写 Brotli/glyf 变换，直接复用 Google `woff2` 的
+decoder（MIT）。只保留 `include/woff2`、`src` 里 decoder 需要的 5 个实现文件，以及
+Brotli 的 `c/include`、`c/common`、`c/dec`；`c/enc`、CLI、测试全部裁掉。
+`CMakeLists.txt` 新增 `brotlidec` 与 `woff2dec` 两个静态库，链进 `webglance_engine`、
+`webglance` 与 `webglance_embed`。`src/font_face.cpp` 的 `data_uri_to_bytes` 不再对
+woff2 提前返回 -1，新增 `woff2_to_sfnt()`，用 `WOFF2StringOut` 限 64 MB 防压缩炸弹。
+
+验收：本地 Roboto woff2（15,744 字节）内联进 `<style>` 后，stderr 出现
+`[font-face] 登记 robototest（woff2 36468 字节 → sfnt）`，640×200 截图字形正常；
+`--selftest-js`、`--selftest-ui`、`--selftest-tray` 均 exit 0。
+
+体积：`webglance.dll` 11,736,078 → **11,949,070** 字节（+212,992）；
+`webglance.exe` 12,753,422 → **12,965,390** 字节（+211,968）；
+便携包 zip 9,455,445 → **9,668,503** 字节（约 9.22 MB），仍低于 20 MB 上限。
+`deps/woff2` 裁剪后 49 文件、898,415 字节。
+
+边界：仍只处理内联 `data:` URI；外部 `url()` 字体没有接网络加载与缓存。

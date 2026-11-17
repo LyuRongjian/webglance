@@ -8,8 +8,8 @@ extern "C" {
 #endif
 
 /* 阶段25：@font-face 的最小实现。
- * 只认 `src: url(data:...;base64,...)`（页面内联字体），支持 ttf/otf 与 woff。
- * 外部 url、woff2（要 Brotli）都不在范围内，遇到会打一条 stderr 并跳过。
+ * 只认 `src: url(data:...;base64,...)`（页面内联字体），支持 ttf/otf、woff 与 woff2。
+ * 外部 url 不在范围内，遇到会打一条 stderr 并跳过。
  *
  * 用法：CSS 文本一到手就调 font_face_scan_css()；渲染层按 family 查
  * font_face_lookup()。登记会推进 generation，页面缓存靠它失效。 */

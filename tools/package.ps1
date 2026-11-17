@@ -143,7 +143,8 @@ MinGW 运行库，不需要额外分发 libwinpthread-1.dll / libstdc++-6.dll。
   - 安装目录带 .webglance-install 标记，安装器不会清空无标记的非空目录。
 
 已支持子集：Vue/React + 常见组件库后台页的布局/样式/图标/表单/XHR/图片（PNG/JPEG/
-SVG/WebP、data URI、http(s)）；cookie jar 与 document.cookie 统一（含 HttpOnly、302 逐跳、落盘）；
+SVG/WebP、data URI、http(s)）；内联 @font-face 的 ttf/otf/woff1/woff2；cookie jar 与
+document.cookie 统一（含 HttpOnly、302 逐跳、落盘）；
 WebAssembly（WAMR 解释器，validate/compile/instantiate、
 导出函数/内存、函数导入、SIMD、GC）；原生桥 webglance（兼容 miniEle 别名；openFile/saveFile/readFile/
 download/notify/openExternal/platform/version、窗口控制、window.open 一窗一进程）。
@@ -176,7 +177,9 @@ $licenseMap = @(
     @('deps\clay\LICENSE.md', 'clay-LICENSE.txt'),
     @('deps\nanosvg\LICENSE.txt', 'nanosvg-LICENSE.txt'),
     @('deps\wamr\LICENSE', 'WAMR-LICENSE.txt'),
-    @('deps\simde\COPYING', 'SIMDe-COPYING.txt')
+    @('deps\simde\COPYING', 'SIMDe-COPYING.txt'),
+    @('deps\woff2\LICENSE', 'woff2-LICENSE.txt'),
+    @('deps\woff2\brotli\LICENSE', 'brotli-LICENSE.txt')
 )
 foreach($m in $licenseMap) {
     $src = Join-Path $root $m[0]
@@ -272,6 +275,8 @@ webglance 第三方组件与许可证
                                           https://github.com/bytecodealliance/wasm-micro-runtime
 - SIMDe                MIT                 https://github.com/simd-everywhere/simde
 - puff 2.3 (inflate)   zlib                https://github.com/madler/zlib/tree/develop/contrib/puff
+- woff2 (decoder)      MIT                 https://github.com/google/woff2
+- Brotli (decoder)     MIT                 https://github.com/google/brotli
 - eruda                MIT                 https://github.com/liriliri/eruda
 - stb_image 等        Public Domain/MIT   https://github.com/nothings/stb
 

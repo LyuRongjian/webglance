@@ -42,6 +42,44 @@ set(LEXBOR_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
 set(LEXBOR_INSTALL_HEADERS OFF CACHE BOOL "" FORCE)
 add_subdirectory(deps/lexbor EXCLUDE_FROM_ALL)
 
+# --- Brotli / WOFF2（阶段44：@font-face 的 woff2 解码）---
+# 直接复用 Google woff2 的解码器，不自己实现 Brotli；只编 decoder，不编 encoder/tools。
+# Brotli 只取 c/common + c/dec，不引入 c/enc、CLI 和测试，避免把 60+ MB 的仓库全带进构建。
+add_library(brotlidec STATIC
+    deps/woff2/brotli/c/common/constants.c
+    deps/woff2/brotli/c/common/context.c
+    deps/woff2/brotli/c/common/dictionary.c
+    deps/woff2/brotli/c/common/platform.c
+    deps/woff2/brotli/c/common/shared_dictionary.c
+    deps/woff2/brotli/c/common/transform.c
+    deps/woff2/brotli/c/dec/bit_reader.c
+    deps/woff2/brotli/c/dec/decode.c
+    deps/woff2/brotli/c/dec/huffman.c
+    deps/woff2/brotli/c/dec/prefix.c
+    deps/woff2/brotli/c/dec/state.c
+    deps/woff2/brotli/c/dec/static_init.c
+)
+target_include_directories(brotlidec PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/woff2/brotli/c/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/woff2/brotli/c/common
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/woff2/brotli/c/dec
+)
+
+add_library(woff2dec STATIC
+    deps/woff2/src/table_tags.cc
+    deps/woff2/src/variable_length.cc
+    deps/woff2/src/woff2_common.cc
+    deps/woff2/src/woff2_dec.cc
+    deps/woff2/src/woff2_out.cc
+)
+target_include_directories(woff2dec PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/woff2/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/woff2/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/woff2/brotli/c/include
+)
+target_compile_definitions(woff2dec PRIVATE __STDC_FORMAT_MACROS FONT_COMPRESSION_BIN)
+target_link_libraries(woff2dec PRIVATE brotlidec)
+
 # ----------------------------------------------------------------------------
 # 主程序
 # ----------------------------------------------------------------------------
@@ -130,7 +168,7 @@ endif()
 # object library 不参与最终链接，但编译期同样需要 litehtml/lexbor/quickjs/wamr/SDL3
 # 的 usage requirements（include 路径与宏）。这一行以前由 exe 的 target_link_libraries 代劳，
 # 抽库后必须显式补回来。
-target_link_libraries(webglance_engine PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3)
+target_link_libraries(webglance_engine PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec)
 
 add_executable(webglance
     src/main.c
@@ -174,8 +212,8 @@ target_include_directories(webglance_embed PRIVATE
 )
 target_compile_definitions(webglance_embed PRIVATE WEBGLANCE_EMBED_EXPORTS)
 
-target_link_libraries(webglance PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3)
-target_link_libraries(webglance_embed PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3)
+target_link_libraries(webglance PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec)
+target_link_libraries(webglance_embed PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec)
 
 # 阶段43：最小宿主示例。它只 include include/webglance.h，用来证明 DLL + 子 HWND 路径。
 add_executable(webglance_embed_host samples/embed_host/main.cpp)
