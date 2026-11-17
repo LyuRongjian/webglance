@@ -4591,6 +4591,18 @@ size_t page_js_memory(page_t *p)
     return mini_ele::js_memory_bytes(p->js);
 }
 
+int page_eval(page_t *p, const char *code, char *out, int out_cap, char *err, int err_cap)
+{
+    if(!p || !p->js || !code || !code[0])
+    {
+        if(err && err_cap > 0) std::snprintf(err, (size_t) err_cap, "page or script is empty");
+        return -1;
+    }
+    return mini_ele::js_eval_global_capture(p->js, code, std::strlen(code), "host-eval", out, out_cap, err, err_cap)
+           ? 0
+           : -1;
+}
+
 int page_console_count(page_t *p)
 {
     if(!p || !p->js) return 0;

@@ -286,6 +286,11 @@ void js_diag_arm(double budget_ms);
  * 返回 true = 求值成功（异常已经打日志并进控制台环形缓冲）。
  * 为什么需要它：页面层只能拿到 js_engine，而 JS_Eval 原本只在 js_dom.cpp 内部用。 */
 bool js_eval_global(js_engine *engine, const char *code, size_t len, const char *name);
+
+/* 阶段43：宿主 `webglance_eval` 需要拿到表达式结果。out/err 由调用方给缓冲，
+ * 成功时 out 是 JS_ToCString 的文本（对象是 `[object Object]`），失败时 err 是异常文本。 */
+bool js_eval_global_capture(js_engine *engine, const char *code, size_t len, const char *name,
+                            char *out, int out_cap, char *err, int err_cap);
 } // namespace mini_ele
 
 #endif // WEBGLANCE_JS_DOM_H

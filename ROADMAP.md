@@ -18,11 +18,23 @@
 
 为什么先做：现在只能当独立 exe 用，不能真正替 WebView。
 
-- 稳定 C ABI（不透明句柄、C 结构、回调）；
-- 子 HWND 嵌入模式；
-- navigate / resize / eval / 事件回调 / 加载状态；
-- 示例宿主程序；
-- 明确 UI 线程约束和错误码。
+已落地（最小闭环）：
+
+- 引擎抽成 object library，`webglance.exe` 与 `webglance.dll` 共用；
+- 稳定 C ABI（不透明句柄、C 结构、回调），头文件 `include/webglance.h`；
+- 子 HWND 嵌入模式，内部 DIB + `BitBlt`，16ms 定时器驱动 `page_tick`；
+- `load_html` / `load_file` / `resize` / `eval` / `title` / `last_error` / `repaint`；
+- 加载、标题、console、导航意图、新标签、错误事件回调；
+- 示例宿主 `samples/embed_host`，带 `--selftest` 与 `--capture`；
+- 自检：正文 775 字符、`1+1=2`、异常返回 -1、缩放 800x600、内存 HTML 标题/正文；
+- 抓图 `docs/evidence/embed-host.png` 证明 DLL 子窗口真的绘制了页面。
+
+仍未完成：
+
+- HTTP/HTTPS 文档加载、重定向、charset 转换、相对资源基址还没有接进宿主 API；
+- 输入/焦点只做了消息映射，没有宿主级自动化验收；
+- 没有 MSVC `.lib`；
+- 没有多实例/压力测试，没有进程隔离。
 
 验收：一个最小 Win32 宿主把 webglance 嵌进自己的窗口，加载本地 `index.html`，收到标题/加载/控制台事件，并能执行一段 JS 改页面文本。
 

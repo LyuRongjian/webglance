@@ -22,7 +22,7 @@ $env:PATH = "$mingwBin;" + $env:PATH
 
 Push-Location $root
 try {
-    cmake -S $root -B (Join-Path $root "build") -G Ninja -DCMAKE_BUILD_TYPE=Release -DWEBGLANCE_WAMR_SIMD=ON -DWEBGLANCE_WAMR_GC=ON
+    cmake -S $root -B (Join-Path $root "build") -G Ninja -DCMAKE_BUILD_TYPE=Release -DWEBGLANCE_WAMR_SIMD=ON -DWEBGLANCE_WAMR_GC=ON -DCMAKE_C_COMPILER="$mingwBin\gcc.exe" -DCMAKE_CXX_COMPILER="$mingwBin\g++.exe"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     cmake --build (Join-Path $root "build")

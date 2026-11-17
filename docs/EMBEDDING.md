@@ -1,0 +1,133 @@
+# 宿主嵌入 API（阶段 1）
+
+目标：让 webglance 不再只是一个独立 exe，而是能被 Win32 宿主当 WebView 用。当前交付的是**最小闭环**，不是完整 WebView2 对等物。
+
+## 产物
+
+构建后在 `build\`：
+
+| 文件 | 用途 |
+|---|---|
+| `webglance.dll` | 嵌入运行时；导出 `include/webglance.h` 里的 C ABI |
+| `webglance.dll.a` | MinGW 导入库；宿主链接 `-lwebglance` 用 |
+| `include\webglance.h` | 公开头文件，不依赖 Windows 头 |
+| `webglance_embed_host.exe` | 最小示例宿主，同时带 `--selftest` / `--capture` |
+| `webglance.exe` | 原来的独立浏览器壳；和 DLL 共用同一套引擎对象文件 |
+
+DLL 已静态收掉 MinGW 运行库，只依赖 Windows 系统 DLL；不需要额外分发 `libwinpthread-1.dll` / `libstdc++-6.dll`。
+
+便携包里的布局：
+
+```text
+webglance-0.1.0-win64\
+  webglance.exe
+  index.html
+  embed\
+    webglance.dll
+    webglance.dll.a
+    webglance_embed_host.exe
+    include\webglance.h
+```
+
+宿主只需要 `embed\webglance.dll`、`embed\webglance.dll.a` 和 `embed\include\webglance.h`。示例宿主放在 `embed\` 是为了让 DLL 搜索路径自然命中同目录。
+
+## 最小接入
+
+```c
+#include "webglance.h"
+
+static void on_event(void *user, int type, int code, const char *text)
+{
+    /* UI 线程回调；text 只在下一次回调前有效。 */
+}
+
+HWND parent = ...; /* 宿主自己的窗口 */
+webglance_options opt = {0};
+opt.width = 1000;
+opt.height = 700;
+
+webglance_t *w = webglance_create(parent, &opt, on_event, NULL);
+webglance_load_file(w, "C:\\path\\to\\index.html");
+```
+
+子窗口由 DLL 创建，父窗口只需要正常跑消息循环；尺寸变化时调用 `webglance_resize`，或者让示例宿主那样在 `WM_SIZE` 里转发。
+
+MinGW 链接：
+
+```powershell
+g++ host.cpp -I include -L build -lwebglance -o host.exe
+```
+
+MSVC 目前没有生成 `.lib`；可以用 `LoadLibrary` + `GetProcAddress` 动态加载，或者后续补 `.def`/`.lib`。
+
+## API 一览
+
+| 函数 | 说明 |
+|---|---|
+| `webglance_create(parent, options, cb, user)` | 创建子 HWND + 页面；必须在父窗口所属 UI 线程调用 |
+| `webglance_destroy` | 销毁页面和子窗口 |
+| `webglance_hwnd` | 取内部子窗口，用于焦点/可见性控制 |
+| `webglance_load_html(html, base_dir, document_url)` | 加载内存 HTML；`base_dir` 解析相对资源，`document_url` 作为 `location.href` |
+| `webglance_load_file(path)` | 加载 UTF-8 本地文件；路径本身也按 UTF-8 解释，内部用 `_wfopen`，支持中文/非 ASCII 路径；自动取文件目录做 `base_dir`，生成 `file:///` URL |
+| `webglance_resize(w, h)` | 改子窗口和页面视口 |
+| `webglance_tick(now_ms)` | 手动推一帧；子窗口自带 16ms 定时器，普通宿主不用调 |
+| `webglance_eval(code, out, cap, err, cap)` | 在页面全局作用域求值；成功 0、异常 -1 |
+| `webglance_title` | 当前页面标题（内部指针，下一次 load 后失效） |
+| `webglance_last_error` | 最近一次加载/宿主错误 |
+| `webglance_repaint` | 请求整窗重绘 |
+
+事件：
+
+| 事件 | code | text |
+|---|---|---|
+| `LOAD_STARTED` | 0 | URL / 路径 |
+| `LOAD_FINISHED` | 0 成功 / -1 失败 | 错误说明 |
+| `TITLE_CHANGED` | 0 | 新标题 |
+| `CONSOLE` | 0 log / 1 warn / 2 error | 一行 |
+| `NAVIGATION` | 1 replace / 2 reload | URL |
+| `NEW_TAB` | 0 | URL |
+| `ERROR` | -1 | 宿主级错误 |
+
+`NAVIGATION` / `NEW_TAB` 只是**页面意图**，不会自动跳转；宿主收到后自己决定是重建页面、开新窗口还是忽略。这是阶段 1 的刻意选择，避免把浏览器导航策略塞进 DLL。
+
+## 线程与生命周期
+
+- 单进程、单 UI 线程。页面、子窗口、回调都在创建它的线程上。
+- 不要在回调里做阻塞等待；页面正在渲染/重建，重入容易把状态搅乱。
+- `webglance_destroy` 之后句柄不可再用；宿主父窗口销毁前应先调它。
+- `webglance_eval` 是轻量探针，不是 CDP：对象结果是 `[object Object]`，DOM 对象不能结构化返回。
+- `webglance_load_file` 目前只读 UTF-8 **文件内容**；GBK 等编码需要宿主先转成 UTF-8，或者等后续把主程序的 charset 读取逻辑抽出来。路径参数始终是 UTF-8，示例宿主用 `CommandLineToArgvW` 接收宽字符命令行再转 UTF-8，避免中文路径被 ANSI 截断。
+
+## 验收
+
+在 `build\` 目录：
+
+```powershell
+.\webglance_embed_host.exe --selftest index.html
+```
+
+当前通过项：
+
+- 子 HWND 创建成功；
+- 本地 `index.html` 加载成功；
+- `document.body.textContent.length = 775`；
+- `1+1` 求值返回 `2`；
+- `throw new Error('embed-boom')` 返回 -1 且 err 非空；
+- `webglance_resize(800,600)` 后 `documentElement.clientWidth/Height = 800x600`；
+- `webglance_load_html` 加载内存页，标题/正文都能读回。
+
+抓图：
+
+```powershell
+.\webglance_embed_host.exe --capture index.html _embed.bmp
+```
+
+`WM_PRINTCLIENT` 会把子窗口当前帧画到 DIB，示例宿主保存 BMP。`docs/evidence/embed-host.png` 是这次验收的 PNG 版本，能看到标题、正文、圆角卡片和彩色边框。
+
+## 尚未做
+
+- HTTP/HTTPS 文档加载、重定向、charset 转换、相对资源基址还没有接到宿主 API；`load_file` 只覆盖本地 UTF-8。
+- 没有 MSVC `.lib`、没有自动化输入/焦点测试、没有多实例压力测试。
+- 没有进程隔离/沙箱；内容按可信或半可信处理。
+- `window.open`、`postMessage`、cookie 统一 jar 等仍是后续阶段。
+- 宿主没有拿到滚动条/光标形状之外的可访问性信息；需要更多宿主控制时再加 API，而不是把内部结构暴露出去。

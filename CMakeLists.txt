@@ -88,8 +88,9 @@ add_custom_command(
     VERBATIM
 )
 
-add_executable(webglance
-    src/main.c
+# 阶段43：引擎抽成 object library，exe 与 webglance.dll 共用同一批对象文件。
+# 以前所有源码只编进一个 exe，宿主无法链接；现在宿主只要 webglance.dll + webglance.h。
+set(WEBGLANCE_ENGINE_SOURCES
     src/page_litehtml.cpp
     src/lexbor_bridge.cpp
     src/js_dom.cpp
@@ -102,18 +103,17 @@ add_executable(webglance
     src/storage_win.cpp
     src/net_win.cpp
     src/wasm_host.cpp
-    src/ui_shell.c
     src/tray.c
     src/tray_icon.c
     src/eruda_asset.cpp
-    src/crash.cpp
     src/logsink.cpp
     deps/puff/puff.c
-    ${ERUDA_OBJ}
 )
 
+add_library(webglance_engine OBJECT ${WEBGLANCE_ENGINE_SOURCES})
+
 # deps/canvas_ity：阶段14 的单头文件 Canvas2D（ISC 许可，逐字节原样引入，规矩 R1）
-target_include_directories(webglance PRIVATE
+target_include_directories(webglance_engine PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/olive.c
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/stb
@@ -123,15 +123,71 @@ target_include_directories(webglance PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/puff
 )
 if(WEBGLANCE_WAMR_GC)
-    target_compile_definitions(webglance PRIVATE WASM_ENABLE_GC=1)
+    target_compile_definitions(webglance_engine PRIVATE WASM_ENABLE_GC=1)
 endif()
 
+# object library 不参与最终链接，但编译期同样需要 litehtml/lexbor/quickjs/wamr/SDL3
+# 的 usage requirements（include 路径与宏）。这一行以前由 exe 的 target_link_libraries 代劳，
+# 抽库后必须显式补回来。
+target_link_libraries(webglance_engine PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3)
+
+add_executable(webglance
+    src/main.c
+    src/ui_shell.c
+    src/crash.cpp
+    ${ERUDA_OBJ}
+    $<TARGET_OBJECTS:webglance_engine>
+)
+
+target_include_directories(webglance PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/olive.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/stb
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/clay
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/canvas_ity
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/nanosvg
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/puff
+)
+
+# 阶段43：宿主 DLL。对外只有 include/webglance.h 里的 C ABI；内部仍是同一套 page_t。
+add_library(webglance_embed SHARED
+    src/host_api.cpp
+    ${ERUDA_OBJ}
+    $<TARGET_OBJECTS:webglance_engine>
+)
+set_target_properties(webglance_embed PROPERTIES
+    OUTPUT_NAME "webglance"
+    PREFIX ""
+    IMPORT_PREFIX ""
+)
+target_include_directories(webglance_embed PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/olive.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/stb
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/clay
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/canvas_ity
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/nanosvg
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/puff
+)
+target_compile_definitions(webglance_embed PRIVATE WEBGLANCE_EMBED_EXPORTS)
+
 target_link_libraries(webglance PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3)
+target_link_libraries(webglance_embed PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3)
+
+# 阶段43：最小宿主示例。它只 include include/webglance.h，用来证明 DLL + 子 HWND 路径。
+add_executable(webglance_embed_host samples/embed_host/main.cpp)
+target_include_directories(webglance_embed_host PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(webglance_embed_host PRIVATE webglance_embed user32 shell32)
 
 # 阶段5 托盘：只用系统 DLL（user32 早就链了，这里补 shell32 的 Shell_NotifyIcon）
 # psapi：只给 --churn 诊断读 WorkingSetSize 用（GetProcessMemoryInfo）
 if(WIN32)
     target_link_libraries(webglance PRIVATE shell32 user32 psapi winhttp windowscodecs ole32 comdlg32 ws2_32 dbghelp)
+    target_link_libraries(webglance_embed PRIVATE shell32 user32 psapi winhttp windowscodecs ole32 comdlg32 ws2_32)
     # 阶段27：给崩溃报告留一份链接期符号表（exe 本身不带符号，靠这张 map 把
     # `webglance.exe+0x偏移` 翻成函数名；工具见 tools\crash_symbolize.ps1）
     target_link_options(webglance PRIVATE "-Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/webglance.map")
@@ -141,6 +197,13 @@ endif()
 if(MINGW)
     target_compile_options(webglance PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(webglance PRIVATE -static -static-libgcc -static-libstdc++ -Wl,--gc-sections)
+    target_compile_options(webglance_embed PRIVATE -ffunction-sections -fdata-sections)
+    # DLL 也走 -static：只改变静态库选择，仍然输出 shared library。
+    # 不加的话会漏出 libwinpthread-1.dll 依赖，宿主加载即 0xC0000135。
+    target_link_options(webglance_embed PRIVATE -static -static-libgcc -static-libstdc++ -Wl,--gc-sections)
+    # 示例宿主也要能单独拷走运行，不依赖 libstdc++-6.dll / libgcc_s_seh-1.dll。
+    target_compile_options(webglance_embed_host PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(webglance_embed_host PRIVATE -static -static-libgcc -static-libstdc++ -Wl,--gc-sections)
 endif()
 
 # 构建后 strip，进一步压缩体积（Release 才有意义）
@@ -149,6 +212,10 @@ if(MINGW AND CMAKE_BUILD_TYPE STREQUAL "Release")
     if(STRIP_EXECUTABLE)
         add_custom_command(TARGET webglance POST_BUILD
             COMMAND ${STRIP_EXECUTABLE} --strip-all $<TARGET_FILE:webglance>)
+        add_custom_command(TARGET webglance_embed POST_BUILD
+            COMMAND ${STRIP_EXECUTABLE} --strip-all $<TARGET_FILE:webglance_embed>)
+        add_custom_command(TARGET webglance_embed_host POST_BUILD
+            COMMAND ${STRIP_EXECUTABLE} --strip-all $<TARGET_FILE:webglance_embed_host>)
     endif()
 endif()
 

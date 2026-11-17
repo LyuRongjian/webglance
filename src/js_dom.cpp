@@ -11966,9 +11966,16 @@ bool js_run_document_scripts(js_engine* engine)
 /* 阶段24：在全局作用域求值一段源码（DevTools 注入 eruda.js）。语义与页面脚本一致：
  * 例外打日志 + 进控制台环形缓冲，求值完把微任务跑一次（eruda.init 里有 Promise 链）。
  * 返回 true 只表示"没有抛异常"，返回值的 JS 对象一律丢掉。 */
-bool js_eval_global(js_engine* engine, const char* code, size_t len, const char* name)
+bool js_eval_global_capture(js_engine* engine, const char* code, size_t len, const char* name,
+                            char* out, int out_cap, char* err, int err_cap)
 {
-    if(!engine || !engine->ctx || !code || len == 0) return false;
+    if(out && out_cap > 0) out[0] = '\0';
+    if(err && err_cap > 0) err[0] = '\0';
+    if(!engine || !engine->ctx || !code || len == 0)
+    {
+        if(err && err_cap > 0) std::snprintf(err, (size_t) err_cap, "empty script or engine");
+        return false;
+    }
     g_engine       = engine;
     engine->dirty  = false;
     JSContext* ctx = engine->ctx;
@@ -11979,13 +11986,29 @@ bool js_eval_global(js_engine* engine, const char* code, size_t len, const char*
         std::string detail    = js_exception_text(ctx, exception);
         std::fprintf(stderr, "[js] %s 求值出错：%s\n", name ? name : "<eval>", detail.c_str());
         console_push(engine, 2, "[devtools] 求值出错：" + detail);
+        if(err && err_cap > 0)
+            std::snprintf(err, (size_t) err_cap, "%s", detail.c_str());
         JS_FreeValue(ctx, exception);
         JS_FreeValue(ctx, result);
         return false;
     }
+    if(out && out_cap > 0)
+    {
+        const char* text = JS_ToCString(ctx, result);
+        if(text)
+        {
+            std::snprintf(out, (size_t) out_cap, "%s", text);
+            JS_FreeCString(ctx, text);
+        }
+    }
     JS_FreeValue(ctx, result);
     drain_microtasks(engine);
     return true;
+}
+
+bool js_eval_global(js_engine* engine, const char* code, size_t len, const char* name)
+{
+    return js_eval_global_capture(engine, code, len, name, nullptr, 0, nullptr, 0);
 }
 
 /* 阶段12 第三片：页面层改了 DOM（输入框打字）时把标记置起来。

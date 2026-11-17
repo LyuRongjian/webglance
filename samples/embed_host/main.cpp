@@ -1,0 +1,389 @@
+/*
+ * webglance 嵌入宿主示例。
+ *
+ * 普通运行：显示一个父窗口，把 webglance.dll 创建的子窗口铺满客户区，并加载 index.html。
+ * --selftest：不显示窗口，加载页面、跑一小段消息循环、读标题并执行 document.title，成功退出 0。
+ *
+ * 这个文件只依赖 include/webglance.h 的 C ABI；它证明“外部宿主 + DLL + 子 HWND”这条路径，
+ * 不是 webglance.exe 自己启动的浏览器窗口。
+ */
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <shellapi.h>
+
+#include "webglance.h"
+
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+static std::string utf8_from_wide(const wchar_t *text)
+{
+    if(!text || !text[0]) return std::string();
+    int len = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+    if(len <= 0) return std::string();
+    std::string out((size_t) len, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text, -1, out.data(), len, nullptr, nullptr);
+    out.resize((size_t) len - 1);
+    return out;
+}
+
+static std::wstring wide_from_utf8(const std::string &text)
+{
+    if(text.empty()) return std::wstring();
+    int len = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
+    if(len <= 0) return std::wstring();
+    std::wstring out((size_t) len, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, out.data(), len);
+    out.resize((size_t) len - 1);
+    return out;
+}
+
+static std::string absolute_path_utf8(const std::string &path)
+{
+    std::wstring wide = wide_from_utf8(path);
+    wchar_t full[1024];
+    DWORD n = GetFullPathNameW(wide.c_str(), (DWORD) (sizeof(full) / sizeof(full[0])), full, nullptr);
+    return n > 0 ? utf8_from_wide(full) : path;
+}
+
+static webglance_t *g_page = nullptr;
+static int           g_selftest = 0;
+
+static void on_event(void *user, int type, int code, const char *text)
+{
+    (void) user;
+    const char *name = "?";
+    switch(type)
+    {
+    case WEBGLANCE_EVENT_LOAD_STARTED: name = "load-start"; break;
+    case WEBGLANCE_EVENT_LOAD_FINISHED: name = "load-finish"; break;
+    case WEBGLANCE_EVENT_TITLE_CHANGED: name = "title"; break;
+    case WEBGLANCE_EVENT_CONSOLE: name = "console"; break;
+    case WEBGLANCE_EVENT_NAVIGATION: name = "navigate"; break;
+    case WEBGLANCE_EVENT_NEW_TAB: name = "new-tab"; break;
+    case WEBGLANCE_EVENT_ERROR: name = "error"; break;
+    default: break;
+    }
+    std::fprintf(stderr, "[host] %s code=%d %s\n", name, code, text ? text : "");
+}
+
+static LRESULT CALLBACK host_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    switch(msg)
+    {
+    case WM_SIZE:
+        if(g_page && wparam != SIZE_MINIMIZED)
+            webglance_resize(g_page, LOWORD(lparam), HIWORD(lparam));
+        return 0;
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+static HWND make_parent(int width, int height, int visible)
+{
+    WNDCLASSEXW wc;
+    std::memset(&wc, 0, sizeof(wc));
+    wc.cbSize        = sizeof(wc);
+    wc.lpfnWndProc   = host_proc;
+    wc.hInstance     = GetModuleHandleW(nullptr);
+    wc.hCursor       = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH) (COLOR_WINDOW + 1);
+    wc.lpszClassName = L"WebGlanceEmbedHost";
+    RegisterClassExW(&wc);
+
+    DWORD style = WS_OVERLAPPEDWINDOW;
+    if(!visible) style = WS_POPUP;
+    RECT rc = {0, 0, width, height};
+    AdjustWindowRect(&rc, style, FALSE);
+    return CreateWindowExW(0, wc.lpszClassName, L"webglance embed host", style,
+                           80, 80, rc.right - rc.left, rc.bottom - rc.top,
+                           nullptr, nullptr, wc.hInstance, nullptr);
+}
+
+static void pump_for(DWORD ms)
+{
+    DWORD end = GetTickCount() + ms;
+    while(GetTickCount() < end)
+    {
+        MSG msg;
+        while(PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+        {
+            if(msg.message == WM_QUIT) return;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        Sleep(1);
+    }
+}
+
+#pragma pack(push, 1)
+struct BmpFileHeader
+{
+    uint16_t type;
+    uint32_t size;
+    uint16_t reserved1;
+    uint16_t reserved2;
+    uint32_t off_bits;
+};
+struct BmpInfoHeader
+{
+    uint32_t size;
+    int32_t  width;
+    int32_t  height;
+    uint16_t planes;
+    uint16_t bit_count;
+    uint32_t compression;
+    uint32_t size_image;
+    int32_t  x_pels;
+    int32_t  y_pels;
+    uint32_t clr_used;
+    uint32_t clr_important;
+};
+#pragma pack(pop)
+
+static bool save_bmp(const char *path, int width, int height, const uint32_t *pixels)
+{
+    FILE *f = _wfopen(wide_from_utf8(path).c_str(), L"wb");
+    if(!f) return false;
+    BmpFileHeader fh = {0x4D42, 0, 0, 0, 54};
+    BmpInfoHeader ih = {40, width, height, 1, 32, 0, (uint32_t) (width * height * 4), 2835, 2835, 0, 0};
+    fh.size = 54 + ih.size_image;
+    fwrite(&fh, sizeof(fh), 1, f);
+    fwrite(&ih, sizeof(ih), 1, f);
+    /* BMP 默认 bottom-up；DIB 是 top-down，所以倒着写行。 */
+    for(int y = height - 1; y >= 0; y--)
+        fwrite(pixels + (size_t) y * width, sizeof(uint32_t), (size_t) width, f);
+    fclose(f);
+    return true;
+}
+
+static int run_capture(const char *path, const char *out_path)
+{
+    HWND parent = make_parent(1000, 700, 0);
+    if(!parent) return 2;
+
+    webglance_options opts;
+    std::memset(&opts, 0, sizeof(opts));
+    opts.width  = 1000;
+    opts.height = 700;
+    opts.background = 0xFFFFFFFFu;
+
+    g_page = webglance_create(parent, &opts, on_event, nullptr);
+    if(!g_page) return 3;
+    if(webglance_load_file(g_page, path) != 0) return 4;
+    pump_for(1200);
+
+    HWND child = (HWND) webglance_hwnd(g_page);
+    webglance_repaint(g_page);
+    pump_for(100);
+
+    RECT rc;
+    GetClientRect(child, &rc);
+    int width = rc.right - rc.left;
+    int height = rc.bottom - rc.top;
+
+    HDC screen = GetDC(child);
+    HDC mem = CreateCompatibleDC(screen);
+    BITMAPINFO bi;
+    std::memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth       = width;
+    bi.bmiHeader.biHeight      = -height;
+    bi.bmiHeader.biPlanes      = 1;
+    bi.bmiHeader.biBitCount    = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    void *bits = nullptr;
+    HBITMAP dib = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ old = SelectObject(mem, dib);
+    SendMessageW(child, WM_PRINTCLIENT, (WPARAM) mem, PRF_CLIENT);
+
+    bool saved = save_bmp(out_path, width, height, reinterpret_cast<const uint32_t *>(bits));
+    SelectObject(mem, old);
+    DeleteObject(dib);
+    DeleteDC(mem);
+    ReleaseDC(child, screen);
+
+    std::printf("capture=%s width=%d height=%d saved=%d\n", out_path, width, height, saved ? 1 : 0);
+    webglance_destroy(g_page);
+    g_page = nullptr;
+    DestroyWindow(parent);
+    return saved ? 0 : 6;
+}
+
+static int run_selftest(const char *path)
+{
+    HWND parent = make_parent(1000, 700, 0);
+    if(!parent)
+    {
+        std::fprintf(stderr, "[host] selftest: parent window failed\n");
+        return 2;
+    }
+
+    webglance_options opts;
+    std::memset(&opts, 0, sizeof(opts));
+    opts.width  = 1000;
+    opts.height = 700;
+    opts.background = 0xFFFFFFFFu;
+
+    g_page = webglance_create(parent, &opts, on_event, nullptr);
+    if(!g_page)
+    {
+        std::fprintf(stderr, "[host] selftest: webglance_create failed\n");
+        DestroyWindow(parent);
+        return 3;
+    }
+
+    if(webglance_load_file(g_page, path) != 0)
+    {
+        std::fprintf(stderr, "[host] selftest: load failed: %s\n", webglance_last_error(g_page));
+        webglance_destroy(g_page);
+        DestroyWindow(parent);
+        return 4;
+    }
+
+    pump_for(1200);
+
+    const char *title = webglance_title(g_page);
+    char        result[512] = {0};
+    char        error[512] = {0};
+    int         eval_ok = webglance_eval(g_page,
+        "JSON.stringify({title:document.title||'',body:(document.body?document.body.textContent.length:0)})",
+        result, (int) sizeof(result), error, (int) sizeof(error));
+    std::printf("title=%s\n", title ? title : "");
+    std::printf("eval=%s\n", eval_ok == 0 ? result : error);
+    std::printf("child=%p\n", webglance_hwnd(g_page));
+
+    /* build/index.html 没有 <title>，标题为空是正常的；必须有非空正文，才能证明
+     * HTML 已解析、DOM 已建立、QuickJS 能读到 document.body。 */
+    int body_ok = eval_ok == 0 && result[0] && std::strstr(result, "\"body\":0") == nullptr;
+    int ok = body_ok ? 0 : 5;
+    std::printf("check body-text=%s\n", body_ok ? "ok" : "FAIL");
+
+    /* 求值返回值：数字必须能拿回来。 */
+    char num[64] = {0};
+    char nerr[256] = {0};
+    int  num_ok = webglance_eval(g_page, "1+1", num, (int) sizeof(num), nerr, (int) sizeof(nerr));
+    int  num_good = (num_ok == 0 && std::strcmp(num, "2") == 0);
+    std::printf("check eval-number=%s (%s)\n", num_good ? "ok" : "FAIL", num_ok == 0 ? num : nerr);
+    if(!num_good) ok = 5;
+
+    /* 异常必须返回 -1 且 err 非空，不能被吞成空字符串。 */
+    char throw_err[256] = {0};
+    int  throw_rc = webglance_eval(g_page, "throw new Error('embed-boom')", nullptr, 0,
+                                   throw_err, (int) sizeof(throw_err));
+    int  throw_good = (throw_rc == -1 && throw_err[0]);
+    std::printf("check eval-error=%s (%s)\n", throw_good ? "ok" : "FAIL", throw_err);
+    if(!throw_good) ok = 5;
+
+    /* 缩放后页面视口必须跟着变。 */
+    webglance_resize(g_page, 800, 600);
+    pump_for(60);
+    char dims[128] = {0};
+    char derr[256] = {0};
+    int  dim_rc = webglance_eval(g_page,
+        "document.documentElement.clientWidth+'x'+document.documentElement.clientHeight",
+        dims, (int) sizeof(dims), derr, (int) sizeof(derr));
+    int  dim_good = (dim_rc == 0 && std::strcmp(dims, "800x600") == 0);
+    std::printf("check resize=%s (%s)\n", dim_good ? "ok" : "FAIL", dim_rc == 0 ? dims : derr);
+    if(!dim_good) ok = 5;
+
+    /* 内存 HTML + 标题必须走同一条页面路径。 */
+    const char *inline_html =
+        "<!doctype html><html><head><title>inline-title</title></head>"
+        "<body><p id=\"x\">inline-body</p></body></html>";
+    int inline_rc = webglance_load_html(g_page, inline_html, nullptr, "https://embed.test/inline");
+    pump_for(120);
+    char inline_title[128] = {0};
+    char inline_body[128] = {0};
+    char ierr[256] = {0};
+    int  inline_eval = webglance_eval(g_page, "document.getElementById('x').textContent",
+                                      inline_body, (int) sizeof(inline_body), ierr, (int) sizeof(ierr));
+    std::snprintf(inline_title, sizeof(inline_title), "%s", webglance_title(g_page));
+    int inline_good = (inline_rc == 0 && std::strcmp(inline_title, "inline-title") == 0 &&
+                       inline_eval == 0 && std::strcmp(inline_body, "inline-body") == 0);
+    std::printf("check load-html=%s (title=%s body=%s)\n", inline_good ? "ok" : "FAIL",
+                inline_title, inline_eval == 0 ? inline_body : ierr);
+    if(!inline_good) ok = 5;
+
+    webglance_destroy(g_page);
+    g_page = nullptr;
+    DestroyWindow(parent);
+    return ok;
+}
+
+static std::vector<std::string> command_line_args()
+{
+    int argc = 0;
+    LPWSTR *wide = CommandLineToArgvW(GetCommandLineW(), &argc);
+    std::vector<std::string> args;
+    if(!wide) return args;
+    for(int i = 0; i < argc; i++) args.push_back(utf8_from_wide(wide[i]));
+    LocalFree(wide);
+    return args;
+}
+
+int main(int, char **)
+{
+    std::vector<std::string> args = command_line_args();
+    std::string path = "index.html";
+
+    if(args.size() >= 4 && args[1] == "--capture")
+    {
+        std::string full = absolute_path_utf8(args[2]);
+        return run_capture(full.c_str(), args[3].c_str());
+    }
+
+    if(args.size() >= 3 && args[1] == "--selftest")
+    {
+        g_selftest = 1;
+        path = args[2];
+    }
+    else if(args.size() >= 2 && args[1] == "--selftest")
+    {
+        g_selftest = 1;
+    }
+    else if(args.size() >= 2)
+    {
+        path = args[1];
+    }
+
+    path = absolute_path_utf8(path);
+    if(g_selftest) return run_selftest(path.c_str());
+
+    HWND parent = make_parent(1000, 700, 1);
+    if(!parent) return 2;
+
+    webglance_options opts;
+    std::memset(&opts, 0, sizeof(opts));
+    opts.width  = 1000;
+    opts.height = 700;
+    opts.background = 0xFFFFFFFFu;
+
+    g_page = webglance_create(parent, &opts, on_event, nullptr);
+    if(!g_page) return 3;
+    if(webglance_load_file(g_page, path.c_str()) != 0)
+        std::fprintf(stderr, "[host] load failed: %s\n", webglance_last_error(g_page));
+
+    ShowWindow(parent, SW_SHOW);
+    UpdateWindow(parent);
+
+    MSG msg;
+    while(GetMessageW(&msg, nullptr, 0, 0) > 0)
+    {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    webglance_destroy(g_page);
+    g_page = nullptr;
+    return 0;
+}

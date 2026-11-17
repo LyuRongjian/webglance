@@ -13,6 +13,7 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 
 - 基线：`mini-ele` 阶段 42（gzip 响应解压），源提交 `754895b`。
 - 首次构建：`build\webglance.exe`，约 11.99 MB。
+- 宿主嵌入：`build\webglance.dll` + `include\webglance.h` + `webglance_embed_host.exe` 最小闭环已落地；子 HWND 渲染、加载、求值、缩放、事件回调都有自检与抓图证据。
 - 三套自检：`--selftest-js`、`--selftest-ui`、`--selftest-tray`。
 - 已继承：HTML/CSS 布局与绘制、ESM、fetch/XHR、302/charset、gzip、CSS 变量/grid/flex、SVG 基础、Canvas 2D、WASM SIMD/GC、多标签、托盘、Eruda 面板、便携打包。
 
@@ -51,6 +52,17 @@ Set-Location .\build
 .\webglance.exe --selftest-tray
 ```
 
+嵌入宿主：
+
+```powershell
+Set-Location .\build
+.\webglance_embed_host.exe index.html
+.\webglance_embed_host.exe --selftest index.html
+.\webglance_embed_host.exe --capture index.html _embed.bmp
+```
+
+宿主只需要 `webglance.dll`、`webglance.dll.a` 和 `include\webglance.h`；C ABI、线程约束、事件和当前边界见 [docs/EMBEDDING.md](docs/EMBEDDING.md)。
+
 打包：
 
 ```powershell
@@ -63,14 +75,17 @@ Set-Location .\build
 
 ```text
 webglance/
-  src/                引擎与 Win32 外壳
+  src/                引擎与 Win32 外壳，以及 host_api.cpp（嵌入 DLL）
+  include/            webglance.h（公开 C ABI）
+  samples/embed_host/ 最小宿主示例，带 --selftest / --capture
   deps/               vendored 第三方源码（litehtml/lexbor/quickjs/SDL3/...）
   tests/              页面夹具、验收脚本与三套自检入口
   tools/              打包、安装、崩溃符号化
   docs/
     COMPATIBILITY.md  兼容性分级与已知缺口
+    EMBEDDING.md      宿主接入、事件、线程与当前边界
     heritage/         继承自 mini-ele 的原始 README/架构/路线/准入记录
-  CMakeLists.txt      构建定义（目标 webglance）
+  CMakeLists.txt      构建定义（exe / object library / DLL / 示例宿主）
   build.ps1           一键构建
 ```
 
@@ -80,7 +95,7 @@ webglance/
 
 当前最重要的不是继续补零散 CSS，而是把“能替代 WebView”这件事补成产品能力：
 
-1. 稳定的嵌入 API（C ABI / 子窗口 / 导航 / 尺寸 / JS 求值 / 事件回调）；
+1. 嵌入 API 第二阶段：HTTP/HTTPS 导航与 charset、输入/焦点验收、MSVC `.lib`；
 2. HTTP cookie 与 `document.cookie` 统一，并跨进程持久化；
 3. woff2 / 外部字体、WebSocket、CORS 等主流站点高频缺口；
 4. `window.open` / `postMessage` 的窗口与消息桥；

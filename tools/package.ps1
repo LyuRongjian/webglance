@@ -6,6 +6,9 @@
   产物：
     build\dist\webglance.exe
     build\dist\index.html
+    build\dist\embed\webglance.dll
+    build\dist\embed\include\webglance.h
+    build\dist\embed\webglance_embed_host.exe
     build\dist\app\pure-admin\...
     build\dist\README.txt
     build\webglance-0.1.0-win64.zip
@@ -19,6 +22,10 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $root "build"
 $exe = Join-Path $build "webglance.exe"
+$dll = Join-Path $build "webglance.dll"
+$implib = Join-Path $build "webglance.dll.a"
+$embedHost = Join-Path $build "webglance_embed_host.exe"
+$embedHeader = Join-Path $root "include\webglance.h"
 $stage = if ([System.IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $root $OutDir }
 $version = "0.1.0"
 # Windows PowerShell 5.1 没有 utf8BOM 枚举；UTF8 在 5.1 本身就带 BOM，pwsh 7 用 utf8BOM。
@@ -44,6 +51,20 @@ New-Item -ItemType Directory -Path (Join-Path $stage "app") | Out-Null
 
 Copy-Item -LiteralPath $exe -Destination (Join-Path $stage "webglance.exe")
 Copy-Item -LiteralPath (Join-Path $root "index.html") -Destination (Join-Path $stage "index.html")
+
+# 阶段43：嵌入运行时随包分发。DLL、MinGW 导入库、公开头文件和最小示例宿主放在 embed\。
+if (-not (Test-Path -LiteralPath $dll)) { throw "找不到 $dll，先构建 webglance_embed" }
+if (-not (Test-Path -LiteralPath $embedHeader)) { throw "找不到 $embedHeader" }
+$embedDir = Join-Path $stage "embed"
+New-Item -ItemType Directory -Path (Join-Path $embedDir "include") -Force | Out-Null
+Copy-Item -LiteralPath $dll -Destination (Join-Path $embedDir "webglance.dll")
+Copy-Item -LiteralPath $embedHeader -Destination (Join-Path $embedDir "include\webglance.h")
+if (Test-Path -LiteralPath $implib) {
+    Copy-Item -LiteralPath $implib -Destination (Join-Path $embedDir "webglance.dll.a")
+}
+if (Test-Path -LiteralPath $embedHost) {
+    Copy-Item -LiteralPath $embedHost -Destination (Join-Path $embedDir "webglance_embed_host.exe")
+}
 
 $pure = Join-Path $root "tests\corpus\pure-admin-thin\dist"
 if (Test-Path -LiteralPath $pure) {
@@ -86,6 +107,15 @@ webglance $version（Windows x64 便携版 / 未签名）
 
 演示页就是包内 index.html；需要看本地请求能力时，可先用任意静态服务器托管页面，
 再以 http:// 地址启动。
+
+宿主嵌入（阶段 1）：
+  embed\webglance.dll        嵌入运行时
+  embed\webglance.dll.a      MinGW 导入库
+  embed\include\webglance.h  公开 C ABI
+  embed\webglance_embed_host.exe --selftest ..\index.html
+  embed\webglance_embed_host.exe ..\index.html
+详细约定见包外 README/ARCHITECTURE 或项目 docs\EMBEDDING.md。DLL 已静态收掉
+MinGW 运行库，不需要额外分发 libwinpthread-1.dll / libstdc++-6.dll。
 
 分发说明：
   - 本包未做 Authenticode 签名，Windows SmartScreen 可能提示“未知发布者”；
@@ -208,8 +238,8 @@ SOFTWARE.
 webglance 第三方组件与许可证
 ==========================
 
-本包不包含完整源码，只包含编译后的 webglance.exe 与运行所需资源。
-下列组件编译进了 exe；许可证原文在 licenses\ 目录。
+本包不包含完整源码，只包含编译后的 webglance.exe、webglance.dll 与运行所需资源。
+下列组件编译进了 exe/DLL；许可证原文在 licenses\ 目录。
 
 - litehtml            BSD-3-Clause        https://github.com/litehtml/litehtml
 - Lexbor              Apache-2.0          https://github.com/lexbor/lexbor

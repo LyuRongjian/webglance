@@ -6,15 +6,17 @@ webglance 是“轻量 Web 运行时”，不是完整浏览器。它要在 Wind
 
 ```text
 宿主应用（C/C++/C#/Rust/Electron 替代外壳）
-        │  计划中的稳定 C ABI
+        │  webglance.dll + include/webglance.h（C ABI）
         ▼
-webglance 外壳（Win32 / SDL3 / 托盘 / 标签）
+webglance 嵌入层（host_api.cpp：子 HWND + DIB + 定时器/消息映射）
         │
         ├── page：litehtml 布局 + olive.c 光栅化
         │      └── Lexbor：HTML 解析 / DOM
         ├── JS：QuickJS + DOM/Web API 绑定
         ├── net：WinHTTP + gzip + cookie
         └── host 能力：Canvas 2D / SVG / WASM / 存储 / 日志 / 崩溃
+
+独立 webglance.exe：同一套引擎对象 + ui_shell/tray/多标签外壳
 ```
 
 ## 2. 继承关系
@@ -35,26 +37,38 @@ webglance 外壳（Win32 / SDL3 / 托盘 / 标签）
 
 这意味着一个页面脚本长时间占用 UI 线程会拖住整个外壳。嵌入到第三方应用前，需要明确这条约束；后续是否做进程隔离，是宿主 API 阶段的关键决策。
 
-## 4. 宿主接入（下一阶段）
+## 4. 宿主接入
 
-目前没有稳定的“被别的应用嵌入”接口，只有独立 exe。要替代 WebView，至少需要：
+阶段 1 已落地最小闭环：
 
 ```c
-webglance_t* webglance_create(HWND parent, const webglance_options_t*);
+webglance_t* webglance_create(void* parent_hwnd, const webglance_options*,
+                              webglance_event_cb, void* user);
 void         webglance_destroy(webglance_t*);
-int          webglance_navigate(webglance_t*, const char* url);
+int          webglance_load_html(webglance_t*, const char* html,
+                                 const char* base_dir, const char* document_url);
+int          webglance_load_file(webglance_t*, const char* path);
 int          webglance_resize(webglance_t*, int w, int h);
-int          webglance_eval(webglance_t*, const char* js, char** result);
-int          webglance_on_event(webglance_t*, webglance_event_cb, void*);
+int          webglance_eval(webglance_t*, const char* js,
+                            char* out, int out_cap, char* err, int err_cap);
 ```
 
-设计约束：
+实现要点：
 
-- 子窗口嵌入优先：宿主给父 HWND，webglance 不抢焦点、不创建独立顶层窗口；
-- 所有 API 只在 UI 线程调用，或提供明确的跨线程投递；
-- 导航、标题、加载状态、控制台错误、请求失败通过回调上报；
-- 先做进程内嵌入，再评估进程外隔离；进程外能隔离崩溃，但窗口嵌入、输入、焦点和 IPC 成本更高；
-- 不把内部 C++ 类型暴露给宿主，ABI 只用 C 结构和不透明指针。
+- 引擎源码抽成 CMake object library，`webglance.exe` 与 `webglance.dll` 共用同一批对象文件；不再维护两份编译。
+- DLL 内部创建子 HWND `WebGlance.Embed.Child`，用 32 位 top-down DIB 做帧缓冲；`page_render` / `page_render_dirty` 后 `BitBlt` 到子窗口。
+- 子窗口自带 16ms `WM_TIMER` 驱动 `page_tick`；宿主父窗口继续拥有自己的消息循环。
+- 鼠标 move/drag/leave/down/up/wheel、键盘、字符输入、Tab 焦点、光标形状都在 DLL 内映射到 `page_*`。
+- 回调上报加载、标题、console、导航意图、新标签、错误；`NAVIGATION` 不自动跳转，由宿主决策。
+- `webglance_eval` 走新增的 `js_eval_global_capture` / `page_eval`，返回字符串结果；对象只得到 `[object Object]`。
+
+边界：
+
+- 所有 API 必须和父窗口在同一个 UI 线程调用；
+- 先做进程内嵌入，进程外隔离后续再评估；
+- ABI 只用 C 结构和不透明指针，不暴露 C++ 类型；
+- `load_file` 只读 UTF-8；HTTP 导航、charset、重定向和相对资源基址仍是下一阶段。
+
 
 ## 5. 存储与网络
 
@@ -74,7 +88,10 @@ int          webglance_on_event(webglance_t*, webglance_event_cb, void*);
 
 ## 7. 构建与验收
 
-- 构建：`build.ps1`，CMake + Ninja + MinGW；目标 `webglance`，产物 `build\webglance.exe`。
+- 构建：`build.ps1`，CMake + Ninja + MinGW；`build.ps1` 显式传 `CMAKE_C_COMPILER` / `CMAKE_CXX_COMPILER`，优先项目内 `codeblocks-25.03mingw-nosetup\MinGW`，不再依赖已有 build 缓存。
+- 目标：`webglance.exe`（独立壳）与 `webglance.dll`（宿主嵌入），两者共用 `webglance_engine` object library；示例宿主 `webglance_embed_host.exe`。
 - 自检：`--selftest-js`、`--selftest-ui`、`--selftest-tray`，必须在 `build` 目录运行。
+- 嵌入自检：`webglance_embed_host.exe --selftest index.html`，覆盖加载、正文、求值、异常、缩放、内存 HTML。
+- 嵌入抓图：`webglance_embed_host.exe --capture index.html _embed.bmp`，走子窗口 `WM_PRINTCLIENT`。
 - 页面验收：`--html` + `--dump` 离屏截图；真窗口验收用 Win32 `PrintWindow`，避免依赖 CU 桌面切换。
-- 兼容性口径见 `docs/COMPATIBILITY.md`，阶段计划见 `ROADMAP.md`。
+- 兼容性口径见 `docs/COMPATIBILITY.md`，宿主接入细节见 `docs/EMBEDDING.md`，阶段计划见 `ROADMAP.md`。

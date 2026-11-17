@@ -186,6 +186,11 @@ int page_take_new_tab(page_t *p, char *url_out, int url_cap);
  * 只给 --churn 这类内存走势诊断用，产品路径不调。 */
 size_t page_js_memory(page_t *p);
 
+/* 阶段43：宿主侧求值。返回 0 = 成功、-1 = 脚本异常（异常文本写进 err）。
+ * out 是 JS_ToCString 的结果；对象只会得到 `[object Object]`，这是给宿主做轻量探针用的，
+ * 不是完整 CDP。 */
+int page_eval(page_t *p, const char *code, char *out, int out_cap, char *err, int err_cap);
+
 /* 阶段23 第一片：DevTools 控制台。页面里 console.* 与未捕获异常都进环形缓冲，
  * idx 从 0（最旧）开始；level：0 log/info、1 warn、2 error。返回 1 表示取到。 */
 int      page_console_count(page_t *p);
