@@ -2272,6 +2272,23 @@ static void insert_args_at(lxb_dom_node_t* parent, lxb_dom_node_t* ref, JSContex
     for(int i = 0; i < argc; i++)
     {
         lxb_dom_node_t* node = this_element(ctx, argv[i]);
+        if(!node)
+        {
+            /* append/prepend/before/after 也接受字符串：浏览器把非 Node 参数转成文本节点。
+             * null/undefined 忽略；转换抛异常就跳过这一项。 */
+            if(JS_IsNull(argv[i]) || JS_IsUndefined(argv[i])) continue;
+            size_t len = 0;
+            const char* text = JS_ToCStringLen(ctx, &len, argv[i]);
+            if(!text) continue;
+            if(len)
+            {
+                lxb_dom_text_t* t = lxb_dom_document_create_text_node(
+                    engine_document(), reinterpret_cast<const lxb_char_t*>(text), len);
+                if(t) dom_insert(parent, lxb_dom_interface_node(t), ref);
+            }
+            JS_FreeCString(ctx, text);
+            continue;
+        }
         if(!node || node == parent) continue;
         /* `el.prepend(el.firstChild)` / `before(x)` 里 x 已在目标位置：浏览器是空操作，
          * 这里若再 dom_insert 到自身之前，Lexbor 会把节点摘掉。 */
