@@ -1,0 +1,49 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>jit-regex-selector-wait</title>
+<script>window.__t0 = Date.now();</script>
+</head>
+<body>
+<div id="out">running</div>
+<div id="host"></div>
+<script>
+/* 1200 个平铺元素：class 查询要扫全树，id 查询命中中段。 */
+var host = document.getElementById('host');
+for (var i = 0; i < 1200; i = i + 1) {
+  var d = document.createElement('div');
+  d.className = (i % 2 === 0) ? 'x' : 'x y';
+  d.id = 'n' + i;
+  d.textContent = 'node-' + i;
+  host.appendChild(d);
+}
+
+/* 正则：一个字面量字符类 + 一个锚点正则，重复执行。 */
+var text = '';
+for (var j = 0; j < 200; j = j + 1) text = text + 'abcabcabcabcabcabcabc';
+var re1 = /[a-c]+/;
+var re2 = /^abc$/;
+var t0 = Date.now();
+var n = 0;
+for (var k = 0; k < 120000; k = k + 1) {
+  if (re1.test(text)) n = n + 1;
+  if (re2.test('abc')) n = n + 1;
+}
+var t1 = Date.now();
+
+/* 选择器：.x 全树收集 + #nN 单点查询 + div 标签查询。 */
+var t2 = Date.now();
+var m = 0;
+for (var q = 0; q < 300; q = q + 1) m = m + document.querySelectorAll('.x').length;
+for (var r = 0; r < 2000; r = r + 1) if (document.querySelector('#n' + (r % 1200))) m = m + 1;
+for (var s = 0; s < 2000; s = s + 1) if (document.querySelector('div')) m = m + 1;
+var t3 = Date.now();
+
+document.title = 'regex-ms=' + (t1 - t0) + '|selector-ms=' + (t3 - t2) +
+                 '|total-ms=' + (Date.now() - window.__t0) + '|n=' + n + '|m=' + m;
+document.getElementById('out').textContent = document.title;
+console.log('[bench] ' + document.title);
+</script>
+</body>
+</html>

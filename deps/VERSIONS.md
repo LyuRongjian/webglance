@@ -1806,7 +1806,7 @@ QuickJS 依赖不变：`deps/quickjs/`、上游 `f265a18a`、MIT；SLJIT 仍是
 
 阶段 53 实测：
 
-- `--selftest-js`：`regex=8/7/32 selector=3/5/0 js=4/174/42`，全部通过；
+- `--selftest-js`：`regex=8/7/32 selector=4/10/0 js=4/174/42`，全部通过；
 - `WEBGLANCE_JIT=0`：`regex=0/0/40 selector=0/0/0 js=0/0/0`，全部通过；
 - 性能：同一 6M 次循环页，JS JIT 关闭 `122–128 ms`，`WEBGLANCE_JIT_JS=1` 为 `16–20 ms`（约 6–7x），`sum=299997000000` 正确；
 - 默认策略改为开启：不设置环境变量即启用 JS 数值 tier，`WEBGLANCE_JIT_JS=0` 单独关闭；

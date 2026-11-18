@@ -107,13 +107,13 @@ set_source_files_properties(deps/quickjs/libregexp.c PROPERTIES
 int (*)(const lxb_dom_node_t *node)
 ```
 
-SLJIT 生成直线代码：tag / id / 每个 class 依次调用 `wg_jit_sel_tag` / `wg_jit_sel_id` / `wg_jit_sel_class`，任一失败直接跳 fail label。
+SLJIT 生成直线代码：tag / id / 每个 class 依次调用 `wg_jit_sel_tag` / `wg_jit_sel_id` / `wg_jit_sel_class`，任一失败直接跳 fail label。id / class 直接读 Lexbor 已缓存的 `element->attr_id` / `attr_class`（`lxb_dom_element_id` / `lxb_dom_element_class`），不再每次走属性哈希。
 
 ### 5.4 缓存与遍历
 
 - 键：selector 文本；上限 512 条；
 - 代码与 DOM 无关，可跨文档复用；
-- `try_find` 显式栈先序 DFS，children 反向压栈保证 document order；
+- `try_find` 用指针式先序 DFS（`first_child` / `next` / `parent`），不再为每个节点建 children 向量，保持 document order；
 - `stop_after=1` 时找到第一个就停。
 
 这一层只加速 JS 的 `querySelector` / `querySelectorAll` / `matches` / `closest`，不改 litehtml 的样式解析与布局匹配。
@@ -260,7 +260,7 @@ regex=<compile>/<hit>/<fallback> selector=<compile>/<hit>/<fallback> js=<compile
 阶段 53 本机样本（`--selftest-js`，数值-only 编译）：
 
 ```text
-[js-selftest] regex=8/7/32 selector=3/5/0 js=4/174/42
+[js-selftest] regex=8/7/32 selector=4/10/0 js=4/174/42
 ```
 
 `WEBGLANCE_JIT=0` 时：
@@ -313,7 +313,24 @@ pwsh -File tools\bench_jit_page.ps1 -Runs 5
 
 非数值函数的冷启动门控成本用 `benchmarks/jit_mixed_page.html` 对照：300 个字符串小函数各调用 8 轮，默认开与 `WEBGLANCE_JIT_JS=0` 的 `mixed-ms` 都是 1–2 ms，`acc=22240` 一致；失败函数只尝试一次编译，之后不再进入 JIT，没有可测回退。
 
-### 8.2 WAMR Fast JIT 的边界
+### 8.2 正则 / 选择器 JIT 单独基准
+
+`benchmarks/jit_regex_selector_page.html`：1200 个平铺元素，120000 轮正则（`/[a-c]+/` + `/^abc$/`），300 轮 `.x` 全树查询、2000 轮 `#nN` 单点查询、2000 轮 `div` 标签查询。两侧都设 `WEBGLANCE_JIT_JS=0`，只切换 `WEBGLANCE_JIT`，避免 JS 数值 JIT 混入。
+
+```powershell
+pwsh -File tools\bench_jit_regex_selector.ps1 -Runs 5
+```
+
+本机 10 次中位数：
+
+| 模式 | 正则 | 选择器 |
+| --- | --- | --- |
+| `WEBGLANCE_JIT=0` | 3172 ms | 43 ms |
+| 默认（JIT 开） | 2220 ms | 40 ms |
+
+正则约 **1.43x**，选择器约 **1.08x**；`n=240000`、`m=364000` 一致。选择器这一轮先测出过 1.6x 回退，根因是每个节点都建 children 向量、且 id/class 每次走属性哈希；改成指针式 DFS + `attr_id`/`attr_class` 直读后才回到正收益。
+
+### 8.3 WAMR Fast JIT 的边界
 
 这次同时评估了 WAMR Fast JIT，结论是**当前 Windows 构建不能无损开启**：
 
@@ -347,7 +364,7 @@ pwsh -File tools\bench_jit_page.ps1 -Runs 5
 
 ```text
 [js-selftest] jit = re1:ok|...|sel5:ok|js1:ok|...|js7:ok
-[js-selftest] regex=8/7/32 selector=3/5/0 js=4/174/42
+[js-selftest] regex=8/7/32 selector=4/10/0 js=4/174/42
 [js-selftest] 结果：全部通过
 ```
 

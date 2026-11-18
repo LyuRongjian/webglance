@@ -170,6 +170,6 @@
 - 燃料 2,000,000 次跳转，按 1024 次回边一批扣减；失败/异常统一恢复 arg/var 快照；
 - 开关：JS JIT 默认开启，`WEBGLANCE_JIT_JS=0` 关闭；`WEBGLANCE_JIT=0` 关闭全部 JIT；`--selftest-js` 自动开启 JS JIT。
 
-验收：`--selftest-js` 输出 `regex=8/7/32 selector=3/5/0 js=4/174/42`，全部通过；`WEBGLANCE_JIT=0` 输出 `regex=0/0/40 selector=0/0/0 js=0/0/0`，全部通过；`_num1/_num1b/_num1s/_num_edge/_num_stress/_num_fold` 全通过；iframe/input/HTTP `/frame-page`、`/frame-post-page`、`/frame-srcdoc` 不退化。
+验收：`--selftest-js` 输出 `regex=8/7/32 selector=4/10/0 js=4/174/42`，全部通过；`WEBGLANCE_JIT=0` 输出 `regex=0/0/40 selector=0/0/0 js=0/0/0`，全部通过；`_num1/_num1b/_num1s/_num_edge/_num_stress/_num_fold` 全通过；iframe/input/HTTP `/frame-page`、`/frame-post-page`、`/frame-srcdoc` 不退化。
 
 边界：6M 次纯数值循环已从解释器 122–128 ms 降到 16–20 ms（约 6–7x）；页面级基准 `benchmarks/jit_page_load.html` 5 次中位数为 138 ms → 48 ms（约 2.9x），JS 计算 126 ms → 38 ms（约 3.3x），校验值一致。loop-header OSR 未实现，对象/属性/调用 inline cache 未实现；这两项需要第二钩子/对象 IR，不在当前单点钩子范围内。WAMR Fast JIT 因上游不支持 Windows 且与 GC/SIMD 冲突，未接入；WAMR 保持 Fast Interp。正则/选择器 JIT 默认开启，不做 JS 的通用 deopt/GC safepoint 框架。

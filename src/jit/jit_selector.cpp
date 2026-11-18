@@ -161,8 +161,9 @@ extern "C" int wg_jit_sel_id(const lxb_dom_node_t *node, const char *value, size
 {
     if(!node || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return 0;
     lxb_dom_element_t *el = lxb_dom_interface_element((lxb_dom_node_t *) node);
+    /* 直接读 Lexbor 已缓存好的 attr_id / attr_class 指针，避免每次走属性哈希。 */
     size_t vlen = 0;
-    const lxb_char_t *v = lxb_dom_element_get_attribute(el, (const lxb_char_t *) "id", 2, &vlen);
+    const lxb_char_t *v = lxb_dom_element_id(el, &vlen);
     if(!v) return 0;
     return (vlen == len && std::memcmp(v, value, len) == 0) ? 1 : 0;
 }
@@ -172,7 +173,7 @@ extern "C" int wg_jit_sel_class(const lxb_dom_node_t *node, const char *value, s
     if(!node || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return 0;
     lxb_dom_element_t *el = lxb_dom_interface_element((lxb_dom_node_t *) node);
     size_t vlen = 0;
-    const lxb_char_t *v = lxb_dom_element_get_attribute(el, (const lxb_char_t *) "class", 5, &vlen);
+    const lxb_char_t *v = lxb_dom_element_class(el, &vlen);
     if(!v) return 0;
     return class_token_match(v, vlen, value, len) ? 1 : 0;
 }
@@ -280,18 +281,12 @@ bool wg_jit_selector_try_find(struct lxb_dom_node *root, const std::string &sele
     selector_entry *e = get_entry_locked(selector, &ok);
     if(!ok || !e) return false;
 
-    std::vector<lxb_dom_node_t *> stack;
-    std::vector<lxb_dom_node_t *> children;
-    for(lxb_dom_node_t *child = root->first_child; child; child = child->next)
-        children.push_back(child);
-    for(auto it = children.rbegin(); it != children.rend(); ++it)
-        stack.push_back(*it);
-
-    /* 先收集再反向压栈，保证 document order。 */
-    while(!stack.empty())
+    /* 指针式先序遍历：不建每层的 children 向量，避免每个节点一次
+       vector clear/push 的分配开销。root 本身不访问，保持
+       element.querySelectorAll 的语义。 */
+    lxb_dom_node_t *node = root->first_child;
+    while(node)
     {
-        lxb_dom_node_t *node = stack.back();
-        stack.pop_back();
         if(node->type == LXB_DOM_NODE_TYPE_ELEMENT && e->code(node))
         {
             out.push_back(node);
@@ -299,11 +294,14 @@ bool wg_jit_selector_try_find(struct lxb_dom_node *root, const std::string &sele
             if(stop_after > 0 && (int) out.size() >= stop_after) break;
         }
 
-        children.clear();
-        for(lxb_dom_node_t *child = node->first_child; child; child = child->next)
-            children.push_back(child);
-        for(auto it = children.rbegin(); it != children.rend(); ++it)
-            stack.push_back(*it);
+        if(node->first_child)
+        {
+            node = node->first_child;
+            continue;
+        }
+        while(node && node != root && !node->next) node = node->parent;
+        if(!node || node == root) break;
+        node = node->next;
     }
     return true;
 }

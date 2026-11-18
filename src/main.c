@@ -2852,6 +2852,7 @@ int main(int argc, char **argv)
             "<html><body style=\"margin:0\">"
             "<div id=\"r\">r</div>"
             "<ul><li class=\"x\" data-k=\"1\">a</li><li class=\"x y\">b</li><li id=\"z\">c</li></ul>"
+            "<ul id=\"u2\"><li class=\"q\">d<ul><li class=\"q\">e</li></ul></li><li class=\"q\">f</li></ul>"
             "<script>"
             "var out=[];"
             "function ck(n,got,want){ out.push(n+':'+(got===want?'ok':'got='+String(got))); }"
@@ -2870,6 +2871,13 @@ int main(int argc, char **argv)
             "ck('sel3', document.querySelectorAll('#z').length, 1);"
             "ck('sel4', document.querySelector('li.x.y').textContent, 'b');"
             "ck('sel5', document.querySelectorAll('div span').length, 0);" /* 组合子 → Lexbor 回退 */
+            "ck('sel6', document.querySelector('li.q').matches('li.q'), true);"
+            "var qs=document.querySelectorAll('li.q');"
+            "ck('sel7', qs.length, 3);"                  /* 指针式先序：嵌套节点不能漏/重 */
+            "ck('sel8', qs[0].textContent, 'de');"       /* document order：父在子前 */
+            "ck('sel9', qs[1].textContent, 'e');"
+            "ck('sel10', document.querySelectorAll('#u2 li').length, 3);" /* 组合子 → Lexbor */
+            "ck('sel11', qs[2].textContent, 'f');"
             /* 阶段52：数值/局部变量/循环子集交给 QuickJS baseline JIT。
                jitLoop / jitCond / jitArith 必须被多次调用才会越过热度阈值；
                jitBad 故意用字符串参数，验证 JIT 在运行时回退且结果仍由解释器给出。 */
