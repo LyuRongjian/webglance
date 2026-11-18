@@ -12,7 +12,7 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 ## 当前状态
 
 - 基线：`mini-ele` 阶段 42（gzip 响应解压），源提交 `754895b`。
-- 首次构建：`build\webglance.exe`，约 14.79 MB（阶段 53，含 libpsl / libdeflate / BearSSL / IXWebSocket / mbedTLS / zlib / libiconv / SLJIT）；便携 zip 13.89 MB。
+- 首次构建：`build\webglance.exe`，约 14.80 MB（阶段 53–54，含 libpsl / libdeflate / BearSSL / IXWebSocket / mbedTLS / zlib / libiconv / SLJIT）；便携 zip 13.90 MB。
 - 宿主嵌入：`build\webglance.dll` + `include\webglance.h` + `webglance_embed_host.exe` 最小闭环已落地；子 HWND 渲染、加载、求值、缩放、事件回调都有自检与抓图证据。
 - 宿主导航：`webglance_navigate` 支持同步 HTTP/HTTPS、302 最终 URL、响应头/`<meta>` charset、gzip/deflate/br 和相对资源基准；`webglance_navigate_async` 把抓取放到后台线程，`webglance_is_loading` 查在途状态，`webglance_cancel_navigation` 做协作式取消。
 - 字符集：HTTP 文档按响应头或 `<meta charset>` 解码，统一走 `src/text_encoding.cpp` + libiconv，Windows 与 Android 共用同一实现；覆盖 GBK/GB18030、Big5/Big5-HKSCS、Shift_JIS/CP932、EUC-KR/CP949、windows-1252、UTF-16LE/BE 等，非法字节替换为 U+FFFD，未知编码保留原始字节。
@@ -21,7 +21,7 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 - 资源完整性：外链 `<script>` 与 `<link rel=stylesheet>` 的 `integrity` 都校验；Windows 用 BCrypt/CNG，非 Windows 用内置 BearSSL 哈希，不引 TLS 栈。
 - WebSocket：`ws://` / `wss://`、文本/二进制/close，IXWebSocket 传输层（mbedTLS TLS + zlib），默认协商 `permessage-deflate`，支持子协议列表；`WEBGLANCE_TLS_CA_FILE` 可指定 Android 用的 CA PEM。
 - 三套自检：`--selftest-js`、`--selftest-ui`、`--selftest-tray`。
-- JIT 后端（阶段 53）：共用 vendored SLJIT（BSD-2-Clause），三个前端——QuickJS 正则安全子集、DOM 简单 compound selector、QuickJS JS 非装箱数值 tier（R1.1 单点钩子）。正则/选择器/JS 数值 tier 默认开启；`WEBGLANCE_JIT_JS=0` 单独关 JS JIT，`WEBGLANCE_JIT=0` 关闭全部；旧模板仅在 `WEBGLANCE_JIT_JS_TEMPLATE=1` 时启用。6M 次纯数值循环从解释器 122–128 ms 降到 16–20 ms；页面级 A/B 见 `benchmarks/jit_page_load.html` 和 `tools/bench_jit_page.ps1`。`--selftest-js` 打印 `regex=... selector=... js=...` 统计。设计与边界见 [docs/JIT.md](docs/JIT.md)。
+- JIT 后端（阶段 53–54）：共用 vendored SLJIT（BSD-2-Clause），三个前端——QuickJS 正则安全子集、DOM 简单 compound selector、QuickJS JS 非装箱数值 tier（R1.1 单点钩子）。正则安全子集在阶段 54 扩到 ASCII `\d`/`\w`/`\s`、ASCII `i` flag 和字面量前缀预过滤。正则/选择器/JS 数值 tier 默认开启；`WEBGLANCE_JIT_JS=0` 单独关 JS JIT，`WEBGLANCE_JIT=0` 关闭全部；旧模板仅在 `WEBGLANCE_JIT_JS_TEMPLATE=1` 时启用。6M 次纯数值循环从解释器 122–128 ms 降到 16–20 ms；页面级 A/B 见 `benchmarks/jit_page_load.html` 和 `tools/bench_jit_page.ps1`（本机 5 次中位数 137 → 48 ms，约 2.85x）；正则扩展 A/B 见 `benchmarks/jit_regex_advanced_page.html` 和 `tools/bench_jit_regex_advanced.ps1`（scan 53.6x、class 11.3x、i 16.7x）。`--selftest-js` 打印 `regex=... selector=... js=...` 统计。设计与边界见 [docs/JIT.md](docs/JIT.md)。
 - 已继承：HTML/CSS 布局与绘制、ESM、fetch/XHR、302/charset、gzip、CSS 变量/grid/flex、SVG 基础、Canvas 2D、WASM SIMD/GC、多标签、托盘、Eruda 面板、iframe 子帧（sandbox、动态增删/改 `src`、同源 DOM 代理 + 跨帧 `postMessage`、子帧独立滚动条）、便携打包。
 
 ## 兼容性契约
@@ -134,6 +134,6 @@ webglance/
 
 ## 第三方与许可
 
-依赖策略：优先复用轻量、成熟、许可证兼容的开源实现，而不是从头自研；只有当没有合适库、或集成成本明显高于收益时才自己写。便携包体上限为 **20 MB**（阶段 53 未压缩 `webglance.exe` 15,511,054 字节、`webglance.dll` 14,489,102 字节，zip 14,568,586 字节 / 13.89 MB，其中含 1.6 MB libiconv 源码以便 LGPL 重链接；新增 SLJIT 为 BSD-2-Clause），新依赖必须能解释清楚为什么选它、许可证是否兼容、编译后增加多少体积。
+依赖策略：优先复用轻量、成熟、许可证兼容的开源实现，而不是从头自研；只有当没有合适库、或集成成本明显高于收益时才自己写。便携包体上限为 **20 MB**（阶段 54 未压缩 `webglance.exe` 15,522,830 字节、`webglance.dll` 14,499,854 字节，zip 14,577,227 字节 / 13.90 MB，SHA256 `7C18631166E8DFAE9532978DDB173595C3302ECF21AAA81D09723A806CA3EA99`，其中含 1.6 MB libiconv 源码以便 LGPL 重链接；新增 SLJIT 为 BSD-2-Clause），新依赖必须能解释清楚为什么选它、许可证是否兼容、编译后增加多少体积。
 
 第三方组件及版本记录见 `deps/VERSIONS.md`。各组件按自己的许可证分发；打包脚本会生成 `licenses/`。webglance 自身源码的许可尚未单独声明，发布前需要补齐。

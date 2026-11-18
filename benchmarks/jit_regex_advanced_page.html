@@ -1,0 +1,40 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>regex-advanced-wait</title>
+<script>window.__t0=Date.now();</script></head>
+<body><div id="o">running</div>
+<script>
+var chunk = 'Order 2026-11-18 user_42 says hello\tworld. Twain saw Hucking and fishing. ';
+var text = '';
+for (var i = 0; i < 6000; i = i + 1) text = text + chunk;
+
+function count(list, rounds) {
+  var n = 0;
+  for (var r = 0; r < rounds; r = r + 1) {
+    for (var k = 0; k < list.length; k = k + 1) {
+      if (list[k].test(text)) n = n + 1;
+    }
+  }
+  return n;
+}
+
+/* 全部是“扫完 480KB 仍不命中”的 pattern，避免开头命中掩盖扫描成本。 */
+var scanPats = [/zzzz/, /[zZ]zzz/, /zzz[a-z]+q/];
+var classPats = [/[0-9]{9}/, /[A-Za-z0-9_]+zzzz/, /\s+zzzz/];
+var iPats = [/twain/i, /[a-z]+ing/i, /[0-9]+q/i];
+
+var t1 = Date.now();
+var ns = count(scanPats, 20);
+var t2 = Date.now();
+var nc = count(classPats, 20);
+var t3 = Date.now();
+var ni = count(iPats, 20);
+var t4 = Date.now();
+var total = Date.now() - window.__t0;
+
+document.title = 'regex-advanced-ms=' + (t4 - t1) +
+                 '|scan-ms=' + (t2 - t1) + '|class-ms=' + (t3 - t2) +
+                 '|i-ms=' + (t4 - t3) + '|total-ms=' + total +
+                 '|n=' + ns + '|m=' + nc + '|k=' + ni + '|len=' + text.length;
+document.getElementById('o').textContent = document.title;
+console.log(document.title);
+</script></body></html>

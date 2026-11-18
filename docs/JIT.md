@@ -1,8 +1,8 @@
-# JIT 后端（阶段 53：QuickJS 数值 JIT 收口）
+# JIT 后端（阶段 54：正则 ASCII 子集扩展）
 
 ## 1. 结论
 
-阶段 51 建立了共用 SLJIT 后端，先接正则和 CSS 选择器；阶段 52 放宽 R1，在 vendored QuickJS 上做**唯一一个单点钩子**，让 JS baseline JIT 真正接进 `JS_CallInternal`。阶段 53 把 JS 前端从“带检查的 bytecode 模板”换成**非装箱数值专用编译器**，P0～P4 的数值路径全部落地。
+阶段 51 建立了共用 SLJIT 后端，先接正则和 CSS 选择器；阶段 52 放宽 R1，在 vendored QuickJS 上做**唯一一个单点钩子**，让 JS baseline JIT 真正接进 `JS_CallInternal`。阶段 53 把 JS 前端从“带检查的 bytecode 模板”换成**非装箱数值专用编译器**，P0～P4 的数值路径全部落地。阶段 54 把正则安全子集从“只认字面量/字符类”扩到 ASCII `\d`/`\w`/`\s`、ASCII `i` flag，并加字面量前缀预过滤。
 
 当前形态：
 
@@ -58,7 +58,7 @@ set_source_files_properties(deps/quickjs/libregexp.c PROPERTIES
 
 - `bc_buf` 指针、bytecode 总长度、FNV-1a 指纹；
 - `pattern`、`flags`、capture count；
-- 是否兼容 regexJIT、是否有 `^` / `$` 锚点。
+- 是否兼容 regexJIT、是否有 `^` / `$` 锚点、是否含 `\s`、改写后的字面量前缀。
 
 表上限 1024 条，超过整表清空并释放 `regex_machine` / `regex_match`。
 
@@ -69,15 +69,35 @@ set_source_files_properties(deps/quickjs/libregexp.c PROPERTIES
 - `capture_count == 1`（没有捕获组）；
 - `cbuf_type == 0`（8-bit 字符串）；
 - pattern 全 ASCII，长度 ≤ 4096；
-- 没有 `IGNORECASE` / `MULTILINE` / `UNICODE` / `UNICODE_SETS` / named groups；
-- 没有 `(?`、`\d`、`\w`、`\s`、`\b`、`\B`、`\n`、`\x`、`\u`、`\p`、backreference、数字转义；
+- 没有 `MULTILINE` / `UNICODE` / `UNICODE_SETS` / named groups；`IGNORECASE` 允许，但只按 ASCII 大小写展开；
+- 没有 `(?`、`\b` / `\B`（字符类内的 `\b` 按退格处理）、`\x`、`\u`、`\p`、backreference、数字转义、`\D` / `\W` / `\S`；
 - 没有 lazy quantifier；
+- `\d` / `\w` / `\s` 会在验证阶段改写成 `[0-9]` / `[A-Za-z0-9_]` / `[ \t\r\n\f\v]`；字符类内的对应写法改写成 class fragment；
+- `\n` / `\r` / `\t` / `\f` / `\v` 改写为真实控制字符；regexJIT 只把 `\x` 当字面 `x`，不能直接透传；
 - 字符类、`.`、`* + ? {n,m}`、`|`、`()`、`^`、`$` 可以；
 - 非 DOTALL 且 pattern 含 `.` 时回退；
 - `^` 只允许在 pattern 开头，`$` 只允许在 pattern 末尾；
-- `$` 且输入末尾是 `\n` / `\r` 时回退。
+- `$` 且输入末尾是 `\n` / `\r` 时回退；
+- `\s` 遇到 8-bit NBSP（0xA0）时回退解释器，保证 JS `\s` 对 U+00A0 的语义。
 
 不满足就原样调用 `lre_exec_interp`。
+
+### 4.4 ASCII 改写与字面量前缀预过滤
+
+`build_jit_pattern` 在验证的同时生成一份“regexJIT 能直接吃”的 pattern，避免把 QuickJS 的语法细节带进 Thompson NFA：
+
+- `\d` → `[0-9]`，`\w` → `[A-Za-z0-9_]`，`\s` → `[ \t\r\n\f\v]`；
+- 字符类内 `\d` / `\w` / `\s` 分别变成 `0-9` / `A-Za-z0-9_` / 空格控制字符集合；
+- ASCII `i`：类外字母 `a` → `[aA]`；类内字母同时输出大小写；范围 `[a-z]` 补 `A-Z`，`[A-Z]` 补 `a-z`，混合范围按交集补；
+- 字符类按 token 解析后再输出，拒绝 `[\d-a]` 这类歧义范围、嵌套 `[`、空 class；
+- 改写后的 pattern 再做一次“每个匹配起点都必然出现”的连续字面量前缀收集；开头 `^` 跳过，遇 `[`、`(`、`.`、`|` 等截断，`*`/`?` 跟随的字面量回退，`+`/`{min>=1}` 保留，出现顶层 `|` 时禁用前缀。
+
+执行时：
+
+- 锚定 `^` / sticky：只对 `base` 做一次 `memcmp(prefix)`，不匹配直接 `no_match`；
+- 非锚定：`memchr` 找首字节，再 `memcmp` 完整前缀；找不到直接返回 0，找到才从该候选位置调用 `regexJIT`；
+- `regex_continue_match` 自身会向后扫描，因此一次调用即可覆盖后续起点；
+- 命中偏移用 `start + begin` / `start + result_end` 回填 capture 指针。
 
 ## 5. CSS 选择器 JIT
 
@@ -257,16 +277,16 @@ int wg_js_jit_try_run(const struct wg_js_jit_frame *f, void *out_value);
 regex=<compile>/<hit>/<fallback> selector=<compile>/<hit>/<fallback> js=<compile>/<hit>/<fallback>
 ```
 
-阶段 53 本机样本（`--selftest-js`，数值-only 编译）：
+阶段 54 本机样本（`--selftest-js`，数值-only 编译 + 正则扩展）：
 
 ```text
-[js-selftest] regex=8/7/32 selector=4/10/0 js=4/174/42
+[js-selftest] regex=27/25/2 selector=4/10/0 js=4/174/39
 ```
 
 `WEBGLANCE_JIT=0` 时：
 
 ```text
-[js-selftest] regex=0/0/40 selector=0/0/0 js=0/0/0
+[js-selftest] regex=0/0/57 selector=0/0/0 js=0/0/0
 ```
 
 ## 8. 性能现状
@@ -304,10 +324,10 @@ pwsh -File tools\bench_jit_page.ps1 -Runs 5
 
 | 模式 | 页面计时 `page-load-ms` | JS 计算 `js-ms` |
 | --- | --- | --- |
-| `WEBGLANCE_JIT_JS=0` | 138 ms | 126 ms |
+| `WEBGLANCE_JIT_JS=0` | 137 ms | 127 ms |
 | 默认（JIT 开） | 48 ms | 38 ms |
 
-页面计时约 **2.9x**，JS 计算约 **3.3x**；两种模式 `sum=299997299997`、`rows=600` 完全一致。进程总耗时包含自检固定泵事件，不能直接当作页面加载时间，所以上表只取页内计时。
+页面计时约 **2.85x**，JS 计算约 **3.34x**；两种模式 `sum=299997299997`、`rows=600` 完全一致。进程总耗时包含自检固定泵事件，不能直接当作页面加载时间，所以上表只取页内计时。
 
 另用 `webglance.exe --html benchmarks\jit_page_load.html --dump ...` 做一次离屏整链路（含字体加载、解析、布局、导出 PNG）的墙钟对照：JIT 关 414 ms、默认 326 ms；这条口径里启动/字体成本占大头，所以倍率只有约 1.27x，但差值 88 ms 与页内差值 85 ms 对得上。
 
@@ -321,16 +341,40 @@ pwsh -File tools\bench_jit_page.ps1 -Runs 5
 pwsh -File tools\bench_jit_regex_selector.ps1 -Runs 5
 ```
 
-本机 10 次中位数：
+本机 5 次中位数：
 
 | 模式 | 正则 | 选择器 |
 | --- | --- | --- |
-| `WEBGLANCE_JIT=0` | 3172 ms | 43 ms |
-| 默认（JIT 开） | 2220 ms | 40 ms |
+| `WEBGLANCE_JIT=0` | 3359 ms | 44 ms |
+| 默认（JIT 开） | 2362 ms | 42 ms |
 
-正则约 **1.43x**，选择器约 **1.08x**；`n=240000`、`m=364000` 一致。选择器这一轮先测出过 1.6x 回退，根因是每个节点都建 children 向量、且 id/class 每次走属性哈希；改成指针式 DFS + `attr_id`/`attr_class` 直读后才回到正收益。
+正则约 **1.42x**，选择器约 **1.05x**；`n=240000`、`m=364000` 一致。选择器这一轮先测出过 1.6x 回退，根因是每个节点都建 children 向量、且 id/class 每次走属性哈希；改成指针式 DFS + `attr_id`/`attr_class` 直读后才回到正收益。
 
-### 8.3 WAMR Fast JIT 的边界
+### 8.3 正则 ASCII 子集扩展基准
+
+`benchmarks/jit_regex_advanced_page.html`：444000 字节文本（6000 个 74 字符 chunk），三段各 20 轮，所有 pattern 都故意**不命中**，让扫描跑满全文：
+
+- scan：`/zzzz/`、`/[zZ]zzz/`、`/zzz[a-z]+q/`；
+- class：`/[0-9]{9}/`、`/[A-Za-z0-9_]+zzzz/`、`/\s+zzzz/`；
+- i：`/twain/i`、`/[a-z]+ing/i`、`/[0-9]+q/i`。
+
+两侧都设 `WEBGLANCE_JIT_JS=0`，只切换 `WEBGLANCE_JIT`：
+
+```powershell
+pwsh -File tools\bench_jit_regex_advanced.ps1 -Runs 5
+```
+
+本机 5 次中位数：
+
+| 模式 | scan | class（`\d/\w/\s`） | i | 合计 |
+| --- | --- | --- | --- | --- |
+| `WEBGLANCE_JIT=0` | 375 ms | 686 ms | 184 ms | 1245 ms |
+| 默认（JIT 开） | 7 ms | 61 ms | 11 ms | 79 ms |
+| 倍率 | 53.6x | 11.3x | 16.7x | 15.8x |
+
+校验 `n=0`、`m=0`、`k=40`、`len=444000`。scan 段的 53x 主要来自字面量前缀预过滤（只做一次 `memchr`/`memcmp` 就跳过全文）；class 段仍要让 Thompson NFA 逐字符判断数字/单词/空白集合，所以是 11x；i 段消耗在大小写展开后的 class 分支，16.7x。
+
+### 8.4 WAMR Fast JIT 的边界
 
 这次同时评估了 WAMR Fast JIT，结论是**当前 Windows 构建不能无损开启**：
 
@@ -343,7 +387,10 @@ pwsh -File tools\bench_jit_regex_selector.ps1 -Runs 5
 
 ## 9. 验收
 
-`--selftest-js` 覆盖：
+- `--selftest-js` 覆盖：
+  - `re1`–`re27`：字面量、字符类、锚点、全局/sticky、`\d`/`\w`/`\s`、ASCII `i`、NBSP 回退、前缀预过滤；
+  - `sel1`–`sel11`：简单选择器 JIT；
+  - `js1`–`js7`：JS 数值 tier。
 
 - `jitLoop`：for 循环 + `add_loc` / `inc_loc`；
 - `jitCond`：while + if；
@@ -360,15 +407,15 @@ pwsh -File tools\bench_jit_regex_selector.ps1 -Runs 5
 
 断言覆盖 `js1..js7` 与 `wg_jit_hit_count(WG_JIT_JS) > 0`。
 
-阶段 53 实测：
+阶段 54 实测：
 
 ```text
-[js-selftest] jit = re1:ok|...|sel5:ok|js1:ok|...|js7:ok
-[js-selftest] regex=8/7/32 selector=4/10/0 js=4/174/42
+[js-selftest] jit = re1:ok|...|re27:ok|sel1:ok|...|sel11:ok|js1:ok|...|js7:ok
+[js-selftest] regex=27/25/2 selector=4/10/0 js=4/174/39
 [js-selftest] 结果：全部通过
 ```
 
-`WEBGLANCE_JIT=0` 也跑同一套断言，`regex=0/0/40 selector=0/0/0 js=0/0/0`，全部通过。
+`WEBGLANCE_JIT=0` 也跑同一套断言，`regex=0/0/57 selector=0/0/0 js=0/0/0`，全部通过。
 
 iframe / 输入 / HTTP 回归：
 

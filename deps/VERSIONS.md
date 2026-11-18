@@ -1812,3 +1812,21 @@ QuickJS 依赖不变：`deps/quickjs/`、上游 `f265a18a`、MIT；SLJIT 仍是
 - 默认策略改为开启：不设置环境变量即启用 JS 数值 tier，`WEBGLANCE_JIT_JS=0` 单独关闭；
 - 页面级 A/B（`benchmarks/jit_page_load.html`，5 次中位数）：关闭 138 ms / JS 126 ms，默认 48 ms / JS 38 ms，约 2.9x / 3.3x；
 - 数值回归页 `_num1/_num1b/_num1s/_num_edge/_num_stress/_num_fold` 全部退出码 0。
+
+## 阶段 54 追加：正则 ASCII 子集扩展
+
+`src/jit/jit_regex.cpp` 继续不改 `deps/quickjs/libregexp.c`，只扩充 `build_jit_pattern` 的验证/改写层：
+
+- `\d` / `\w` / `\s` 在类外改写成 `[0-9]` / `[A-Za-z0-9_]` / `[ \t\r\n\f\v]`，在类内改写成对应 class fragment；
+- ASCII `IGNORECASE` 放开：类外字母、类内字母、范围均按 ASCII 大小写展开；
+- `\n` / `\r` / `\t` / `\f` / `\v` 改写成真实控制字符；
+- 收集改写后 pattern 的连续字面量前缀；非锚定用 `memchr` + `memcmp` 预过滤，锚定/sticky 只做一次 `memcmp`；
+- `\s` 遇 8-bit NBSP（0xA0）回退解释器，保持 JS 空白语义；不修改 vendored `regexJIT.c`；
+- 仍回退：捕获组、Unicode、multiline、named groups、`\b`/`\B`、`\x`/`\u`/`\p`、backreference、数字转义、`\D`/`\W`/`\S`、lazy quantifier。
+
+阶段 54 实测：
+
+- `--selftest-js`：`regex=27/25/2 selector=4/10/0 js=4/174/39`，全部通过；
+- `WEBGLANCE_JIT=0`：`regex=0/0/57 selector=0/0/0 js=0/0/0`，全部通过；
+- 正则扩展 A/B（`benchmarks/jit_regex_advanced_page.html`，5 次中位数，444000 字节、全不命中）：scan 375 → 7 ms（53.6x）、class 686 → 61 ms（11.3x）、i 184 → 11 ms（16.7x），合计 1245 → 79 ms（15.8x）；`n=0 m=0 k=40 len=444000` 一致。
+- 体积（阶段 54）：`webglance.exe` 15,522,830 字节、`webglance.dll` 14,499,854 字节；便携包 14,577,227 字节（13.90 MB），SHA256 `7C18631166E8DFAE9532978DDB173595C3302ECF21AAA81D09723A806CA3EA99`。

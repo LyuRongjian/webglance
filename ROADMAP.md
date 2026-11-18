@@ -173,3 +173,15 @@
 验收：`--selftest-js` 输出 `regex=8/7/32 selector=4/10/0 js=4/174/42`，全部通过；`WEBGLANCE_JIT=0` 输出 `regex=0/0/40 selector=0/0/0 js=0/0/0`，全部通过；`_num1/_num1b/_num1s/_num_edge/_num_stress/_num_fold` 全通过；iframe/input/HTTP `/frame-page`、`/frame-post-page`、`/frame-srcdoc` 不退化。
 
 边界：6M 次纯数值循环已从解释器 122–128 ms 降到 16–20 ms（约 6–7x）；页面级基准 `benchmarks/jit_page_load.html` 5 次中位数为 138 ms → 48 ms（约 2.9x），JS 计算 126 ms → 38 ms（约 3.3x），校验值一致。loop-header OSR 未实现，对象/属性/调用 inline cache 未实现；这两项需要第二钩子/对象 IR，不在当前单点钩子范围内。WAMR Fast JIT 因上游不支持 Windows 且与 GC/SIMD 冲突，未接入；WAMR 保持 Fast Interp。正则/选择器 JIT 默认开启，不做 JS 的通用 deopt/GC safepoint 框架。
+
+## 阶段 13：正则 ASCII 子集扩展（阶段 54）
+
+- `src/jit/jit_regex.cpp` 从“只认字面量/字符类”扩到：
+  - `\d` → `[0-9]`、`\w` → `[A-Za-z0-9_]`、`\s` → `[ \t\r\n\f\v]`；字符类内展开为对应 class fragment；
+  - ASCII `i`：类外字母/类内字母/范围都按 ASCII 大小写展开；
+  - `\n` / `\r` / `\t` / `\f` / `\v` 改写为真实控制字符；
+  - 字面量前缀预过滤：非锚定用 `memchr` + `memcmp`，锚定/sticky 只做一次 `memcmp`，找不到直接返回 0；
+- 仍回退：捕获组、Unicode、multiline、named groups、`\b`/`\B`、`\x`/`\u`/`\p`、backreference、数字转义、`\D`/`\W`/`\S`、lazy quantifier、非 DOTALL 的 `.`；
+- `\s` 遇到 8-bit NBSP（0xA0）回退解释器，保持 JS 空白语义；不改 vendored `regexJIT.c`。
+
+验收：`--selftest-js` 新增 `re11`–`re27`，输出 `regex=27/25/2 selector=4/10/0 js=4/174/39`，全部通过；`WEBGLANCE_JIT=0` 输出 `regex=0/0/57 selector=0/0/0 js=0/0/0`，同一套断言全部通过；`webglance_embed_host.exe --selftest-frame` / `--selftest-frame-dynamic` / `--selftest-input` 全通过；`benchmarks/jit_regex_advanced_page.html` 5 次中位数：scan 375 → 7 ms（53.6x）、class 686 → 61 ms（11.3x）、i 184 → 11 ms（16.7x），合计 1245 → 79 ms（15.8x），`n=0 m=0 k=40 len=444000` 一致。

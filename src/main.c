@@ -2861,11 +2861,28 @@ int main(int argc, char **argv)
             "ck('re3', /^abc$/.exec('abc')[0], 'abc');"
             "ck('re4', /a|b/.test('b'), true);"
             "ck('re5', /(a)/.exec('a')[1], 'a');"       /* capture_count=2 → 必须回退解释器 */
-            "ck('re6', /\\d/.test('5'), true);"          /* \\d 不在 regexJIT 子集 → 回退 */
+            "ck('re6', /\\d/.test('5'), true);"          /* \\d 现在改写成 [0-9] 进 JIT */
             "var rg=/abc/g; rg.lastIndex=2; ck('re7', rg.exec('xxabcxx').index, 2);"
             "var ry=/abc/y; ry.lastIndex=3; ck('re8', ry.test('xxabcxx'), false);"
             "var ry2=/abc/y; ry2.lastIndex=2; ck('re9', ry2.test('xxabcxx'), true);"
             "ck('re10', /a*/.exec('bbb')[0], '');"
+            "ck('re11', /\\d+/.exec('a123b')[0], '123');"
+            "ck('re12', /\\w+/.exec('--ab_1--')[0], 'ab_1');"
+            "var sp='a \\t\\nb'; ck('re13', /\\s+/.exec(sp)[0].length, 3);"
+            "ck('re14', /\\s/.test('\\u00a0'), true);"   /* 8-bit NBSP 也算 \\s */
+            "ck('re15', /[a-c]+/i.exec('ZZABCZ')[0], 'ABC');"
+            "ck('re16', /Twain/i.test('tWAIN'), true);"
+            "ck('re17', /^\\d{4}-\\d{2}-\\d{2}$/.test('2026-11-18'), true);"
+            "ck('re18', /[^\\s]/.test(' '), false);"
+            "ck('re19', /zzzz/.test('aaaaaaaaaaaaaaaa'), false);" /* 前缀预过滤：无 z 直接否决 */
+            "var rg2=/Twain/g; rg2.lastIndex=3; ck('re20', rg2.exec('xxTwainTwain').index, 7);"
+            "var ry3=/Twain/y; ry3.lastIndex=2; ck('re21', ry3.test('xxTwain'), true);"
+            "ck('re22', /^Twain/.test('xTwain'), false);"
+            "ck('re23', /[a-f]+/i.exec('XXABCDEFYY')[0], 'ABCDEF');"
+            "ck('re24', /[^a-z]/i.test('A'), false);"
+            "ck('re25', /[\\d_]+/.exec('x_12')[0], '_12');"
+            "ck('re26', /[^\\w]/.test('a'), false);"
+            "ck('re27', /[\\s]/.test('\\t'), true);"
             "ck('sel1', document.querySelectorAll('.x').length, 2);"
             "ck('sel2', document.querySelectorAll('li.x.y').length, 1);"
             "ck('sel3', document.querySelectorAll('#z').length, 1);"

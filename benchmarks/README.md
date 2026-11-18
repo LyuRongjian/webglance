@@ -10,7 +10,7 @@
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\bench_jit_page.ps1 -Runs 5
 ```
 
-本机 5 次中位数：JIT 关闭 `page-load-ms=138`、`js-ms=126`；默认开启 `page-load-ms=48`、`js-ms=38`。两种模式 `sum=299997299997`、`rows=600` 一致。
+本机 5 次中位数：JIT 关闭 `page-load-ms=137`、`js-ms=127`；默认开启 `page-load-ms=48`、`js-ms=38`。两种模式 `sum=299997299997`、`rows=600` 一致。
 
 注意：上表取页内 `Date.now()` 计时；`ProcessMs` 含自检固定泵事件，不代表真实首屏时间。一次 `webglance.exe --html benchmarks\jit_page_load.html --dump ...` 离屏整链路墙钟为 JIT 关 414 ms、默认 326 ms（含字体加载和 PNG 导出，单次样本）。
 
@@ -22,7 +22,17 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\bench_jit_page.ps1 -Runs 5
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\bench_jit_regex_selector.ps1 -Runs 5
 ```
 
-本机 10 次中位数：正则 3172 ms → 2220 ms（约 1.43x）；选择器 43 ms → 40 ms（约 1.08x）；`n=240000`、`m=364000` 一致。
+本机 5 次中位数：正则 3359 ms → 2362 ms（约 1.42x）；选择器 44 ms → 42 ms（约 1.05x）；`n=240000`、`m=364000` 一致。
+
+## `jit_regex_advanced_page.html`
+
+阶段 54 正则 ASCII 子集扩展 A/B：444000 字节文本，scan / class（`\d` `\w` `\s`）/ i 三段各 20 轮，所有 pattern 都故意不命中，让扫描跑满全文。两侧都设 `WEBGLANCE_JIT_JS=0`，只切换 `WEBGLANCE_JIT`。
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\bench_jit_regex_advanced.ps1 -Runs 5
+```
+
+本机 5 次中位数：scan 375 → 7 ms（53.6x）、class 686 → 61 ms（11.3x）、i 184 → 11 ms（16.7x），合计 1245 → 79 ms（15.8x）；`n=0 m=0 k=40 len=444000` 一致。scan 的收益主要来自字面量前缀预过滤。
 
 ## `jit_mixed_page.html`
 
