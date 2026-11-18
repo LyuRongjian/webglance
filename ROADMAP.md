@@ -166,7 +166,7 @@
 - 阶段 52：JS baseline 模板，线性翻译 QuickJS bytecode，通用路径调 C helper；数值/局部变量/参数/跳转/`add_loc`/`inc_loc`/比较做机器码内联；
 - 阶段 53：换成**非装箱数值 tier**。表达式栈/局部/参数都是 raw double；前 3 个局部常驻 `SLJIT_FR0..FR2`；比较+分支融合；`add_loc`/`inc_loc`/`dec_loc` 直接浮点运算；入口一次性 number guard；常量折叠；旧模板仅在 `WEBGLANCE_JIT_JS_TEMPLATE=1` 时启用；
 - 安全子集：数值、局部变量、参数、常量、循环；对象/属性/数组/闭包/调用/异常/`var_ref`/generator/async 整函数留在解释器；
-- 缓存 64 个函数，前 3 次解释，第 3 次编译；bytecode 字节副本 + `memcmp` 防地址复用误命中；运行时回退 2 次标记失败；
+- 缓存 64 个函数，前 2 次解释，第 3 次编译；bytecode 字节副本 + `memcmp` 防地址复用误命中；运行时回退 2 次标记失败；
 - 燃料 2,000,000 次跳转，按 1024 次回边一批扣减；失败/异常统一恢复 arg/var 快照；
 - 开关：JS JIT 默认关闭，`WEBGLANCE_JIT_JS=1` 开启；`WEBGLANCE_JIT=0` 关闭全部 JIT；`--selftest-js` 自动开启 JS JIT。
 

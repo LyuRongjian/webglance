@@ -211,7 +211,7 @@ int wg_js_jit_try_run(const struct wg_js_jit_frame *f, void *out_value);
 ### 6.7 缓存与热度
 
 - 外部缓存最多 64 个函数；
-- 每个函数前 3 次调用走解释器，第 3 次达到阈值后编译并执行（`kHotCalls = 3`）；
+- 每个函数前 2 次调用走解释器，第 3 次达到阈值后编译并执行（`kHotCalls = 3`）；
 - 入口 `wg_jsjit_numeric_enter` 一次性检查所有参数和已初始化局部是否为 number；不匹配直接留解释器；
 - 编译失败或运行时回退达到 2 次后标记 `failed`，不再尝试；
 - 缓存 key 用 `byte_code_buf` 指针，但 entry 保存 bytecode 字节副本；每次命中先比长度，再 `memcmp` 校验，避免 QuickJS 回收后同一地址复用导致旧机器码误命中；
