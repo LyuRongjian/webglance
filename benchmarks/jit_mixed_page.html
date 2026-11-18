@@ -1,0 +1,22 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>jit-mixed-wait</title>
+<script>window.__t0=Date.now();</script></head>
+<body><div id="o">running</div>
+<script>
+var fns = [];
+for (var i = 0; i < 300; i = i + 1) {
+  fns.push(new Function("a", "b", "var s = 'x' + a + b + '" + i + "'; return s.length;"));
+}
+var t0 = Date.now();
+var acc = 0;
+for (var r = 0; r < 8; r = r + 1) {
+  for (var j = 0; j < fns.length; j = j + 1) {
+    acc = acc + fns[j]("a" + r, "b" + j);
+  }
+}
+var t1 = Date.now();
+document.title = 'mixed-ms=' + (t1 - t0) + '|total-ms=' + (Date.now() - window.__t0) + '|acc=' + acc;
+document.getElementById('o').textContent = document.title;
+console.log(document.title);
+</script></body></html>
+

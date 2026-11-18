@@ -311,6 +311,8 @@ pwsh -File tools\bench_jit_page.ps1 -Runs 5
 
 另用 `webglance.exe --html benchmarks\jit_page_load.html --dump ...` 做一次离屏整链路（含字体加载、解析、布局、导出 PNG）的墙钟对照：JIT 关 414 ms、默认 326 ms；这条口径里启动/字体成本占大头，所以倍率只有约 1.27x，但差值 88 ms 与页内差值 85 ms 对得上。
 
+非数值函数的冷启动门控成本用 `benchmarks/jit_mixed_page.html` 对照：300 个字符串小函数各调用 8 轮，默认开与 `WEBGLANCE_JIT_JS=0` 的 `mixed-ms` 都是 1–2 ms，`acc=22240` 一致；失败函数只尝试一次编译，之后不再进入 JIT，没有可测回退。
+
 ### 8.2 WAMR Fast JIT 的边界
 
 这次同时评估了 WAMR Fast JIT，结论是**当前 Windows 构建不能无损开启**：

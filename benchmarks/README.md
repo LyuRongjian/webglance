@@ -13,3 +13,13 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\bench_jit_page.ps1 -Runs 5
 本机 5 次中位数：JIT 关闭 `page-load-ms=138`、`js-ms=126`；默认开启 `page-load-ms=48`、`js-ms=38`。两种模式 `sum=299997299997`、`rows=600` 一致。
 
 注意：上表取页内 `Date.now()` 计时；`ProcessMs` 含自检固定泵事件，不代表真实首屏时间。一次 `webglance.exe --html benchmarks\jit_page_load.html --dump ...` 离屏整链路墙钟为 JIT 关 414 ms、默认 326 ms（含字体加载和 PNG 导出，单次样本）。
+
+## `jit_mixed_page.html`
+
+非数值冷启动门控成本：页面生成 300 个字符串/对象小函数，各调用 8 轮，第 3 次会尝试一次数值编译后失败并标记，之后直接解释执行。默认开与 `WEBGLANCE_JIT_JS=0` 的 `mixed-ms` 都是 1–2 ms，`acc=22240` 一致，没有可测回退。
+
+```powershell
+$env:WEBGLANCE_JIT_JS='0'; .\build\webglance_embed_host.exe --selftest .\benchmarks\jit_mixed_page.html
+Remove-Item Env:WEBGLANCE_JIT_JS
+.\build\webglance_embed_host.exe --selftest .\benchmarks\jit_mixed_page.html
+```
