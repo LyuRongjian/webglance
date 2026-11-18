@@ -172,6 +172,28 @@ target_link_libraries(woff2dec PRIVATE brotlidec)
 # 主程序
 # ----------------------------------------------------------------------------
 
+# --- SLJIT（阶段51：JS / 正则 / 选择器共用的机器码生成后端）---
+# 只编 sljitLir.c；平台后端和 executable allocator 由 sljitLir.c 内部按目标选择。
+# 许可证 BSD-2-Clause，源码逐字节 vendored，构建期不联网。
+add_library(sljit STATIC
+    deps/sljit/sljit_src/sljitLir.c
+)
+target_include_directories(sljit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/deps/sljit/sljit_src)
+set_target_properties(sljit PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
+
+# SLJIT 自带的 Thompson NFA 正则 JIT 样例：只作为“非 JS JIT 的第一个客户”，
+# 用来验证同一个 SLJIT 后端可以服务不同前端。正则语义兼容性子集由 jit_regex.cpp 把关，
+# 不兼容的 pattern 一律回退 QuickJS libregexp 解释器。
+add_library(sljit_regex STATIC
+    deps/sljit/regex_src/regexJIT.c
+)
+target_include_directories(sljit_regex PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/sljit/sljit_src
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/sljit/regex_src
+)
+target_link_libraries(sljit_regex PUBLIC sljit)
+set_target_properties(sljit_regex PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
+
 # --- WAMR（WebAssembly Micro Runtime）：只开解释器，配置见 cmake/wamr/CMakeLists.txt ---
 option(WEBGLANCE_WAMR_SIMD "Enable WAMR fixed-width SIMD through vendored SIMDe" ON)
 option(WEBGLANCE_WAMR_GC "Enable WAMR WebAssembly GC" ON)
@@ -190,6 +212,15 @@ add_library(quickjs STATIC
 target_include_directories(quickjs PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/deps/quickjs)
 target_compile_definitions(quickjs PRIVATE _GNU_SOURCE WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0601)
 set_target_properties(quickjs PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+
+# 阶段51：不改 libregexp.c 一行。只在这一份 TU 里把两个入口重命名成 *_interp，
+# 由 src/jit/jit_regex.cpp 提供同名 lre_compile / lre_exec 包装：
+#   - lre_compile 记录 pattern（JIT 需要源码文本，bytecode 里没有）
+#   - lre_exec 命中兼容子集走 SLJIT，否则原样调 *_interp
+set_source_files_properties(deps/quickjs/libregexp.c PROPERTIES
+    COMPILE_DEFINITIONS "lre_compile=lre_compile_interp;lre_exec=lre_exec_interp"
+)
+
 # --- Eruda（阶段24：DevTools 面板，**内嵌**进 exe，单文件分发不依赖旁路 eruda.js） ---
 # 做法：objcopy 把 assets/eruda.js 转成一个只读数据目标文件，链接后以
 # _binary_eruda_js_start/_end 符号访问（deps 里不加任何东西，规矩 R1）。
@@ -220,6 +251,9 @@ set(WEBGLANCE_ENGINE_SOURCES
     src/page_litehtml.cpp
     src/lexbor_bridge.cpp
     src/js_dom.cpp
+    src/jit/jit_common.cpp
+    src/jit/jit_regex.cpp
+    src/jit/jit_selector.cpp
     src/native_win.c
     src/canvas_host.cpp
     src/image_win.c
@@ -244,6 +278,9 @@ add_library(webglance_engine OBJECT ${WEBGLANCE_ENGINE_SOURCES})
 # deps/canvas_ity：阶段14 的单头文件 Canvas2D（ISC 许可，逐字节原样引入，规矩 R1）
 target_include_directories(webglance_engine PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/jit
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/sljit/sljit_src
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/sljit/regex_src
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/olive.c
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/stb
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/clay
@@ -257,7 +294,7 @@ endif()
 # object library 不参与最终链接，但编译期同样需要 litehtml/lexbor/quickjs/wamr/SDL3
 # 的 usage requirements（include 路径与宏）。这一行以前由 exe 的 target_link_libraries 代劳，
 # 抽库后必须显式补回来。
-target_link_libraries(webglance_engine PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic libiconv)
+target_link_libraries(webglance_engine PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic libiconv sljit sljit_regex)
 
 add_executable(webglance
     src/main.c
@@ -299,8 +336,8 @@ target_include_directories(webglance_embed PRIVATE
 )
 target_compile_definitions(webglance_embed PRIVATE WEBGLANCE_EMBED_EXPORTS)
 
-target_link_libraries(webglance PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic libiconv)
-target_link_libraries(webglance_embed PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic libiconv)
+target_link_libraries(webglance PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic libiconv sljit sljit_regex)
+target_link_libraries(webglance_embed PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic libiconv sljit sljit_regex)
 
 # 阶段43：最小宿主示例。它只 include include/webglance.h，用来证明 DLL + 子 HWND 路径。
 add_executable(webglance_embed_host samples/embed_host/main.cpp)

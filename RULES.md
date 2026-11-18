@@ -19,6 +19,13 @@
 - 对外暴露的一切入口必须在 `extern "C"` 里，头文件用 `#ifdef __cplusplus` 包裹。
 - 禁止把 litehtml / std::string / 任何 C++ 类型漏进 `.h` 给 C 用。
 
+### R2.1 JIT 适配层（阶段51 追加）
+
+- `src/jit/jit_common.cpp`、`jit_regex.cpp`、`jit_selector.cpp` 是 R2 的唯一新增例外，只为机器码生成、缓存与 QuickJS/Lexbor 的 C++ 适配而存在。
+- 对 C 侧只暴露 `src/jit/jit_common.h` 的 `extern "C"` 函数；`jit_selector.h` 只允许 C++ 的 `js_dom.cpp` 包含，不得进 `.c`。
+- 这一层不得持有 `page_t`、不得进入主循环、不得把 C++ 类型放进公开 C ABI。
+- 新增理由：SLJIT 的调用和缓存需要 `std::mutex` / `std::string` / `std::unordered_map`，硬写成 C 会把适配代码变成手写哈希表；例外范围限定在 `src/jit/`。
+
 ## R3 颜色字节序只转一次
 
 - litehtml 的颜色是 `0xAABBGGRR`；olive.c 侧统一用 `0xRRGGBBAA`（或明确的分量）。

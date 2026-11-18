@@ -145,3 +145,16 @@
 验收：`--selftest-frame` 输出 `frame-geom=ok raw=20 20 400 300`；`--selftest-frame-dynamic` 输出 `dynamic-create=one`、`dynamic-srcdoc=two`、`dynamic-remove=0|0`、`sandbox-opaque=null`、`sandbox-same-origin=same`、`sandbox-no-scripts=`、`sandbox-allow-scripts=ran`、`window-open-proxy=[object Object]|false`、`sandbox-no-popups=null`、`frame-scroll-y=1000`；HTTP `/frame-page` 抓图不退化。
 
 边界：`allow-forms` / `allow-top-navigation` / `allow-modals` 只解析位，表单提交、top 导航和原生弹窗本身尚未实现；`window.open` 的真实窗口仍是独立进程，跨进程拿不到 `closed` 信号，`opener`/跨窗口 `postMessage` 未接。
+
+## 阶段 11：共用 JIT 后端（阶段 51）
+
+- vendor SLJIT（BSD-2-Clause，commit `23d64b71`）；`sljit` / `sljit_regex` 两个静态库目标；
+- 正则 JIT：不改 `deps/quickjs/libregexp.c`，只在该 TU 把 `lre_compile` / `lre_exec` 重命名为 `*_interp`，由 `src/jit/jit_regex.cpp` 提供公共符号包装；`bc_buf` → pattern/flags/指纹表，命中安全子集走 `regexJIT`，其余回退解释器；
+- 正则安全子集：`capture_count==1`、8-bit、全 ASCII、无 `(?`/`\d`/`\w`/`\s`/`\b`/`\x`/`\u`/backreference/lazy quantifier；非 DOTALL 的 `.`、`^` 非开头、`$` 非末尾、`$` 遇末尾换行全部回退；
+- 选择器 JIT：`src/js_dom.cpp` 的 `css_find` / `css_matches` 先试 `src/jit/jit_selector.cpp`；只编译 `tag` / `#id` / `.class` / `*` 的单个 compound，组合子/属性/伪类/转义回退 Lexbor；代码按 selector 文本缓存 512 条；
+- 统一开关 `WEBGLANCE_JIT=0`，统一统计 `regex=compile/hit/fallback selector=...`；
+- JS baseline 暂不接：`JS_CallInternal` 是 `quickjs.c` 的 static，公共 API 没有调用钩子，改它违反 R1；换 V8/Hermes 会吃掉包体预算。
+
+验收：`--selftest-js` 新增正则/选择器断言，输出 `regex=8/7/32 selector=3/5/0 js=0/0/0`；`WEBGLANCE_JIT=0` 输出 `regex=0/0/40 selector=0/0/0`，同一套断言全部通过；`--selftest-frame` / `--selftest-frame-dynamic` / `--selftest-input` / HTTP `/frame-page` 不退化。
+
+边界：正则 JIT 只覆盖安全子集，不处理捕获组、Unicode、ignorecase、multiline；选择器 JIT 只加速 DOM API，不改 litehtml 样式匹配；没有 profiler 数据，收益需在真实页面测量；代码缓存是整表清空，不是 LRU。

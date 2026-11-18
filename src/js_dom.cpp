@@ -30,6 +30,7 @@
 #include "native_win.h"    /* 阶段17 第三十三片：原生桥 */
 #include "page.h"          /* 阶段17 第四十片：图片原始尺寸（自然宽度/高度） */
 #include "wasm_host.h"     /* 阶段19 第一片：WAMR + WebAssembly 全局 */
+#include "jit/jit_selector.h" /* 阶段51：简单选择器的 SLJIT 匹配器 */
 
 extern "C"
 {
@@ -3957,9 +3958,15 @@ static std::vector<lxb_dom_node_t*> css_find(js_engine* engine, lxb_dom_node_t* 
                                              const std::string& selector, int stop_after)
 {
     std::vector<lxb_dom_node_t*> out;
+    if(!root || selector.empty()) return out;
+
+    /* 阶段51：`#id` / `.class` / `tag` / 它们的单个 compound 组合先走 SLJIT。
+     * 带组合子、属性、伪类的 selector 返回 false，原样落到 Lexbor。 */
+    if(wg_jit_selector_try_find(root, selector, stop_after, out)) return out;
+
     lxb_css_parser_t*  parser  = css_parser_for(engine);
     lxb_selectors_t*   matcher = css_matcher_for(engine);
-    if(!parser || !matcher || !root || selector.empty()) return out;
+    if(!parser || !matcher) return out;
 
     lxb_css_selector_list_t* list =
         lxb_css_selectors_parse(parser, (const lxb_char_t*) selector.c_str(), selector.size());
@@ -3980,9 +3987,14 @@ static std::vector<lxb_dom_node_t*> css_find(js_engine* engine, lxb_dom_node_t* 
 
 static bool css_matches(js_engine* engine, lxb_dom_node_t* node, const std::string& selector)
 {
+    if(!node || selector.empty()) return false;
+
+    bool jit_matched = false;
+    if(wg_jit_selector_try_match(node, selector, &jit_matched)) return jit_matched;
+
     lxb_css_parser_t* parser  = css_parser_for(engine);
     lxb_selectors_t*  matcher = css_matcher_for(engine);
-    if(!parser || !matcher || !node || selector.empty()) return false;
+    if(!parser || !matcher) return false;
 
     lxb_css_selector_list_t* list =
         lxb_css_selectors_parse(parser, (const lxb_char_t*) selector.c_str(), selector.size());

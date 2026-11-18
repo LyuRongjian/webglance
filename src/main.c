@@ -14,6 +14,7 @@
 #include "crash.h"
 #include "logsink.h"
 #include "text_encoding.h"
+#include "jit/jit_common.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -2842,6 +2843,56 @@ int main(int argc, char **argv)
         JS_CHECK(page_scroll_y(r2) == 0, "page_scroll_to(0) 回顶");
         page_destroy(r1);
         page_destroy(r2);
+
+        /* ---------- 阶段51：共用 SLJIT 后端（正则 JIT + 简单选择器 JIT） ---------- */
+        static const char *k_jit_page =
+            "<html><body style=\"margin:0\">"
+            "<div id=\"r\">r</div>"
+            "<ul><li class=\"x\" data-k=\"1\">a</li><li class=\"x y\">b</li><li id=\"z\">c</li></ul>"
+            "<script>"
+            "var out=[];"
+            "function ck(n,got,want){ out.push(n+':'+(got===want?'ok':'got='+String(got))); }"
+            "ck('re1', /abc/.test('xxabcxx'), true);"
+            "ck('re2', /[a-c]+/.exec('zzabcz')[0], 'abc');"
+            "ck('re3', /^abc$/.exec('abc')[0], 'abc');"
+            "ck('re4', /a|b/.test('b'), true);"
+            "ck('re5', /(a)/.exec('a')[1], 'a');"       /* capture_count=2 → 必须回退解释器 */
+            "ck('re6', /\\d/.test('5'), true);"          /* \\d 不在 regexJIT 子集 → 回退 */
+            "var rg=/abc/g; rg.lastIndex=2; ck('re7', rg.exec('xxabcxx').index, 2);"
+            "var ry=/abc/y; ry.lastIndex=3; ck('re8', ry.test('xxabcxx'), false);"
+            "var ry2=/abc/y; ry2.lastIndex=2; ck('re9', ry2.test('xxabcxx'), true);"
+            "ck('re10', /a*/.exec('bbb')[0], '');"
+            "ck('sel1', document.querySelectorAll('.x').length, 2);"
+            "ck('sel2', document.querySelectorAll('li.x.y').length, 1);"
+            "ck('sel3', document.querySelectorAll('#z').length, 1);"
+            "ck('sel4', document.querySelector('li.x.y').textContent, 'b');"
+            "ck('sel5', document.querySelectorAll('div span').length, 0);" /* 组合子 → Lexbor 回退 */
+            "document.getElementById('r').textContent=out.join('|');"
+            "</script></body></html>";
+
+        page_t *jitp = page_create(k_jit_page, 400, 200, &sopts);
+        if(!jitp)
+        {
+            printf("[js-selftest] FAIL JIT 自检页创建失败\n");
+            return 1;
+        }
+        {
+            char jitout[512];
+            char jitstats[256];
+            page_element_text(jitp, "r", jitout, sizeof(jitout));
+            printf("[js-selftest] jit = %s\n", jitout);
+            printf("[js-selftest] %s\n", wg_jit_stats(jitstats, sizeof(jitstats)));
+            JS_CHECK(strstr(jitout, ":got=") == NULL, "正则/选择器 JIT 结果与解释器一致（无 got=）");
+            JS_CHECK(strstr(jitout, "re1:ok") != NULL && strstr(jitout, "re3:ok") != NULL,
+                     "字面量/锚点正则走 JIT 且结果正确");
+            JS_CHECK(strstr(jitout, "sel1:ok") != NULL && strstr(jitout, "sel2:ok") != NULL,
+                     "简单选择器（tag/class/id compound）走 JIT 且结果正确");
+            JS_CHECK(wg_jit_hit_count(WG_JIT_REGEX) > 0 || !wg_jit_enabled(),
+                     "正则 JIT 至少命中一次（不是全回退）");
+            JS_CHECK(wg_jit_hit_count(WG_JIT_SELECTOR) > 0 || !wg_jit_enabled(),
+                     "选择器 JIT 至少命中一次（不是全回退）");
+        }
+        page_destroy(jitp);
 
         page_destroy(wvp);
         page_destroy(evp);        printf("[js-selftest] 结果：%s\n", fail ? "失败" : "全部通过");

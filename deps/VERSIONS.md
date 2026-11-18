@@ -1705,3 +1705,59 @@ top 导航、原生弹窗本身尚未实现；`window.open` 的真实窗口仍�
 SHA256 `F2308C30B37CBA95240BB6CB3406245C40474CBAF9D523544E3377447573422B`。
 包内 `dist/embed/webglance_embed_host.exe --selftest-frame` 与
 `--selftest-frame-dynamic` 复验通过。
+
+## 阶段51：共用 SLJIT JIT 后端
+
+新增第三方：**SLJIT**，BSD-2-Clause，上游 `https://github.com/zherczeg/sljit.git`，
+vendor 到 `deps/sljit/`，提交 `23d64b71b8f5fa51d774a01459770f7e1b68d371`（2026-11-07）。
+选它是因为：C、无外部依赖、支持 x86-32/64 / ARM32/64 / RISC-V / MIPS / PPC，
+PCRE2 的 `regexJIT` 就用它；源码只有 `sljitLir.c` 与少量头文件，适合做共用后端。
+
+构建：
+- `sljit`（STATIC，`deps/sljit/sljit_src/sljitLir.c`，C99）；
+- `sljit_regex`（STATIC，`deps/sljit/regex_src/regexJIT.c`，链接 `sljit`，C99）；
+- `src/jit/jit_common.cpp` / `jit_regex.cpp` / `jit_selector.cpp` 进入
+  `WEBGLANCE_ENGINE_SOURCES`；`webglance_engine` / `webglance` / `webglance_embed`
+  链接 `sljit sljit_regex`；
+- **没有改 `deps/quickjs` 源码**。只对 `deps/quickjs/libregexp.c` 这份 TU 设置
+  `COMPILE_DEFINITIONS "lre_compile=lre_compile_interp;lre_exec=lre_exec_interp"`，
+  把解释器实现改名；`quickjs.c` 仍调用公共 `lre_compile` / `lre_exec`，由
+  `src/jit/jit_regex.cpp` 包装后决定走 JIT 还是 `*_interp`。这是符号重命名，不是源码修改。
+
+正则 JIT：
+- 只接 `capture_count == 1`、8-bit、全 ASCII、长度 ≤4096；
+- 拒绝 `IGNORECASE` / `MULTILINE` / `UNICODE` / named groups；
+- 拒绝 `(?`、`\d/\w/\s/\b/\B/\n/\r/\t/\x/\u/\p`、backreference、数字转义、lazy quantifier；
+- 非 DOTALL 的 `.`、`^` 非开头、`$` 非末尾、`$` 遇末尾 `\n/\r` 全部回退；
+- `lre_compile` 记录 `bc_buf`、pattern、flags、bytecode 长度与 FNV-1a 指纹；`lre_exec`
+  校验后命中 `regexJIT`，否则 `lre_exec_interp`；
+- `g` / `y` 用 `cindex` + `REGEX_MATCH_BEGIN` 实现，结果加回 `cindex` 写 capture；
+- 代码缓存 1024 条，超限整表清空。
+
+选择器 JIT：
+- `src/js_dom.cpp` 的 `css_find` / `css_matches` 先试 `src/jit/jit_selector.cpp`；
+- 只编译单个 compound：`tag` / `*` / `#id` / `.class` / `tag.class` / `#id.class` / `.a.b`；
+- 组合子、属性、伪类、转义、列表全部回退 Lexbor；
+- 每个 selector 生成 `int (*)(const lxb_dom_node_t*)`，helper 读 Lexbor `local_name` / `id` / `class`；
+- 按 selector 文本缓存 512 条，超限整表清空；
+- 只加速 DOM API，不改 litehtml 的样式匹配 / 布局路径。
+
+验证：
+- `--selftest-js` 默认：`regex=8/7/32 selector=3/5/0 js=0/0/0`，`结果：全部通过`；
+- `WEBGLANCE_JIT=0`：`regex=0/0/40 selector=0/0/0 js=0/0/0`，同一套断言全部通过；
+- `--selftest-frame`：`frame-geom=ok raw=20 20 400 300`、`frame-rect=ok click=1 child-out=child-click`；
+- `--selftest-frame-dynamic`：`dynamic-create=one`、`dynamic-srcdoc=two`、`dynamic-remove=0|0`、
+  `sandbox-opaque=null`、`sandbox-same-origin=same`、`sandbox-no-scripts=`、`sandbox-allow-scripts=ran`、
+  `window-open-proxy=[object Object]|false`、`sandbox-no-popups=null`、`frame-scroll-y=1000`；
+- `--selftest-input`：`check input-text=ok`、`check input-button=ok`；
+- HTTP `/frame-page`：`url-title=ok`、`url-href=ok`、`url-body=ok`、`url-image=ok`、`url-relative-fetch=ok`。
+
+边界：JS baseline JIT 未接。QuickJS-ng 的 `JS_CallInternal` 是 `quickjs.c` 的 `static`，
+公共 API 没有调用钩子；不改 `deps/` 就没有可靠入口。换 V8/Hermes 会吃掉包体预算。
+正则 JIT 只覆盖安全子集，不处理捕获组 / Unicode / ignorecase / multiline；选择器 JIT
+只加速 DOM API，没有 profiler 数据证明真实页面收益；缓存是整表清空，不是 LRU。
+
+体积：`webglance.exe` 15,446,542 字节、`webglance.dll` 14,425,614 字节；便携包
+`webglance-0.1.0-win64.zip` **14,516,575 字节（13.84 MB）**，
+SHA256 `3B39683C5AF184DB14B4637C0F017857FAAFB2997988C45CBC3948865B63C07F`。
+包内已加入 `licenses/sljit-LICENSE.txt`。

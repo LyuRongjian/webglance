@@ -44,6 +44,7 @@
 | SRI / HTTP2 显式协商 | 现代 CDN、部分资源完整性校验 | SRI 已覆盖外链脚本与样式表（Windows BCrypt / 非 Windows BearSSL）；HTTP/2 显式协商未做，仍由 WinHTTP 自动协商 |
 | iframe | 嵌入页、部分后台微前端 | 已支持同源/跨域 `src`、`srcdoc`、sandbox（scripts/same-origin/popups）、动态增删与改 `src`/`srcdoc`、子帧独立滚动条；`contentWindow` / 同源 `contentDocument` 是轻量 JS 代理，跨域和 opaque sandbox 只允许 `postMessage`；`allow-forms` / `allow-top-navigation` / `allow-modals` 只解析位，行为未接 |
 | `window.open` WindowProxy | OAuth 弹窗、支付回跳、父子页面通信 | 返回统一 WindowProxy（`closed`/`close`/`focus`/`postMessage`/`location`）；真实窗口仍是独立进程，跨进程 `opener`/`closed` 信号与跨窗口 `postMessage` 未接；`window.opener` 仍为 `null` |
+| JIT（正则 / 选择器） | 大量 `RegExp.test/exec`、`querySelector(All)`/`matches` 的后台页 | 共用 SLJIT；正则只接 `capture_count==1` 的 8-bit ASCII 安全子集，复杂语义回退 QuickJS 解释器；选择器只接 `tag`/`#id`/`.class`/`*` 的单个 compound，组合子/属性/伪类回退 Lexbor；`WEBGLANCE_JIT=0` 可关闭；不改 litehtml 样式匹配，JS baseline 未接 |
 | 无 WebGL / WebAudio / WebRTC / IndexedDB / Workers / Service Worker | 可视化、音视频、离线缓存、复杂前端不可用 | 未实现 |
 | `position: sticky`、部分阴影/滤镜/动画 | 滚动吸顶、视觉细节偏差 | 未支持或仅部分支持 |
 | 无完整 CDP | 远程调试、自动化测试、断点/堆快照不可用 | Eruda 只提供页内面板 |
