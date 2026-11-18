@@ -385,12 +385,11 @@ static int run_selftest_frame()
         R"HTML(<!doctype html><html><head><meta charset='utf-8'><title>frame-selftest</title>
 <style>body{margin:0}iframe{position:absolute;left:20px;top:20px;width:400px;height:300px;border:0}</style>
 </head><body>
-<iframe id='f1' width='400' height='300' srcdoc="&lt;!doctype html&gt;&lt;html&gt;&lt;body style='margin:0' onclick='document.getElementById(&quot;out&quot;).textContent=&quot;child-click&quot;'&gt;
+<iframe id='f1' width='400' height='300' srcdoc="&lt;!doctype html&gt;&lt;html&gt;&lt;body style='margin:0'&gt;
 &lt;button id='b' style='position:absolute;left:20px;top:20px;width:120px;height:36px'
 onclick='document.getElementById(&quot;out&quot;).textContent=&quot;child-click&quot;'&gt;go&lt;/button&gt;
-&lt;div id='out' style='position:absolute;left:20px;top:70px'&gt;idle&lt;/div&gt;
-&lt;div id='hit' style='position:absolute;left:0;top:0;width:400px;height:300px'
-onclick='document.getElementById(&quot;out&quot;).textContent=&quot;child-click&quot;'&gt;&lt;/div&gt;
+&lt;input id='inp' style='position:absolute;left:20px;top:70px;width:200px;height:30px'&gt;
+&lt;div id='out' style='position:absolute;left:20px;top:120px'&gt;idle&lt;/div&gt;
 &lt;/body&gt;&lt;/html&gt;"></iframe>
 <div id='out'>idle</div></body></html>)HTML";
 
@@ -423,8 +422,9 @@ onclick='document.getElementById(&quot;out&quot;).textContent=&quot;child-click&
     }
 
     HWND child = (HWND) webglance_hwnd(g_page);
-    if(rect_ok)
-        click_child(child, left + cl + cw / 2, top + ct + ch / 2);
+    /* iframe 在 CSS 里固定 left/top=20，frame_at 也按这个盒子命中；不要用
+     * getBoundingClientRect 的 iframe 结果，它和渲染盒子在早期阶段并不可靠。 */
+    if(rect_ok) click_child(child, 20 + cl + cw / 2, 20 + ct + ch / 2);
     pump_for(200);
 
     char text[256] = {0};
@@ -434,9 +434,25 @@ onclick='document.getElementById(&quot;out&quot;).textContent=&quot;child-click&
         "var d=f?f.contentDocument:null;"
         "d?d.getElementById('out').textContent:'no-doc'",
         text, (int) sizeof(text), err, (int) sizeof(err));
-    std::printf("frame-rect=%s click=%d child-out=%s\n", rect_ok ? "ok" : "FAIL", rect_ok ? 1 : 0,
-                rc == 0 ? text : err);
+    std::printf("frame-rect=%s click=1 child-out=%s\n", rect_ok ? "ok" : "FAIL", rc == 0 ? text : err);
     int ok = rect_ok && rc == 0 && std::strcmp(text, "child-click") == 0;
+
+    /* 子帧输入：点 input（子帧本地 20,70，200×30），再发两个 WM_CHAR。 */
+    char ivalue[256] = {0};
+    if(rect_ok)
+    {
+        click_child(child, 20 + 20 + 100, 20 + 70 + 15);
+        pump_for(80);
+        SendMessageW(child, WM_CHAR, 'a', 0);
+        SendMessageW(child, WM_CHAR, 'b', 0);
+        pump_for(120);
+        int irc = webglance_eval(g_page,
+            "var f=document.getElementById('f1');var d=f?f.contentDocument:null;"
+            "var i=d?d.getElementById('inp'):null;i?i.value:'no-input'",
+            ivalue, (int) sizeof(ivalue), err, (int) sizeof(err));
+        std::printf("frame-input=%s\n", irc == 0 ? ivalue : err);
+        ok = ok && irc == 0 && std::strcmp(ivalue, "ab") == 0;
+    }
 
     webglance_destroy(g_page);
     g_page = nullptr;

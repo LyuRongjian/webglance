@@ -1644,7 +1644,7 @@ WebKit/CEF/Ultralight 这类整引擎。
 
 验收：
 - `webglance_embed_host.exe --selftest-frame` 输出 `frame-rect=ok click=1
-  child-out=child-click`，退出 0；
+  child-out=child-click`、`frame-input=ab`，退出 0；
 - `--selftest-input` / `--selftest-js` 不退化；
 - `--capture-url /frame-page`：父页标题、子帧 420×200 浅蓝背景、`frame-child-body` 可见；
 - `--capture-url /frame-srcdoc`：`srcdoc-child-body` 可见；
@@ -1656,6 +1656,6 @@ WebKit/CEF/Ultralight 这类整引擎。
 外观、`window.open` 的 WindowProxy 统一还没做；子帧目前与父页同进程、同 UI 线程。
 
 体积：`webglance.exe` 15,243,278 字节、`webglance.dll` 14,225,422 字节；便携包
-`webglance-0.1.0-win64.zip` **14,325,361 字节（13.66 MB）**，
-SHA256 `811BF647DEA324E9CC42DA6C5DC23365035F840EB95CC5573F35DEE919BC7395`。
+`webglance-0.1.0-win64.zip` **14,325,470 字节（13.66 MB）**，
+SHA256 `4AEC123D4971590D9B7B2DCEA18689EC671B25C7C517316CE11E924506591046`。
 包内 `dist/embed/webglance_embed_host.exe --selftest-frame` 复验通过。
