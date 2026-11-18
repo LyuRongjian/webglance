@@ -194,6 +194,26 @@ target_include_directories(sljit_regex PUBLIC
 target_link_libraries(sljit_regex PUBLIC sljit)
 set_target_properties(sljit_regex PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
 
+# --- SQLite（阶段57：IndexedDB 的落盘后端）---
+# amalgamation 单文件，public domain；不启用 load_extension，避免把动态库加载面打开。
+add_library(sqlite3 STATIC deps/sqlite3/sqlite3.c)
+target_include_directories(sqlite3 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/deps/sqlite3)
+target_compile_definitions(sqlite3 PRIVATE
+    SQLITE_THREADSAFE=1
+    SQLITE_OMIT_LOAD_EXTENSION
+    SQLITE_DQS=0
+    SQLITE_DEFAULT_MEMSTATUS=0
+)
+set_target_properties(sqlite3 PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
+
+# --- miniaudio（阶段57：WebAudio 的设备/振荡器后端）---
+# 单头文件，public domain 或 MIT-0；只编 playback，不接解码器。
+add_library(miniaudio STATIC src/audio_miniaudio.c)
+target_include_directories(miniaudio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/deps/miniaudio)
+if(WIN32)
+    target_link_libraries(miniaudio PUBLIC ole32)
+endif()
+
 # --- WAMR（WebAssembly Micro Runtime）：只开解释器，配置见 cmake/wamr/CMakeLists.txt ---
 option(WEBGLANCE_WAMR_SIMD "Enable WAMR fixed-width SIMD through vendored SIMDe" ON)
 option(WEBGLANCE_WAMR_GC "Enable WAMR WebAssembly GC" ON)
@@ -270,6 +290,7 @@ set(WEBGLANCE_ENGINE_SOURCES
     src/sri.cpp
     src/ws_win.cpp
     src/wasm_host.cpp
+    src/web_api.cpp
     src/tray.c
     src/tray_icon.c
     src/eruda_asset.cpp
@@ -298,7 +319,7 @@ endif()
 # object library 不参与最终链接，但编译期同样需要 litehtml/lexbor/quickjs/wamr/SDL3
 # 的 usage requirements（include 路径与宏）。这一行以前由 exe 的 target_link_libraries 代劳，
 # 抽库后必须显式补回来。
-target_link_libraries(webglance_engine PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic libiconv sljit sljit_regex)
+target_link_libraries(webglance_engine PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic libiconv sljit sljit_regex sqlite3 miniaudio)
 
 add_executable(webglance
     src/main.c
@@ -340,8 +361,8 @@ target_include_directories(webglance_embed PRIVATE
 )
 target_compile_definitions(webglance_embed PRIVATE WEBGLANCE_EMBED_EXPORTS)
 
-target_link_libraries(webglance PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic libiconv sljit sljit_regex)
-target_link_libraries(webglance_embed PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic libiconv sljit sljit_regex)
+target_link_libraries(webglance PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic libiconv sljit sljit_regex sqlite3 miniaudio)
+target_link_libraries(webglance_embed PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic libiconv sljit sljit_regex sqlite3 miniaudio)
 
 # 阶段43：最小宿主示例。它只 include include/webglance.h，用来证明 DLL + 子 HWND 路径。
 add_executable(webglance_embed_host samples/embed_host/main.cpp)

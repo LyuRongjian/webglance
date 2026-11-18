@@ -227,3 +227,16 @@
 验收：`--selftest-js` 输出 `regex=27/25/2 selector=23/96/0 js=6/350/37`，`re1..re27`、`sel1..sel29`、`js1..js7` 全部 `ok`，结果“全部通过”；`WEBGLANCE_JIT=0` 同一套断言全部通过。`--selftest-ui`、`--selftest-tabs`、`--selftest-frame`、`--selftest-frame-dynamic`、`--selftest-input` 全部退出码 0。基准 5 次中位数：选择器链 90 → 20 ms（4.5x）；正则/选择器同页正则 3355 → 2500 ms（1.34x）、选择器 45 → 42 ms（1.07x）；页面加载 137 → 52 ms（2.63x）、JS 计算 124 → 38 ms（3.26x）；正则高级 scan 379 → 13 ms（29.2x）、class 723 → 65 ms（11.1x）、i 199 → 11 ms（18.1x），合计 1301 → 89 ms（14.6x）。
 
 边界：loop-header OSR、对象/数组属性 IC、调用 IC、字符串/内建快路径仍未实现，需要第二钩子与对象 IR；WAMR 保持 Fast Interp，未追 JIT。选择器仍回退状态类伪类、伪元素、CSS 转义和命名空间；等式比较的非分支形态仍回退解释器。
+
+## 阶段 16：轻量 Web API 后端（阶段 57）
+
+- 依赖：SQLite amalgamation 3.54.1（公共领域）与 miniaudio（公共领域 / MIT-0），只在 `deps/` 下 vendor，不改第三方源码；
+- IndexedDB：`src/web_api.cpp`，SQLite 路径 `%LOCALAPPDATA%\webglance\idb\<fnv1a64(origin+name)>.db`，按 origin 隔离；表 `meta` / `stores` / `records`，支持 `open` / `createObjectStore` / `put` / `add` / `get` / `getAll` / `getAllKeys` / `delete` / `clear` / `count`、`keyPath` / `autoIncrement`、事务 `oncomplete`；值按 JSON 文本存，无 Blob/Date/嵌套 keyPath/回滚/索引查询；
+- WebAudio：`src/audio_miniaudio.c` + `src/web_api.cpp` JS shim，`AudioContext` / `OscillatorNode` / `GainNode` / `AudioParam` 常用路径，miniaudio 8 个振荡器槽；无 `decodeAudioData` / `AudioWorklet` / 完整节点图；
+- Worker：每个 Worker 独立 `JSRuntime` + `JSContext` + `std::thread`，`data:` / 内联脚本、`postMessage` / `onmessage` / `terminate`；无模块、`importScripts`、嵌套 Worker；
+- 接线：`src/js_dom.cpp` 在 `js_engine_create` 调 `web_api_install`、`js_tick` 调 `web_api_tick`、`js_engine_destroy` 调 `web_api_destroy`；失败只打日志，不阻断 DOM/JS；
+- `CMakeLists.txt` 增加 `sqlite3` / `miniaudio` 静态库，并链接进 `webglance_engine` / `webglance` / `webglance_embed`。
+
+验收：`--selftest-js` 输出 `regex=27/25/2 selector=23/96/0 js=6/350/43`，全部通过；`tests/web_api_smoke.html` 离屏跑出 `PASS ... idb-stores/put/get/count/tx/auto-key/auto-all/delete、worker、audio-start/stop`，退出码 0；`--selftest-ui` / `--selftest-tabs` / `--selftest-frame` / `--selftest-frame-dynamic` / `--selftest-input` 全部退出码 0。
+
+边界：WebGL / WebGPU / WebRTC / Service Worker / 视频音频解码本轮不做；IndexedDB 不做真正回滚与 Blob/Date；WebAudio 不接解码与 `AudioWorklet`；Worker 不接模块脚本与 `importScripts`。

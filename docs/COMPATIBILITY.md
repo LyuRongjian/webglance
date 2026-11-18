@@ -44,8 +44,9 @@
 | SRI / HTTP2 显式协商 | 现代 CDN、部分资源完整性校验 | SRI 已覆盖外链脚本与样式表（Windows BCrypt / 非 Windows BearSSL）；HTTP/2 显式协商未做，仍由 WinHTTP 自动协商 |
 | iframe | 嵌入页、部分后台微前端 | 已支持同源/跨域 `src`、`srcdoc`、sandbox（scripts/same-origin/popups）、动态增删与改 `src`/`srcdoc`、子帧独立滚动条；`contentWindow` / 同源 `contentDocument` 是轻量 JS 代理，跨域和 opaque sandbox 只允许 `postMessage`；`allow-forms` / `allow-top-navigation` / `allow-modals` 只解析位，行为未接 |
 | `window.open` WindowProxy | OAuth 弹窗、支付回跳、父子页面通信 | 返回统一 WindowProxy（`closed`/`close`/`focus`/`postMessage`/`location`）；真实窗口仍是独立进程，跨进程 `opener`/`closed` 信号与跨窗口 `postMessage` 未接；`window.opener` 仍为 `null` |
-| JIT（正则 / 选择器 / JS 数值 tier） | 大量 `RegExp.test/exec`、`querySelector(All)`/`matches` 的后台页、纯数值长循环 | 共用 SLJIT；正则只接 `capture_count==1` 的 8-bit ASCII 安全子集，复杂语义回退 QuickJS 解释器；选择器只接 `tag`/`#id`/`.class`/`*` 的单个 compound，组合子/属性/伪类回退 Lexbor；JS 只接数值/局部变量/参数/循环子集，raw double 栈 + `FR0..FR2` 局部，默认开启（`WEBGLANCE_JIT_JS=0` 关闭），对象/属性/调用/异常整函数留解释器；`WEBGLANCE_JIT=0` 可关闭全部；不改 litehtml 样式匹配 |
-| 无 WebGL / WebAudio / WebRTC / IndexedDB / Workers / Service Worker | 可视化、音视频、离线缓存、复杂前端不可用 | 未实现 |
+| JIT（正则 / 选择器 / JS 数值 tier） | 大量 `RegExp.test/exec`、`querySelector(All)`/`matches` 的后台页、纯数值长循环 | 共用 SLJIT；正则接 `capture_count==1` 的 8-bit ASCII 安全子集（多分支字面量前缀 / 首字节掩码 / 长前缀 BMH），复杂语义回退解释器；选择器接组合子、属性与属性值索引、`:nth-child()`/`:nth-of-type()`、纯 `#id` 快路径（结果缓存 + 增量失效，文档顺序恢复），不支持的状态伪类回退 Lexbor；JS 只接数值/局部变量/参数/循环子集，raw double 栈 + `FR0..FR2` 局部，默认开启（`WEBGLANCE_JIT_JS=0` 关闭），对象/属性/调用/异常整函数留解释器；`WEBGLANCE_JIT=0` 可关闭全部；不改 litehtml 样式匹配 |
+| IndexedDB / WebAudio / Worker（阶段57 子集） | 后台离线缓存、提示音/简单音效、后台计算 | IndexedDB：SQLite 落盘，按 origin 隔离；`open`/`createObjectStore`/`put`/`add`/`get`/`getAll`/`getAllKeys`/`delete`/`clear`/`count`、`keyPath`/`autoIncrement`、事务 `oncomplete`；值按 JSON 存，无 Blob/Date/嵌套 keyPath/回滚/索引查询。WebAudio：miniaudio 设备 + 8 个振荡器槽，`AudioContext`/`OscillatorNode`/`GainNode`/`AudioParam` 常用路径；无 `decodeAudioData`/`AudioWorklet`/完整节点图。Worker：每个 Worker 独立 JSRuntime + 线程 + 消息队列，仅 `data:`/内联脚本，`postMessage`/`onmessage`，无模块/`importScripts`/嵌套 Worker |
+| WebGL / WebRTC / Service Worker / 媒体解码 | 3D、实时通信、离线拦截、音视频播放 | 本轮未实现；Canvas 仍只有 `2d`，`getContext("webgl")` 返回 `null` |
 | `position: sticky`、部分阴影/滤镜/动画 | 滚动吸顶、视觉细节偏差 | 未支持或仅部分支持 |
 | 无完整 CDP | 远程调试、自动化测试、断点/堆快照不可用 | Eruda 只提供页内面板 |
 
@@ -77,9 +78,9 @@
 
 ### C 层：明确后置
 
-- WebGL、WebAudio、WebRTC；
-- IndexedDB、Workers、Service Worker；
-- 成熟视频播放/编解码；
+- WebGL、WebGPU、WebRTC；
+- WebAudio / IndexedDB / Workers 的完整语义（当前只有阶段57 的轻量常用子集）；
+- Service Worker、成熟视频播放/编解码；
 - 完整 CDP、断点、堆快照；
 - Chromium 私有 API、DRM。
 

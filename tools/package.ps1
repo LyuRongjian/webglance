@@ -187,7 +187,8 @@ $licenseMap = @(
     @('deps\woff2\LICENSE', 'woff2-LICENSE.txt'),
     @('deps\woff2\brotli\LICENSE', 'brotli-LICENSE.txt'),
     @('deps\libiconv\COPYING.LIB', 'libiconv-COPYING.LIB.txt'),
-    @('deps\sljit\LICENSE', 'sljit-LICENSE.txt')
+    @('deps\sljit\LICENSE', 'sljit-LICENSE.txt'),
+    @('deps\miniaudio\LICENSE', 'miniaudio-LICENSE.txt')
 )
 foreach($m in $licenseMap) {
     $src = Join-Path $root $m[0]
@@ -195,6 +196,11 @@ foreach($m in $licenseMap) {
         Copy-Item -LiteralPath $src -Destination (Join-Path $licDir $m[1]) -Force
     }
 }
+@'
+SQLite 3.54.1 -- public domain
+https://www.sqlite.org/copyright.html
+本包内为 SQLite amalgamation 的编译产物，源码来自 https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip
+'@ | Set-Content -LiteralPath (Join-Path $licDir "sqlite-NOTICE.txt") -Encoding $utf8BomEnc
 # LGPL-2.1 静态链接：随包附 libiconv 对应源码，收件人可自行重编译/重链接。
 $libiconvSrc = Join-Path $root "deps\libiconv"
 if (Test-Path -LiteralPath $libiconvSrc) {
@@ -269,6 +275,8 @@ webglance 第三方组件与许可证
 - libiconv             LGPL-2.1            https://www.gnu.org/software/libiconv/
                       （对应源码见 licenses\libiconv-1.18-source.zip，可按 LGPL 重新链接）
 - SLJIT                BSD-2-Clause        https://github.com/zherczeg/sljit
+- SQLite               Public Domain       https://www.sqlite.org/
+- miniaudio            Public Domain/MIT-0 https://github.com/mackron/miniaudio
 - eruda                MIT                 https://github.com/liriliri/eruda
 - stb_image 等        Public Domain/MIT   https://github.com/nothings/stb
 

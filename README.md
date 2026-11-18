@@ -12,7 +12,7 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 ## 当前状态
 
 - 基线：`mini-ele` 阶段 42（gzip 响应解压），源提交 `754895b`。
-- 首次构建：`build\webglance.exe`，约 14.88 MB（阶段 56，含 libpsl / libdeflate / BearSSL / IXWebSocket / mbedTLS / zlib / libiconv / SLJIT）；便携 zip 13.99 MB。
+- 首次构建：`build\webglance.exe`，约 16.97 MB（阶段 57，含 libpsl / libdeflate / BearSSL / IXWebSocket / mbedTLS / zlib / libiconv / SLJIT / SQLite / miniaudio）；便携 zip 16.14 MB。
 - 宿主嵌入：`build\webglance.dll` + `include\webglance.h` + `webglance_embed_host.exe` 最小闭环已落地；子 HWND 渲染、加载、求值、缩放、事件回调都有自检与抓图证据。
 - 宿主导航：`webglance_navigate` 支持同步 HTTP/HTTPS、302 最终 URL、响应头/`<meta>` charset、gzip/deflate/br 和相对资源基准；`webglance_navigate_async` 把抓取放到后台线程，`webglance_is_loading` 查在途状态，`webglance_cancel_navigation` 做协作式取消。
 - 字符集：HTTP 文档按响应头或 `<meta charset>` 解码，统一走 `src/text_encoding.cpp` + libiconv，Windows 与 Android 共用同一实现；覆盖 GBK/GB18030、Big5/Big5-HKSCS、Shift_JIS/CP932、EUC-KR/CP949、windows-1252、UTF-16LE/BE 等，非法字节替换为 U+FFFD，未知编码保留原始字节。
@@ -20,6 +20,7 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 - 网络：GET 200 公开响应按 `Cache-Control: max-age` 做进程内 LRU 缓存；过期后发 `If-None-Match` / `If-Modified-Since`，304 复用正文；跨域 fetch/XHR 自动 OPTIONS 预检并校验 `Access-Control-Allow-Origin` / `-Methods` / `-Headers`；`Content-Encoding: deflate` 走 libdeflate，`gzip` 与 `br` 分别走 zlib 和 Brotli。
 - 资源完整性：外链 `<script>` 与 `<link rel=stylesheet>` 的 `integrity` 都校验；Windows 用 BCrypt/CNG，非 Windows 用内置 BearSSL 哈希，不引 TLS 栈。
 - WebSocket：`ws://` / `wss://`、文本/二进制/close，IXWebSocket 传输层（mbedTLS TLS + zlib），默认协商 `permessage-deflate`，支持子协议列表；`WEBGLANCE_TLS_CA_FILE` 可指定 Android 用的 CA PEM。
+- Web API 子集（阶段 57）：IndexedDB（SQLite 落盘、按 origin 隔离，`open`/`createObjectStore`/`put`/`add`/`get`/`getAll`/`getAllKeys`/`delete`/`clear`/`count`、`keyPath`/`autoIncrement`、事务 `oncomplete`；值按 JSON 存，无 Blob/Date/嵌套 keyPath/回滚/索引查询）；WebAudio（miniaudio 设备 + 8 个振荡器槽，`AudioContext`/`OscillatorNode`/`GainNode`/`AudioParam` 常用路径，无解码/`AudioWorklet`）；Worker（独立 JSRuntime + 线程 + 消息队列，`data:`/内联脚本、`postMessage`/`onmessage`，无模块/`importScripts`）。冒烟页 `tests/web_api_smoke.html` 覆盖三条后端。
 - 三套自检：`--selftest-js`、`--selftest-ui`、`--selftest-tray`。
 - JIT 后端（阶段 53–56）：共用 vendored SLJIT（BSD-2-Clause），三个前端——QuickJS 正则安全子集、CSS 选择器（组合子/属性/伪类/列表/`nth`）、QuickJS JS 非装箱数值 tier（R1.1 单点钩子）。选择器在阶段 55 扩到右到左匹配、祖先 BloomFilter、document 级 id/tag/class 索引、查询结果缓存与 Lexbor 解析缓存；阶段 56 再改为增量失效 + 属性/属性值索引 + 右端复合候选 + `:nth-child()`/`:nth-of-type()` + 纯 `#id` 快路径。正则阶段 54 扩到 ASCII `\d`/`\w`/`\s`、ASCII `i` flag；阶段 56 增加多分支字面量前缀、首字节掩码与 BMH 跳扫。JS 数值 tier 在阶段 56 增加 `mod/pow`、`& | ^ << >> >>>`、`not/lnot`、`nip1` 与融合等式分支。正则/选择器/JS 数值 tier 默认开启；`WEBGLANCE_JIT_JS=0` 单独关 JS JIT，`WEBGLANCE_JIT_SELECTOR=0` 单独关选择器 JIT，`WEBGLANCE_JIT=0` 关闭全部；旧模板仅在 `WEBGLANCE_JIT_JS_TEMPLATE=1` 时启用。6M 次纯数值循环从解释器 122–128 ms 降到 16–20 ms；页面级 A/B 见 `benchmarks/jit_page_load.html` 和 `tools/bench_jit_page.ps1`（本机 5 次中位数 137 → 52 ms，约 2.63x）；选择器链 A/B 见 `benchmarks/jit_selector_chain_page.html` 和 `tools/bench_jit_selector_chain.ps1`（90 → 20 ms，约 4.5x）；正则扩展 A/B 见 `benchmarks/jit_regex_advanced_page.html` 和 `tools/bench_jit_regex_advanced.ps1`（scan 29.2x、class 11.1x、i 18.1x）。`--selftest-js` 打印 `regex=... selector=... js=...` 统计。设计与边界见 [docs/JIT.md](docs/JIT.md)。
 - 已继承：HTML/CSS 布局与绘制、ESM、fetch/XHR、302/charset、gzip、CSS 变量/grid/flex、SVG 基础、Canvas 2D、WASM SIMD/GC、多标签、托盘、Eruda 面板、iframe 子帧（sandbox、动态增删/改 `src`、同源 DOM 代理 + 跨帧 `postMessage`、子帧独立滚动条）、便携打包。
@@ -30,7 +31,7 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 
 - **A 层，必须可用**：现代管理后台/SPA 的常见栈。ES2020、ESM、fetch/XHR、表单、history/hash 路由、CSS 变量/flex/grid、SVG、Canvas 2D、localStorage/sessionStorage、统一且可持久化的 cookie jar、SameSite/PSL、外部样式与脚本、gzip/deflate/br、HTTP 内存缓存（ETag/Last-Modified/304）、UTF-8/GBK/GB18030/Big5/Shift_JIS/windows-1252/UTF-16 页面、内联与外部 `@font-face`（ttf/otf/woff1/woff2）、WebSocket（ws/wss 文本/二进制/close、permessage-deflate）、SRI、`Intl.NumberFormat` / `DateTimeFormat` / `ListFormat` / `RelativeTimeFormat` 轻量实现、同源 iframe 子文档、`sandbox`（scripts/same-origin/popups）、动态增删 iframe / 动态改 `src`·`srcdoc`、子帧独立滚动条、跨帧 `postMessage`。
 - **B 层，尽快补齐**：`position: sticky`、阴影/滤镜/动画过渡、`window.open` 的跨进程 `opener`/`closed` 信号、sandbox 的 `allow-forms`/`allow-top-navigation` 行为（当前只解析位，表单提交与 top 导航本身尚未实现）。
-- **C 层，明确后置**：WebGL、WebAudio、WebRTC、IndexedDB、Workers/Service Worker、成熟音视频、完整 CDP 调试。
+- **C 层，明确后置**：WebGL、WebGPU、WebRTC、Service Worker、成熟音视频解码、完整 CDP 调试；WebAudio / IndexedDB / Workers 目前只到阶段 57 的轻量常用子集，不是完整语义。
 
 不在范围内：像素级复刻 Chromium、DRM/受保护媒体、依赖 Chromium 私有 API 的页面、完整 DevTools 协议。详细清单见 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)。
 

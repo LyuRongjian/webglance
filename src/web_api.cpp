@@ -1,0 +1,1401 @@
+/*
+ * web_api.cpp —— 阶段57：轻量 Web API 后端。
+ *
+ * 三个子集：
+ *   1. IndexedDB：SQLite 存 object store / record，按 origin 隔离；支持
+ *      open / createObjectStore / put / add / get / getAll / delete / clear / count / keys。
+ *      值按 JSON 文本存（结构化克隆只到 JSON 能表达的范围），事务是顺序执行 + 完成事件，
+ *      不做真正回滚。
+ *   2. WebAudio：miniaudio 的设备 + 8 个振荡器槽，支持 AudioContext / OscillatorNode /
+ *      GainNode 的常用路径；不接 decodeAudioData，不做 AudioWorklet。
+ *   3. Worker：每个 Worker 一个独立 JSRuntime + 线程 + 消息队列；支持 data: / 内联脚本，
+ *      postMessage / onmessage 由主循环 tick 派发。
+ *
+ * 规矩不变：不改第三方源码；平台细节只在 audio_miniaudio.c 和 storage 路径里。
+ */
+
+#include "web_api.h"
+#include "js_dom.h"
+#include "audio_miniaudio.h"
+
+extern "C"
+{
+#include <quickjs.h>
+#include <sqlite3.h>
+}
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace
+{
+/* ---------------------------------------------------------------- 小工具 */
+
+static std::string js_to_string(JSContext* ctx, JSValueConst v)
+{
+    const char* s = JS_ToCString(ctx, v);
+    std::string out(s ? s : "");
+    if(s) JS_FreeCString(ctx, s);
+    return out;
+}
+
+static int js_to_int(JSContext* ctx, JSValueConst v, int fallback)
+{
+    int32_t n = fallback;
+    if(JS_ToInt32(ctx, &n, v) < 0) return fallback;
+    return (int) n;
+}
+
+static double js_to_double(JSContext* ctx, JSValueConst v, double fallback)
+{
+    double d = fallback;
+    if(JS_ToFloat64(ctx, &d, v) < 0) return fallback;
+    return d;
+}
+
+static std::string json_quote(const std::string& s)
+{
+    std::string out;
+    out.reserve(s.size() + 2);
+    out.push_back('"');
+    for(char c : s)
+    {
+        switch(c)
+        {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if((unsigned char) c < 0x20)
+                {
+                    char buf[8];
+                    std::snprintf(buf, sizeof buf, "\\u%04x", (unsigned) (unsigned char) c);
+                    out += buf;
+                }
+                else
+                {
+                    out.push_back(c);
+                }
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+static std::string json_array_of(const std::vector<std::string>& values)
+{
+    std::string out = "[";
+    for(size_t i = 0; i < values.size(); i++)
+    {
+        if(i) out.push_back(',');
+        out += values[i];
+    }
+    out.push_back(']');
+    return out;
+}
+
+static uint64_t fnv1a64(const std::string& s)
+{
+    uint64_t h = 1469598103934665603ull;
+    for(char c : s)
+    {
+        h ^= (unsigned char) c;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static std::string data_dir()
+{
+#ifdef _WIN32
+    const char* lad = std::getenv("LOCALAPPDATA");
+    std::string  base = (lad && lad[0]) ? lad : ".";
+    base += "\\webglance\\idb";
+#else
+    std::string base = ".webglance/idb";
+#endif
+    std::filesystem::create_directories(base);
+    return base;
+}
+
+/* ---------------------------------------------------------------- IndexedDB */
+
+struct IdbDatabase
+{
+    sqlite3* db = nullptr;
+    std::string path;
+};
+
+struct WebApiState
+{
+    std::string                       origin;
+    const mini_ele::js_host*          host = nullptr;
+    std::map<std::string, IdbDatabase> dbs;
+    JSValue                           tick_fn = JS_UNDEFINED;
+};
+
+/* 前置声明：Worker 在文件后半段定义 */
+struct Worker;
+
+struct WebApiImpl : WebApiState
+{
+    std::vector<std::unique_ptr<Worker>> workers;
+};
+
+static WebApiImpl* state_of(JSContext* ctx)
+{
+    return (WebApiImpl*) JS_GetContextOpaque(ctx);
+}
+
+static std::string idb_key(WebApiImpl* st, const std::string& name)
+{
+    return st->origin + "\n" + name;
+}
+
+static IdbDatabase* idb_db(WebApiImpl* st, const std::string& name, bool create)
+{
+    std::string key = idb_key(st, name);
+    auto        it  = st->dbs.find(key);
+    if(it != st->dbs.end()) return &it->second;
+
+    std::string path = data_dir() + "\\" + std::to_string(fnv1a64(key)) + ".db";
+    sqlite3*    db   = nullptr;
+    int         rc   = sqlite3_open_v2(path.c_str(), &db,
+                                      SQLITE_OPEN_READWRITE | (create ? SQLITE_OPEN_CREATE : 0) |
+                                          SQLITE_OPEN_FULLMUTEX,
+                                      nullptr);
+    if(rc != SQLITE_OK)
+    {
+        std::fprintf(stderr, "[idb] 打不开 %s：%s\n", path.c_str(), db ? sqlite3_errmsg(db) : "open failed");
+        if(db) sqlite3_close(db);
+        return nullptr;
+    }
+    sqlite3_busy_timeout(db, 5000);
+
+    if(create)
+    {
+        const char* schema =
+            "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);"
+            "CREATE TABLE IF NOT EXISTS stores("
+            " name TEXT PRIMARY KEY, key_path TEXT NOT NULL DEFAULT '', auto_increment INTEGER NOT NULL DEFAULT 0,"
+            " next_id INTEGER NOT NULL DEFAULT 1);"
+            "CREATE TABLE IF NOT EXISTS records("
+            " store TEXT NOT NULL, key TEXT NOT NULL, sort TEXT NOT NULL, value TEXT NOT NULL,"
+            " PRIMARY KEY(store,key));"
+            "CREATE INDEX IF NOT EXISTS records_sort ON records(store,sort);";
+        if(sqlite3_exec(db, schema, nullptr, nullptr, nullptr) != SQLITE_OK)
+        {
+            std::fprintf(stderr, "[idb] 建表失败：%s\n", sqlite3_errmsg(db));
+            sqlite3_close(db);
+            return nullptr;
+        }
+    }
+
+    IdbDatabase entry;
+    entry.db   = db;
+    entry.path = path;
+    auto res   = st->dbs.emplace(key, std::move(entry));
+    return &res.first->second;
+}
+
+static bool idb_store_exists(sqlite3* db, const std::string& store)
+{
+    sqlite3_stmt* stmt = nullptr;
+    if(sqlite3_prepare_v2(db, "SELECT 1 FROM stores WHERE name=?1", -1, &stmt, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(stmt, 1, store.c_str(), -1, SQLITE_TRANSIENT);
+    bool ok = sqlite3_step(stmt) == SQLITE_ROW;
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+static int idb_version(WebApiImpl* st, const std::string& name, int requested, int* old_version)
+{
+    IdbDatabase* d = idb_db(st, name, true);
+    if(!d) return 0;
+
+    int current = 0;
+    sqlite3_stmt* stmt = nullptr;
+    if(sqlite3_prepare_v2(d->db, "SELECT value FROM meta WHERE key='version'", -1, &stmt, nullptr) == SQLITE_OK)
+    {
+        if(sqlite3_step(stmt) == SQLITE_ROW)
+        {
+            const char* v = (const char*) sqlite3_column_text(stmt, 0);
+            current = v ? std::atoi(v) : 0;
+        }
+        sqlite3_finalize(stmt);
+    }
+    if(old_version) *old_version = current;
+
+    if(current <= 0)
+    {
+        current = requested > 0 ? requested : 1;
+        sqlite3_stmt* ins = nullptr;
+        if(sqlite3_prepare_v2(d->db, "INSERT OR REPLACE INTO meta(key,value) VALUES('version',?1)", -1, &ins,
+                              nullptr) == SQLITE_OK)
+        {
+            std::string v = std::to_string(current);
+            sqlite3_bind_text(ins, 1, v.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_step(ins);
+            sqlite3_finalize(ins);
+        }
+    }
+    else if(requested > current)
+    {
+        current = requested;
+        sqlite3_stmt* up = nullptr;
+        if(sqlite3_prepare_v2(d->db, "UPDATE meta SET value=?1 WHERE key='version'", -1, &up, nullptr) == SQLITE_OK)
+        {
+            std::string v = std::to_string(current);
+            sqlite3_bind_text(up, 1, v.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_step(up);
+            sqlite3_finalize(up);
+        }
+    }
+    return current;
+}
+
+static JSValue idb_open_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    WebApiImpl* st = state_of(ctx);
+    if(!st || argc < 1) return JS_NULL;
+    std::string name = js_to_string(ctx, argv[0]);
+    int         req  = argc > 1 ? js_to_int(ctx, argv[1], 1) : 1;
+    int         oldv = 0;
+    int         ver  = idb_version(st, name, req, &oldv);
+    if(ver <= 0) return JS_NULL;
+    char buf[128];
+    std::snprintf(buf, sizeof buf, "{\"version\":%d,\"oldVersion\":%d,\"created\":%s}", ver, oldv,
+                  oldv == 0 ? "true" : "false");
+    return JS_NewString(ctx, buf);
+}
+
+static JSValue idb_delete_db_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    WebApiImpl* st = state_of(ctx);
+    if(!st || argc < 1) return JS_FALSE;
+    std::string name = js_to_string(ctx, argv[0]);
+    std::string key  = idb_key(st, name);
+    auto        it   = st->dbs.find(key);
+    if(it != st->dbs.end())
+    {
+        std::string path = it->second.path;
+        sqlite3_close(it->second.db);
+        st->dbs.erase(it);
+        std::filesystem::remove(path);
+    }
+    else
+    {
+        std::string path = data_dir() + "\\" + std::to_string(fnv1a64(key)) + ".db";
+        std::filesystem::remove(path);
+    }
+    return JS_TRUE;
+}
+
+static JSValue idb_create_store_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    WebApiImpl* st = state_of(ctx);
+    if(!st || argc < 2) return JS_FALSE;
+    std::string name  = js_to_string(ctx, argv[0]);
+    std::string store = js_to_string(ctx, argv[1]);
+    std::string key_path = argc > 2 ? js_to_string(ctx, argv[2]) : "";
+    int         auto_inc = argc > 3 ? js_to_int(ctx, argv[3], 0) : 0;
+
+    IdbDatabase* d = idb_db(st, name, true);
+    if(!d) return JS_FALSE;
+    sqlite3_stmt* stmt = nullptr;
+    if(sqlite3_prepare_v2(d->db,
+                          "INSERT INTO stores(name,key_path,auto_increment,next_id) VALUES(?1,?2,?3,1)", -1,
+                          &stmt, nullptr) != SQLITE_OK)
+    {
+        std::fprintf(stderr, "[idb] createStore prepare 失败：%s\n", sqlite3_errmsg(d->db));
+        return JS_FALSE;
+    }
+    sqlite3_bind_text(stmt, 1, store.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, key_path.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 3, auto_inc ? 1 : 0);
+    int rc = sqlite3_step(stmt);
+    if(rc != SQLITE_DONE) std::fprintf(stderr, "[idb] createStore step=%d 失败：%s\n", rc, sqlite3_errmsg(d->db));
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE ? JS_TRUE : JS_FALSE;
+}
+
+static JSValue idb_store_names_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    WebApiImpl* st = state_of(ctx);
+    if(!st || argc < 1) return JS_NewString(ctx, "[]");
+    std::string name = js_to_string(ctx, argv[0]);
+    IdbDatabase* d = idb_db(st, name, true);
+    if(!d) return JS_NewString(ctx, "[]");
+
+    std::vector<std::string> out;
+    sqlite3_stmt* stmt = nullptr;
+    if(sqlite3_prepare_v2(d->db, "SELECT name FROM stores ORDER BY name", -1, &stmt, nullptr) == SQLITE_OK)
+    {
+        while(sqlite3_step(stmt) == SQLITE_ROW)
+        {
+            const char* s = (const char*) sqlite3_column_text(stmt, 0);
+            out.push_back(json_quote(s ? s : ""));
+        }
+        sqlite3_finalize(stmt);
+    }
+    return JS_NewString(ctx, json_array_of(out).c_str());
+}
+
+static bool idb_store_meta(sqlite3* db, const std::string& store, std::string* key_path, bool* auto_inc)
+{
+    sqlite3_stmt* stmt = nullptr;
+    if(sqlite3_prepare_v2(db, "SELECT key_path,auto_increment FROM stores WHERE name=?1", -1, &stmt, nullptr) !=
+        SQLITE_OK)
+        return false;
+    sqlite3_bind_text(stmt, 1, store.c_str(), -1, SQLITE_TRANSIENT);
+    bool ok = false;
+    if(sqlite3_step(stmt) == SQLITE_ROW)
+    {
+        const char* k = (const char*) sqlite3_column_text(stmt, 0);
+        if(key_path) *key_path = k ? k : "";
+        if(auto_inc) *auto_inc = sqlite3_column_int(stmt, 1) != 0;
+        ok = true;
+    }
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+static JSValue idb_store_meta_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    WebApiImpl* st = state_of(ctx);
+    if(!st || argc < 2) return JS_NULL;
+    std::string name  = js_to_string(ctx, argv[0]);
+    std::string store = js_to_string(ctx, argv[1]);
+    IdbDatabase* d = idb_db(st, name, true);
+    if(!d) return JS_NULL;
+
+    std::string key_path;
+    bool        auto_inc = false;
+    if(!idb_store_meta(d->db, store, &key_path, &auto_inc)) return JS_NULL;
+
+    std::string out = "{\"keyPath\":" + json_quote(key_path) + ",\"autoIncrement\":" +
+                      (auto_inc ? "true" : "false") + "}";
+    return JS_NewString(ctx, out.c_str());
+}
+
+static JSValue idb_put_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    WebApiImpl* st = state_of(ctx);
+    if(!st || argc < 4) return JS_NULL;
+    std::string name  = js_to_string(ctx, argv[0]);
+    std::string store = js_to_string(ctx, argv[1]);
+    std::string key   = js_to_string(ctx, argv[2]);
+    std::string value = js_to_string(ctx, argv[3]);
+    int         add   = argc > 4 ? js_to_int(ctx, argv[4], 0) : 0;
+
+    IdbDatabase* d = idb_db(st, name, true);
+    if(!d || !idb_store_exists(d->db, store)) return JS_NULL;
+
+    std::string key_path;
+    bool        auto_inc = false;
+    if(!idb_store_meta(d->db, store, &key_path, &auto_inc)) return JS_NULL;
+
+    if(key.empty() && auto_inc)
+    {
+        sqlite3_stmt* stmt = nullptr;
+        if(sqlite3_prepare_v2(d->db, "SELECT next_id FROM stores WHERE name=?1", -1, &stmt, nullptr) != SQLITE_OK)
+            return JS_NULL;
+        sqlite3_bind_text(stmt, 1, store.c_str(), -1, SQLITE_TRANSIENT);
+        long long next = 1;
+        if(sqlite3_step(stmt) == SQLITE_ROW) next = sqlite3_column_int64(stmt, 0);
+        sqlite3_finalize(stmt);
+
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "n:%020lld", next);
+        key = buf;
+
+        if(sqlite3_prepare_v2(d->db, "UPDATE stores SET next_id=next_id+1 WHERE name=?1", -1, &stmt, nullptr) ==
+            SQLITE_OK)
+        {
+            sqlite3_bind_text(stmt, 1, store.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_step(stmt);
+            sqlite3_finalize(stmt);
+        }
+    }
+    if(key.empty()) return JS_NULL;
+
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = add ? "INSERT INTO records(store,key,sort,value) VALUES(?1,?2,?2,?3)"
+                          : "INSERT OR REPLACE INTO records(store,key,sort,value) VALUES(?1,?2,?2,?3)";
+    if(sqlite3_prepare_v2(d->db, sql, -1, &stmt, nullptr) != SQLITE_OK) return JS_NULL;
+    sqlite3_bind_text(stmt, 1, store.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, key.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, value.c_str(), -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if(rc != SQLITE_DONE) return JS_NULL;
+    return JS_NewString(ctx, key.c_str());
+}
+
+static JSValue idb_get_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    WebApiImpl* st = state_of(ctx);
+    if(!st || argc < 3) return JS_NULL;
+    std::string name  = js_to_string(ctx, argv[0]);
+    std::string store = js_to_string(ctx, argv[1]);
+    std::string key   = js_to_string(ctx, argv[2]);
+    IdbDatabase* d = idb_db(st, name, true);
+    if(!d) return JS_NULL;
+
+    sqlite3_stmt* stmt = nullptr;
+    if(sqlite3_prepare_v2(d->db, "SELECT value FROM records WHERE store=?1 AND key=?2", -1, &stmt, nullptr) !=
+        SQLITE_OK)
+        return JS_NULL;
+    sqlite3_bind_text(stmt, 1, store.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, key.c_str(), -1, SQLITE_TRANSIENT);
+    JSValue out = JS_NULL;
+    if(sqlite3_step(stmt) == SQLITE_ROW)
+    {
+        const char* v = (const char*) sqlite3_column_text(stmt, 0);
+        out = JS_NewString(ctx, v ? v : "null");
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+static JSValue idb_get_all_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    WebApiImpl* st = state_of(ctx);
+    if(!st || argc < 2) return JS_NewString(ctx, "[]");
+    std::string name  = js_to_string(ctx, argv[0]);
+    std::string store = js_to_string(ctx, argv[1]);
+    int         limit = argc > 2 ? js_to_int(ctx, argv[2], -1) : -1;
+    IdbDatabase* d = idb_db(st, name, true);
+    if(!d) return JS_NewString(ctx, "[]");
+
+    std::vector<std::string> out;
+    sqlite3_stmt* stmt = nullptr;
+    if(sqlite3_prepare_v2(d->db, "SELECT value FROM records WHERE store=?1 ORDER BY sort LIMIT ?2", -1, &stmt,
+                          nullptr) == SQLITE_OK)
+    {
+        sqlite3_bind_text(stmt, 1, store.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt, 2, limit);
+        while(sqlite3_step(stmt) == SQLITE_ROW)
+        {
+            const char* v = (const char*) sqlite3_column_text(stmt, 0);
+            out.push_back(v ? v : "null");
+        }
+        sqlite3_finalize(stmt);
+    }
+    return JS_NewString(ctx, json_array_of(out).c_str());
+}
+
+static JSValue idb_keys_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    WebApiImpl* st = state_of(ctx);
+    if(!st || argc < 2) return JS_NewString(ctx, "[]");
+    std::string name  = js_to_string(ctx, argv[0]);
+    std::string store = js_to_string(ctx, argv[1]);
+    int         limit = argc > 2 ? js_to_int(ctx, argv[2], -1) : -1;
+    IdbDatabase* d = idb_db(st, name, true);
+    if(!d) return JS_NewString(ctx, "[]");
+
+    std::vector<std::string> out;
+    sqlite3_stmt* stmt = nullptr;
+    if(sqlite3_prepare_v2(d->db, "SELECT key FROM records WHERE store=?1 ORDER BY sort LIMIT ?2", -1, &stmt,
+                          nullptr) == SQLITE_OK)
+    {
+        sqlite3_bind_text(stmt, 1, store.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt, 2, limit);
+        while(sqlite3_step(stmt) == SQLITE_ROW)
+        {
+            const char* s = (const char*) sqlite3_column_text(stmt, 0);
+            out.push_back(json_quote(s ? s : ""));
+        }
+        sqlite3_finalize(stmt);
+    }
+    return JS_NewString(ctx, json_array_of(out).c_str());
+}
+
+static JSValue idb_delete_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    WebApiImpl* st = state_of(ctx);
+    if(!st || argc < 3) return JS_FALSE;
+    std::string name  = js_to_string(ctx, argv[0]);
+    std::string store = js_to_string(ctx, argv[1]);
+    std::string key   = js_to_string(ctx, argv[2]);
+    IdbDatabase* d = idb_db(st, name, true);
+    if(!d) return JS_FALSE;
+
+    sqlite3_stmt* stmt = nullptr;
+    if(sqlite3_prepare_v2(d->db, "DELETE FROM records WHERE store=?1 AND key=?2", -1, &stmt, nullptr) != SQLITE_OK)
+        return JS_FALSE;
+    sqlite3_bind_text(stmt, 1, store.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, key.c_str(), -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE ? JS_TRUE : JS_FALSE;
+}
+
+static JSValue idb_clear_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    WebApiImpl* st = state_of(ctx);
+    if(!st || argc < 2) return JS_FALSE;
+    std::string name  = js_to_string(ctx, argv[0]);
+    std::string store = js_to_string(ctx, argv[1]);
+    IdbDatabase* d = idb_db(st, name, true);
+    if(!d) return JS_FALSE;
+
+    sqlite3_stmt* stmt = nullptr;
+    if(sqlite3_prepare_v2(d->db, "DELETE FROM records WHERE store=?1", -1, &stmt, nullptr) != SQLITE_OK)
+        return JS_FALSE;
+    sqlite3_bind_text(stmt, 1, store.c_str(), -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE ? JS_TRUE : JS_FALSE;
+}
+
+static JSValue idb_count_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    WebApiImpl* st = state_of(ctx);
+    if(!st || argc < 2) return JS_NewInt32(ctx, 0);
+    std::string name  = js_to_string(ctx, argv[0]);
+    std::string store = js_to_string(ctx, argv[1]);
+    IdbDatabase* d = idb_db(st, name, true);
+    if(!d) return JS_NewInt32(ctx, 0);
+
+    sqlite3_stmt* stmt = nullptr;
+    int           n    = 0;
+    if(sqlite3_prepare_v2(d->db, "SELECT COUNT(*) FROM records WHERE store=?1", -1, &stmt, nullptr) == SQLITE_OK)
+    {
+        sqlite3_bind_text(stmt, 1, store.c_str(), -1, SQLITE_TRANSIENT);
+        if(sqlite3_step(stmt) == SQLITE_ROW) n = sqlite3_column_int(stmt, 0);
+        sqlite3_finalize(stmt);
+    }
+    return JS_NewInt32(ctx, n);
+}
+
+/* ---------------------------------------------------------------- Worker */
+
+struct Worker
+{
+    int                       id = -1;
+    std::thread               thread;
+    std::mutex                mutex;
+    std::condition_variable   cv;
+    std::deque<std::string>   in;
+    std::deque<std::string>   out;
+    bool                      stop = false;
+    bool                      ready = false;
+    bool                      failed = false;
+
+    JSRuntime* rt = nullptr;
+    JSContext* ctx = nullptr;
+};
+
+static Worker* worker_of(JSContext* ctx)
+{
+    return (Worker*) JS_GetContextOpaque(ctx);
+}
+
+static void worker_enqueue(Worker* w, const std::string& message)
+{
+    std::lock_guard<std::mutex> lock(w->mutex);
+    w->out.push_back(message);
+}
+
+static JSValue worker_post_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    Worker* w = worker_of(ctx);
+    if(!w || argc < 1) return JS_UNDEFINED;
+    JSValue json = JS_JSONStringify(ctx, argv[0], JS_UNDEFINED, JS_UNDEFINED);
+    if(JS_IsException(json))
+    {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return JS_UNDEFINED;
+    }
+    const char* s = JS_ToCString(ctx, json);
+    if(s) worker_enqueue(w, s);
+    if(s) JS_FreeCString(ctx, s);
+    JS_FreeValue(ctx, json);
+    return JS_UNDEFINED;
+}
+
+static void worker_error(Worker* w, const char* message)
+{
+    std::string msg = "{\"__workerError\":";
+    msg += json_quote(message ? message : "worker error");
+    msg += "}";
+    worker_enqueue(w, msg);
+}
+
+static void worker_main(Worker* w, std::string code)
+{
+    w->rt  = JS_NewRuntime();
+    w->ctx = JS_NewContext(w->rt);
+    if(!w->rt || !w->ctx)
+    {
+        worker_error(w, "JSRuntime 创建失败");
+        std::lock_guard<std::mutex> lock(w->mutex);
+        w->ready  = true;
+        w->failed = true;
+        w->cv.notify_all();
+        return;
+    }
+    JS_SetContextOpaque(w->ctx, w);
+
+    JSValue global = JS_GetGlobalObject(w->ctx);
+    JSValue post   = JS_NewCFunction(w->ctx, worker_post_c, "postMessage", 1);
+    JS_SetPropertyStr(w->ctx, global, "postMessage", JS_DupValue(w->ctx, post));
+
+    JSValue self = JS_NewObject(w->ctx);
+    JS_SetPropertyStr(w->ctx, self, "postMessage", JS_DupValue(w->ctx, post));
+    JS_SetPropertyStr(w->ctx, self, "onmessage", JS_NULL);
+    JS_SetPropertyStr(w->ctx, global, "self", self);
+    JS_SetPropertyStr(w->ctx, global, "onmessage", JS_NULL);
+    JS_FreeValue(w->ctx, post);
+
+    /* 极小的 console，避免 worker 脚本因为 console 未定义直接抛错。 */
+    JSValue console = JS_NewObject(w->ctx);
+    JS_SetPropertyStr(w->ctx, console, "log", JS_NewCFunction(w->ctx, worker_post_c, "log", 1));
+    JS_SetPropertyStr(w->ctx, console, "error", JS_NewCFunction(w->ctx, worker_post_c, "error", 1));
+    JS_SetPropertyStr(w->ctx, global, "console", console);
+    JS_FreeValue(w->ctx, global);
+
+    JSValue r = JS_Eval(w->ctx, code.c_str(), code.size(), "<worker>", JS_EVAL_TYPE_GLOBAL);
+    if(JS_IsException(r))
+    {
+        JSValue e = JS_GetException(w->ctx);
+        const char* s = JS_ToCString(w->ctx, e);
+        worker_error(w, s ? s : "worker 脚本异常");
+        if(s) JS_FreeCString(w->ctx, s);
+        JS_FreeValue(w->ctx, e);
+        w->failed = true;
+    }
+    JS_FreeValue(w->ctx, r);
+
+    {
+        std::lock_guard<std::mutex> lock(w->mutex);
+        w->ready = true;
+        w->cv.notify_all();
+    }
+
+    while(true)
+    {
+        std::string message;
+        {
+            std::unique_lock<std::mutex> lock(w->mutex);
+            w->cv.wait(lock, [&] { return w->stop || !w->in.empty(); });
+            if(w->stop) break;
+            message = std::move(w->in.front());
+            w->in.pop_front();
+        }
+
+        JSContext* ctx = w->ctx;
+        JSValue     parsed = JS_ParseJSON(ctx, message.c_str(), message.size(), "<message>");
+        if(JS_IsException(parsed))
+        {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            worker_error(w, "worker 收到的消息不是合法 JSON");
+            continue;
+        }
+
+        JSValue event = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, event, "data", parsed);
+
+        JSValue global = JS_GetGlobalObject(ctx);
+        JSValue fn     = JS_GetPropertyStr(ctx, global, "onmessage");
+        if(!JS_IsFunction(ctx, fn))
+        {
+            JS_FreeValue(ctx, fn);
+            JSValue self = JS_GetPropertyStr(ctx, global, "self");
+            fn = JS_GetPropertyStr(ctx, self, "onmessage");
+            JS_FreeValue(ctx, self);
+        }
+        if(JS_IsFunction(ctx, fn))
+        {
+            JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &event);
+            if(JS_IsException(r))
+            {
+                JSValue e = JS_GetException(ctx);
+                const char* s = JS_ToCString(ctx, e);
+                worker_error(w, s ? s : "worker onmessage 异常");
+                if(s) JS_FreeCString(ctx, s);
+                JS_FreeValue(ctx, e);
+            }
+            JS_FreeValue(ctx, r);
+        }
+        JS_FreeValue(ctx, fn);
+        JS_FreeValue(ctx, global);
+        JS_FreeValue(ctx, event);
+    }
+
+    if(w->ctx)
+    {
+        JS_FreeContext(w->ctx);
+        w->ctx = nullptr;
+    }
+    if(w->rt)
+    {
+        JS_FreeRuntime(w->rt);
+        w->rt = nullptr;
+    }
+}
+
+static Worker* worker_find(WebApiImpl* st, int id)
+{
+    for(auto& w : st->workers)
+        if(w && w->id == id) return w.get();
+    return nullptr;
+}
+
+static JSValue worker_create_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    WebApiImpl* st = state_of(ctx);
+    if(!st || argc < 1) return JS_NewInt32(ctx, -1);
+    std::string code = js_to_string(ctx, argv[0]);
+
+    std::unique_ptr<Worker> w(new Worker());
+    w->id = (int) st->workers.size();
+    Worker* raw = w.get();
+    st->workers.push_back(std::move(w));
+    try
+    {
+        raw->thread = std::thread(worker_main, raw, code);
+    }
+    catch(...)
+    {
+        worker_error(raw, "Worker 线程创建失败");
+        return JS_NewInt32(ctx, -1);
+    }
+
+    {
+        std::unique_lock<std::mutex> lock(raw->mutex);
+        raw->cv.wait(lock, [&] { return raw->ready; });
+    }
+    return JS_NewInt32(ctx, raw->id);
+}
+
+static JSValue worker_post_message_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    WebApiImpl* st = state_of(ctx);
+    if(!st || argc < 2) return JS_UNDEFINED;
+    int id = js_to_int(ctx, argv[0], -1);
+    Worker* w = worker_find(st, id);
+    if(!w) return JS_UNDEFINED;
+    std::string msg = js_to_string(ctx, argv[1]);
+    {
+        std::lock_guard<std::mutex> lock(w->mutex);
+        if(w->stop) return JS_UNDEFINED;
+        w->in.push_back(msg);
+    }
+    w->cv.notify_one();
+    return JS_UNDEFINED;
+}
+
+static JSValue worker_poll_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    WebApiImpl* st = state_of(ctx);
+    if(!st || argc < 1) return JS_NULL;
+    Worker* w = worker_find(st, js_to_int(ctx, argv[0], -1));
+    if(!w) return JS_NULL;
+    std::string msg;
+    {
+        std::lock_guard<std::mutex> lock(w->mutex);
+        if(w->out.empty()) return JS_NULL;
+        msg = std::move(w->out.front());
+        w->out.pop_front();
+    }
+    return JS_NewString(ctx, msg.c_str());
+}
+
+static JSValue worker_terminate_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    WebApiImpl* st = state_of(ctx);
+    if(!st || argc < 1) return JS_UNDEFINED;
+    Worker* w = worker_find(st, js_to_int(ctx, argv[0], -1));
+    if(!w) return JS_UNDEFINED;
+    {
+        std::lock_guard<std::mutex> lock(w->mutex);
+        w->stop = true;
+    }
+    w->cv.notify_all();
+    if(w->thread.joinable()) w->thread.join();
+    return JS_UNDEFINED;
+}
+
+/* ---------------------------------------------------------------- WebAudio C 出口 */
+
+static JSValue audio_init_c(JSContext*, JSValueConst, int, JSValueConst*)
+{
+    return wg_audio_init() ? JS_TRUE : JS_FALSE;
+}
+
+static JSValue audio_alloc_c(JSContext* ctx, JSValueConst, int, JSValueConst*)
+{
+    return JS_NewInt32(ctx, wg_audio_alloc_voice());
+}
+
+static JSValue audio_free_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc > 0) wg_audio_free_voice(js_to_int(ctx, argv[0], -1));
+    return JS_UNDEFINED;
+}
+
+static JSValue audio_tone_start_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 3) return JS_FALSE;
+    float f = (float) js_to_double(ctx, argv[1], 440.0);
+    float g = (float) js_to_double(ctx, argv[2], 1.0);
+    return wg_audio_tone_start(js_to_int(ctx, argv[0], -1), f, g) ? JS_TRUE : JS_FALSE;
+}
+
+static JSValue audio_tone_stop_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc > 0) wg_audio_tone_stop(js_to_int(ctx, argv[0], -1));
+    return JS_UNDEFINED;
+}
+
+static JSValue audio_set_gain_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc >= 2) wg_audio_tone_set_gain(js_to_int(ctx, argv[0], -1), (float) js_to_double(ctx, argv[1], 1.0));
+    return JS_UNDEFINED;
+}
+
+static JSValue audio_set_freq_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc >= 2) wg_audio_tone_set_freq(js_to_int(ctx, argv[0], -1), (float) js_to_double(ctx, argv[1], 440.0));
+    return JS_UNDEFINED;
+}
+
+/* ---------------------------------------------------------------- 安装 */
+
+} // namespace
+
+static const char* kWebApiJs = R"WEBGLANCE(
+(function () {
+  const G = globalThis;
+
+  function later(fn) {
+    if (typeof queueMicrotask === 'function') queueMicrotask(fn);
+    else setTimeout(fn, 0);
+  }
+
+  function fire(target, handler, event) {
+    target.__lastEvent = event;
+    try {
+      if (typeof handler === 'function') handler.call(target, event);
+    } catch (e) {
+      if (typeof console !== 'undefined' && console.error) console.error('IDB 回调异常:', e);
+    }
+    const list = target.__listeners && target.__listeners[event.type];
+    if (list) {
+      for (const fn of list.slice()) {
+        try { fn.call(target, event); }
+        catch (e) { if (typeof console !== 'undefined' && console.error) console.error('IDB 监听器异常:', e); }
+      }
+    }
+  }
+
+  function addEventListener(type, fn) {
+    if (!this.__listeners) this.__listeners = {};
+    (this.__listeners[type] || (this.__listeners[type] = [])).push(fn);
+  }
+
+  function removeEventListener(type, fn) {
+    const list = this.__listeners && this.__listeners[type];
+    if (!list) return;
+    const i = list.indexOf(fn);
+    if (i >= 0) list.splice(i, 1);
+  }
+
+  function encodeKey(key) {
+    if (key === undefined || key === null) return '';
+    if (typeof key === 'number' && Number.isFinite(key)) {
+      const sign = key < 0 ? '-' : '+';
+      return 'n:' + sign + String(Math.abs(key)).padStart(20, '0');
+    }
+    return 's:' + String(key);
+  }
+
+  function decodeKey(key) {
+    if (typeof key !== 'string') return key;
+    if (key.startsWith('n:')) return Number(key.slice(2));
+    if (key.startsWith('s:')) return key.slice(2);
+    return key;
+  }
+
+  class IDBRequest {
+    constructor() {
+      this.result = undefined;
+      this.error = null;
+      this.readyState = 'pending';
+      this.onsuccess = null;
+      this.onerror = null;
+      this.__listeners = {};
+    }
+    addEventListener(t, f) { addEventListener.call(this, t, f); }
+    removeEventListener(t, f) { removeEventListener.call(this, t, f); }
+    _success(value) {
+      this.result = value;
+      this.error = null;
+      this.readyState = 'done';
+      fire(this, this.onsuccess, { type: 'success', target: this });
+    }
+    _error(error) {
+      this.error = error instanceof Error ? error : new Error(String(error));
+      this.readyState = 'done';
+      fire(this, this.onerror, { type: 'error', target: this });
+    }
+  }
+
+  class IDBOpenDBRequest extends IDBRequest {
+    constructor() {
+      super();
+      this.onupgradeneeded = null;
+      this.onblocked = null;
+    }
+  }
+
+  class IDBObjectStore {
+    constructor(db, name, transaction, keyPath, autoIncrement) {
+      this.db = db;
+      this.name = name;
+      this.transaction = transaction || null;
+      this.keyPath = keyPath || '';
+      this.autoIncrement = !!autoIncrement;
+      this.indexNames = { contains: () => false };
+    }
+    _begin() { if (this.transaction) this.transaction._begin(); }
+    _end() { if (this.transaction) this.transaction._end(); }
+    _request(fn) {
+      const req = new IDBRequest();
+      this._begin();
+      later(() => {
+        try { req._success(fn()); }
+        catch (e) { req._error(e); }
+        finally { this._end(); }
+      });
+      return req;
+    }
+    _write(value, key, add) {
+      let k = key;
+      if (k === undefined && this.keyPath) k = value && value[this.keyPath];
+      const enc = encodeKey(k);
+      const json = value === undefined ? 'null' : JSON.stringify(value);
+      const req = new IDBRequest();
+      this._begin();
+      later(() => {
+        try {
+          const out = add
+            ? __miniIdbAdd(this.db.name, this.name, enc, json)
+            : __miniIdbPut(this.db.name, this.name, enc, json);
+          if (out === null || out === undefined) throw new Error(add ? 'add 失败：键已存在' : 'put 失败');
+          req._success(decodeKey(out));
+        } catch (e) { req._error(e); }
+        finally { this._end(); }
+      });
+      return req;
+    }
+    put(value, key) { return this._write(value, key, false); }
+    add(value, key) { return this._write(value, key, true); }
+    get(key) {
+      const enc = encodeKey(key);
+      return this._request(() => {
+        const s = __miniIdbGet(this.db.name, this.name, enc);
+        return s === null ? undefined : JSON.parse(s);
+      });
+    }
+    getAll(query, count) {
+      let limit = -1;
+      if (typeof query === 'number') limit = query;
+      else if (typeof count === 'number') limit = count;
+      return this._request(() => JSON.parse(__miniIdbGetAll(this.db.name, this.name, limit)));
+    }
+    getAllKeys(query, count) {
+      let limit = -1;
+      if (typeof query === 'number') limit = query;
+      else if (typeof count === 'number') limit = count;
+      return this._request(() => JSON.parse(__miniIdbKeys(this.db.name, this.name, limit)).map(decodeKey));
+    }
+    delete(key) {
+      const enc = encodeKey(key);
+      return this._request(() => { __miniIdbDelete(this.db.name, this.name, enc); return undefined; });
+    }
+    clear() { return this._request(() => { __miniIdbClear(this.db.name, this.name); return undefined; }); }
+    count() { return this._request(() => __miniIdbCount(this.db.name, this.name)); }
+    createIndex(name) {
+      this.indexNames.contains = (n) => n === name;
+      return { name: name, objectStore: this, get: (k) => this.get(k), getAll: (q, c) => this.getAll(q, c) };
+    }
+    index(name) {
+      return { name: name, objectStore: this, get: (k) => this.get(k), getAll: (q, c) => this.getAll(q, c) };
+    }
+  }
+
+  class IDBTransaction {
+    constructor(db, names, mode) {
+      this.db = db;
+      this.mode = mode || 'readonly';
+      this.objectStoreNames = { contains: (n) => names.indexOf(n) >= 0 };
+      this.oncomplete = null;
+      this.onerror = null;
+      this.onabort = null;
+      this._names = names;
+      this._pending = 0;
+      this._done = false;
+      this._listeners = {};
+    }
+    addEventListener(t, f) { addEventListener.call(this, t, f); }
+    removeEventListener(t, f) { removeEventListener.call(this, t, f); }
+    _begin() { this._pending++; }
+    _end() {
+      this._pending--;
+      if (this._pending <= 0) {
+        this._pending = 0;
+        if (!this._done) {
+          this._done = true;
+          later(() => fire(this, this.oncomplete, { type: 'complete', target: this }));
+        }
+      }
+    }
+    objectStore(name) {
+      if (this._names.indexOf(name) < 0) throw new Error('store 不在事务范围内: ' + name);
+      let meta = null;
+      try {
+        const s = __miniIdbStoreMeta(this.db.name, name);
+        if (s) meta = JSON.parse(s);
+      } catch (e) {}
+      return new IDBObjectStore(this.db, name, this,
+                                meta ? meta.keyPath : '',
+                                meta ? !!meta.autoIncrement : false);
+    }
+    abort() { this._done = true; fire(this, this.onabort, { type: 'abort', target: this }); }
+  }
+
+  class IDBDatabase {
+    constructor(name, version) {
+      this.name = name;
+      this.version = version;
+      this.onclose = null;
+      this.onversionchange = null;
+      this._closed = false;
+      const names = JSON.parse(__miniIdbStoreNames(name));
+      this._storeNames = names.slice();
+      const self = this;
+      this.objectStoreNames = {
+        get length() { return self._storeNames.length; },
+        contains: (n) => self._storeNames.indexOf(n) >= 0,
+        item: (i) => self._storeNames[i] || null
+      };
+    }
+    createObjectStore(name, options) {
+      const opts = options || {};
+      const ok = __miniIdbCreateStore(this.name, name, opts.keyPath || '', opts.autoIncrement ? 1 : 0);
+      if (!ok) throw new Error('object store 已存在或创建失败: ' + name);
+      if (this._storeNames.indexOf(name) < 0) this._storeNames.push(name);
+      return new IDBObjectStore(this, name, null, opts.keyPath || '', !!opts.autoIncrement);
+    }
+    deleteObjectStore(name) {
+      throw new Error('deleteObjectStore 暂未实现');
+    }
+    transaction(storeNames, mode) {
+      const names = Array.isArray(storeNames) ? storeNames.map(String) : [String(storeNames)];
+      return new IDBTransaction(this, names, mode);
+    }
+    close() { this._closed = true; }
+  }
+
+  const indexedDB = {
+    open(name, version) {
+      const req = new IDBOpenDBRequest();
+      later(() => {
+        try {
+          const info = JSON.parse(__miniIdbOpen(String(name), version || 1));
+          if (!info) throw new Error('indexedDB.open 失败');
+          const db = new IDBDatabase(String(name), info.version);
+          req.result = db;
+          req.readyState = 'done';
+          if (info.created || (version && version > info.oldVersion)) {
+            fire(req, req.onupgradeneeded, {
+              type: 'upgradeneeded', target: req, oldVersion: info.oldVersion, newVersion: info.version
+            });
+          }
+          fire(req, req.onsuccess, { type: 'success', target: req });
+        } catch (e) { req._error(e); }
+      });
+      return req;
+    },
+    deleteDatabase(name) {
+      const req = new IDBRequest();
+      later(() => {
+        try { __miniIdbDeleteDb(String(name)); req._success(undefined); }
+        catch (e) { req._error(e); }
+      });
+      return req;
+    },
+    cmp(a, b) {
+      if (a === b) return 0;
+      return a < b ? -1 : 1;
+    }
+  };
+
+  G.indexedDB = indexedDB;
+  G.IDBRequest = IDBRequest;
+  G.IDBOpenDBRequest = IDBOpenDBRequest;
+  G.IDBDatabase = IDBDatabase;
+  G.IDBTransaction = IDBTransaction;
+  G.IDBObjectStore = IDBObjectStore;
+
+  class AudioParam {
+    constructor(value, onSet) { this._value = value; this._onSet = onSet; }
+    get value() { return this._value; }
+    set value(v) { this._value = Number(v); if (this._onSet) this._onSet(this._value); }
+    setValueAtTime(v) { this.value = v; }
+  }
+
+  class AudioNode {
+    constructor() { this._out = null; }
+    connect(node) { this._out = node; return node; }
+    disconnect() { this._out = null; }
+  }
+
+  class GainNode extends AudioNode {
+    constructor() {
+      super();
+      this.gain = new AudioParam(1, (v) => { if (this._osc && this._osc._slot >= 0) __miniAudioSetGain(this._osc._slot, v); });
+    }
+  }
+
+  class OscillatorNode extends AudioNode {
+    constructor(context) {
+      super();
+      this.context = context;
+      this._slot = -1;
+      this._gain = 1;
+      this.type = 'sine';
+      this.frequency = new AudioParam(440, (v) => { if (this._slot >= 0) __miniAudioSetFreq(this._slot, v); });
+    }
+    start() {
+      if (this._slot >= 0) return;
+      if (!__miniAudioInit()) return;
+      this._slot = __miniAudioAlloc();
+      if (this._slot < 0) return;
+      if (this._out && this._out.gain) {
+        this._out._osc = this;
+        this._gain = this._out.gain.value;
+      }
+      __miniAudioToneStart(this._slot, this.frequency.value, this._gain);
+    }
+    stop() {
+      if (this._slot < 0) return;
+      __miniAudioToneStop(this._slot);
+      __miniAudioFree(this._slot);
+      this._slot = -1;
+    }
+  }
+
+  class AudioContext {
+    constructor() {
+      this.sampleRate = 48000;
+      this.state = 'running';
+      this.destination = new AudioNode();
+      this._start = Date.now();
+    }
+    get currentTime() { return (Date.now() - this._start) / 1000; }
+    createOscillator() { return new OscillatorNode(this); }
+    createGain() { return new GainNode(); }
+    resume() { this.state = 'running'; __miniAudioInit(); return Promise.resolve(); }
+    suspend() { this.state = 'suspended'; return Promise.resolve(); }
+    close() { this.state = 'closed'; return Promise.resolve(); }
+  }
+
+  G.AudioContext = AudioContext;
+  G.webkitAudioContext = AudioContext;
+
+  const workerSlots = [];
+  class Worker {
+    constructor(url) {
+      let code = String(url);
+      if (code.startsWith('data:')) {
+        const comma = code.indexOf(',');
+        if (comma < 0) throw new Error('非法 data: URL');
+        const meta = code.slice(5, comma);
+        const payload = code.slice(comma + 1);
+        if (/;base64/i.test(meta)) {
+          if (typeof atob !== 'function') throw new Error('当前运行时没有 atob，无法解析 base64 Worker');
+          code = decodeURIComponent(escape(atob(payload)));
+        } else {
+          code = decodeURIComponent(payload);
+        }
+      } else {
+        throw new Error('Worker 只支持 data: URL 或内联脚本');
+      }
+      this._id = __miniWorkerCreate(code);
+      if (this._id < 0) throw new Error('Worker 创建失败');
+      this.onmessage = null;
+      this.onerror = null;
+      workerSlots.push(this);
+    }
+    postMessage(data) {
+      if (this._id < 0) return;
+      __miniWorkerPost(this._id, JSON.stringify(data === undefined ? null : data));
+    }
+    terminate() {
+      if (this._id < 0) return;
+      __miniWorkerTerminate(this._id);
+      this._id = -1;
+    }
+  }
+  G.Worker = Worker;
+
+  G.__miniWebApiTick = function () {
+    for (const w of workerSlots) {
+      if (w._id < 0) continue;
+      let msg;
+      while ((msg = __miniWorkerPoll(w._id)) !== null) {
+        let data;
+        try { data = JSON.parse(msg); }
+        catch (e) { if (typeof w.onerror === 'function') w.onerror({ message: String(e) }); continue; }
+        if (data && data.__workerError) {
+          if (typeof w.onerror === 'function') w.onerror({ message: data.__workerError });
+        } else if (typeof w.onmessage === 'function') {
+          w.onmessage({ data: data });
+        }
+      }
+    }
+  };
+})();
+)WEBGLANCE";
+
+int web_api_install(JSContext* ctx, const mini_ele::js_host* host)
+{
+    if(!ctx) return 0;
+    WebApiImpl* st = new WebApiImpl();
+    st->host = host;
+    if(host && host->page_url)
+    {
+        char buf[1024] = {0};
+        if(host->page_url(host->user, buf, (int) sizeof buf) > 0) st->origin = buf;
+    }
+    if(st->origin.empty()) st->origin = "file://webglance";
+    JS_SetContextOpaque(ctx, st);
+
+    JSValue global = JS_GetGlobalObject(ctx);
+
+    JS_SetPropertyStr(ctx, global, "__miniIdbOpen", JS_NewCFunction(ctx, idb_open_c, "__miniIdbOpen", 2));
+    JS_SetPropertyStr(ctx, global, "__miniIdbDeleteDb", JS_NewCFunction(ctx, idb_delete_db_c, "__miniIdbDeleteDb", 1));
+    JS_SetPropertyStr(ctx, global, "__miniIdbCreateStore",
+                      JS_NewCFunction(ctx, idb_create_store_c, "__miniIdbCreateStore", 4));
+    JS_SetPropertyStr(ctx, global, "__miniIdbStoreNames",
+                      JS_NewCFunction(ctx, idb_store_names_c, "__miniIdbStoreNames", 1));
+    JS_SetPropertyStr(ctx, global, "__miniIdbStoreMeta",
+                      JS_NewCFunction(ctx, idb_store_meta_c, "__miniIdbStoreMeta", 2));
+    JS_SetPropertyStr(ctx, global, "__miniIdbPut", JS_NewCFunction(ctx, idb_put_c, "__miniIdbPut", 5));
+    JS_SetPropertyStr(ctx, global, "__miniIdbAdd", JS_NewCFunction(ctx, idb_put_c, "__miniIdbAdd", 5));
+    JS_SetPropertyStr(ctx, global, "__miniIdbGet", JS_NewCFunction(ctx, idb_get_c, "__miniIdbGet", 3));
+    JS_SetPropertyStr(ctx, global, "__miniIdbGetAll", JS_NewCFunction(ctx, idb_get_all_c, "__miniIdbGetAll", 3));
+    JS_SetPropertyStr(ctx, global, "__miniIdbKeys", JS_NewCFunction(ctx, idb_keys_c, "__miniIdbKeys", 3));
+    JS_SetPropertyStr(ctx, global, "__miniIdbDelete", JS_NewCFunction(ctx, idb_delete_c, "__miniIdbDelete", 3));
+    JS_SetPropertyStr(ctx, global, "__miniIdbClear", JS_NewCFunction(ctx, idb_clear_c, "__miniIdbClear", 2));
+    JS_SetPropertyStr(ctx, global, "__miniIdbCount", JS_NewCFunction(ctx, idb_count_c, "__miniIdbCount", 2));
+
+    JS_SetPropertyStr(ctx, global, "__miniWorkerCreate",
+                      JS_NewCFunction(ctx, worker_create_c, "__miniWorkerCreate", 1));
+    JS_SetPropertyStr(ctx, global, "__miniWorkerPost",
+                      JS_NewCFunction(ctx, worker_post_message_c, "__miniWorkerPost", 2));
+    JS_SetPropertyStr(ctx, global, "__miniWorkerPoll",
+                      JS_NewCFunction(ctx, worker_poll_c, "__miniWorkerPoll", 1));
+    JS_SetPropertyStr(ctx, global, "__miniWorkerTerminate",
+                      JS_NewCFunction(ctx, worker_terminate_c, "__miniWorkerTerminate", 1));
+
+    JS_SetPropertyStr(ctx, global, "__miniAudioInit", JS_NewCFunction(ctx, audio_init_c, "__miniAudioInit", 0));
+    JS_SetPropertyStr(ctx, global, "__miniAudioAlloc", JS_NewCFunction(ctx, audio_alloc_c, "__miniAudioAlloc", 0));
+    JS_SetPropertyStr(ctx, global, "__miniAudioFree", JS_NewCFunction(ctx, audio_free_c, "__miniAudioFree", 1));
+    JS_SetPropertyStr(ctx, global, "__miniAudioToneStart",
+                      JS_NewCFunction(ctx, audio_tone_start_c, "__miniAudioToneStart", 3));
+    JS_SetPropertyStr(ctx, global, "__miniAudioToneStop",
+                      JS_NewCFunction(ctx, audio_tone_stop_c, "__miniAudioToneStop", 1));
+    JS_SetPropertyStr(ctx, global, "__miniAudioSetGain",
+                      JS_NewCFunction(ctx, audio_set_gain_c, "__miniAudioSetGain", 2));
+    JS_SetPropertyStr(ctx, global, "__miniAudioSetFreq",
+                      JS_NewCFunction(ctx, audio_set_freq_c, "__miniAudioSetFreq", 2));
+
+    JS_FreeValue(ctx, global);
+
+    JSValue r = JS_Eval(ctx, kWebApiJs, std::strlen(kWebApiJs), "web_api.js", JS_EVAL_TYPE_GLOBAL);
+    if(JS_IsException(r))
+    {
+        JSValue e = JS_GetException(ctx);
+        std::fprintf(stderr, "[webapi] JS shim 安装失败: %s\n", js_to_string(ctx, e).c_str());
+        JS_FreeValue(ctx, e);
+        JS_FreeValue(ctx, r);
+        return 0;
+    }
+    JS_FreeValue(ctx, r);
+
+    JSValue g2 = JS_GetGlobalObject(ctx);
+    st->tick_fn = JS_GetPropertyStr(ctx, g2, "__miniWebApiTick");
+    JS_FreeValue(ctx, g2);
+    return 1;
+}
+
+void web_api_tick(JSContext* ctx)
+{
+    WebApiImpl* st = state_of(ctx);
+    if(!st || JS_IsUndefined(st->tick_fn)) return;
+    JSValue r = JS_Call(ctx, st->tick_fn, JS_UNDEFINED, 0, nullptr);
+    if(JS_IsException(r))
+    {
+        JSValue e = JS_GetException(ctx);
+        std::fprintf(stderr, "[webapi] tick 异常: %s\n", js_to_string(ctx, e).c_str());
+        JS_FreeValue(ctx, e);
+    }
+    JS_FreeValue(ctx, r);
+}
+
+void web_api_destroy(JSContext* ctx)
+{
+    WebApiImpl* st = state_of(ctx);
+    if(!st) return;
+
+    for(auto& w : st->workers)
+    {
+        if(!w) continue;
+        {
+            std::lock_guard<std::mutex> lock(w->mutex);
+            w->stop = true;
+        }
+        w->cv.notify_all();
+        if(w->thread.joinable()) w->thread.join();
+    }
+    st->workers.clear();
+
+    if(!JS_IsUndefined(st->tick_fn))
+    {
+        JS_FreeValue(ctx, st->tick_fn);
+        st->tick_fn = JS_UNDEFINED;
+    }
+    for(auto& kv : st->dbs)
+    {
+        if(kv.second.db) sqlite3_close(kv.second.db);
+    }
+    st->dbs.clear();
+
+    JS_SetContextOpaque(ctx, nullptr);
+    delete st;
+}
+

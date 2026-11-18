@@ -1,0 +1,81 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>webapi smoke</title></head>
+<body>
+<div id="out">pending</div>
+<script>
+/* 阶段57 Web API 冒烟页：
+ *   webglance.exe --html tests/web_api_smoke.html --dump out.png --settle 800 --dump-text out
+ * 全部通过时 #out 文本以 PASS 开头，失败时列出 FAIL 项。
+ */
+const checks = {};
+function check(name, ok, detail) { checks[name] = !!ok ? 'ok' : ('FAIL' + (detail ? ':' + detail : '')); }
+const t0 = Date.now();
+
+/* ---- IndexedDB：open / upgrade / createObjectStore / put / get / count / autoIncrement / getAll ---- */
+try {
+  const req = indexedDB.open('webapi_smoke', 1);
+  req.onupgradeneeded = () => {
+    req.result.createObjectStore('kv', { keyPath: 'id' });
+    req.result.createObjectStore('auto', { autoIncrement: true });
+  };
+  req.onerror = () => check('idb-open', false);
+  req.onsuccess = () => {
+    const db = req.result;
+    check('idb-stores', db.objectStoreNames.length === 2, 'len=' + db.objectStoreNames.length);
+    const tx = db.transaction('kv', 'readwrite');
+    const st = tx.objectStore('kv');
+    st.put({ id: 1, name: 'alpha', n: 42 }).onsuccess = () => check('idb-put', true);
+    st.get(1).onsuccess = (e) => {
+      const v = e.target.result;
+      check('idb-get', v && v.name === 'alpha' && v.n === 42, JSON.stringify(v));
+    };
+    st.count().onsuccess = (e) => check('idb-count', e.target.result === 1, 'n=' + e.target.result);
+    tx.oncomplete = () => {
+      check('idb-tx', true);
+      try {
+        const auto = db.transaction('auto', 'readwrite').objectStore('auto');
+        auto.put({ v: 'first' }).onsuccess = (e) => check('idb-auto-key', e.target.result === 1, 'key=' + e.target.result);
+        auto.getAll().onsuccess = (e) => {
+          const a = e.target.result;
+          check('idb-auto-all', a.length === 1 && a[0].v === 'first', JSON.stringify(a));
+        };
+      } catch (e) { check('idb-auto', false, e.message); }
+      try {
+        db.close();
+        indexedDB.deleteDatabase('webapi_smoke').onsuccess = () => check('idb-delete', true);
+      } catch (e) { check('idb-delete', false, e.message); }
+    };
+  };
+} catch (e) { check('idb-throw', false, e.message); }
+
+/* ---- Worker：data: URL + postMessage/onmessage ---- */
+try {
+  const code = 'onmessage = function(e) { self.postMessage({ pong: e.data.n + 1 }); };';
+  const w = new Worker('data:text/javascript,' + encodeURIComponent(code));
+  w.onerror = (e) => check('worker', false, 'error:' + e.message);
+  w.onmessage = (e) => check('worker', e.data.pong === 42, JSON.stringify(e.data));
+  w.postMessage({ n: 41 });
+} catch (e) { check('worker', false, e.message); }
+
+/* ---- WebAudio：AudioContext / OscillatorNode / GainNode 常用路径 ---- */
+try {
+  const ac = new AudioContext();
+  const osc = ac.createOscillator();
+  const gain = ac.createGain();
+  osc.connect(gain);
+  gain.connect(ac.destination);
+  osc.frequency.value = 440;
+  gain.gain.value = 0.001;
+  check('audio-params', osc.frequency.value === 440 && gain.gain.value === 0.001);
+  osc.start();
+  check('audio-start', osc._slot >= 0, 'slot=' + osc._slot);
+  setTimeout(() => { try { osc.stop(); check('audio-stop', osc._slot < 0); } catch (e) { check('audio-stop', false, e.message); } }, 100);
+} catch (e) { check('audio', false, e.message); }
+
+setTimeout(() => {
+  const bad = Object.keys(checks).filter((k) => checks[k] !== 'ok');
+  document.getElementById('out').textContent = (bad.length ? 'FAIL ' : 'PASS ') +
+    Object.keys(checks).map((k) => k + '=' + checks[k]).join('|') + '|ms=' + (Date.now() - t0);
+}, 500);
+</script>
+</body></html>

@@ -30,6 +30,7 @@
 #include "native_win.h"    /* 阶段17 第三十三片：原生桥 */
 #include "page.h"          /* 阶段17 第四十片：图片原始尺寸（自然宽度/高度） */
 #include "wasm_host.h"     /* 阶段19 第一片：WAMR + WebAssembly 全局 */
+#include "web_api.h"       /* 阶段57：IndexedDB / WebAudio / Worker 轻量后端 */
 #include "jit/jit_selector.h" /* 阶段51：简单选择器的 SLJIT 匹配器 */
 
 extern "C"
@@ -12643,6 +12644,11 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
 
     g_engines.push_back(engine);
 
+    /* 阶段57：IndexedDB / WebAudio / Worker。必须在跑页面脚本之前装好；
+     * 后端是可选能力，装失败只记日志，不影响 DOM/JS 主路径。 */
+    if(!web_api_install(ctx, host))
+        std::fprintf(stderr, "[webapi] 轻量 Web API 安装失败，indexedDB/AudioContext/Worker 不可用\n");
+
     /* 阶段13 第二片：fetch。同步取字节、立刻结算 Promise；同步请求期间 UI 会冻住（R12 的取舍）。 */
     JS_SetPropertyStr(ctx, global, "fetch", JS_NewCFunction(ctx, js_fetch, "fetch", 2));
     /* 阶段17 第二十七片：XHR 的同步取字节出口，只给下面的 web-api shim 用。 */
@@ -12903,6 +12909,9 @@ void js_engine_destroy(js_engine* engine)
 
     if(engine->ctx)
     {
+        /* 阶段57：先停 Worker 线程并释放 tick 函数，之后才允许销毁 QuickJS 上下文。 */
+        web_api_destroy(engine->ctx);
+
         if(!JS_IsUndefined(engine->iter_factory))
         {
             JS_FreeValue(engine->ctx, engine->iter_factory);
@@ -13659,6 +13668,10 @@ int js_tick(js_engine* engine, double now_ms)
         }
         executed++;
     }
+
+    /* 阶段57：先派发 Worker 的 postMessage，再跑微任务；worker 回调里排的 then
+     * 应该在本帧同一个检查点里结算。 */
+    web_api_tick(engine->ctx);
 
     /* 阶段13 第二片：定时器回调里也可能有 fetch().then(...)，微任务要在本帧内跑掉。
      * 阶段17 第六片：一个宏任务结束 = 一次完整检查点（含 MutationObserver 回调与 queueMicrotask）。 */
