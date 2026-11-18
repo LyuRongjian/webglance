@@ -1548,3 +1548,45 @@ base URL 已接进两条入口：
 
 边界：permessage-deflate、SRI、HTTP/2 显式协商、cookie SameSite/PSL、iframe
 独立子文档、`window.open` 跨窗口消息桥仍未做；CORS 只覆盖标准预检路径。
+
+## 阶段48：字符集解码统一（libiconv 适配层）
+
+新增依赖只有 GNU libiconv 1.18（`deps/libiconv/`，LGPL-2.1，300 文件 / 5,940,005 字节）。
+只 vendor `lib/` 全部编码表、生成的 `iconv.h` / `config.h`、`localcharset.h` 与
+`localcharset_stub.c`；不编 CLI、tests、libcharset 平台探测链，`localcharset()` 固定返回
+`UTF-8`，避免 Windows/Android 各自的 locale 差异。
+
+`CMakeLists.txt` 新增静态库 `libiconv`（`lib/iconv.c` + `localcharset_stub.c`，C11），
+`webglance_engine` / `webglance` / `webglance_embed` 三处都链接它。GNU 别名表在 64 位
+Windows 用 `(int)(long)&offset` 存字符串池偏移，编译会报 `pointer-to-int-cast`；CMake 对
+`libiconv` 目标加 `-Wno-pointer-to-int-cast` 抑制，不改 vendored 源码。
+
+`src/text_encoding.{h,cpp}` 是唯一入口：
+- `webglance_text_to_utf8()`：任意 charset → UTF-8，上限 64 MB，`E2BIG` 倍增缓冲；
+- `webglance_text_encoding_supported()`：用 `iconv_open("UTF-8", canonical)` 探测；
+- 别名归一：GBK/GB2312、GB18030、Big5/Big5-HKSCS、Shift_JIS/CP932、EUC-KR/CP949、
+  windows-1252/iso-8859-1/latin1、UTF-16LE/BE；
+- `EILSEQ` / `EINVAL` 写 U+FFFD `EF BF BD`，`EILSEQ` 跳 1 字节继续；未知字符集返回
+  NULL，调用方保留原始字节并回退 `<meta charset>`。
+
+`src/main.c` 与 `src/host_api.cpp` 删除 `charset_codepage` 和
+`MultiByteToWideChar` / `WideCharToMultiByte` 路径，改为“响应头优先 → 不支持则扫前
+4 KB `<meta charset>` → 适配层解码”。
+
+验收（`http_fixture.py` 18123/18124）：
+- `/gbk`、`/gbk-meta`、`/sjis`、`/sjis-meta`、`/big5`、`/gb18030`、`/cp1252`、
+  `/utf16le`、`/unknown-meta`、`/bad-gbk` 的 title/body 全 ok；
+- `/gzip`、`/codec-page`、`/cors-page`、`/cache-page` 全 ok；
+- WOFF1 真实 Tahoma 页面仍渲染 `WOFF1 OK 0123`；
+- WebSocket `ws-hello-deflate` 通过；
+- `--selftest-js`（在 `build` 目录跑）、`--selftest-ui`、`--selftest-tray` 全通过；
+- 包内 `dist/embed/webglance_embed_host.exe` 复验 `/gbk`、`/sjis`、`/unknown-meta` 全 ok。
+
+体积：`webglance.exe` 15,217,678 字节、`webglance.dll` 14,199,310 字节、
+`liblibiconv.a` 1,028,622 字节；便携包 **14,296,851 字节（13.63 MB）**，
+SHA256 `64815D82D88C48ED99D759F21ED81F1F7D4E6220F326245DC8C06056E926E503`。
+包内 `licenses/libiconv-1.18-source.zip` 附对应源码，便于 LGPL-2.1 重链接。
+
+边界：Android 侧未在本机交叉编译（无 NDK/toolchain）；`config.h` 固定
+`WORDS_LITTLEENDIAN=1`，现代 Android arm64/x86 为小端，未覆盖大端设备。
+`ISO-2022-JP`、`EUC-JP`、`windows-874` 等别名未加，但 libiconv 认识的名字仍可直接用。
