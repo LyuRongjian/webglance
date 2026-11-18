@@ -42,6 +42,75 @@ set(LEXBOR_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
 set(LEXBOR_INSTALL_HEADERS OFF CACHE BOOL "" FORCE)
 add_subdirectory(deps/lexbor EXCLUDE_FROM_ALL)
 
+# --- libpsl（阶段47：Public Suffix List，cookie Domain 校验与 SameSite 站点判定）---
+# 只编库本体 + 内置 DAFSA 数据；不启用 libidn2/ICU 运行时 IDNA（纯 C 可移植，
+# Windows / Android 同一份源码）。DAFSA 由 src/psl-make-dafsa 预生成在
+# src/suffixes_dafsa.h，构建期不联网、不跑 Python。
+add_library(psl STATIC
+    deps/libpsl/src/psl.c
+    deps/libpsl/src/lookup_string_in_fixed_set.c
+)
+target_include_directories(psl PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/libpsl/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/libpsl/src
+)
+target_compile_definitions(psl PRIVATE ENABLE_BUILTIN PACKAGE_VERSION="0.23.3")
+set_target_properties(psl PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+
+# --- IXWebSocket（阶段47：替换 WinHTTP 高层 WebSocket，支持 RFC7692 permessage-deflate）---
+# WinHTTP 的 WinHttpWebSocket* API 不透传 RSV1/扩展协商，无法做 permessage-deflate。
+# IXWebSocket 是 BSD-3-Clause、无 Boost 的客户端/服务端实现，默认支持 permessage-deflate；
+# Windows/Android 都用 mbedTLS + zlib，行为一致。
+set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
+set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+set(MBEDTLS_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
+add_subdirectory(deps/mbedtls EXCLUDE_FROM_ALL)
+set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+add_subdirectory(deps/zlib EXCLUDE_FROM_ALL)
+
+file(GLOB IXWEBSOCKET_SOURCES CONFIGURE_DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/ixwebsocket/ixwebsocket/*.cpp
+)
+add_library(ixwebsocket STATIC ${IXWEBSOCKET_SOURCES})
+target_include_directories(ixwebsocket PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/ixwebsocket
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/ixwebsocket/ixwebsocket
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/mbedtls/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/zlib
+)
+target_compile_definitions(ixwebsocket PUBLIC
+    IXWEBSOCKET_USE_TLS
+    IXWEBSOCKET_USE_MBED_TLS
+    IXWEBSOCKET_USE_MBED_TLS_MIN_VERSION_3
+    IXWEBSOCKET_USE_ZLIB
+)
+target_link_libraries(ixwebsocket PUBLIC mbedtls mbedx509 mbedcrypto zlibstatic)
+if(WIN32)
+    target_link_libraries(ixwebsocket PUBLIC ws2_32)
+endif()
+
+# --- libdeflate（阶段47：HTTP `Content-Encoding: deflate` 的快速解压）---
+# 只编静态库，不编 gzip 命令行/测试；MIT，纯 C，Windows/Android 通用。
+set(LIBDEFLATE_BUILD_STATIC_LIB ON CACHE BOOL "" FORCE)
+set(LIBDEFLATE_BUILD_SHARED_LIB OFF CACHE BOOL "" FORCE)
+set(LIBDEFLATE_BUILD_GZIP OFF CACHE BOOL "" FORCE)
+set(LIBDEFLATE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(LIBDEFLATE_INSTALL OFF CACHE BOOL "" FORCE)
+add_subdirectory(deps/libdeflate EXCLUDE_FROM_ALL)
+
+# --- BearSSL SHA-2（阶段47：Android/非 Windows 的 SRI 哈希后端）---
+# 只取 BearSSL 的 SHA-224/256/384/512 实现（MIT），不引入 TLS/网络栈。
+# Windows 走 BCrypt；这一份保证 Android/其它平台同一套 SRI 代码可用。
+add_library(bearssl_hash STATIC
+    deps/bearssl/src/hash/sha2small.c
+    deps/bearssl/src/hash/sha2big.c
+)
+target_include_directories(bearssl_hash PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/bearssl/inc
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/bearssl/src
+)
+set_target_properties(bearssl_hash PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
+
 # --- Brotli / WOFF2（阶段44：@font-face 的 woff2 解码）---
 # 直接复用 Google woff2 的解码器，不自己实现 Brotli；只编 decoder，不编 encoder/tools。
 # Brotli 只取 c/common + c/dec，不引入 c/enc、CLI 和测试，避免把 60+ MB 的仓库全带进构建。
@@ -141,6 +210,7 @@ set(WEBGLANCE_ENGINE_SOURCES
     src/storage_win.cpp
     src/net_win.cpp
     src/cookie_jar.cpp
+    src/sri.cpp
     src/ws_win.cpp
     src/wasm_host.cpp
     src/tray.c
@@ -169,7 +239,7 @@ endif()
 # object library 不参与最终链接，但编译期同样需要 litehtml/lexbor/quickjs/wamr/SDL3
 # 的 usage requirements（include 路径与宏）。这一行以前由 exe 的 target_link_libraries 代劳，
 # 抽库后必须显式补回来。
-target_link_libraries(webglance_engine PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec)
+target_link_libraries(webglance_engine PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket)
 
 add_executable(webglance
     src/main.c
@@ -213,8 +283,8 @@ target_include_directories(webglance_embed PRIVATE
 )
 target_compile_definitions(webglance_embed PRIVATE WEBGLANCE_EMBED_EXPORTS)
 
-target_link_libraries(webglance PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec)
-target_link_libraries(webglance_embed PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec)
+target_link_libraries(webglance PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket)
+target_link_libraries(webglance_embed PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket)
 
 # 阶段43：最小宿主示例。它只 include include/webglance.h，用来证明 DLL + 子 HWND 路径。
 add_executable(webglance_embed_host samples/embed_host/main.cpp)
@@ -226,8 +296,8 @@ target_link_libraries(webglance_embed_host PRIVATE webglance_embed user32 shell3
 # 阶段5 托盘：只用系统 DLL（user32 早就链了，这里补 shell32 的 Shell_NotifyIcon）
 # psapi：只给 --churn 诊断读 WorkingSetSize 用（GetProcessMemoryInfo）
 if(WIN32)
-    target_link_libraries(webglance PRIVATE shell32 user32 psapi winhttp windowscodecs ole32 comdlg32 ws2_32 dbghelp)
-    target_link_libraries(webglance_embed PRIVATE shell32 user32 psapi winhttp windowscodecs ole32 comdlg32 ws2_32)
+    target_link_libraries(webglance PRIVATE shell32 user32 psapi winhttp windowscodecs ole32 comdlg32 ws2_32 dbghelp bcrypt)
+    target_link_libraries(webglance_embed PRIVATE shell32 user32 psapi winhttp windowscodecs ole32 comdlg32 ws2_32 bcrypt)
     # 阶段27：给崩溃报告留一份链接期符号表（exe 本身不带符号，靠这张 map 把
     # `webglance.exe+0x偏移` 翻成函数名；工具见 tools\crash_symbolize.ps1）
     target_link_options(webglance PRIVATE "-Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/webglance.map")

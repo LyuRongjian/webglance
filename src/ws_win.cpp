@@ -1,7 +1,11 @@
-/* WebSocket 客户端：只复用 Windows 自带 WinHTTP WebSocket API。
+/* WebSocket 客户端：阶段47 起用 IXWebSocket（BSD-3-Clause）替换 WinHTTP 高层 API。
  *
- * 握手在 open 里完成；接收放在独立线程阻塞等待，消息进队列，页面 JS 每 30 ms
- * poll 一次取队列，避免把 UI 线程卡在 WinHttpWebSocketReceive 上。 */
+ * 原因：WinHttpWebSocket* 不透传 RSV1 / Sec-WebSocket-Extensions，服务端回
+ * permessage-deflate 时 CompleteUpgrade 直接失败；IXWebSocket 自带 RFC7692
+ * 压缩（zlib）与 mbedTLS，Windows/Android 同一套代码。
+ *
+ * 接收仍在 IXWebSocket 自己的线程里回调，消息进本文件的队列，页面 JS 每 30 ms
+ * poll 一次，不阻塞 UI。 */
 
 #include "ws_win.h"
 
@@ -10,17 +14,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <mutex>
-#include <random>
 #include <string>
-#include <thread>
-#include <vector>
 
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <winhttp.h>
+#include "IXWebSocket.h"
 
 namespace
 {
@@ -34,159 +34,29 @@ struct ws_message
 
 struct ws_conn
 {
-    HINTERNET session = nullptr;
-    HINTERNET connect = nullptr;
-    HINTERNET socket  = nullptr;
-    bool      closed  = false;
-    bool      stop    = false;
-    std::string error;
+    ix::WebSocket socket;
+    bool          opened = false;
+    bool          stop   = false;
+    bool          closed = false;
+    std::string   error;
 
-    std::thread              worker;
     std::mutex               mutex;
+    std::condition_variable  cv;
     std::deque<ws_message>   queue;
 };
-
-std::wstring widen(const char *utf8)
-{
-    if(!utf8 || !utf8[0]) return std::wstring();
-    int n = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, nullptr, 0);
-    if(n <= 1) return std::wstring();
-    std::wstring w((size_t) n - 1, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, &w[0], n);
-    return w;
-}
-
-std::string narrow(const wchar_t *w, int len)
-{
-    if(!w || len <= 0) return std::string();
-    int n = WideCharToMultiByte(CP_UTF8, 0, w, len, nullptr, 0, nullptr, nullptr);
-    if(n <= 0) return std::string();
-    std::string s((size_t) n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w, len, &s[0], n, nullptr, nullptr);
-    return s;
-}
-
-std::string base64(const unsigned char *data, size_t len)
-{
-    static const char tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve((len + 2) / 3 * 4);
-    for(size_t i = 0; i < len; i += 3)
-    {
-        unsigned v = (unsigned) data[i] << 16;
-        int n = 1;
-        if(i + 1 < len) { v |= (unsigned) data[i + 1] << 8; n = 2; }
-        if(i + 2 < len) { v |= (unsigned) data[i + 2]; n = 3; }
-        out.push_back(tab[(v >> 18) & 63]);
-        out.push_back(tab[(v >> 12) & 63]);
-        out.push_back(n >= 2 ? tab[(v >> 6) & 63] : '=');
-        out.push_back(n >= 3 ? tab[v & 63] : '=');
-    }
-    return out;
-}
-
-std::string make_key()
-{
-    unsigned char bytes[16];
-    std::random_device rd;
-    for(auto &b : bytes) b = (unsigned char) (rd() & 0xff);
-    return base64(bytes, sizeof bytes);
-}
 
 void set_err(char *err, int cap, const char *msg)
 {
     if(err && cap > 0) snprintf(err, (size_t) cap, "%s", msg ? msg : "");
 }
 
-std::string winhttp_error(const char *where)
+void push_message(ws_conn *c, ws_message m)
 {
-    char buf[256];
-    snprintf(buf, sizeof buf, "%s 失败（WinHTTP 错误 %lu）", where, (unsigned long) GetLastError());
-    return buf;
+    std::lock_guard<std::mutex> lock(c->mutex);
+    c->queue.push_back(std::move(m));
+    while(c->queue.size() > 64) c->queue.pop_front();
 }
 
-/* 接收线程：WinHttpWebSocketReceive 在同步句柄上是阻塞的。把阻塞放在单独线程，
- * JS 侧只从队列取消息，页面事件循环不会被按住。 */
-void ws_reader(ws_conn *c)
-{
-    std::vector<char> buf(64 * 1024);
-    std::string       message;
-    int               kind = 0;
-    for(;;)
-    {
-        {
-            std::lock_guard<std::mutex> lock(c->mutex);
-            if(c->stop) break;
-        }
-
-        DWORD bytes = 0;
-        WINHTTP_WEB_SOCKET_BUFFER_TYPE type = WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE;
-        DWORD rc = WinHttpWebSocketReceive(c->socket, buf.data(), (DWORD) buf.size(), &bytes, &type);
-        if(rc != ERROR_SUCCESS)
-        {
-            DWORD e = rc;
-            {
-                std::lock_guard<std::mutex> lock(c->mutex);
-                if(c->stop) break;
-                c->error = "WebSocket 接收失败（WinHTTP 错误 " + std::to_string((unsigned long) e) + "）";
-                c->stop  = true;
-            }
-            break;
-        }
-        if(bytes == 0) continue;
-
-        if(type == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE)
-        {
-            ws_message m;
-            m.type = 3;
-            if(bytes >= 2)
-            {
-                m.code = ((unsigned char) buf[0] << 8) | (unsigned char) buf[1];
-                if(bytes > 2) m.reason.assign(buf.data() + 2, bytes - 2);
-            }
-            std::lock_guard<std::mutex> lock(c->mutex);
-            c->queue.push_back(std::move(m));
-            c->stop = true;
-            break;
-        }
-
-        if(type == WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE ||
-           type == WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE)
-        {
-            message.append(buf.data(), bytes);
-            kind = (type == WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE) ? 1 : 2;
-            continue;
-        }
-
-        if(type == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE)
-        {
-            message.append(buf.data(), bytes);
-            if(kind == 0) kind = 1;
-        } else if(type == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE)
-        {
-            message.append(buf.data(), bytes);
-            if(kind == 0) kind = 2;
-        } else
-        {
-            std::lock_guard<std::mutex> lock(c->mutex);
-            c->error = "WebSocket 收到未知帧类型";
-            c->stop  = true;
-            break;
-        }
-
-        ws_message m;
-        m.type = kind;
-        m.data.swap(message);
-        message.clear();
-        kind = 0;
-        {
-            std::lock_guard<std::mutex> lock(c->mutex);
-            c->queue.push_back(std::move(m));
-            /* 页面不取消息时别无限攒内存。 */
-            while(c->queue.size() > 64) c->queue.pop_front();
-        }
-    }
-}
 } // namespace
 
 extern "C" {
@@ -200,140 +70,130 @@ void *mini_ele_ws_open(const char *url, const char *protocols, const char *origi
         set_err(err, errcap, "WebSocket URL 为空");
         return nullptr;
     }
-
     std::string raw = url;
-    bool        tls = false;
-    std::wstring wurl;
-    if(raw.compare(0, 5, "ws://") == 0)
-    {
-        wurl = widen(("http://" + raw.substr(5)).c_str());
-    } else if(raw.compare(0, 6, "wss://") == 0)
-    {
-        tls  = true;
-        wurl = widen(("https://" + raw.substr(6)).c_str());
-    } else
+    if(raw.compare(0, 5, "ws://") != 0 && raw.compare(0, 6, "wss://") != 0)
     {
         set_err(err, errcap, "只支持 ws:// 或 wss://");
         return nullptr;
     }
-    if(wurl.empty())
-    {
-        set_err(err, errcap, "WebSocket URL 解析失败");
-        return nullptr;
-    }
-
-    URL_COMPONENTS uc;
-    ZeroMemory(&uc, sizeof uc);
-    uc.dwStructSize     = sizeof uc;
-    uc.dwHostNameLength = (DWORD) -1;
-    uc.dwUrlPathLength  = (DWORD) -1;
-    uc.dwExtraInfoLength = (DWORD) -1;
-    if(!WinHttpCrackUrl(wurl.c_str(), (DWORD) wurl.size(), 0, &uc))
-    {
-        set_err(err, errcap, "WebSocket URL 不合法");
-        return nullptr;
-    }
-
-    std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
-    std::wstring path(uc.lpszUrlPath, uc.dwUrlPathLength);
-    std::wstring extra(uc.lpszExtraInfo ? uc.lpszExtraInfo : L"", uc.dwExtraInfoLength);
-    if(path.empty()) path = L"/";
-    if(!extra.empty()) path += extra;
-    INTERNET_PORT port = uc.nPort;
 
     ws_conn *c = new ws_conn();
-    c->session = WinHttpOpen(L"webglance-ws/0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                             WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if(!c->session)
+    c->socket.setUrl(raw);
+    c->socket.disableAutomaticReconnection();
+    c->socket.setHandshakeTimeout(5);
+    c->socket.enablePerMessageDeflate();
+
+    /* Android 没有系统根证书库；宿主可用 WEBGLANCE_TLS_CA_FILE 指向 PEM。
+     * Windows/其它有系统库的平台保持默认 SYSTEM。 */
+    if(raw.compare(0, 6, "wss://") == 0)
     {
-        set_err(err, errcap, winhttp_error("WinHttpOpen").c_str());
+        ix::SocketTLSOptions tls;
+        const char* ca = std::getenv("WEBGLANCE_TLS_CA_FILE");
+        if(ca && *ca) tls.caFile = ca;
+        c->socket.setTLSOptions(tls);
+    }
+
+    if(protocols && protocols[0])
+    {
+        std::string list = protocols;
+        size_t pos = 0;
+        while(pos < list.size())
+        {
+            size_t comma = list.find(',', pos);
+            std::string item = list.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+            /* trim ASCII 空格 */
+            size_t a = 0, b = item.size();
+            while(a < b && item[a] == ' ') ++a;
+            while(b > a && item[b - 1] == ' ') --b;
+            if(b > a) c->socket.addSubProtocol(item.substr(a, b - a));
+            if(comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+    }
+    if(origin && origin[0])
+    {
+        ix::WebSocketHttpHeaders headers;
+        headers["Origin"] = origin;
+        c->socket.setExtraHeaders(headers);
+    }
+
+    c->socket.setOnMessageCallback([c](const ix::WebSocketMessagePtr& msg) {
+        if(!msg) return;
+        switch(msg->type)
+        {
+            case ix::WebSocketMessageType::Open:
+            {
+                std::lock_guard<std::mutex> lock(c->mutex);
+                c->opened = true;
+                c->cv.notify_all();
+                break;
+            }
+            case ix::WebSocketMessageType::Message:
+            {
+                ws_message m;
+                m.type = msg->binary ? 2 : 1;
+                m.data = msg->str;
+                push_message(c, std::move(m));
+                break;
+            }
+            case ix::WebSocketMessageType::Close:
+            {
+                ws_message m;
+                m.type   = 3;
+                m.code   = (int) msg->closeInfo.code;
+                m.reason = msg->closeInfo.reason;
+                push_message(c, std::move(m));
+                {
+                    std::lock_guard<std::mutex> lock(c->mutex);
+                    c->stop = true;
+                    c->cv.notify_all();
+                }
+                break;
+            }
+            case ix::WebSocketMessageType::Error:
+            {
+                std::lock_guard<std::mutex> lock(c->mutex);
+                c->error = msg->errorInfo.reason.empty() ? "WebSocket 连接失败" : msg->errorInfo.reason;
+                c->stop  = true;
+                c->cv.notify_all();
+                break;
+            }
+            default:
+                break; /* Ping/Pong/Fragment 由 IXWebSocket 内部处理 */
+        }
+    });
+
+    c->socket.start();
+
+    /* start() 是异步的；等 Open 或 Error 再返回，保持旧 C API 的同步语义。 */
+    std::unique_lock<std::mutex> lock(c->mutex);
+    bool ready = c->cv.wait_for(lock, std::chrono::seconds(6), [c] { return c->opened || c->stop; });
+    if(!ready || !c->opened)
+    {
+        std::string why = c->error.empty() ? "WebSocket 握手超时" : c->error;
+        lock.unlock();
+        set_err(err, errcap, why.c_str());
+        c->socket.stop();
         delete c;
         return nullptr;
     }
-    WinHttpSetTimeouts(c->session, 5000, 5000, 5000, 5000);
-
-    c->connect = WinHttpConnect(c->session, host.c_str(), port, 0);
-    if(!c->connect)
-    {
-        set_err(err, errcap, winhttp_error("WinHttpConnect").c_str());
-        mini_ele_ws_close(c, 1000, "connect failed");
-        return nullptr;
-    }
-
-    DWORD flags = tls ? WINHTTP_FLAG_SECURE : 0;
-    HINTERNET request = WinHttpOpenRequest(c->connect, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
-                                           WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-    if(!request)
-    {
-        set_err(err, errcap, winhttp_error("WinHttpOpenRequest").c_str());
-        mini_ele_ws_close(c, 1000, "request failed");
-        return nullptr;
-    }
-    WinHttpSetOption(request, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0);
-
-    std::wstring headers = L"Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
-                           L"Sec-WebSocket-Key: " + widen(make_key().c_str()) + L"\r\n";
-    if(origin && origin[0]) headers += L"Origin: " + widen(origin) + L"\r\n";
-    if(protocols && protocols[0]) headers += L"Sec-WebSocket-Protocol: " + widen(protocols) + L"\r\n";
-    headers += L"\r\n";
-
-    BOOL ok = WinHttpSendRequest(request, headers.c_str(), (DWORD) headers.size(), WINHTTP_NO_REQUEST_DATA, 0,
-                                 0, 0);
-    if(!ok)
-    {
-        set_err(err, errcap, winhttp_error("WebSocket 握手发送").c_str());
-        WinHttpCloseHandle(request);
-        mini_ele_ws_close(c, 1000, "handshake send failed");
-        return nullptr;
-    }
-    if(!WinHttpReceiveResponse(request, nullptr))
-    {
-        set_err(err, errcap, winhttp_error("WebSocket 握手接收").c_str());
-        WinHttpCloseHandle(request);
-        mini_ele_ws_close(c, 1000, "handshake receive failed");
-        return nullptr;
-    }
-
-    DWORD status = 0;
-    DWORD status_len = sizeof status;
-    WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_len, WINHTTP_NO_HEADER_INDEX);
-    if(status != 101)
-    {
-        char msg[128];
-        snprintf(msg, sizeof msg, "WebSocket 握手被拒绝（HTTP %lu）", (unsigned long) status);
-        set_err(err, errcap, msg);
-        WinHttpCloseHandle(request);
-        mini_ele_ws_close(c, 1000, "upgrade rejected");
-        return nullptr;
-    }
-
-    HINTERNET socket = WinHttpWebSocketCompleteUpgrade(request, 0);
-    WinHttpCloseHandle(request);
-    if(!socket)
-    {
-        set_err(err, errcap, winhttp_error("WebSocket 升级").c_str());
-        mini_ele_ws_close(c, 1000, "upgrade failed");
-        return nullptr;
-    }
-    c->socket = socket;
-
-    /* 接收放在独立线程里阻塞等待；句柄用无限超时，避免 1 ms/500 ms 超时把
-     * 同步 receive 变成 ERROR_IO_PENDING。 */
-    WinHttpSetTimeouts(c->session, 0, 0, 0, 0);
-    c->worker = std::thread(ws_reader, c);
+    lock.unlock();
     return c;
 }
 
 int mini_ele_ws_send(void *handle, const char *data, int len, int binary)
 {
     ws_conn *c = (ws_conn *) handle;
-    if(!c || !c->socket || c->closed) return -1;
+    if(!c || !c->opened || c->closed) return -1;
     if(len < 0 || (len > 0 && !data)) return -1;
-    DWORD rc = WinHttpWebSocketSend(c->socket, binary ? WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE
-                                                      : WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
-                                    (PVOID) data, (DWORD) len);
-    return rc == ERROR_SUCCESS ? 0 : -1;
+    ix::WebSocketSendInfo info = c->socket.send(std::string(data ? data : "", (size_t) len), binary != 0);
+    if(!info.success || info.compressionError)
+    {
+        std::lock_guard<std::mutex> lock(c->mutex);
+        c->error = info.compressionError ? "permessage-deflate 压缩失败" : "WebSocket 发送失败";
+        return -1;
+    }
+    return 0;
 }
 
 int mini_ele_ws_poll(void *handle, int timeout_ms, char **out_data, int *out_len, int *out_type,
@@ -345,7 +205,7 @@ int mini_ele_ws_poll(void *handle, int timeout_ms, char **out_data, int *out_len
     ws_conn *c = (ws_conn *) handle;
     if(!c) return -1;
 
-    (void) timeout_ms; /* 接收线程已经在等，这里只取队列快照。 */
+    (void) timeout_ms; /* IXWebSocket 接收线程已经在跑，这里只取队列快照。 */
     std::unique_lock<std::mutex> lock(c->mutex);
     if(c->queue.empty())
     {
@@ -392,21 +252,14 @@ void mini_ele_ws_close(void *handle, int code, const char *reason)
         std::lock_guard<std::mutex> lock(c->mutex);
         c->stop = true;
     }
-    if(c->socket && !c->closed)
+    if(!c->closed)
     {
-        std::string reason_utf8 = reason ? reason : "";
-        WinHttpWebSocketClose(c->socket, (USHORT) code, reason_utf8.empty() ? nullptr : (PVOID) reason_utf8.data(),
-                              (DWORD) reason_utf8.size());
+        c->socket.stop((uint16_t) code, reason ? reason : "");
         c->closed = true;
     }
-    if(c->worker.joinable()) c->worker.join();
-    if(c->socket) WinHttpCloseHandle(c->socket);
-    if(c->connect) WinHttpCloseHandle(c->connect);
-    if(c->session) WinHttpCloseHandle(c->session);
     delete c;
 }
 
 void mini_ele_ws_free(char *p) { free(p); }
 
 } /* extern "C" */
-

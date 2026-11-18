@@ -15,6 +15,7 @@
 #include "render_olive.h"
 #include "eruda_asset.h" /* 阶段24：内嵌的 Eruda 3.4.3（DevTools 面板） */
 #include "font_face.h"   /* 阶段25/45：@font-face（内联 data URI 与外部 URL 字体） */
+#include "sri.h"         /* 阶段47：外链资源 SRI 校验 */
 
 /* 阶段17 第二十六片：SVG 图标要把 DOM 子树序列化回独立 SVG。这里直接读 Lexbor 的
  * 公开 C API（只读，不碰第三方源码）。 */
@@ -288,6 +289,9 @@ class olive_container : public document_container
     std::map<std::string, render_image_t *> images;
     /* 同一页面的多份样式表共用一份变量表：默认档第一次定义为准。 */
     std::map<std::string, std::string> css_vars;
+    /* 阶段47：<link integrity> 校验要回到 Lexbor 树上找对应 link 节点；
+     * 由 page_create 在解析完成后挂进来，不在 container 里 own。 */
+    lxb_html_document_t *lex_doc = nullptr;
 
     ~olive_container() override
     {
@@ -1328,6 +1332,58 @@ class olive_container : public document_container
         /* 阶段4 再做 text-transform */
     }
 
+    /* 阶段47：<link rel=stylesheet integrity="..."> 的摘要。litehtml 的
+     * import_css 只给 URL，不给元素属性；这里按解析后的 Lexbor 树反查。
+     * 同一 URL 有多条 link 时，任一条带 integrity 就返回它。 */
+    std::string link_integrity_for(const std::string &resolved, const std::string &baseurl) const
+    {
+        if(!lex_doc || resolved.empty()) return std::string();
+        struct walker
+        {
+            const olive_container *self;
+            const std::string &resolved;
+            const std::string &baseurl;
+            std::string found;
+
+            void visit(lxb_dom_node_t *n)
+            {
+                if(!n || !found.empty()) return;
+                if(n->type == LXB_DOM_NODE_TYPE_ELEMENT)
+                {
+                    lxb_dom_element_t *el = lxb_dom_interface_element(n);
+                    size_t             nl = 0;
+                    const unsigned char *tag = lxb_dom_element_local_name(el, &nl);
+                    if(tag && nl == 4 && std::strncmp((const char *) tag, "link", 4) == 0)
+                    {
+                        size_t rel_len = 0, href_len = 0, sri_len = 0;
+                        const unsigned char *rel = lxb_dom_element_get_attribute(
+                            el, (const unsigned char *) "rel", 3, &rel_len);
+                        const unsigned char *href = lxb_dom_element_get_attribute(
+                            el, (const unsigned char *) "href", 4, &href_len);
+                        const unsigned char *sri = lxb_dom_element_get_attribute(
+                            el, (const unsigned char *) "integrity", 9, &sri_len);
+                        if(rel && href && sri && sri[0])
+                        {
+                            std::string rel_text((const char *) rel);
+                            if(rel_text.find("stylesheet") != std::string::npos)
+                            {
+                                std::string abs = self->resolve_url((const char *) href, baseurl.c_str());
+                                if(abs == resolved)
+                                {
+                                    found.assign((const char *) sri);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                for(lxb_dom_node_t *c = n->first_child; c; c = c->next) visit(c);
+            }
+        } w{this, resolved, baseurl, std::string()};
+        w.visit(mini_ele::lexbor_document_node(lex_doc));
+        return w.found;
+    }
+
     void import_css(std::string &text, const std::string &url, std::string &baseurl) override
     {
         std::string path = resolve_url(url.c_str(), baseurl.c_str());
@@ -1340,11 +1396,26 @@ class olive_container : public document_container
             int   status  = 0;
             char *headers = nullptr;
             char  err[256] = {0};
+            /* 阶段47：样式表是子资源请求，SameSite 上下文用文档 URL。 */
+            mini_ele_cookie_set_context(baseurl.c_str(), "GET", 0);
             int rc = mini_ele_http_request(path.c_str(), "GET", nullptr, nullptr, 0, 15000, &body, &len,
                                            &status, &headers, nullptr, err, (int) sizeof err);
             if(headers) mini_ele_bytes_free(headers);
             if(rc == 0 && status >= 200 && status < 300 && body && len > 0)
             {
+                std::string integrity = link_integrity_for(path, baseurl);
+                if(!integrity.empty())
+                {
+                    char sri_err[256] = {0};
+                    if(!mini_ele_sri_verify(body, len, integrity.c_str(), sri_err, (int) sizeof sri_err))
+                    {
+                        std::fprintf(stderr, "[sri] 外链样式表被拒绝：%s（%s）\n", path.c_str(),
+                                     sri_err[0] ? sri_err : "SRI 校验失败");
+                        text.clear();
+                        if(body) mini_ele_bytes_free(body);
+                        return;
+                    }
+                }
                 text.assign(body, (size_t) len);
                 baseurl = path;
                 resolve_css_vars(text, css_vars);
@@ -1360,8 +1431,22 @@ class olive_container : public document_container
         }
         else if(!path.empty() && file_exists(path))
         {
+            std::string css = read_text_file(path);
+            std::string integrity = link_integrity_for(path, baseurl);
+            if(!integrity.empty())
+            {
+                char sri_err[256] = {0};
+                if(!mini_ele_sri_verify(css.data(), (int) css.size(), integrity.c_str(), sri_err,
+                                        (int) sizeof sri_err))
+                {
+                    std::fprintf(stderr, "[sri] 外链样式表被拒绝：%s（%s）\n", path.c_str(),
+                                 sri_err[0] ? sri_err : "SRI 校验失败");
+                    text.clear();
+                    return;
+                }
+            }
             baseurl = path;
-            text    = read_text_file(path);
+            text    = css;
             /* 样式表一进来就展开 var()：litehtml 不认变量，晚一步就整条声明失效。 */
             resolve_css_vars(text, css_vars);
             font_face_scan_css_with_base(text.c_str(), text.size(), path.c_str());
@@ -2212,6 +2297,7 @@ page_t *page_create(const char *html, int width, int height, const page_options 
             p->lex = force_fallback() ? nullptr : mini_ele::lexbor_parse(compat_html);
             if(p->lex)
             {
+                p->cont->lex_doc = p->lex; /* 阶段47：<link integrity> 反查 */
                 /* 阶段12 第三片：`<input value="abc">` 的初值要变成它的文本子节点才能被排版。
                  * 这一步在建树之前做，第一次画出来就有值，不需要等焦点。 */
                 mini_ele::lexbor_init_input_values(mini_ele::lexbor_document_node(p->lex));

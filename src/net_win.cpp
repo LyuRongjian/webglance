@@ -27,6 +27,7 @@
 #include <vector>
 
 #include <brotli/decode.h>
+#include <libdeflate.h>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -168,8 +169,8 @@ bool gunzip_body(const std::string &in, std::string &out, std::string &why)
     return true;
 }
 
-/* deflate：先按 zlib 头（CMF/FLG）剥 2 字节；没有合法头就按裸 deflate 解。
- * FDICT 需要预置字典，puff 不支持，直接报错。 */
+/* deflate：优先按 zlib 头（CMF/FLG）解；失败再按裸 deflate 解。
+ * 阶段47 换成 libdeflate（MIT，比 puff 快且同样纯 C，Windows/Android 通用）。 */
 bool inflate_body(const std::string &in, std::string &out, std::string &why)
 {
     if(in.size() < 2)
@@ -178,38 +179,42 @@ bool inflate_body(const std::string &in, std::string &out, std::string &why)
         return false;
     }
 
-    size_t offset = 0;
-    bool   zlib   = false;
+    bool zlib = false;
     unsigned char cmf = (unsigned char) in[0];
     unsigned char flg = (unsigned char) in[1];
-    if((cmf & 0x0Fu) == 8 && ((cmf << 8) | flg) % 31 == 0)
+    if((cmf & 0x0Fu) == 8 && ((cmf << 8) | flg) % 31 == 0 && !(flg & 0x20)) zlib = true;
+
+    libdeflate_decompressor *decomp = libdeflate_alloc_decompressor();
+    if(!decomp)
     {
-        if(flg & 0x20)
-        {
-            why = "deflate 带预置字典（puff 不支持）";
-            return false;
-        }
-        zlib   = true;
-        offset = 2;
+        why = "libdeflate 分配解压器失败";
+        return false;
     }
 
-    for(int attempt = 0; attempt < (zlib ? 1 : 2); ++attempt)
-    {
-        size_t src_offset = attempt == 0 ? offset : 0;
-        if(in.size() <= src_offset) break;
+    const unsigned char *src = (const unsigned char *) in.data();
+    size_t src_len = in.size();
+    size_t dest_len = 0;
+    std::vector<unsigned char> dest(kMaxResponseBytes);
+    libdeflate_result rc = LIBDEFLATE_BAD_DATA;
 
-        std::vector<unsigned char> dest(kMaxResponseBytes);
-        unsigned long              dest_len = (unsigned long) dest.size();
-        unsigned long              src_len  = (unsigned long) (in.size() - src_offset);
-        const unsigned char       *src      = (const unsigned char *) in.data() + src_offset;
-        int                        rc       = puff(dest.data(), &dest_len, src, &src_len);
-        if(rc == 0 && dest_len > 0 && dest_len < (unsigned long) kMaxResponseBytes)
-        {
-            out.assign((const char *) dest.data(), (size_t) dest_len);
-            return true;
-        }
+    if(zlib)
+    {
+        rc = libdeflate_zlib_decompress(decomp, src, src_len, dest.data(), dest.size(), &dest_len);
     }
-    why = "puff 解压失败或输出超过 8 MB";
+    if(rc != LIBDEFLATE_SUCCESS)
+    {
+        /* 有些服务端把裸 deflate 错标成 zlib，回退一次。 */
+        dest_len = 0;
+        rc = libdeflate_deflate_decompress(decomp, src, src_len, dest.data(), dest.size(), &dest_len);
+    }
+    libdeflate_free_decompressor(decomp);
+
+    if(rc == LIBDEFLATE_SUCCESS)
+    {
+        out.assign((const char *) dest.data(), dest_len);
+        return true;
+    }
+    why = rc == LIBDEFLATE_INSUFFICIENT_SPACE ? "deflate 输出超过 8 MB" : "libdeflate 解压失败";
     return false;
 }
 

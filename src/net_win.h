@@ -63,6 +63,14 @@ void mini_ele_bytes_free(char *p);
  * mini_ele_cookie_store：写入一行 Set-Cookie 或 document.cookie；from_script=1 时
  * 忽略 HttpOnly 属性。返回 0 成功，-1 URL/格式不接受。 */
 char *mini_ele_cookie_header_for(const char *url, int include_http_only);
+/* 阶段47：带 SameSite 上下文的请求头版本。top_level_url 是发起请求的文档 URL；
+ * is_navigation=1 表示顶层导航（Lax 只在这种情况下允许跨站 GET/HEAD）。
+ * 旧接口没有上下文，保持“全部可见 cookie”的旧行为。 */
+char *mini_ele_cookie_header_for_ex(const char *url, int include_http_only, const char *top_level_url,
+                                    const char *method, int is_navigation);
+/* 设置当前线程的 SameSite 上下文（top_level_url/method/is_navigation），
+ * 供后续 mini_ele_cookie_header_for 使用。传空 top_level_url 恢复旧行为。 */
+void mini_ele_cookie_set_context(const char *top_level_url, const char *method, int is_navigation);
 int   mini_ele_cookie_store(const char *url, const char *set_cookie, int from_script);
 void  mini_ele_cookie_clear(void);
 

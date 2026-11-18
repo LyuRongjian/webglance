@@ -2,7 +2,7 @@
 
 > **依赖策略（2026-11-18 起）**：新增能力优先复用轻量、成熟、许可证兼容的开源实现，
 > 不再默认从头自研；只有找不到合适库、或集成成本明显高于收益时才自己写。
-> 便携包（zip）体积上限放宽到 **20 MB**，当前约 9 MB。新依赖必须记录来源、版本、
+> 便携包（zip）体积上限放宽到 **20 MB**，当前未压缩二进制约 27 MB、zip 约 11–12 MB。新依赖必须记录来源、版本、
 > 许可证、编译后体积增量与选型理由。
 
 构建期不联网。**2026-11-14 起第三方源码改走 git 子模块**（`.gitmodules`，7 个），
@@ -27,6 +27,12 @@
 | stb_truetype.h | `deps/stb/` | https://github.com/nothings/stb | `master`（文件入库） | 2026-11-13 | Public Domain |
 | stb_image.h | `deps/stb/` | https://github.com/nothings/stb | `master`（文件入库） | 2026-11-13 | Public Domain |
 | stb_image_write.h | `deps/stb/` | https://github.com/nothings/stb | `master`（文件入库） | 2026-11-13 | 仅用于调试帧导出 |
+| libpsl | `deps/libpsl/` | https://github.com/rockdaboot/libpsl | 0.23.3（tarball，文件入库） | 2026-11-18 | MIT；只编 `psl.c` + `lookup_string_in_fixed_set.c`，内置 DAFSA（`public_suffix_list.dat` 342 KB → `suffixes_dafsa.h` 57.6 KB）；cookie Domain 边界用 `psl_is_cookie_domain_acceptable` |
+| libdeflate | `deps/libdeflate/` | https://github.com/ebiggers/libdeflate | 1.26（tarball，文件入库） | 2026-11-18 | MIT；只编静态库，关 shared/gzip/tests/install；HTTP `Content-Encoding: deflate` 用 `libdeflate_zlib_decompress`，失败回退裸 deflate |
+| BearSSL（哈希子集） | `deps/bearssl/` | https://github.com/bearssl/bearssl | 0.6（tarball，文件入库） | 2026-11-18 | MIT；只取 `sha2small.c` + `sha2big.c`（SHA-224/256/384/512），不引 TLS/网络栈；非 Windows 的 SRI 后端 |
+| IXWebSocket | `deps/ixwebsocket/` | https://github.com/machinezone/IXWebSocket | 12.1.0（tarball，文件入库） | 2026-11-18 | BSD-3-Clause；WebSocket 传输层，默认启用 `permessage-deflate`；客户端/服务端同源，无 Boost |
+| mbedTLS | `deps/mbedtls/` | https://github.com/Mbed-TLS/mbedtls | 3.6.2（tarball，文件入库） | 2026-11-18 | Apache-2.0；IXWebSocket 的 TLS 后端；`framework` 子模块另取 `mbedtls-framework` main |
+| zlib | `deps/zlib/` | https://github.com/madler/zlib | 1.4（tarball，文件入库） | 2026-11-18 | zlib 许可；IXWebSocket 的 permessage-deflate 压缩后端 |
 
 > 阶段4（鼠标事件 / 命中测试 / 滚动）**没有引入任何新依赖**：命中测试用 litehtml 现成的
 > `on_mouse_*` 与 `get_over_element()`，事件派发与冒泡在已接入的 QuickJS 里做，光标用 SDL 系统光标。

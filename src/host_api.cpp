@@ -1011,6 +1011,9 @@ WEBGLANCE_API int webglance_navigate(webglance_t *handle, const char *url)
     int   len = 0;
     int   status = 0;
     char  request_error[256] = {0};
+    /* 阶段47：顶层导航也带 SameSite 上下文，否则 Strict/Lax cookie 会按
+     * “无上下文 = 全放行”处理，和不导航时行为不一致。 */
+    mini_ele_cookie_set_context(request.c_str(), "GET", 1);
     int   rc = mini_ele_http_request(request.c_str(), "GET", nullptr, nullptr, 0,
                                      h->http_timeout_ms, &body, &len, &status, &headers,
                                      &final_raw, request_error, (int) sizeof(request_error));

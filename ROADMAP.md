@@ -100,3 +100,13 @@
 - 性能基线（启动、首屏、常驻内存、包体）。
 
 验收：便携包和安装包都能在干净目录运行；崩溃报告能定位到 `webglance.map`；包体不超过 20 MB。
+
+## 阶段 7：网络与安全收口（阶段 47）
+
+- WebSocket 传输层从 WinHTTP 换到 IXWebSocket + mbedTLS + zlib，启用 `permessage-deflate` 与子协议；
+- `Content-Encoding: deflate` 解压换 libdeflate；
+- cookie 的 `Domain` 边界换 libpsl（内置 DAFSA，不依赖外部数据文件），补 `SameSite=Lax|Strict|None`；
+- SRI 覆盖外链 `<script>` 与 `<link rel=stylesheet>`：Windows 走 BCrypt，非 Windows 走 BearSSL 哈希；
+- SameSite 上下文接到顶层导航、fetch/XHR、外链脚本与样式表。
+
+验收：`ws-hello-ws`、`ws-hello-deflate`、SRI 正确/错误摘要、PSL/SameSite 探针、HTTP codec/gzip/cache/cors/redirect/GBK 回归；Windows 与 Android 侧都只依赖可移植 C/C++（平台壳除外）。

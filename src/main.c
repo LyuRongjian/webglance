@@ -254,6 +254,8 @@ static char *read_document(const char *loc, int *out_is_http, char *out_final, i
     snprintf(req, sizeof req, "%s", loc);
     char *frag = strchr(req, '#');
     if(frag) *frag = '\0';
+    /* 阶段47：命令行顶层导航也带 SameSite 上下文。 */
+    mini_ele_cookie_set_context(req, "GET", 1);
     int rc = mini_ele_http_request(req, "GET", NULL, NULL, 0, 15000, &body, &len, &status, &headers,
                                    &final_raw, err, (int) sizeof err);
     if(out_is_http) *out_is_http = 1;

@@ -25,6 +25,7 @@
 #include "canvas_host.h"   /* 阶段14：<canvas> 的位图所有者（这里只拿 opaque 句柄） */
 #include "lexbor_bridge.h" /* 阶段8 收尾修：零分配的 lexbor_node_text() */
 #include "net_win.h"       /* 阶段17：<script src> 读本地文件（与 fetch 同一条读取路径） */
+#include "sri.h"           /* 阶段47：Subresource Integrity */
 #include "ws_win.h"        /* 阶段46：WebSocket 客户端（WinHTTP 系统组件） */
 #include "native_win.h"    /* 阶段17 第三十三片：原生桥 */
 #include "page.h"          /* 阶段17 第四十片：图片原始尺寸（自然宽度/高度） */
@@ -6010,6 +6011,7 @@ struct script_block
 {
     std::string code;       /* 内联脚本的源码（外链留空） */
     std::string src;        /* 阶段17：<script src> 的地址（原样，未解析） */
+    std::string integrity;  /* 阶段47：<script integrity> 的 SRI 摘要 */
     bool        external = false;
     bool        module   = false; /* type="module"：阶段17 第三片接上了（deferred + 静态 import） */
     bool        importmap = false; /* 阶段17 第七片：type="importmap"（裸模块名映射表，只解析不执行） */
@@ -6028,6 +6030,7 @@ void collect_scripts(lxb_dom_node_t* node, std::vector<script_block>& out)
             {
                 script_block block;
                 block.src      = get_attr_string(element, "src");
+                block.integrity = get_attr_string(element, "integrity");
                 block.external = !block.src.empty();
                 std::string type = get_attr_string(element, "type");
                 /* 大小写不敏感地认 module（浏览器那边 type 是 ASCII 不敏感） */
@@ -7236,6 +7239,9 @@ static int fetch_with_cors(const std::string& url, const std::string& method, st
                            char** out_body, int* out_len, int* out_status, char** out_headers,
                            char* err, int errcap)
 {
+    /* 阶段47：fetch 的 SameSite 上下文是当前顶层文档，不是请求 URL。 */
+    if(g_engine)
+        mini_ele_cookie_set_context(g_engine->page_href.c_str(), method.c_str(), 0);
     std::string origin = local_lower(page_origin);
     std::string req_origin = origin_of_url(url);
     bool cross = !origin.empty() && origin != "null" && origin != "file://" &&
@@ -12613,6 +12619,8 @@ bool js_run_document_scripts(js_engine* engine)
                 char* body     = nullptr;
                 int   len      = 0;
                 char  err[512] = {0};
+                /* 阶段47：外链脚本是子资源请求，SameSite 上下文用文档 URL。 */
+                if(g_engine) mini_ele_cookie_set_context(g_engine->page_href.c_str(), "GET", 0);
                 int   rc = fetch_script_bytes(base_dir, script.src, &body, &len, err, (int) sizeof err);
                 if(rc != 0)
                 {
@@ -12626,6 +12634,23 @@ bool js_run_document_scripts(js_engine* engine)
                     continue;
                 }
                 if(body && len > 0) code.assign(body, (size_t) len);
+                /* 阶段47：SRI 在字节流进入 JS 引擎之前校验；失败按浏览器语义
+                 * 不执行该脚本，并在控制台留下可定位的错误。 */
+                if(!script.integrity.empty())
+                {
+                    char sri_err[256] = {0};
+                    if(!mini_ele_sri_verify(body ? body : "", len, script.integrity.c_str(),
+                                            sri_err, (int) sizeof sri_err))
+                    {
+                        skipped++;
+                        std::fprintf(stderr, "[sri] 外链脚本被拒绝（%s）：%s\n",
+                                     script.src.c_str(), sri_err[0] ? sri_err : "校验失败");
+                        if(engine)
+                            console_push(engine, 2, std::string("[sri] 外链脚本被拒绝：") + sri_err);
+                        if(body) mini_ele_bytes_free(body);
+                        continue;
+                    }
+                }
                 if(body) mini_ele_bytes_free(body);
                 external_ok++;
             }

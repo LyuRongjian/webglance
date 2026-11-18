@@ -11,7 +11,11 @@
 
 #include "net_win.h"
 
+#include <libpsl.h>
+
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -27,6 +31,14 @@
 
 namespace
 {
+enum same_site_policy
+{
+    SAME_SITE_UNSET  = 0,
+    SAME_SITE_LAX    = 1,
+    SAME_SITE_STRICT = 2,
+    SAME_SITE_NONE   = 3
+};
+
 struct cookie_entry
 {
     std::string name;
@@ -36,6 +48,7 @@ struct cookie_entry
     bool        host_only = true;
     bool        secure    = false;
     bool        http_only = false;
+    int         same_site = SAME_SITE_LAX; /* 现代浏览器默认 Lax */
     long long   expires   = 0; /* 0 = 会话 cookie；否则 epoch 秒 */
     unsigned long long seq = 0;
 };
@@ -52,6 +65,12 @@ std::mutex               g_mu;
 std::vector<cookie_entry> g_cookies;
 bool                     g_loaded = false;
 unsigned long long       g_seq    = 0;
+
+/* 阶段47：SameSite 需要“发起请求的文档”上下文。网络层在同步调用链上跑，
+ * 用 thread_local 传递，避免改所有 HTTP C ABI；异步导航线程由调用方设置。 */
+thread_local std::string t_top_level_url;
+thread_local std::string t_method = "GET";
+thread_local bool        t_is_navigation = false;
 
 std::string lower_ascii(std::string s)
 {
@@ -200,6 +219,64 @@ bool domain_match(const std::string& host, const std::string& domain, bool host_
                                                        "." + domain) == 0;
 }
 
+/* 阶段47：PSL。libpsl 的数据已编译进二进制（ENABLE_BUILTIN），
+ * Windows / Android 共用同一份纯 C 实现，不依赖系统 DNS 或 ICU。 */
+const psl_ctx_t* psl_ctx()
+{
+    static const psl_ctx_t* ctx = psl_builtin();
+    return ctx;
+}
+
+bool ip_literal(const std::string& host)
+{
+    if(host.find(':') != std::string::npos) return true; /* IPv6 */
+    int dots = 0;
+    for(char c : host)
+    {
+        if(c == '.') ++dots;
+        else if(!std::isdigit((unsigned char) c)) return false;
+    }
+    return dots == 3;
+}
+
+bool cookie_domain_ok(const std::string& host, const std::string& domain)
+{
+    if(domain.empty()) return false;
+    if(ip_literal(host)) return host == domain;
+    if(domain == "localhost") return host == "localhost";
+    /* libpsl 同时拒绝公共后缀（com / com.cn / github.io 等）和跨站域。 */
+    return psl_is_cookie_domain_acceptable(psl_ctx(), host.c_str(), domain.c_str()) != 0;
+}
+
+std::string registrable_site(const std::string& scheme, const std::string& host)
+{
+    if(host.empty()) return std::string();
+    if(ip_literal(host) || host == "localhost") return scheme + "://" + host;
+    const char* reg = psl_registrable_domain(psl_ctx(), host.c_str());
+    return scheme + "://" + (reg && *reg ? reg : host.c_str());
+}
+
+std::string site_of_url(const std::string& raw)
+{
+    cookie_url u;
+    if(!parse_url(raw, u)) return std::string();
+    return registrable_site(u.scheme, u.host);
+}
+
+/* SameSite 只按“可注册站点 + scheme”比较；没有 top-level 上下文时保持旧行为，
+ * 避免非浏览器调用（测试宿主、内部请求）突然丢 cookie。 */
+bool same_site_allow(const cookie_entry& c, const cookie_url& req, const std::string& top_url,
+                     const std::string& method, bool is_navigation)
+{
+    if(top_url.empty()) return true;
+    if(c.same_site == SAME_SITE_NONE) return c.secure;
+    bool same = site_of_url(top_url) == registrable_site(req.scheme, req.host);
+    if(same) return true;
+    if(c.same_site == SAME_SITE_STRICT) return false;
+    /* Lax：跨站只允许顶层导航的 GET/HEAD。 */
+    return is_navigation && (method == "GET" || method == "HEAD");
+}
+
 bool path_match(const std::string& request_path, const std::string& cookie_path)
 {
     if(cookie_path.empty()) return true;
@@ -231,13 +308,41 @@ bool valid_name(const std::string& name)
 
 std::filesystem::path cookie_file()
 {
-    wchar_t buf[1024] = {0};
-    DWORD   n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, 1024);
-    if(n == 0 || n >= 1024) return {};
-    std::filesystem::path dir = std::filesystem::path(buf) / L"webglance";
+    /* 存储位置按平台抽象：
+     * - WEBGLANCE_DATA_DIR 最高优先级（Android 宿主 / 嵌入式调用方可传 filesDir）；
+     * - Windows 用 LOCALAPPDATA；
+     * - 其他平台用 XDG_DATA_HOME 或 $HOME/.local/share。 */
+    std::filesystem::path dir;
+    const char* override_dir = std::getenv("WEBGLANCE_DATA_DIR");
+    if(override_dir && *override_dir)
+    {
+        dir = std::filesystem::path(override_dir);
+    }
+#ifdef _WIN32
+    else
+    {
+        wchar_t buf[1024] = {0};
+        DWORD   n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, 1024);
+        if(n == 0 || n >= 1024) return {};
+        dir = std::filesystem::path(buf) / L"webglance";
+    }
+#else
+    else
+    {
+        const char* xdg = std::getenv("XDG_DATA_HOME");
+        if(xdg && *xdg) dir = std::filesystem::path(xdg) / "webglance";
+        else
+        {
+            const char* home = std::getenv("HOME");
+            if(!home || !*home) return {};
+            dir = std::filesystem::path(home) / ".local" / "share" / "webglance";
+        }
+    }
+#endif
+    if(dir.empty()) return {};
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    return dir / L"cookies.dat";
+    return dir / "cookies.dat";
 }
 
 void save_locked()
@@ -252,12 +357,17 @@ void save_locked()
     for(const auto& c : g_cookies)
     {
         if(c.expires && c.expires <= (long long) std::time(nullptr)) continue;
-        int flags = (c.host_only ? 1 : 0) | (c.secure ? 2 : 0) | (c.http_only ? 4 : 0);
+        int flags = (c.host_only ? 1 : 0) | (c.secure ? 2 : 0) | (c.http_only ? 4 : 0) |
+                    ((c.same_site & 3) << 3);
         out << pct_encode(c.domain) << '\t' << pct_encode(c.path) << '\t' << flags << '\t'
             << c.expires << '\t' << pct_encode(c.name) << '\t' << pct_encode(c.value) << '\n';
     }
     out.close();
+#ifdef _WIN32
     MoveFileExW(tmp.wstring().c_str(), path.wstring().c_str(), MOVEFILE_REPLACE_EXISTING);
+#else
+    std::rename(tmp.string().c_str(), path.string().c_str());
+#endif
 }
 
 void load_locked()
@@ -291,6 +401,8 @@ void load_locked()
         c.host_only = (flags & 1) != 0;
         c.secure    = (flags & 2) != 0;
         c.http_only = (flags & 4) != 0;
+        int ss      = (flags >> 3) & 3;
+        c.same_site = (ss >= SAME_SITE_LAX && ss <= SAME_SITE_NONE) ? ss : SAME_SITE_LAX;
         c.expires   = std::atoll(f[3].c_str());
         c.name      = pct_decode(f[4]);
         c.value     = pct_decode(f[5]);
@@ -337,6 +449,7 @@ int store_cookie(const std::string& url, const std::string& raw, bool from_scrip
     bool        host_only = true;
     bool        secure    = false;
     bool        http_only = false;
+    int         same_site = SAME_SITE_LAX;
     std::string domain    = u.host;
     std::string path      = default_path(u.path);
     long long   expires   = 0;
@@ -358,9 +471,10 @@ int store_cookie(const std::string& url, const std::string& raw, bool from_scrip
             if(av[0] == '.') av.erase(0, 1);
             av = lower_ascii(av);
             while(!av.empty() && av.back() == '.') av.pop_back();
-            /* 没有 PSL，至少拒绝单标签的公共后缀（Domain=com）。 */
-            if(av.find('.') == std::string::npos && av != "localhost") return -1;
-            if(!domain_match(u.host, av, false)) return -1; /* 不许种到别人域 */
+            /* 阶段47：Domain 必须通过 Public Suffix List 校验。
+             * Domain=com / Domain=com.cn / Domain=github.io 一律拒绝；
+             * 同时仍要求 cookie 域是当前 host 的后缀。 */
+            if(!cookie_domain_ok(u.host, av)) return -1;
             domain    = av;
             host_only = false;
         } else if(an == "path" && !av.empty() && av[0] == '/')
@@ -372,6 +486,13 @@ int store_cookie(const std::string& url, const std::string& raw, bool from_scrip
         } else if(an == "httponly")
         {
             if(!from_script) http_only = true;
+        } else if(an == "samesite")
+        {
+            std::string sv = lower_ascii(av);
+            if(sv == "lax") same_site = SAME_SITE_LAX;
+            else if(sv == "strict") same_site = SAME_SITE_STRICT;
+            else if(sv == "none") same_site = SAME_SITE_NONE;
+            /* 未知 SameSite 值按浏览器语义忽略，保留默认 Lax。 */
         } else if(an == "max-age")
         {
             long long sec = std::atoll(av.c_str());
@@ -384,6 +505,8 @@ int store_cookie(const std::string& url, const std::string& raw, bool from_scrip
         }
     }
 
+    /* SameSite=None 必须与 Secure 同时出现，否则按浏览器语义拒绝整条 cookie。 */
+    if(same_site == SAME_SITE_NONE && !secure) return -1;
     /* 按浏览器语义：Secure cookie 不允许从 http 文档写入。 */
     if(from_script && secure && !u.secure) return -1;
 
@@ -413,6 +536,7 @@ int store_cookie(const std::string& url, const std::string& raw, bool from_scrip
     c.host_only = host_only;
     c.secure    = secure;
     c.http_only = http_only;
+    c.same_site = same_site;
     c.expires   = expires;
     c.seq       = ++g_seq;
     g_cookies.push_back(std::move(c));
@@ -420,7 +544,8 @@ int store_cookie(const std::string& url, const std::string& raw, bool from_scrip
     return 0;
 }
 
-std::string header_for(const std::string& url, bool include_http_only)
+std::string header_for(const std::string& url, bool include_http_only, const std::string& top_url,
+                       const std::string& method, bool is_navigation)
 {
     cookie_url u;
     if(!parse_url(url, u)) return std::string();
@@ -436,6 +561,7 @@ std::string header_for(const std::string& url, bool include_http_only)
         if(c.http_only && !include_http_only) continue;
         if(!domain_match(u.host, c.domain, c.host_only)) continue;
         if(!path_match(u.path, c.path)) continue;
+        if(!same_site_allow(c, u, top_url, method, is_navigation)) continue;
         hits.push_back(&c);
     }
     std::sort(hits.begin(), hits.end(), [](const cookie_entry* a, const cookie_entry* b) {
@@ -457,7 +583,28 @@ extern "C" {
 
 char* mini_ele_cookie_header_for(const char* url, int include_http_only)
 {
-    std::string text = header_for(url ? url : "", include_http_only != 0);
+    std::string text = header_for(url ? url : "", include_http_only != 0, t_top_level_url,
+                                  t_method, t_is_navigation);
+    char* out = (char*) std::malloc(text.size() + 1);
+    if(!out) return nullptr;
+    std::memcpy(out, text.c_str(), text.size() + 1);
+    return out;
+}
+
+void mini_ele_cookie_set_context(const char* top_level_url, const char* method, int is_navigation)
+{
+    t_top_level_url.assign(top_level_url ? top_level_url : "");
+    t_method.assign(method ? method : "GET");
+    for(char& c : t_method) c = (char) std::toupper((unsigned char) c);
+    t_is_navigation = is_navigation != 0;
+}
+
+char* mini_ele_cookie_header_for_ex(const char* url, int include_http_only, const char* top_level_url,
+                                    const char* method, int is_navigation)
+{
+    std::string text = header_for(url ? url : "", include_http_only != 0,
+                                  top_level_url ? top_level_url : std::string(),
+                                  method ? method : "GET", is_navigation != 0);
     char* out = (char*) std::malloc(text.size() + 1);
     if(!out) return nullptr;
     std::memcpy(out, text.c_str(), text.size() + 1);
