@@ -1656,6 +1656,6 @@ WebKit/CEF/Ultralight 这类整引擎。
 外观、`window.open` 的 WindowProxy 统一还没做；子帧目前与父页同进程、同 UI 线程。
 
 体积：`webglance.exe` 15,243,278 字节、`webglance.dll` 14,225,422 字节；便携包
-`webglance-0.1.0-win64.zip` **14,325,470 字节（13.66 MB）**，
-SHA256 `4AEC123D4971590D9B7B2DCEA18689EC671B25C7C517316CE11E924506591046`。
+`webglance-0.1.0-win64.zip` **14,325,469 字节（13.66 MB）**，
+SHA256 `9EEFD3BD54F70837AC2ED2BC75F17A4D36718BBD3D8E83827A5B6E5F3A849BA3`。
 包内 `dist/embed/webglance_embed_host.exe --selftest-frame` 复验通过。
