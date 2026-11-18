@@ -1,14 +1,14 @@
-# JIT 后端（阶段 55：CSS 选择器全量扩展）
+# JIT 后端（阶段 56：选择器增量索引 / 正则预过滤 / JS 数值扩展）
 
 ## 1. 结论
 
-阶段 51 建立了共用 SLJIT 后端，先接正则和 CSS 选择器；阶段 52 放宽 R1，在 vendored QuickJS 上做**唯一一个单点钩子**，让 JS baseline JIT 真正接进 `JS_CallInternal`。阶段 53 把 JS 前端从“带检查的 bytecode 模板”换成**非装箱数值专用编译器**，P0～P4 的数值路径全部落地。阶段 54 把正则安全子集从“只认字面量/字符类”扩到 ASCII `\d`/`\w`/`\s`、ASCII `i` flag，并加字面量前缀预过滤。阶段 55 把选择器 JIT 从“单 compound”扩成**组合子 + 右到左匹配 + Bloom 祖先过滤 + 文档索引 + 查询结果缓存**，并缓存 Lexbor 的回退解析结果。
+阶段 51 建立了共用 SLJIT 后端，先接正则和 CSS 选择器；阶段 52 放宽 R1，在 vendored QuickJS 上做**唯一一个单点钩子**，让 JS baseline JIT 真正接进 `JS_CallInternal`。阶段 53 把 JS 前端从“带检查的 bytecode 模板”换成**非装箱数值专用编译器**，P0～P4 的数值路径全部落地。阶段 54 把正则安全子集从“只认字面量/字符类”扩到 ASCII `\d`/`\w`/`\s`、ASCII `i` flag，并加字面量前缀预过滤。阶段 55 把选择器 JIT 从“单 compound”扩成**组合子 + 右到左匹配 + Bloom 祖先过滤 + 文档索引 + 查询结果缓存**，并缓存 Lexbor 的回退解析结果。阶段 56 继续做三类前端的增量强化：选择器改为**增量失效 + 属性/属性值索引 + 右端复合候选 + `:nth-child()`/`:nth-of-type()` + 纯 `#id` 快路径**，正则增加**多分支字面量前缀 / 首字节掩码 / BMH 跳扫**，JS 数值 tier 增加 `mod/pow/bitwise/not/lnot/nip1` 与融合等式分支。
 
 当前形态：
 
 - 生成、寄存器分配、指令编码、重定位、可执行内存：共用 vendored 的 SLJIT；
 - 三个前端：QuickJS 正则、CSS 选择器、QuickJS JS 字节码；
-- JS 前端默认只编译**纯数值稳定函数**：参数和已初始化局部全部是 number，字节码只含数值、局部、参数、循环、比较和分支；
+- JS 前端默认只编译**纯数值稳定函数**：参数和已初始化局部全部是 number，字节码只含数值、局部、参数、循环、比较/等式分支；
 - 数值循环变量不装箱：前 3 个局部驻留 `SLJIT_FR0..FR2`，其余在 `fvar` 的 raw double 数组；表达式栈是 raw double；
 - 字符串/对象/属性/数组/调用/异常/闭包整函数不编译，留在 QuickJS 解释器；旧模板 JIT 仅在 `WEBGLANCE_JIT_JS_TEMPLATE=1` 时作为诊断后备启用；
 - JS JIT **默认开启**（数值 tier），`WEBGLANCE_JIT_JS=0` 可单独关闭；正则与选择器 JIT 也默认开启，`WEBGLANCE_JIT=0` 一键关掉全部 JIT；
@@ -82,7 +82,7 @@ set_source_files_properties(deps/quickjs/libregexp.c PROPERTIES
 
 不满足就原样调用 `lre_exec_interp`。
 
-### 4.4 ASCII 改写与字面量前缀预过滤
+### 4.4 ASCII 改写与起始过滤
 
 `build_jit_pattern` 在验证的同时生成一份“regexJIT 能直接吃”的 pattern，避免把 QuickJS 的语法细节带进 Thompson NFA：
 
@@ -90,12 +90,19 @@ set_source_files_properties(deps/quickjs/libregexp.c PROPERTIES
 - 字符类内 `\d` / `\w` / `\s` 分别变成 `0-9` / `A-Za-z0-9_` / 空格控制字符集合；
 - ASCII `i`：类外字母 `a` → `[aA]`；类内字母同时输出大小写；范围 `[a-z]` 补 `A-Z`，`[A-Z]` 补 `a-z`，混合范围按交集补；
 - 字符类按 token 解析后再输出，拒绝 `[\d-a]` 这类歧义范围、嵌套 `[`、空 class；
-- 改写后的 pattern 再做一次“每个匹配起点都必然出现”的连续字面量前缀收集；开头 `^` 跳过，遇 `[`、`(`、`.`、`|` 等截断，`*`/`?` 跟随的字面量回退，`+`/`{min>=1}` 保留，出现顶层 `|` 时禁用前缀。
+- 阶段 56 的起始过滤由 `collect_start_filter` 统一收集，按优先级选择：
+  1. 单分支且连续字面量前缀 ≥2 字节：单前缀；
+  2. 顶层 `|` 的每个分支都有 ≥2 字节字面量前缀：多前缀集合；
+  3. 以上都不满足、但所有分支的首 token 首字节集合可解析：256 位首字节掩码（`first_mask[4]`）。
+
+前缀收集仍会跳过开头 `^`，遇 `[`、`(`、`.`、`|` 等截断，`*`/`?`/`{0,...}` 跟随的字面量回退，`+`/`{min>=1}` 保留。`class_mask` 负责把已改写的 `[...]`（含 `^`、`\d/\w/\s`、范围）展开为 256 位掩码；解析失败就放弃该优化，不影响语义。
 
 执行时：
 
-- 锚定 `^` / sticky：只对 `base` 做一次 `memcmp(prefix)`，不匹配直接 `no_match`；
-- 非锚定：`memchr` 找首字节，再 `memcmp` 完整前缀；找不到直接返回 0，找到才从该候选位置调用 `regexJIT`；
+- 锚定 `^` / sticky：单前缀只对 `base` 做一次 `memcmp`；首字节掩码只检查首字节，不匹配直接 `no_match`；
+- 非锚定、单前缀：`find_prefix_bmh`；前缀长度 ≥4 用 BMH 跳表，短前缀仍用 `memchr` + `memcmp`；
+- 非锚定、多前缀：`find_any_prefix` 先按前缀首字节并集找候选，再逐个 `memcmp`；
+- 非锚定、只有首字节掩码：`find_mask` 线性找首字节落在掩码内的起点；
 - `regex_continue_match` 自身会向后扫描，因此一次调用即可覆盖后续起点；
 - 命中偏移用 `start + begin` / `start + result_end` 回填 capture 指针。
 
@@ -120,7 +127,11 @@ set_source_files_properties(deps/quickjs/libregexp.c PROPERTIES
 - 伪类：`:first-child`、`:last-child`、`:first-of-type`、`:last-of-type`、`:only-child`、`:only-of-type`、`:empty`、`:root`；
 - 逻辑伪类：`:not(...)`、`:is(...)`、`:where(...)`，参数可以是完整选择器列表，允许嵌套（深度上限 8）。
 
-未支持项（`:nth-child()`、`:nth-of-type()`、`:checked`、`:disabled`、状态类伪类、伪元素、CSS 转义、命名空间）返回 `false` 回退 Lexbor；回退结果按 selector 文本缓存在 `js_engine` 里（上限 64 条），避免同一选择器反复 parse。
+阶段 56 新增：
+
+- `:nth-child()` / `:nth-of-type()`：`odd`、`even`、`n`、`-n`、`2n+1`、`3`、`+3`；`parse_nth_formula` 解析 A/B 公式，`nth_matches` 判断，`nth_element_index` 只数同 type 兄弟。
+
+未支持项（`:checked`、`:disabled`、状态类伪类、伪元素、CSS 转义、命名空间）返回 `false` 回退 Lexbor；回退结果按 selector 文本缓存在 `js_engine` 里（上限 64 条），避免同一选择器反复 parse。
 
 ### 5.3 匹配与代码生成
 
@@ -131,9 +142,12 @@ set_source_files_properties(deps/quickjs/libregexp.c PROPERTIES
 
 ### 5.4 索引、缓存与失效
 
-- 文档级索引按 document 根懒构建：`id → node*`、`tag → node*`、`class → node*`；单链且最右 compound 带 id/tag/class 时先用索引候选，否则全树 DFS；
+- 文档级索引按 document 根懒构建：`id` / `tag` / `class` 桶，阶段 56 增加 `attrs`（属性名）和 `attr_values`（`名\x1f值`）桶；所有桶用 `node_bucket{nodes,members}` 维护，`members` 负责去重，`nodes` 保持插入顺序。
+- **增量失效**：`wg_jit_selector_note_mutation(kind,target,added,removed,attr_name,old_value,old_len)` 不再整表清空；属性变更只更新目标节点命中的 id/tag/class/属性桶，子树增删走 `index_add_subtree` / `index_remove_subtree`。`g_generation` 仍用于结果缓存失效，但不再让索引整体重建。
+- 查询规划只在**链的最右复合选择器**上取候选桶：右到左匹配从链尾起步，若用左端桶（例如 `ul > li` 取 `ul`），候选节点本身不是 `li`，整条链会判空。合并多链候选时用 `chain_candidates.empty() || part.size() < chain.size()`，首个非空桶能直接落位。
+- 纯 `#id` 选择器走 **id 桶快路径**，不再为每个唯一 id 解析/编译选择器；`#n0`～`#n599` 这类批量查询因此从“1000 次编译”降为 1000 次哈希查找。
+- 属性变更或节点移动后桶顺序可能变；多链合并/`order_dirty` 时用 `document_order_compare` + `sort_document_order` 恢复文档顺序，排序后清掉 `order_dirty`。
 - `querySelectorAll` 结果缓存键为 selector + root：仅 `stop_after==0` 且结果 ≤ 8192 节点时缓存，上限 128 条；
-- DOM 代际 `g_generation`：`mut_note_nodes` 在任何 early return 之前调用 `wg_jit_selector_note_mutation()`，递增代际并清空索引/结果缓存；
 - Lexbor 回退选择器列表缓存在 `js_engine`，引擎销毁时统一释放；
 - JIT 代码缓存按 selector 文本，上限 512 条，跨文档复用。
 
@@ -189,6 +203,10 @@ int wg_js_jit_try_run(const struct wg_js_jit_frame *f, void *out_value);
 - 数值 tier 不接受 `JSValue` 栈：表达式栈是 `double fstack`，局部是 `double fvar`，参数是 `double farg`；
 - 循环变量和前 3 个局部用 `SLJIT_FR0..FR2` 常驻，其余局部在 `fvar` 内存；进入/退出只在边界装箱；
 - 比较 + `if_true/if_false` 融合成一条比较后直接跳转，不再生成 bool 中间值；
+- 等式 `===` / `!==` / `==` / `!=` 只在**紧跟条件分支**时融合：直接比较 `FR3/FR4` 并按分支语义跳转，不压入 bool；其他形态回退解释器；
+- `mod/pow` 与 `& | ^ << >> >>>` 走 C helper（`wg_jsjit_numeric_binary`），helper 调用期间用 `JitCtx::fsp` 同步 raw double 栈顶；
+- `not/lnot` 走 `wg_jsjit_numeric_unary`；`lnot` 按“`x==0` 为真、NaN 为 truthy”处理，`not` 按 ToInt32 后取反；
+- `nip1` 在三个元素中把栈顶搬到 `[-3]` 并前移栈指针；
 - `add_loc` / `inc_loc` / `dec_loc` 直接对浮点寄存器或 `fvar` 做加减；
 - `goto` 直接跳；失败走统一 bail 块。
 
@@ -200,7 +218,9 @@ int wg_js_jit_try_run(const struct wg_js_jit_frame *f, void *out_value);
 - `push_minus1/push_0..7/push_i8/i16/i32/push_const` 直接写 raw double；
 - `get_loc/get_arg` 直接读 `fvar`/`FR` 或 `farg`；`put_loc` 直接写回；
 - `add/sub/mul/div` 直接 `ADD_F64/SUB_F64/MUL_F64/DIV_F64`；
-- `neg/inc/dec` 直接浮点取负/加减 1；
+- `mod/pow` 调 `wg_jsjit_numeric_binary`（`fmod`/`pow`）；`and/or/xor/shl/sar/shr` 也走同一 helper，用 `js_double_to_int32` 按 ECMAScript ToInt32 处理 `NaN/±Infinity/±0/超 2^32`，移位计数 `&31`；
+- `neg/inc/dec` 直接浮点取负/加减 1；`not/lnot` 调 `wg_jsjit_numeric_unary`；
+- 等式分支：`sljit_emit_fop1(CMP_F64|SET(ORDERED_EQUAL))` 后按 `if_true/if_false` 选择 `ORDERED_EQUAL` 或 `UNORDERED_OR_NOT_EQUAL` 跳转；NaN 不会被判为相等；
 - 比较只使用 `SLJIT_ORDERED_LESS` 一种 x86 可安全暴露的 float 条件；`> / <= / >=` 通过交换操作数或“less 取反 + 无条件跳”降级，避免 `SLJIT_ORDERED_GREATER_EQUAL`、`UNORDERED_OR_GREATER` 等不兼容编码导致 `0xC0000409`；
 - 入口 `value_to_double` 拒绝 NaN；NaN 参数留在解释器，保证有序比较语义；
 - `sync_sp` / `reload_sp` 只在 helper、bail、deopt 边界出现，普通数值 opcode 不再反复写读内存。
@@ -213,17 +233,19 @@ int wg_js_jit_try_run(const struct wg_js_jit_frame *f, void *out_value);
 - `push_const / push_const8`（常量必须是 number）
 - `get_loc/put_loc/set_loc`、短 local opcode、`get_loc0_loc1`
 - `get_arg` 和短 arg opcode
-- `drop / dup / swap / nip`
-- `add / sub / mul / div`
-- `neg / inc / dec`
+- `drop / dup / swap / nip / nip1`
+- `add / sub / mul / div / mod / pow`
+- `and / or / xor / shl / sar / shr`
+- `neg / inc / dec / not / lnot`
 - `add_loc / inc_loc / dec_loc`
 - `lt / lte / gt / gte` 且必须紧跟 `if_true/if_false` 短跳转
+- `eq / neq / strict_eq / strict_neq` 且必须紧跟 `if_true/if_false` 短跳转（阶段 56 的融合等式分支）
 - `if_true / if_false` 及短跳转
 - `goto / goto8 / goto16`
 - `return / return_undef`
 - `nop`
 
-`numeric_validate` 在编译期拒绝：非数值常量、参数写入、位运算/取模/幂/相等比较、比较后没有条件分支、branch target 不在指令起点、局部索引越界。局部索引在编译期就是立即数，所以数值 tier 不需要运行时局部边界检查；`fdef` 只保留初始化状态检查。
+`numeric_validate` 在编译期拒绝：非数值常量、参数写入、等式后没有条件分支、比较后没有条件分支、branch target 不在指令起点、局部索引越界。局部索引在编译期就是立即数，所以数值 tier 不需要运行时局部边界检查；`fdef` 只保留初始化状态检查。
 
 ### 6.6 拒绝的函数
 
@@ -282,10 +304,10 @@ int wg_js_jit_try_run(const struct wg_js_jit_frame *f, void *out_value);
 regex=<compile>/<hit>/<fallback> selector=<compile>/<hit>/<fallback> js=<compile>/<hit>/<fallback>
 ```
 
-阶段 55 本机样本（`--selftest-js`，选择器全量扩展）：
+阶段 56 本机样本（`--selftest-js`，选择器增量索引 / 正则预过滤 / JS 数值扩展）：
 
 ```text
-[js-selftest] regex=27/25/2 selector=24/94/0 js=4/174/39
+[js-selftest] regex=27/25/2 selector=23/96/0 js=6/350/37
 ```
 
 `WEBGLANCE_JIT=0` 时：
@@ -329,10 +351,10 @@ pwsh -File tools\bench_jit_page.ps1 -Runs 5
 
 | 模式 | 页面计时 `page-load-ms` | JS 计算 `js-ms` |
 | --- | --- | --- |
-| `WEBGLANCE_JIT_JS=0` | 164 ms | 123 ms |
-| 默认（JIT 开） | 81 ms | 37 ms |
+| `WEBGLANCE_JIT_JS=0` | 137 ms | 124 ms |
+| 默认（JIT 开） | 52 ms | 38 ms |
 
-页面计时约 **2.02x**，JS 计算约 **3.32x**；两种模式 `sum=299997299997`、`rows=600` 完全一致。进程总耗时包含自检固定泵事件，不能直接当作页面加载时间，所以上表只取页内计时。同一基准在阶段 54 曾测到 137 → 48 ms（2.85x），本轮机器负载更高，绝对值上升，但默认开仍稳定快约 2 倍。
+页面计时约 **2.63x**，JS 计算约 **3.26x**；两种模式 `sum=299997299997`、`rows=600` 完全一致。进程总耗时包含自检固定泵事件，不能直接当作页面加载时间，所以上表只取页内计时。同一基准在阶段 54 曾测到 137 → 48 ms（2.85x），本轮机器负载更高，绝对值上升，但默认开仍稳定快约 2.6 倍。
 
 另用 `webglance.exe --html benchmarks\jit_page_load.html --dump ...` 做一次离屏整链路（含字体加载、解析、布局、导出 PNG）的墙钟对照：JIT 关 414 ms、默认 326 ms；这条口径里启动/字体成本占大头，所以倍率只有约 1.27x，但差值 88 ms 与页内差值 85 ms 对得上。
 
@@ -350,10 +372,10 @@ pwsh -File tools\bench_jit_regex_selector.ps1 -Runs 5
 
 | 模式 | 正则 | 选择器 |
 | --- | --- | --- |
-| `WEBGLANCE_JIT=0` | 3423 ms | 44 ms |
-| 默认（JIT 开） | 2359 ms | 26 ms |
+| `WEBGLANCE_JIT=0` | 3355 ms | 45 ms |
+| 默认（JIT 开） | 2500 ms | 42 ms |
 
-正则约 **1.45x**，选择器约 **1.69x**；`n=240000`、`m=364000` 一致。选择器这一轮先测出过 1.6x 回退，根因是每个节点都建 children 向量、且 id/class 每次走属性哈希；改成指针式 DFS + `attr_id`/`attr_class` 直读后才回到正收益。阶段 55 的组合子/索引改动让同一页的选择器倍率从约 1.05x 提升到 1.69x。
+正则约 **1.34x**，选择器约 **1.07x**；`n=240000`、`m=364000` 一致。该页选择器循环主要是全树 `.x` 和单点 `#nN`，阶段 56 的 id 桶快路径把单点查询拉平，但全树 `.x` 仍占时间，因此倍率低于专注组合子的链式基准。
 
 ### 8.3 选择器链基准
 
@@ -367,10 +389,10 @@ pwsh -File tools\bench_jit_selector_chain.ps1 -Runs 5
 
 | 模式 | 选择器 | 总计时 |
 | --- | --- | --- |
-| `WEBGLANCE_JIT=0` | 91 ms | 100 ms |
-| 默认（JIT 开） | 24 ms | 96 ms |
+| `WEBGLANCE_JIT=0` | 90 ms | 100 ms |
+| 默认（JIT 开） | 20 ms | 31 ms |
 
-选择器中位数约 **3.79x**（91 → 24 ms），校验 `n=0`、`m=421250` 一致。
+选择器中位数约 **4.5x**（90 → 20 ms），校验 `n=0`、`m=421250` 一致。阶段 56 的收益主要来自 `#nN` 的 id 桶快路径（1000 次唯一 id 查询不再重复解析/编译），以及增量索引避免了每次 mutation 后整表重建。
 
 ### 8.4 正则 ASCII 子集扩展基准
 
@@ -390,11 +412,11 @@ pwsh -File tools\bench_jit_regex_advanced.ps1 -Runs 5
 
 | 模式 | scan | class（`\d/\w/\s`） | i | 合计 |
 | --- | --- | --- | --- | --- |
-| `WEBGLANCE_JIT=0` | 375 ms | 686 ms | 184 ms | 1245 ms |
-| 默认（JIT 开） | 7 ms | 61 ms | 11 ms | 79 ms |
-| 倍率 | 53.6x | 11.3x | 16.7x | 15.8x |
+| `WEBGLANCE_JIT=0` | 379 ms | 723 ms | 199 ms | 1301 ms |
+| 默认（JIT 开） | 13 ms | 65 ms | 11 ms | 89 ms |
+| 倍率 | 29.2x | 11.1x | 18.1x | 14.6x |
 
-校验 `n=0`、`m=0`、`k=40`、`len=444000`。scan 段的 53x 主要来自字面量前缀预过滤（只做一次 `memchr`/`memcmp` 就跳过全文）；class 段仍要让 Thompson NFA 逐字符判断数字/单词/空白集合，所以是 11x；i 段消耗在大小写展开后的 class 分支，16.7x。
+校验 `n=0`、`m=0`、`k=40`、`len=444000`。scan 段的 29x 主要来自字面量处理：单个长前缀走 BMH 跳扫，多个分支前缀走并集首字节 + 逐个 `memcmp`，无前缀时的首字节掩码也能在进入 NFA 前排除大部分起点；class 段仍要让 Thompson NFA 逐字符判断数字/单词/空白集合，所以是 11x；i 段消耗在大小写展开后的 class 分支，18x。
 
 ### 8.5 WAMR Fast JIT 的边界
 
@@ -418,8 +440,8 @@ pwsh -File tools\bench_jit_regex_advanced.ps1 -Runs 5
 - `jitCond`：while + if；
 - `jitArith`：参数和局部变量；
 - `jitBad`：字符串参数，验证运行时回退；
-- `jitCalc`：`% | & ^ << >> **`（这些仍由解释器执行，数值 tier 拒绝）；
-- `jitCmp`：`< <= > >= === !==`；
+- `jitCalc`：`% | & ^ << >> **`（阶段 56 起由数值 tier 的 helper 执行）；
+- `jitCmp`：`< <= > >= === !==`（等式只在紧跟分支时融合执行）；
 - `_num1.html`：`i<=n`，4 次 `f(100000)`，`n1=20000200000`；
 - `_num1b.html`：`i<n`，`n1b=19999800000`；
 - `_num1s.html`：`i<=n`，n=3，`n1s=24`；
@@ -429,11 +451,11 @@ pwsh -File tools\bench_jit_regex_advanced.ps1 -Runs 5
 
 断言覆盖 `js1..js7` 与 `wg_jit_hit_count(WG_JIT_JS) > 0`。
 
-阶段 55 实测：
+阶段 56 实测：
 
 ```text
 [js-selftest] jit = re1:ok|...|re27:ok|sel1:ok|...|sel29:ok|js1:ok|...|js7:ok
-[js-selftest] regex=27/25/2 selector=24/94/0 js=4/174/39
+[js-selftest] regex=27/25/2 selector=23/96/0 js=6/350/37
 [js-selftest] 结果：全部通过
 ```
 
@@ -453,7 +475,7 @@ iframe / 输入 / HTTP 回归：
 | P0 Float64 快路径 / 去 helper / fuel 批量 | 完成 | raw double 栈、Float64 运算、入口 NaN 拒绝、1024 次回边批量燃料 |
 | P1 类型反馈 / 入口 guard | 完成（子集版） | 前 2 次解释、第 3 次编译；入口一次检查全部参数/已初始化局部；非数值整函数不编译；bail 计数与 debug 原因 |
 | P2 非装箱循环变量 / 寄存器 | 完成 | 前 3 个局部常驻 `FR0..FR2`，其余 raw double 内存；只在出口/回退装箱 |
-| P3 超指令 / 边界检查 / OSR | 部分 | 比较+分支、`add_loc`/`inc_loc`/`dec_loc` 超指令；局部索引和栈边界编译期/入口检查；**loop-header OSR 未实现**，当前是函数入口整函数编译 |
+| P3 超指令 / 边界检查 / OSR | 部分 | 比较+分支、等式+分支、`add_loc`/`inc_loc`/`dec_loc` 超指令；局部索引和栈边界编译期/入口检查；**loop-header OSR 未实现**，当前是函数入口整函数编译 |
 | P4 SSA / Phi / LICM / IC | 部分 | 循环变量寄存器化等价于轻量 Phi；常量折叠/常量表达式提升已实现；对象属性/数组/调用 inline cache 未实现，数值子集不含这些 opcode |
 
 未做的两项都是**结构性限制**：QuickJS 单点钩子只在 `JS_CallInternal` 入口，真正 OSR 需要在回边处接管解释器帧；对象/调用 IC 需要对象 IR，不能塞进当前纯数值 tier。二者都需要扩大 R1 钩子和新增 IR，不在本阶段伪装成已完成。
@@ -462,6 +484,6 @@ iframe / 输入 / HTTP 回归：
 
 - 若要 loop-header OSR：在 `JS_CallInternal` 回边增加第二钩子，携带 pc/stack/locals 的 frame state，编译 loop body 的独立入口；
 - 若要对象/属性/调用 IC：新增对象 IR 和 shape/数组快路径，数值 tier 之外单独做；
-- 选择器 JIT 已有 profiler 口径（`bench_jit_selector_chain.ps1`）；后续优先补 `:nth-child` 公式和状态类伪类的 JIT，仍以可回退和语义正确为边界；
+- 选择器 JIT 已有 profiler 口径（`bench_jit_selector_chain.ps1`）；后续优先补状态类伪类（`:checked`/`:disabled`）和属性选择器的更多快路径，仍以可回退和语义正确为边界；
 - 若需要更强的公共 IR/优化器，MIR 是候选，但不是第一版；
 - 不改 QuickJS 的 GC/异常模型；JIT 只做“能安全接管的小函数”，其余全回退。

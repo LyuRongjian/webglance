@@ -357,9 +357,12 @@ void mut_note_nodes(js_engine* e, lxb_dom_node_t* target, const std::vector<lxb_
                     const std::string* old_value, int kind = MUT_CHILD_LIST)
 {
     diag_bump(DIAG_MUT_NOTE);
-    /* 选择器索引/结果缓存按 DOM 代际失效；这里必须放在 observer early-return 之前，
-       否则没有 MutationObserver 的页面不会失效。 */
-    wg_jit_selector_note_mutation();
+    /* 选择器索引按变更类型增量维护：属性只更新该节点的桶，子节点增减走子树
+       增删；querySelectorAll 结果缓存始终按代际失效。放在 observer early-return
+       之前，保证没有 MutationObserver 的页面也会更新。 */
+    wg_jit_selector_note_mutation(kind, target, added, removed, attr_name,
+                                  old_value ? old_value->c_str() : nullptr,
+                                  old_value ? old_value->size() : 0);
     if(!e || e->observers.empty() || !target) return;
 
     for(mut_observer* ob : e->observers)

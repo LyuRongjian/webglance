@@ -75,6 +75,7 @@ struct JitCtx {
     double *fstack_data = nullptr;
     double *fvar_data = nullptr;
     double *farg_data = nullptr;
+    double *fsp = nullptr; /* numeric operand-stack top, kept in sync across helpers */
     uint8_t *fdef_data = nullptr;
 
     JitCtx(const wg_js_jit_frame *f)
@@ -141,6 +142,7 @@ extern "C" int wg_jsjit_numeric_enter(JitCtx *c, int arg_count, int var_count)
     c->fstack_data = c->fstack.data();
     c->fvar_data = c->fvar.data();
     c->farg_data = c->farg.data();
+    c->fsp = c->fstack_data;
     c->fdef_data = c->fdef.data();
 
     for(int i = 0; i < arg_count; i++)
@@ -177,6 +179,67 @@ extern "C" void wg_jsjit_numeric_return(JitCtx *c, double v)
 extern "C" void wg_jsjit_numeric_return_undef(JitCtx *c)
 {
     c->out = JS_UNDEFINED;
+}
+
+/* ECMAScript ToInt32 for an already-unboxed double. */
+static int32_t js_double_to_int32(double x)
+{
+    if(!isfinite(x) || x == 0.0) return 0;
+    double t = trunc(x);
+    double m = fmod(t, 4294967296.0); /* 2^32 */
+    if(m < 0) m += 4294967296.0;
+    uint32_t u = static_cast<uint32_t>(m);
+    return static_cast<int32_t>(u);
+}
+
+/* Numeric binary helpers that read/write the unboxed operand stack.
+   Generated code leaves S2 in c->fsp around the call; no JSValue is touched. */
+extern "C" int wg_jsjit_numeric_binary(JitCtx *c, int op)
+{
+    double *sp = c->fsp;
+    if(!sp) { c->bail = 1; return 1; }
+    double x = sp[-2], y = sp[-1];
+    double r = 0.0;
+    switch(op)
+    {
+    case OP_mod: r = fmod(x, y); break;
+    case OP_pow: r = pow(x, y); break;
+    case OP_and: r = static_cast<double>(js_double_to_int32(x) & js_double_to_int32(y)); break;
+    case OP_or:  r = static_cast<double>(js_double_to_int32(x) | js_double_to_int32(y)); break;
+    case OP_xor: r = static_cast<double>(js_double_to_int32(x) ^ js_double_to_int32(y)); break;
+    case OP_shl:
+        r = static_cast<double>(static_cast<int32_t>(
+            static_cast<uint32_t>(js_double_to_int32(x)) <<
+            (js_double_to_int32(y) & 31)));
+        break;
+    case OP_sar: r = static_cast<double>(js_double_to_int32(x) >> (js_double_to_int32(y) & 31)); break;
+    case OP_shr:
+        r = static_cast<double>(static_cast<int32_t>(
+            static_cast<uint32_t>(js_double_to_int32(x)) >>
+            (js_double_to_int32(y) & 31)));
+        break;
+    default: c->bail = 1; return 1;
+    }
+    sp[-2] = r;
+    c->fsp = sp - 1;
+    return 0;
+}
+
+extern "C" int wg_jsjit_numeric_unary(JitCtx *c, int op)
+{
+    double *sp = c->fsp;
+    if(!sp) { c->bail = 1; return 1; }
+    double x = sp[-1];
+    if(op == OP_lnot)
+        sp[-1] = (x == 0.0) ? 1.0 : 0.0; /* NaN is truthy in JS */
+    else if(op == OP_not)
+        sp[-1] = static_cast<double>(~js_double_to_int32(x));
+    else
+    {
+        c->bail = 1;
+        return 1;
+    }
+    return 0;
 }
 
 extern "C" int wg_jsjit_refill_fuel(JitCtx *c)
@@ -928,6 +991,7 @@ static const sljit_sw OFF_FSTACK_DATA = static_cast<sljit_sw>(offsetof(JitCtx, f
 static const sljit_sw OFF_FVAR_DATA   = static_cast<sljit_sw>(offsetof(JitCtx, fvar_data));
 static const sljit_sw OFF_FARG_DATA   = static_cast<sljit_sw>(offsetof(JitCtx, farg_data));
 static const sljit_sw OFF_FDEF_DATA   = static_cast<sljit_sw>(offsetof(JitCtx, fdef_data));
+static const sljit_sw OFF_FSP         = static_cast<sljit_sw>(offsetof(JitCtx, fsp));
 
 static void load_i32(sljit_compiler *cc, sljit_s32 dst, sljit_sw off)
 {
@@ -1398,6 +1462,65 @@ static void emit_numeric_put_arg(sljit_compiler *cc, int idx, bool pop)
         sljit_emit_op2(cc, SLJIT_SUB, SLJIT_S2, 0, SLJIT_S2, 0, SLJIT_IMM, 8);
 }
 
+static void emit_numeric_helper_binary(sljit_compiler *cc, sljit_sw helper, int op,
+                                       std::vector<sljit_jump *> &bail_jumps,
+                                       bool &failed)
+{
+    sljit_emit_op1(cc, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), OFF_FSP, SLJIT_S2, 0);
+    sljit_emit_op1(cc, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S0, 0);
+    sljit_emit_op1(cc, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, op);
+    sljit_emit_icall(cc, SLJIT_CALL, SLJIT_ARGS2(W, P, W), SLJIT_IMM, helper);
+    sljit_jump *bail = sljit_emit_cmp(cc, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+    if(bail)
+        bail_jumps.push_back(bail);
+    else
+        failed = true;
+    sljit_emit_op1(cc, SLJIT_MOV, SLJIT_S2, 0, SLJIT_MEM1(SLJIT_S0), OFF_FSP);
+}
+
+static void emit_numeric_helper_unary(sljit_compiler *cc, sljit_sw helper, int op,
+                                      std::vector<sljit_jump *> &bail_jumps,
+                                      bool &failed)
+{
+    sljit_emit_op1(cc, SLJIT_MOV, SLJIT_MEM1(SLJIT_S0), OFF_FSP, SLJIT_S2, 0);
+    sljit_emit_op1(cc, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S0, 0);
+    sljit_emit_op1(cc, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, op);
+    sljit_emit_icall(cc, SLJIT_CALL, SLJIT_ARGS2(W, P, W), SLJIT_IMM, helper);
+    sljit_jump *bail = sljit_emit_cmp(cc, SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+    if(bail)
+        bail_jumps.push_back(bail);
+    else
+        failed = true;
+    sljit_emit_op1(cc, SLJIT_MOV, SLJIT_S2, 0, SLJIT_MEM1(SLJIT_S0), OFF_FSP);
+}
+
+static void emit_numeric_eq_branch(sljit_compiler *cc, int cmp_op, int branch_op,
+                                   int target, int off,
+                                   std::map<int, std::vector<sljit_jump *>> &forward_jumps,
+                                   std::map<int, sljit_label *> &labels,
+                                   std::vector<sljit_jump *> &bail_jumps)
+{
+    if(target <= off)
+        emit_numeric_tick(cc, bail_jumps);
+    sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_FR3, 0, SLJIT_MEM1(SLJIT_S2), -16);
+    sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_FR4, 0, SLJIT_MEM1(SLJIT_S2), -8);
+    sljit_emit_op2(cc, SLJIT_SUB, SLJIT_S2, 0, SLJIT_S2, 0, SLJIT_IMM, 16);
+
+    sljit_emit_fop1(cc, SLJIT_CMP_F64 | SLJIT_SET(SLJIT_ORDERED_EQUAL),
+                    SLJIT_FR3, 0, SLJIT_FR4, 0);
+    bool eq_op = (cmp_op == OP_eq || cmp_op == OP_strict_eq);
+    bool want_true = (branch_op == OP_if_true || branch_op == OP_if_true8);
+    bool jump_on_equal = eq_op == want_true;
+    sljit_jump *j = sljit_emit_jump(cc, jump_on_equal ? SLJIT_ORDERED_EQUAL
+                                                      : SLJIT_UNORDERED_OR_NOT_EQUAL);
+    if(!j) return;
+    auto it = labels.find(target);
+    if(it != labels.end())
+        sljit_set_label(j, it->second);
+    else
+        forward_jumps[target].push_back(j);
+}
+
 static void emit_numeric_binary(sljit_compiler *cc, int op)
 {
     sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_FR3, 0, SLJIT_MEM1(SLJIT_S2), -16);
@@ -1611,13 +1734,40 @@ static bool numeric_validate(const wg_js_jit_frame *f, const std::vector<Instr> 
         case OP_dup:
         case OP_swap:
         case OP_nip:
+        case OP_nip1:
         case OP_add:
         case OP_sub:
         case OP_mul:
         case OP_div:
+        case OP_mod:
+        case OP_pow:
+        case OP_and:
+        case OP_or:
+        case OP_xor:
+        case OP_shl:
+        case OP_sar:
+        case OP_shr:
         case OP_neg:
         case OP_inc:
         case OP_dec:
+        case OP_not:
+        case OP_lnot:
+            break;
+        case OP_eq:
+        case OP_neq:
+        case OP_strict_eq:
+        case OP_strict_neq:
+        {
+            if(n + 1 >= ins.size())
+                return false;
+            const Instr &next = ins[n + 1];
+            if(next.op != OP_if_true && next.op != OP_if_false &&
+               next.op != OP_if_true8 && next.op != OP_if_false8)
+                return false;
+            if(targets.find(next.off) != targets.end())
+                return false;
+            break;
+        }
         case OP_goto:
         case OP_goto8:
         case OP_goto16:
@@ -1960,11 +2110,53 @@ static bool build_numeric_code(const wg_js_jit_frame *f, JitEntry *entry)
             sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S2), -16, SLJIT_FR3, 0);
             sljit_emit_op2(cc, SLJIT_SUB, SLJIT_S2, 0, SLJIT_S2, 0, SLJIT_IMM, 8);
             break;
+        case OP_nip1:
+            sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_FR3, 0, SLJIT_MEM1(SLJIT_S2), -16);
+            sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S2), -24, SLJIT_FR3, 0);
+            sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_FR3, 0, SLJIT_MEM1(SLJIT_S2), -8);
+            sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S2), -16, SLJIT_FR3, 0);
+            sljit_emit_op2(cc, SLJIT_SUB, SLJIT_S2, 0, SLJIT_S2, 0, SLJIT_IMM, 8);
+            break;
         case OP_add:
         case OP_sub:
         case OP_mul:
         case OP_div:
             emit_numeric_binary(cc, ii.op);
+            break;
+        case OP_mod:
+        case OP_pow:
+        case OP_and:
+        case OP_or:
+        case OP_xor:
+        case OP_shl:
+        case OP_sar:
+        case OP_shr:
+            emit_numeric_helper_binary(cc, SLJIT_FUNC_ADDR(wg_jsjit_numeric_binary), ii.op,
+                                       bail_jumps, failed);
+            break;
+        case OP_eq:
+        case OP_neq:
+        case OP_strict_eq:
+        case OP_strict_neq:
+        {
+            if(n + 1 < ins.size() &&
+               (ins[n + 1].op == OP_if_true || ins[n + 1].op == OP_if_false ||
+                ins[n + 1].op == OP_if_true8 || ins[n + 1].op == OP_if_false8))
+            {
+                emit_numeric_eq_branch(cc, ii.op, ins[n + 1].op, ins[n + 1].target, ii.off,
+                                       forward_jumps, labels, bail_jumps);
+                n++;
+            }
+            else
+            {
+                failed = true;
+            }
+            break;
+        }
+        case OP_lnot:
+        case OP_not:
+            emit_numeric_helper_unary(cc, SLJIT_FUNC_ADDR(wg_jsjit_numeric_unary), ii.op,
+                                      bail_jumps, failed);
             break;
         case OP_neg:
         case OP_inc:

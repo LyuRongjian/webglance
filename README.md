@@ -12,7 +12,7 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 ## 当前状态
 
 - 基线：`mini-ele` 阶段 42（gzip 响应解压），源提交 `754895b`。
-- 首次构建：`build\webglance.exe`，约 14.85 MB（阶段 55，含 libpsl / libdeflate / BearSSL / IXWebSocket / mbedTLS / zlib / libiconv / SLJIT）；便携 zip 13.95 MB。
+- 首次构建：`build\webglance.exe`，约 14.88 MB（阶段 56，含 libpsl / libdeflate / BearSSL / IXWebSocket / mbedTLS / zlib / libiconv / SLJIT）；便携 zip 13.99 MB。
 - 宿主嵌入：`build\webglance.dll` + `include\webglance.h` + `webglance_embed_host.exe` 最小闭环已落地；子 HWND 渲染、加载、求值、缩放、事件回调都有自检与抓图证据。
 - 宿主导航：`webglance_navigate` 支持同步 HTTP/HTTPS、302 最终 URL、响应头/`<meta>` charset、gzip/deflate/br 和相对资源基准；`webglance_navigate_async` 把抓取放到后台线程，`webglance_is_loading` 查在途状态，`webglance_cancel_navigation` 做协作式取消。
 - 字符集：HTTP 文档按响应头或 `<meta charset>` 解码，统一走 `src/text_encoding.cpp` + libiconv，Windows 与 Android 共用同一实现；覆盖 GBK/GB18030、Big5/Big5-HKSCS、Shift_JIS/CP932、EUC-KR/CP949、windows-1252、UTF-16LE/BE 等，非法字节替换为 U+FFFD，未知编码保留原始字节。
@@ -21,7 +21,7 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 - 资源完整性：外链 `<script>` 与 `<link rel=stylesheet>` 的 `integrity` 都校验；Windows 用 BCrypt/CNG，非 Windows 用内置 BearSSL 哈希，不引 TLS 栈。
 - WebSocket：`ws://` / `wss://`、文本/二进制/close，IXWebSocket 传输层（mbedTLS TLS + zlib），默认协商 `permessage-deflate`，支持子协议列表；`WEBGLANCE_TLS_CA_FILE` 可指定 Android 用的 CA PEM。
 - 三套自检：`--selftest-js`、`--selftest-ui`、`--selftest-tray`。
-- JIT 后端（阶段 53–55）：共用 vendored SLJIT（BSD-2-Clause），三个前端——QuickJS 正则安全子集、CSS 选择器（组合子/属性/伪类/列表）、QuickJS JS 非装箱数值 tier（R1.1 单点钩子）。选择器在阶段 55 扩到右到左匹配、祖先 BloomFilter、document 级 id/tag/class 索引、查询结果缓存与 Lexbor 解析缓存；正则安全子集在阶段 54 扩到 ASCII `\d`/`\w`/`\s`、ASCII `i` flag 和字面量前缀预过滤。正则/选择器/JS 数值 tier 默认开启；`WEBGLANCE_JIT_JS=0` 单独关 JS JIT，`WEBGLANCE_JIT_SELECTOR=0` 单独关选择器 JIT，`WEBGLANCE_JIT=0` 关闭全部；旧模板仅在 `WEBGLANCE_JIT_JS_TEMPLATE=1` 时启用。6M 次纯数值循环从解释器 122–128 ms 降到 16–20 ms；页面级 A/B 见 `benchmarks/jit_page_load.html` 和 `tools/bench_jit_page.ps1`（本机 5 次中位数 164 → 81 ms，约 2.02x）；选择器链 A/B 见 `benchmarks/jit_selector_chain_page.html` 和 `tools/bench_jit_selector_chain.ps1`（91 → 24 ms，约 3.79x）；正则扩展 A/B 见 `benchmarks/jit_regex_advanced_page.html` 和 `tools/bench_jit_regex_advanced.ps1`（scan 53.6x、class 11.3x、i 16.7x）。`--selftest-js` 打印 `regex=... selector=... js=...` 统计。设计与边界见 [docs/JIT.md](docs/JIT.md)。
+- JIT 后端（阶段 53–56）：共用 vendored SLJIT（BSD-2-Clause），三个前端——QuickJS 正则安全子集、CSS 选择器（组合子/属性/伪类/列表/`nth`）、QuickJS JS 非装箱数值 tier（R1.1 单点钩子）。选择器在阶段 55 扩到右到左匹配、祖先 BloomFilter、document 级 id/tag/class 索引、查询结果缓存与 Lexbor 解析缓存；阶段 56 再改为增量失效 + 属性/属性值索引 + 右端复合候选 + `:nth-child()`/`:nth-of-type()` + 纯 `#id` 快路径。正则阶段 54 扩到 ASCII `\d`/`\w`/`\s`、ASCII `i` flag；阶段 56 增加多分支字面量前缀、首字节掩码与 BMH 跳扫。JS 数值 tier 在阶段 56 增加 `mod/pow`、`& | ^ << >> >>>`、`not/lnot`、`nip1` 与融合等式分支。正则/选择器/JS 数值 tier 默认开启；`WEBGLANCE_JIT_JS=0` 单独关 JS JIT，`WEBGLANCE_JIT_SELECTOR=0` 单独关选择器 JIT，`WEBGLANCE_JIT=0` 关闭全部；旧模板仅在 `WEBGLANCE_JIT_JS_TEMPLATE=1` 时启用。6M 次纯数值循环从解释器 122–128 ms 降到 16–20 ms；页面级 A/B 见 `benchmarks/jit_page_load.html` 和 `tools/bench_jit_page.ps1`（本机 5 次中位数 137 → 52 ms，约 2.63x）；选择器链 A/B 见 `benchmarks/jit_selector_chain_page.html` 和 `tools/bench_jit_selector_chain.ps1`（90 → 20 ms，约 4.5x）；正则扩展 A/B 见 `benchmarks/jit_regex_advanced_page.html` 和 `tools/bench_jit_regex_advanced.ps1`（scan 29.2x、class 11.1x、i 18.1x）。`--selftest-js` 打印 `regex=... selector=... js=...` 统计。设计与边界见 [docs/JIT.md](docs/JIT.md)。
 - 已继承：HTML/CSS 布局与绘制、ESM、fetch/XHR、302/charset、gzip、CSS 变量/grid/flex、SVG 基础、Canvas 2D、WASM SIMD/GC、多标签、托盘、Eruda 面板、iframe 子帧（sandbox、动态增删/改 `src`、同源 DOM 代理 + 跨帧 `postMessage`、子帧独立滚动条）、便携打包。
 
 ## 兼容性契约
@@ -127,13 +127,13 @@ webglance/
 2. cookie 已统一并落盘：网络请求、`document.cookie`、302 跳转共用一份 jar，HttpOnly 不暴露给脚本；`SameSite` 与 PSL 已接；
 3. WebSocket（IXWebSocket + permessage-deflate）、CORS、deflate/br、HTTP 缓存已落地（外部字体 URL 已接，内联与外部 woff2 均支持）；SRI 已覆盖外链脚本与样式表；
 4. `window.open` 的跨进程 `opener`/`closed` 消息桥；`position: sticky` 与阴影/滤镜；
-5. JIT 已落地第三版：共用 SLJIT 后端，接住正则、完整 CSS 选择器与 QuickJS JS 非装箱数值 tier；数值 tier 与选择器 JIT 默认开启，页面级 A/B 中页面计时从 164 ms 降到 81 ms（本机 5 次中位数），选择器链从 91 ms 降到 24 ms（3.79x）；后续补 loop-header OSR、对象 inline cache 和 `:nth-child` 公式；
+5. JIT 已落地第四版（阶段 56）：共用 SLJIT 后端，接住正则、完整 CSS 选择器与 QuickJS JS 非装箱数值 tier；选择器改为增量索引 + 属性索引 + `nth` + `#id` 快路径，正则加多前缀/首字节掩码/BMH，JS 数值 tier 加取模/幂/位运算/`not`/等式分支。数值 tier 与选择器 JIT 默认开启，页面级 A/B 中页面计时从 137 ms 降到 52 ms（本机 5 次中位数），选择器链从 90 ms 降到 20 ms（4.5x）；后续补 loop-header OSR 与对象 inline cache；
 6. 以真实站点和管理后台组成固定验收集。
 
 详见 [ROADMAP.md](ROADMAP.md)。
 
 ## 第三方与许可
 
-依赖策略：优先复用轻量、成熟、许可证兼容的开源实现，而不是从头自研；只有当没有合适库、或集成成本明显高于收益时才自己写。便携包体上限为 **20 MB**（阶段 55 未压缩 `webglance.exe` 15,574,542 字节、`webglance.dll` 14,500,030 字节，zip 14,628,953 字节 / 13.95 MB，SHA256 `9C75CA8168DE2BF3256319CD2BF87E4D37C1D44E194C32EA7AA1B63FEA1A0C81`，其中含 1.6 MB libiconv 源码以便 LGPL 重链接；新增 SLJIT 为 BSD-2-Clause），新依赖必须能解释清楚为什么选它、许可证是否兼容、编译后增加多少体积。
+依赖策略：优先复用轻量、成熟、许可证兼容的开源实现，而不是从头自研；只有当没有合适库、或集成成本明显高于收益时才自己写。便携包体上限为 **20 MB**（阶段 56 未压缩 `webglance.exe` 15,607,310 字节、`webglance.dll` 14,582,798 字节，zip 14,664,389 字节 / 13.99 MB，SHA256 `41A50F02F0B276DCCC9C23D80FDEF1602DDE4B68E847F35FCAF624CFB85F8A29`，其中含 1.6 MB libiconv 源码以便 LGPL 重链接；新增 SLJIT 为 BSD-2-Clause），新依赖必须能解释清楚为什么选它、许可证是否兼容、编译后增加多少体积。
 
 第三方组件及版本记录见 `deps/VERSIONS.md`。各组件按自己的许可证分发；打包脚本会生成 `licenses/`。webglance 自身源码的许可尚未单独声明，发布前需要补齐。

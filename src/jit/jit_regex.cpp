@@ -17,6 +17,7 @@
 #include "libregexp.h"
 #include "regexJIT.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -53,6 +54,9 @@ struct regex_entry
     uint64_t fingerprint = 0;
     std::string pattern;       /* 已经改写、可直接交给 regexJIT 的 pattern */
     std::string prefix;        /* 匹配起点必须是这个字面量前缀；空表示不用 */
+    std::vector<std::string> prefix_alts; /* 顶层分支各有 >=2 字节字面量前缀 */
+    uint64_t first_mask[4] = {0, 0, 0, 0}; /* 匹配首字节必须是这些字节之一 */
+    bool has_first_mask = false;
     int flags = 0;
     int capture_count = 1;
     bool jit_compatible = false;
@@ -554,6 +558,259 @@ std::string collect_prefix(const std::string &p)
     return prefix;
 }
 
+/* 顶层 `|` 切分；class / 转义 / 分组内部的 `|` 不算。 */
+std::vector<std::string> split_top_level_alts(const std::string &p)
+{
+    std::vector<std::string> alts;
+    size_t begin = 0;
+    size_t depth = 0;
+    bool in_class = false;
+    for(size_t i = 0; i < p.size(); ++i)
+    {
+        unsigned char c = (unsigned char) p[i];
+        if(c == '\\')
+        {
+            ++i;
+            continue;
+        }
+        if(in_class)
+        {
+            if(c == ']') in_class = false;
+            continue;
+        }
+        if(c == '[')
+        {
+            in_class = true;
+            continue;
+        }
+        if(c == '(') ++depth;
+        else if(c == ')') { if(depth > 0) --depth; }
+        else if(c == '|' && depth == 0)
+        {
+            alts.emplace_back(p.substr(begin, i - begin));
+            begin = i + 1;
+        }
+    }
+    alts.emplace_back(p.substr(begin));
+    return alts;
+}
+
+void mask_set(uint64_t mask[4], unsigned char c)
+{
+    mask[c >> 6] |= (uint64_t) 1 << (c & 63);
+}
+
+void mask_range(uint64_t mask[4], unsigned char a, unsigned char b)
+{
+    if(a > b) std::swap(a, b);
+    for(unsigned int c = a; c <= b; ++c) mask_set(mask, (unsigned char) c);
+}
+
+bool mask_test(const uint64_t mask[4], unsigned char c)
+{
+    return (mask[c >> 6] >> (c & 63)) & 1u;
+}
+
+void mask_not(uint64_t mask[4])
+{
+    mask[0] = ~mask[0];
+    mask[1] = ~mask[1];
+    mask[2] = ~mask[2];
+    mask[3] = ~mask[3];
+}
+
+/* 解析已改写的 class（只用于首字节预过滤；解析不了就放弃该优化）。 */
+bool class_mask(const std::string &p, size_t &i, uint64_t mask[4])
+{
+    if(i >= p.size() || p[i] != '[') return false;
+    ++i;
+    bool negate = false;
+    if(i < p.size() && p[i] == '^') { negate = true; ++i; }
+
+    uint64_t inner[4] = {0, 0, 0, 0};
+    bool have_prev = false;
+    unsigned prev = 0;
+    bool any = false;
+    while(i < p.size())
+    {
+        unsigned char c = (unsigned char) p[i];
+        if(c == ']')
+        {
+            ++i;
+            if(!any) return false;
+            if(negate) mask_not(inner);
+            for(int k = 0; k < 4; ++k) mask[k] |= inner[k];
+            return true;
+        }
+
+        unsigned char atom = 0;
+        bool is_set = false;
+        if(c == '\\')
+        {
+            if(i + 1 >= p.size()) return false;
+            unsigned char e = (unsigned char) p[i + 1];
+            i += 2;
+            if(e == 'd') { mask_range(inner, '0', '9'); is_set = true; }
+            else if(e == 'w')
+            {
+                mask_range(inner, '0', '9');
+                mask_range(inner, 'A', 'Z');
+                mask_range(inner, 'a', 'z');
+                mask_set(inner, '_');
+                is_set = true;
+            }
+            else if(e == 's')
+            {
+                for(const char *s = kSpaceClassBody; *s; ++s)
+                    mask_set(inner, (unsigned char) *s);
+                is_set = true;
+            }
+            else atom = e;
+        }
+        else
+        {
+            atom = c;
+            ++i;
+        }
+
+        if(is_set)
+        {
+            any = true;
+            have_prev = false;
+            continue;
+        }
+
+        if(atom == '-' && have_prev && i < p.size() && p[i] != ']')
+        {
+            unsigned char right = 0;
+            if(p[i] == '\\')
+            {
+                if(i + 1 >= p.size()) return false;
+                right = (unsigned char) p[i + 1];
+                i += 2;
+            }
+            else
+            {
+                right = (unsigned char) p[i];
+                ++i;
+            }
+            mask_range(inner, (unsigned char) prev, right);
+            any = true;
+            have_prev = false;
+            continue;
+        }
+
+        mask_set(inner, atom);
+        any = true;
+        have_prev = true;
+        prev = atom;
+    }
+    return false;
+}
+
+/* 分支首字符集合；首 token 可选（* / ? / {0,...}）时无法预过滤。 */
+bool branch_first_mask(const std::string &branch, uint64_t mask[4])
+{
+    size_t i = 0;
+    if(i < branch.size() && branch[i] == '^') ++i;
+    if(i >= branch.size()) return false;
+
+    uint64_t local[4] = {0, 0, 0, 0};
+    unsigned char c = (unsigned char) branch[i];
+    if(c == '[')
+    {
+        if(!class_mask(branch, i, local)) return false;
+    }
+    else if(c == '\\')
+    {
+        if(i + 1 >= branch.size()) return false;
+        unsigned char e = (unsigned char) branch[i + 1];
+        i += 2;
+        if(e == 'd') mask_range(local, '0', '9');
+        else if(e == 'w')
+        {
+            mask_range(local, '0', '9');
+            mask_range(local, 'A', 'Z');
+            mask_range(local, 'a', 'z');
+            mask_set(local, '_');
+        }
+        else if(e == 's')
+        {
+            for(const char *s = kSpaceClassBody; *s; ++s) mask_set(local, (unsigned char) *s);
+        }
+        else mask_set(local, e);
+    }
+    else if(c == '.' || c == '(' || c == '|')
+    {
+        return false;
+    }
+    else
+    {
+        mask_set(local, c);
+        ++i;
+    }
+
+    /* 首 token 后接 * 或 ? 表示可缺席；{0,...} 同理。 */
+    if(i < branch.size())
+    {
+        if(branch[i] == '*' || branch[i] == '?') return false;
+        if(branch[i] == '{')
+        {
+            size_t j = i + 1;
+            int min = 0;
+            bool digit = false;
+            while(j < branch.size() && branch[j] != '}')
+            {
+                if(branch[j] >= '0' && branch[j] <= '9')
+                {
+                    min = min * 10 + (branch[j] - '0');
+                    digit = true;
+                }
+                else if(branch[j] != ',' && branch[j] != ' ') return false;
+                ++j;
+            }
+            if(!digit || min == 0) return false;
+        }
+    }
+    for(int k = 0; k < 4; ++k) mask[k] |= local[k];
+    return true;
+}
+
+struct start_filter
+{
+    std::string single;
+    std::vector<std::string> alts;
+    uint64_t mask[4] = {0, 0, 0, 0};
+    bool has_mask = false;
+};
+
+void collect_start_filter(const std::string &p, start_filter &f)
+{
+    std::vector<std::string> alts = split_top_level_alts(p);
+    bool all_literals = alts.size() > 1;
+    std::vector<std::string> literals;
+    uint64_t mask[4] = {0, 0, 0, 0};
+    bool all_mask = true;
+
+    for(const std::string &branch : alts)
+    {
+        std::string lit = collect_prefix(branch);
+        if(lit.size() < kMinPrefixBytes) all_literals = false;
+        else literals.push_back(lit);
+
+        uint64_t branch_mask[4] = {0, 0, 0, 0};
+        if(branch_first_mask(branch, branch_mask))
+            for(int k = 0; k < 4; ++k) mask[k] |= branch_mask[k];
+        else
+            all_mask = false;
+    }
+
+    if(alts.size() == 1 && !literals.empty()) f.single = literals.front();
+    else if(all_literals && !literals.empty()) f.alts = std::move(literals);
+    else if(all_mask) { for(int k = 0; k < 4; ++k) f.mask[k] = mask[k]; f.has_mask = true; }
+}
+
+
 void free_entry(regex_entry &e)
 {
     if(e.match) { regex_free_match(e.match); e.match = nullptr; }
@@ -593,8 +850,28 @@ void note_compile_locked(const uint8_t *bc, size_t total_len, const std::string 
         e->space_sensitive = info.space_sensitive;
         if(!info.has_alt)
         {
-            std::string prefix = collect_prefix(e->pattern);
-            if(prefix.size() >= kMinPrefixBytes) e->prefix = std::move(prefix);
+            start_filter filter;
+            collect_start_filter(e->pattern, filter);
+            if(!filter.single.empty()) e->prefix = std::move(filter.single);
+            else if(!filter.alts.empty()) e->prefix_alts = std::move(filter.alts);
+            else if(filter.has_mask)
+            {
+                for(int k = 0; k < 4; ++k) e->first_mask[k] = filter.mask[k];
+                e->has_first_mask = true;
+            }
+        }
+        else
+        {
+            /* 分支选择器列表：只有每条分支都有 >=2 字节字面量起点时才预过滤；
+               否则首字节集合仍可能覆盖所有分支。 */
+            start_filter filter;
+            collect_start_filter(e->pattern, filter);
+            if(!filter.alts.empty()) e->prefix_alts = std::move(filter.alts);
+            else if(filter.has_mask)
+            {
+                for(int k = 0; k < 4; ++k) e->first_mask[k] = filter.mask[k];
+                e->has_first_mask = true;
+            }
         }
     }
     g_entries.emplace(bc, std::move(e));
@@ -654,22 +931,76 @@ int no_match(uint8_t **capture)
     return 0;
 }
 
-const uint8_t *find_prefix(const uint8_t *start, const uint8_t *end,
-                           const std::string &prefix)
+const uint8_t *find_prefix_bmh(const uint8_t *start, const uint8_t *end,
+                               const std::string &prefix)
 {
     size_t n = prefix.size();
     if(n == 0 || (size_t) (end - start) < n) return nullptr;
     if(n == 1)
         return (const uint8_t *) std::memchr(start, (unsigned char) prefix[0], (size_t) (end - start));
 
-    const uint8_t *last = end - n;
+    /* n 很小时 memchr+memcmp 通常更快；BMH 只在较长前缀上摊薄建表成本。 */
+    if(n < 4)
+    {
+        const uint8_t *last = end - n;
+        const uint8_t *p = start;
+        while(p <= last)
+        {
+            p = (const uint8_t *) std::memchr(p, (unsigned char) prefix[0],
+                                              (size_t) (last - p) + 1);
+            if(!p) return nullptr;
+            if(std::memcmp(p, prefix.data(), n) == 0) return p;
+            ++p;
+        }
+        return nullptr;
+    }
+
+    unsigned char skip[256];
+    std::memset(skip, (int) n, sizeof(skip));
+    for(size_t i = 0; i + 1 < n; ++i)
+        skip[(unsigned char) prefix[i]] = (unsigned char) (n - 1 - i);
+
     const uint8_t *p = start;
+    const uint8_t *last = end - n;
     while(p <= last)
     {
-        p = (const uint8_t *) std::memchr(p, (unsigned char) prefix[0],
-                                          (size_t) (last - p) + 1);
+        unsigned char tail = p[n - 1];
+        if(tail == (unsigned char) prefix[n - 1] &&
+           std::memcmp(p, prefix.data(), n - 1) == 0)
+            return p;
+        p += skip[tail] ? skip[tail] : 1;
+    }
+    return nullptr;
+}
+
+const uint8_t *find_mask(const uint8_t *start, const uint8_t *end, const uint64_t mask[4])
+{
+    for(const uint8_t *p = start; p < end; ++p)
+        if(mask_test(mask, *p)) return p;
+    return nullptr;
+}
+
+const uint8_t *find_any_prefix(const uint8_t *start, const uint8_t *end,
+                               const std::vector<std::string> &prefixes)
+{
+    if(prefixes.empty()) return nullptr;
+
+    uint64_t first[4] = {0, 0, 0, 0};
+    for(const std::string &prefix : prefixes)
+        if(!prefix.empty()) mask_set(first, (unsigned char) prefix[0]);
+
+    const uint8_t *p = start;
+    while(p && p < end)
+    {
+        p = find_mask(p, end, first);
         if(!p) return nullptr;
-        if(std::memcmp(p, prefix.data(), n) == 0) return p;
+        for(const std::string &prefix : prefixes)
+        {
+            if(prefix.empty()) continue;
+            if((size_t) (end - p) >= prefix.size() &&
+               std::memcmp(p, prefix.data(), prefix.size()) == 0)
+                return p;
+        }
         ++p;
     }
     return nullptr;
@@ -752,11 +1083,12 @@ extern "C" int lre_exec(uint8_t **capture,
     const uint8_t *base = cbuf + cindex;
     const uint8_t *end = cbuf + clen;
     const uint8_t *start = base;
+    bool anchored = e->has_begin_anchor || (e->flags & LRE_FLAG_STICKY);
 
     if(!e->prefix.empty())
     {
         /* 锚定/粘滞只能从 cindex 开始，先做一次 memcmp 快速否决。 */
-        if(e->has_begin_anchor || (e->flags & LRE_FLAG_STICKY))
+        if(anchored)
         {
             if((size_t) (end - start) < e->prefix.size() ||
                std::memcmp(start, e->prefix.data(), e->prefix.size()) != 0)
@@ -764,7 +1096,24 @@ extern "C" int lre_exec(uint8_t **capture,
         }
         else
         {
-            start = find_prefix(base, end, e->prefix);
+            start = find_prefix_bmh(base, end, e->prefix);
+            if(!start) return no_match(capture);
+        }
+    }
+    else if(!e->prefix_alts.empty() && !anchored)
+    {
+        start = find_any_prefix(base, end, e->prefix_alts);
+        if(!start) return no_match(capture);
+    }
+    else if(e->has_first_mask)
+    {
+        if(anchored)
+        {
+            if(start >= end || !mask_test(e->first_mask, *start)) return no_match(capture);
+        }
+        else
+        {
+            start = find_mask(base, end, e->first_mask);
             if(!start) return no_match(capture);
         }
     }

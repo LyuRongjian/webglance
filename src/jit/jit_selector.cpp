@@ -19,6 +19,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -51,7 +52,9 @@ enum pseudo_kind
     PSEUDO_ROOT,
     PSEUDO_NOT,
     PSEUDO_IS,
-    PSEUDO_WHERE
+    PSEUDO_WHERE,
+    PSEUDO_NTH_CHILD,
+    PSEUDO_NTH_OF_TYPE
 };
 
 enum attr_op
@@ -78,6 +81,8 @@ struct attr_req
 struct pseudo_req
 {
     pseudo_kind                   kind = PSEUDO_FIRST_CHILD;
+    int                           a = 0; /* :nth-child(an+b) */
+    int                           b = 0;
     std::shared_ptr<selector_list> args;
 };
 
@@ -159,14 +164,40 @@ struct Bloom
     std::uint64_t bits[2] = {0, 0};
 };
 
+struct node_bucket
+{
+    std::vector<lxb_dom_node_t *>        nodes;
+    std::unordered_set<lxb_dom_node_t *> members;
+
+    void add(lxb_dom_node_t *node)
+    {
+        if(node && members.insert(node).second) nodes.push_back(node);
+    }
+
+    void remove(lxb_dom_node_t *node)
+    {
+        if(!node || members.erase(node) == 0) return;
+        nodes.erase(std::remove(nodes.begin(), nodes.end(), node), nodes.end());
+    }
+
+    bool empty() const { return members.empty(); }
+    size_t size() const { return members.size(); }
+};
+
 struct doc_index
 {
     std::uint64_t generation = 0;
     size_t        count = 0;
     bool          valid = true;
-    std::unordered_map<std::string, std::vector<lxb_dom_node_t *>> ids;
-    std::unordered_map<std::string, std::vector<lxb_dom_node_t *>> tags;
-    std::unordered_map<std::string, std::vector<lxb_dom_node_t *>> classes;
+    bool          order_dirty = false;
+    std::unordered_set<lxb_dom_node_t *> elements;
+    std::unordered_map<std::string, node_bucket> ids;
+    std::unordered_map<std::string, node_bucket> tags;
+    std::unordered_map<std::string, node_bucket> classes;
+    /* 阶段56：属性索引。attrs 按属性名，attr_values 按“名\x1f值”。
+       只用于 [attr] 和大小写敏感的 [attr="value"] 查询规划。 */
+    std::unordered_map<std::string, node_bucket> attrs;
+    std::unordered_map<std::string, node_bucket> attr_values;
 };
 
 struct result_entry
@@ -191,6 +222,27 @@ bool is_name_start(unsigned char c)
 bool is_name_char(unsigned char c)
 {
     return is_name_start(c) || (c >= '0' && c <= '9') || c == '-';
+}
+
+/* 纯 `#id` 查询可以在 id 桶上直接定位，不必为每个唯一 id 重新解析/编译选择器。
+   `#n0`..`#n599` 这类批量查询在阶段56 基准里占主要开销。 */
+bool simple_id_selector(const std::string &s, std::string &id)
+{
+    if(s.size() < 2 || s[0] != '#') return false;
+    for(size_t i = 1; i < s.size(); i++)
+        if(!is_name_char(static_cast<unsigned char>(s[i]))) return false;
+    id.assign(s.begin() + 1, s.end());
+    return true;
+}
+
+bool node_within_root(lxb_dom_node_t *root, lxb_dom_node_t *node)
+{
+    if(!root || !node) return false;
+    if(root == node) return true;
+    if(root->type == LXB_DOM_NODE_TYPE_DOCUMENT) return true;
+    for(lxb_dom_node_t *p = node->parent; p; p = p->parent)
+        if(p == root) return true;
+    return false;
 }
 
 bool read_name(const std::string &s, size_t &i, std::string &out)
@@ -475,8 +527,95 @@ lxb_dom_node_t *previous_element(const lxb_dom_node_t *node)
     return nullptr;
 }
 
+bool nth_matches(int a, int b, int index)
+{
+    if(index < 1) return false;
+    if(a == 0) return index == b;
+    int diff = index - b;
+    if(a > 0) return diff >= 0 && (diff % a) == 0;
+    return diff <= 0 && ((-diff) % (-a)) == 0;
+}
+
+int nth_element_index(const lxb_dom_node_t *node, bool same_type)
+{
+    if(!node || !node->parent) return 0;
+    int index = 1;
+    for(lxb_dom_node_t *c = node->prev; c; c = c->prev)
+    {
+        if(c->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+        if(!same_type || c->local_name == node->local_name) ++index;
+    }
+    return index;
+}
+
 bool parse_selector_list(const std::string &s, size_t &i, selector_list &out,
                          char stop, size_t depth);
+
+/* :nth-child(an+b) / :nth-of-type(an+b)。返回 a/b，支持 odd/even、n、-n、+3。 */
+bool parse_nth_formula(const std::string &s, size_t &i, int &a, int &b)
+{
+    size_t close = s.find(')', i);
+    if(close == std::string::npos) return false;
+
+    std::string token;
+    for(size_t k = i; k < close; ++k)
+        if(!is_css_ws((unsigned char) s[k])) token.push_back(s[k]);
+    if(token.empty()) return false;
+
+    a = 0;
+    b = 0;
+    if(token == "odd") { a = 2; b = 1; i = close + 1; return true; }
+    if(token == "even") { a = 2; b = 0; i = close + 1; return true; }
+
+    size_t p = 0;
+    int sign = 1;
+    if(p < token.size() && (token[p] == '+' || token[p] == '-'))
+    {
+        if(token[p] == '-') sign = -1;
+        ++p;
+    }
+
+    unsigned long number = 0;
+    bool have_number = false;
+    while(p < token.size() && token[p] >= '0' && token[p] <= '9')
+    {
+        number = number * 10 + (unsigned long) (token[p] - '0');
+        if(number > 1000000UL) return false;
+        have_number = true;
+        ++p;
+    }
+
+    if(p < token.size() && token[p] == 'n')
+    {
+        a = sign * (have_number ? (int) number : 1);
+        ++p;
+        int bs = 1;
+        if(p < token.size() && (token[p] == '+' || token[p] == '-'))
+        {
+            if(token[p] == '-') bs = -1;
+            ++p;
+        }
+        unsigned long bn = 0;
+        bool have_b = false;
+        while(p < token.size() && token[p] >= '0' && token[p] <= '9')
+        {
+            bn = bn * 10 + (unsigned long) (token[p] - '0');
+            if(bn > 1000000UL) return false;
+            have_b = true;
+            ++p;
+        }
+        if(p != token.size()) return false;
+        b = have_b ? bs * (int) bn : 0;
+        i = close + 1;
+        return true;
+    }
+
+    if(!have_number || p != token.size()) return false;
+    a = 0;
+    b = sign * (int) number;
+    i = close + 1;
+    return true;
+}
 
 bool parse_attr(const std::string &s, size_t &i, attr_req &out)
 {
@@ -587,6 +726,19 @@ bool parse_pseudo(const std::string &s, size_t &i, pseudo_req &out, size_t depth
     if(name == "only-of-type") return no_args(PSEUDO_ONLY_OF_TYPE);
     if(name == "empty") return no_args(PSEUDO_EMPTY);
     if(name == "root") return no_args(PSEUDO_ROOT);
+
+    if(name == "nth-child" || name == "nth-of-type")
+    {
+        if(i >= s.size() || s[i] != '(') return false;
+        int a = 0, b = 0;
+        size_t pos = i + 1;
+        if(!parse_nth_formula(s, pos, a, b)) return false;
+        i = pos;
+        out.kind = name == "nth-child" ? PSEUDO_NTH_CHILD : PSEUDO_NTH_OF_TYPE;
+        out.a = a;
+        out.b = b;
+        return true;
+    }
 
     pseudo_kind kind;
     if(name == "not") kind = PSEUDO_NOT;
@@ -1017,6 +1169,10 @@ bool match_pseudo(const pseudo_req &p, const lxb_dom_node_t *node,
     case PSEUDO_IS:
     case PSEUDO_WHERE:
         return p.args && match_selector_list(*p.args, node, bloom, depth + 1);
+    case PSEUDO_NTH_CHILD:
+        return nth_matches(p.a, p.b, nth_element_index(node, false));
+    case PSEUDO_NTH_OF_TYPE:
+        return nth_matches(p.a, p.b, nth_element_index(node, true));
     default:
         return false;
     }
@@ -1103,29 +1259,63 @@ bool node_under_root(const lxb_dom_node_t *root, const lxb_dom_node_t *node)
     return false;
 }
 
+std::string attr_value_key(const std::string &name, const lxb_char_t *value, size_t len)
+{
+    std::string key = name;
+    key.push_back('\x1f');
+    if(value && len) key.append((const char *) value, len);
+    return key;
+}
+
+void index_add_attribute(doc_index &idx, lxb_dom_node_t *node,
+                         const lxb_char_t *name, size_t name_len,
+                         const lxb_char_t *value, size_t value_len)
+{
+    if(!name || !name_len) return;
+    std::string normalized = ascii_lower_copy((const char *) name, name_len);
+    idx.attrs[normalized].add(node);
+    idx.attr_values[attr_value_key(normalized, value, value_len)].add(node);
+}
+
+void index_remove_attribute(doc_index &idx, lxb_dom_node_t *node,
+                            const lxb_char_t *name, size_t name_len,
+                            const lxb_char_t *value, size_t value_len)
+{
+    if(!name || !name_len) return;
+    std::string normalized = ascii_lower_copy((const char *) name, name_len);
+    auto it = idx.attrs.find(normalized);
+    if(it != idx.attrs.end()) it->second.remove(node);
+    auto vit = idx.attr_values.find(attr_value_key(normalized, value, value_len));
+    if(vit != idx.attr_values.end()) vit->second.remove(node);
+}
+
 void index_add_element(doc_index &idx, lxb_dom_node_t *node)
 {
-    if(!node || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return;
-    ++idx.count;
-    if(idx.count > kMaxIndexElements)
+    if(!node || node->type != LXB_DOM_NODE_TYPE_ELEMENT || !idx.valid) return;
+    if(!idx.elements.insert(node).second) return;
+
+    if(++idx.count > kMaxIndexElements)
     {
         idx.valid = false;
+        idx.elements.clear();
         idx.ids.clear();
         idx.tags.clear();
         idx.classes.clear();
+        idx.attrs.clear();
+        idx.attr_values.clear();
         return;
     }
 
     lxb_dom_element_t *el = lxb_dom_interface_element(node);
     size_t len = 0;
     const lxb_char_t *name = lxb_dom_element_local_name(el, &len);
-    if(name && len) idx.tags[ascii_lower_copy((const char *) name, len)].push_back(node);
+    if(name && len) idx.tags[ascii_lower_copy((const char *) name, len)].add(node);
 
     const lxb_char_t *id = lxb_dom_element_id(el, &len);
     if(id && len)
     {
         std::string key((const char *) id, len);
-        idx.ids[key].push_back(node);
+        idx.ids[key].add(node);
     }
 
     const lxb_char_t *cls = lxb_dom_element_class(el, &len);
@@ -1141,10 +1331,178 @@ void index_add_element(doc_index &idx, lxb_dom_node_t *node)
             if(n)
             {
                 std::string key((const char *) cls + begin, n);
-                idx.classes[key].push_back(node);
+                idx.classes[key].add(node);
             }
         }
     }
+
+    for(lxb_dom_attr_t *a = lxb_dom_element_first_attribute(el); a;
+        a = lxb_dom_element_next_attribute(a))
+    {
+        size_t nlen = 0, vlen = 0;
+        const lxb_char_t *an = lxb_dom_attr_local_name(a, &nlen);
+        const lxb_char_t *av = lxb_dom_attr_value(a, &vlen);
+        index_add_attribute(idx, node, an, nlen, av, vlen);
+    }
+}
+
+void index_remove_element(doc_index &idx, lxb_dom_node_t *node)
+{
+    if(!node || node->type != LXB_DOM_NODE_TYPE_ELEMENT || !idx.valid) return;
+    if(idx.elements.erase(node) == 0) return;
+    if(idx.count) --idx.count;
+
+    lxb_dom_element_t *el = lxb_dom_interface_element(node);
+    size_t len = 0;
+    const lxb_char_t *name = lxb_dom_element_local_name(el, &len);
+    if(name && len)
+    {
+        auto it = idx.tags.find(ascii_lower_copy((const char *) name, len));
+        if(it != idx.tags.end()) it->second.remove(node);
+    }
+
+    const lxb_char_t *id = lxb_dom_element_id(el, &len);
+    if(id && len)
+    {
+        auto it = idx.ids.find(std::string((const char *) id, len));
+        if(it != idx.ids.end()) it->second.remove(node);
+    }
+
+    const lxb_char_t *cls = lxb_dom_element_class(el, &len);
+    if(cls && len)
+    {
+        size_t i = 0;
+        while(i < len)
+        {
+            while(i < len && is_css_ws((unsigned char) cls[i])) ++i;
+            size_t begin = i;
+            while(i < len && !is_css_ws((unsigned char) cls[i])) ++i;
+            size_t n = i - begin;
+            if(n)
+            {
+                auto it = idx.classes.find(std::string((const char *) cls + begin, n));
+                if(it != idx.classes.end()) it->second.remove(node);
+            }
+        }
+    }
+
+    for(lxb_dom_attr_t *a = lxb_dom_element_first_attribute(el); a;
+        a = lxb_dom_element_next_attribute(a))
+    {
+        size_t nlen = 0, vlen = 0;
+        const lxb_char_t *an = lxb_dom_attr_local_name(a, &nlen);
+        const lxb_char_t *av = lxb_dom_attr_value(a, &vlen);
+        index_remove_attribute(idx, node, an, nlen, av, vlen);
+    }
+}
+
+void index_add_subtree(doc_index &idx, lxb_dom_node_t *root)
+{
+    if(!root || !idx.valid) return;
+    lxb_dom_node_t *node = root;
+    while(node)
+    {
+        if(node->type == LXB_DOM_NODE_TYPE_ELEMENT) index_add_element(idx, node);
+        if(!idx.valid) return;
+        if(node->first_child)
+        {
+            node = node->first_child;
+            continue;
+        }
+        while(node && node != root && !node->next) node = node->parent;
+        if(!node || node == root) break;
+        node = node->next;
+    }
+}
+
+void index_remove_subtree(doc_index &idx, lxb_dom_node_t *root)
+{
+    if(!root || !idx.valid) return;
+    lxb_dom_node_t *node = root;
+    while(node)
+    {
+        if(node->type == LXB_DOM_NODE_TYPE_ELEMENT) index_remove_element(idx, node);
+        if(!idx.valid) return;
+        if(node->first_child)
+        {
+            node = node->first_child;
+            continue;
+        }
+        while(node && node != root && !node->next) node = node->parent;
+        if(!node || node == root) break;
+        node = node->next;
+    }
+}
+
+void index_class_remove(doc_index &idx, lxb_dom_node_t *node,
+                        const lxb_char_t *value, size_t len)
+{
+    if(!value || !len) return;
+    size_t i = 0;
+    while(i < len)
+    {
+        while(i < len && is_css_ws((unsigned char) value[i])) ++i;
+        size_t begin = i;
+        while(i < len && !is_css_ws((unsigned char) value[i])) ++i;
+        size_t n = i - begin;
+        if(n)
+        {
+            auto it = idx.classes.find(std::string((const char *) value + begin, n));
+            if(it != idx.classes.end()) it->second.remove(node);
+        }
+    }
+}
+
+void index_class_add(doc_index &idx, lxb_dom_node_t *node,
+                     const lxb_char_t *value, size_t len)
+{
+    if(!value || !len) return;
+    size_t i = 0;
+    while(i < len)
+    {
+        while(i < len && is_css_ws((unsigned char) value[i])) ++i;
+        size_t begin = i;
+        while(i < len && !is_css_ws((unsigned char) value[i])) ++i;
+        size_t n = i - begin;
+        if(n) idx.classes[std::string((const char *) value + begin, n)].add(node);
+    }
+}
+
+/* 属性变更后只动这个节点命中的桶，不整棵文档重建。old_value 是变更前值；
+   当前值从 Lexbor 重新读。 */
+void index_attribute_changed(doc_index &idx, lxb_dom_node_t *node,
+                             const char *attr_name, const char *old_value,
+                             size_t old_len)
+{
+    if(!node || node->type != LXB_DOM_NODE_TYPE_ELEMENT || !attr_name || !idx.valid) return;
+    size_t name_len = std::strlen(attr_name);
+    std::string normalized = ascii_lower_copy(attr_name, name_len);
+
+    const lxb_char_t *old = (const lxb_char_t *) old_value;
+    index_remove_attribute(idx, node, (const lxb_char_t *) attr_name, name_len, old, old_len);
+    if(normalized == "id")
+    {
+        if(old_len) idx.ids[std::string(old_value, old_len)].remove(node);
+    }
+    else if(normalized == "class")
+    {
+        index_class_remove(idx, node, old, old_len);
+    }
+
+    lxb_dom_element_t *el = lxb_dom_interface_element(node);
+    size_t vlen = 0;
+    const lxb_char_t *v = lxb_dom_element_get_attribute(el,
+        (const lxb_char_t *) attr_name, name_len, &vlen);
+    index_add_attribute(idx, node, (const lxb_char_t *) attr_name, name_len, v, vlen);
+    if(normalized == "id")
+    {
+        if(v && vlen) idx.ids[std::string((const char *) v, vlen)].add(node);
+    }
+    else if(normalized == "class")
+    {
+        index_class_add(idx, node, v, vlen);
+    }
+    idx.order_dirty = true;
 }
 
 doc_index *get_index_locked(lxb_dom_node_t *root)
@@ -1153,8 +1511,8 @@ doc_index *get_index_locked(lxb_dom_node_t *root)
     if(!top || top->type != LXB_DOM_NODE_TYPE_DOCUMENT) return nullptr;
 
     auto it = g_indexes.find(top);
-    if(it != g_indexes.end() && it->second && it->second->generation == g_generation &&
-       it->second->valid) return it->second.get();
+    if(it != g_indexes.end() && it->second && it->second->valid)
+        return it->second.get();
     if(it != g_indexes.end()) g_indexes.erase(it);
 
     auto idx = std::make_unique<doc_index>();
@@ -1184,36 +1542,59 @@ bool collect_index_candidates(doc_index *idx, const compound &cp, lxb_dom_node_t
 {
     if(!idx || !idx->valid) return false;
 
-    const std::vector<lxb_dom_node_t *> *bucket = nullptr;
+    const node_bucket *best = nullptr;
+    bool empty_set = false;
+
+    auto consider_missing = [&](void) { empty_set = true; };
+    auto consider_bucket = [&](const node_bucket *bucket) {
+        if(!bucket) { consider_missing(); return; }
+        if(!best || bucket->size() < best->size()) best = bucket;
+    };
+
     if(!cp.id.empty())
     {
         auto it = idx->ids.find(cp.id);
-        if(it == idx->ids.end()) return true; /* 确定空集 */
-        bucket = &it->second;
+        if(it == idx->ids.end()) consider_missing();
+        else consider_bucket(&it->second);
     }
-    else if(!cp.tag.empty() && cp.tag != "*")
+    if(!cp.tag.empty() && cp.tag != "*")
     {
         auto it = idx->tags.find(ascii_lower_copy(cp.tag.c_str(), cp.tag.size()));
-        if(it == idx->tags.end()) return true;
-        bucket = &it->second;
+        if(it == idx->tags.end()) consider_missing();
+        else consider_bucket(&it->second);
     }
-    else if(!cp.classes.empty())
+    if(!cp.classes.empty())
     {
-        size_t best = std::numeric_limits<size_t>::max();
         for(const std::string &cls : cp.classes)
         {
             auto it = idx->classes.find(cls);
-            if(it == idx->classes.end()) return true; /* 缺少任一 class = 空集 */
-            if(it->second.size() < best) { best = it->second.size(); bucket = &it->second; }
+            if(it == idx->classes.end()) { consider_missing(); break; }
+            consider_bucket(&it->second);
         }
     }
-    else
+
+    for(const attr_req &r : cp.attrs)
     {
-        return false;
+        if(r.op == ATTR_EXISTS)
+        {
+            std::string name = ascii_lower_copy(r.name.c_str(), r.name.size());
+            auto it = idx->attrs.find(name);
+            if(it == idx->attrs.end()) { consider_missing(); break; }
+            consider_bucket(&it->second);
+        }
+        else if(r.op == ATTR_EQUALS && !r.ci)
+        {
+            std::string name = ascii_lower_copy(r.name.c_str(), r.name.size());
+            auto it = idx->attr_values.find(attr_value_key(name,
+                (const lxb_char_t *) r.value.c_str(), r.value.size()));
+            if(it == idx->attr_values.end()) { consider_missing(); break; }
+            consider_bucket(&it->second);
+        }
     }
 
-    if(!bucket) return false;
-    for(lxb_dom_node_t *node : *bucket)
+    if(empty_set) return true; /* 确定空集 */
+    if(!best) return false;
+    for(lxb_dom_node_t *node : best->nodes)
         if(node_under_root(root, node)) out.push_back(node);
     return true;
 }
@@ -1221,6 +1602,43 @@ bool collect_index_candidates(doc_index *idx, const compound &cp, lxb_dom_node_t
 std::string result_key(const std::string &selector, lxb_dom_node_t *root)
 {
     return selector + "\x1f" + std::to_string((std::uintptr_t) root);
+}
+
+/* 索引桶在属性变更/节点移动后可能不再按文档顺序；只在需要时排序。 */
+int document_order_compare(const lxb_dom_node_t *a, const lxb_dom_node_t *b)
+{
+    if(a == b) return 0;
+    if(!a) return -1;
+    if(!b) return 1;
+
+    std::vector<const lxb_dom_node_t *> pa, pb;
+    for(const lxb_dom_node_t *n = a; n; n = n->parent) pa.push_back(n);
+    for(const lxb_dom_node_t *n = b; n; n = n->parent) pb.push_back(n);
+
+    for(const lxb_dom_node_t *n : pa)
+        if(n == b) return 1; /* b 是 a 的祖先 */
+    for(const lxb_dom_node_t *n : pb)
+        if(n == a) return -1; /* a 是 b 的祖先 */
+
+    std::reverse(pa.begin(), pa.end());
+    std::reverse(pb.begin(), pb.end());
+    size_t n = std::min(pa.size(), pb.size());
+    size_t i = 0;
+    while(i < n && pa[i] == pb[i]) ++i;
+    if(i >= n) return 0;
+
+    const lxb_dom_node_t *ca = pa[i];
+    const lxb_dom_node_t *cb = pb[i];
+    for(const lxb_dom_node_t *it = ca; it; it = it->next)
+        if(it == cb) return -1;
+    return 1;
+}
+
+void sort_document_order(std::vector<lxb_dom_node_t *> &nodes)
+{
+    std::sort(nodes.begin(), nodes.end(), [](const lxb_dom_node_t *a, const lxb_dom_node_t *b) {
+        return document_order_compare(a, b) < 0;
+    });
 }
 
 bool selector_enabled()
@@ -1234,13 +1652,39 @@ bool selector_enabled()
 
 } // namespace
 
-void wg_jit_selector_note_mutation(void)
+void wg_jit_selector_note_mutation(int kind, lxb_dom_node_t *target,
+                                   const std::vector<lxb_dom_node_t *> &added,
+                                   const std::vector<lxb_dom_node_t *> &removed,
+                                   const char *attr_name, const char *old_value,
+                                   size_t old_len)
 {
     std::lock_guard<std::mutex> lock(g_mu);
     ++g_generation;
     if(g_generation == 0) g_generation = 1;
-    g_indexes.clear();
     g_results.clear();
+
+    if(kind == 2) return; /* characterData 不影响 tag/id/class/属性索引 */
+
+    lxb_dom_node_t *top = document_root(target);
+    if(!top) return;
+    auto it = g_indexes.find(top);
+    if(it == g_indexes.end() || !it->second || !it->second->valid) return;
+    doc_index &idx = *it->second;
+
+    if(kind == 1)
+    {
+        index_attribute_changed(idx, target, attr_name, old_value, old_len);
+        return;
+    }
+
+    if(kind == 0)
+    {
+        for(lxb_dom_node_t *node : added)
+            if(node) index_add_subtree(idx, node);
+        for(lxb_dom_node_t *node : removed)
+            if(node) index_remove_subtree(idx, node);
+        if(!added.empty() || !removed.empty()) idx.order_dirty = true;
+    }
 }
 
 bool wg_jit_selector_try_match(struct lxb_dom_node *node, const std::string &selector, bool *matched)
@@ -1265,6 +1709,30 @@ bool wg_jit_selector_try_find(struct lxb_dom_node *root, const std::string &sele
     if(!selector_enabled() || !wg_jit_enabled() || !root) return false;
 
     std::lock_guard<std::mutex> lock(g_mu);
+    out.clear();
+
+    std::string simple_id;
+    if(simple_id_selector(selector, simple_id))
+    {
+        doc_index *idx = get_index_locked(root);
+        if(idx && idx->valid)
+        {
+            std::vector<lxb_dom_node_t *> nodes;
+            auto it = idx->ids.find(simple_id);
+            if(it != idx->ids.end())
+            {
+                nodes.reserve(it->second.nodes.size());
+                for(lxb_dom_node_t *node : it->second.nodes)
+                    if(node_within_root(root, node)) nodes.push_back(node);
+            }
+            if(stop_after > 0 && (int) nodes.size() > stop_after)
+                nodes.resize(stop_after);
+            out = std::move(nodes);
+            wg_jit_note_hit(WG_JIT_SELECTOR);
+            return true;
+        }
+    }
+
     bool ok = false;
     selector_entry *e = get_entry_locked(selector, &ok);
     if(!ok || !e) return false;
@@ -1284,19 +1752,11 @@ bool wg_jit_selector_try_find(struct lxb_dom_node *root, const std::string &sele
         }
     }
 
-    /* 单链且最右 compound 有 id/tag/class 时，先从索引候选集开始。 */
+    /* 查询规划：选择器列表里每条链各取一个“必要约束”的最小子集；
+       所有链都有候选时，只在这些候选上做右到左匹配，避免全树扫描。 */
     doc_index *idx = nullptr;
-    bool have_candidates = false;
+    bool have_candidates = e->list.chains.size() > 0;
     std::vector<lxb_dom_node_t *> candidates;
-    if(e->list.chains.size() == 1)
-    {
-        const chain &ch = e->list.chains[0];
-        if(!ch.parts.empty())
-        {
-            idx = get_index_locked(root);
-            have_candidates = collect_index_candidates(idx, ch.parts.back(), root, candidates);
-        }
-    }
 
     Bloom root_bloom;
     if(root->type == LXB_DOM_NODE_TYPE_ELEMENT) bloom_add_element(root_bloom, root);
@@ -1305,6 +1765,54 @@ bool wg_jit_selector_try_find(struct lxb_dom_node *root, const std::string &sele
 
     if(have_candidates)
     {
+        for(const chain &ch : e->list.chains)
+        {
+            if(ch.parts.empty())
+            {
+                have_candidates = false;
+                break;
+            }
+
+            bool chain_has_candidates = false;
+            std::vector<lxb_dom_node_t *> chain_candidates;
+            idx = get_index_locked(root);
+            if(idx && idx->valid)
+            {
+                /* 候选集的节点必须可能匹配链的**最右复合选择器**：右到左匹配从这里起步。
+                   若用左端复合选择器的桶（例如 `ul > li` 选 `ul`），这些节点本身
+                   不满足链尾谓词，结果会整条链都判空。 */
+                const compound &last = ch.parts.back();
+                if(collect_index_candidates(idx, last, root, chain_candidates))
+                    chain_has_candidates = true;
+            }
+
+            if(!chain_has_candidates)
+            {
+                have_candidates = false;
+                break;
+            }
+            if(!chain_candidates.empty()) candidates.insert(candidates.end(),
+                                                            chain_candidates.begin(),
+                                                            chain_candidates.end());
+        }
+    }
+
+    if(have_candidates)
+    {
+        /* 属性变更/节点移动后桶顺序可能变；多条链合并时也会有交错。 */
+        if(e->list.chains.size() > 1 || (idx && idx->order_dirty))
+        {
+            std::sort(candidates.begin(), candidates.end());
+            candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+            sort_document_order(candidates);
+            idx->order_dirty = false;
+        }
+        else
+        {
+            std::sort(candidates.begin(), candidates.end());
+            candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+        }
+
         for(lxb_dom_node_t *node : candidates)
         {
             Bloom bloom = ancestor_bloom_of_node(node);

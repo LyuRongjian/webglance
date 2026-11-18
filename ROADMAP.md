@@ -204,3 +204,26 @@
 验收：`--selftest-js` 新增 `sel12`–`sel29`，输出 `regex=27/25/2 selector=24/94/0 js=4/174/39`，全部通过；`WEBGLANCE_JIT=0` 同一套断言全部通过；`--selftest-ui`、`--selftest-tabs`、`--selftest-frame`、`--selftest-frame-dynamic`、`--selftest-input` 全部退出码 0。基准 `benchmarks/jit_selector_chain_page.html` 5 次中位数 91 → 24 ms（3.79x）；`jit_regex_selector_page.html` 选择器 44 → 26 ms（1.69x），正则 3423 → 2359 ms（1.45x）。
 
 边界：仍回退 Lexbor 的语法包括 `:nth-child()` / `:nth-of-type()`、状态类伪类、伪元素、CSS 转义和命名空间；选择器 JIT 只加速 DOM API，不改 litehtml 的样式解析与布局匹配。
+
+## 阶段 15：三大 JIT 前端增量强化（阶段 56）
+
+- 选择器 JIT：
+  - 索引从整表失效改为**增量变更**：`wg_jit_selector_note_mutation(kind,target,added,removed,attr_name,old_value,old_len)`，属性变更只更新目标节点的 id/tag/class/属性桶，子树增删走 `index_add_subtree` / `index_remove_subtree`；
+  - 新增属性索引 `attrs` 与 `attr_values`（`名\x1f值`），覆盖 `[attr]` 和大小写敏感的 `[attr="value"]` 查询规划；
+  - 查询规划只取链的**最右复合选择器**候选桶；修掉空候选合并的 `size() < size()` 误判，首个非空桶直接落位；
+  - 新增 `:nth-child()` / `:nth-of-type()`：`odd` / `even` / `n` / `-n` / `2n+1` / `3` / `+3`；
+  - 纯 `#id` 查询走 id 桶快路径；多链合并和 mutation 后用 `document_order_compare` / `sort_document_order` 恢复文档顺序。
+- 正则 JIT：
+  - 顶层 `|` 多分支各取 ≥2 字节字面量前缀，形成 `prefix_alts`；否则用 256 位首字节掩码 `first_mask[4]`；
+  - 前缀长度 ≥4 用 BMH 跳表（`find_prefix_bmh`），多前缀用并集首字节 + `memcmp`（`find_any_prefix`），掩码用 `find_mask` 线性筛起点；
+  - `\d` / `\w` / `\s` 和 ASCII `i` 的改写保持不变，所有新过滤都可回退。
+- JS 数值 tier：
+  - 新增 `mod/pow`（`fmod`/`pow`）与 `and/or/xor/shl/sar/shr`（ECMAScript ToInt32，移位 `&31`），走 `wg_jsjit_numeric_binary`；
+  - 新增 `not/lnot`（`wg_jsjit_numeric_unary`）、`nip1`；
+  - `===` / `!==` / `==` / `!=` 只在紧跟 `if_true/if_false` 时融合成浮点比较跳转，不压 bool 结果；其他形态回退解释器；
+  - 修掉 `numeric_validate` 中 `OP_not/OP_lnot` 与等式校验共用 `case` 块导致的“所有函数被拒”分组错误；
+  - 删除未使用的等式 helper/emitter 和临时调试打印。
+
+验收：`--selftest-js` 输出 `regex=27/25/2 selector=23/96/0 js=6/350/37`，`re1..re27`、`sel1..sel29`、`js1..js7` 全部 `ok`，结果“全部通过”；`WEBGLANCE_JIT=0` 同一套断言全部通过。`--selftest-ui`、`--selftest-tabs`、`--selftest-frame`、`--selftest-frame-dynamic`、`--selftest-input` 全部退出码 0。基准 5 次中位数：选择器链 90 → 20 ms（4.5x）；正则/选择器同页正则 3355 → 2500 ms（1.34x）、选择器 45 → 42 ms（1.07x）；页面加载 137 → 52 ms（2.63x）、JS 计算 124 → 38 ms（3.26x）；正则高级 scan 379 → 13 ms（29.2x）、class 723 → 65 ms（11.1x）、i 199 → 11 ms（18.1x），合计 1301 → 89 ms（14.6x）。
+
+边界：loop-header OSR、对象/数组属性 IC、调用 IC、字符串/内建快路径仍未实现，需要第二钩子与对象 IR；WAMR 保持 Fast Interp，未追 JIT。选择器仍回退状态类伪类、伪元素、CSS 转义和命名空间；等式比较的非分支形态仍回退解释器。
