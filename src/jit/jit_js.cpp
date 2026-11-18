@@ -64,6 +64,19 @@ struct JitCtx {
     std::vector<JSValue> arg_snap;
     std::vector<JSValue> var_snap;
 
+    /* P2/P4: an unboxed numeric frame.  Locals, arguments and the expression
+       stack live as raw doubles; the JSValue frame is only used at entry and
+       at a bail/return boundary.  The vectors are sized once in
+       wg_jsjit_numeric_enter and never reallocated while generated code runs. */
+    std::vector<double> fstack;
+    std::vector<double> fvar;
+    std::vector<double> farg;
+    std::vector<uint8_t> fdef;
+    double *fstack_data = nullptr;
+    double *fvar_data = nullptr;
+    double *farg_data = nullptr;
+    uint8_t *fdef_data = nullptr;
+
     JitCtx(const wg_js_jit_frame *f)
         : ctx(static_cast<JSContext *>(f->context)),
           arg_buf(static_cast<JSValue *>(f->arg_buf)),
@@ -110,7 +123,72 @@ bool value_to_double(JSContext *ctx, JSValue v, double *out)
         return false;
     if(JS_ToFloat64(ctx, out, v) != 0)
         return false;
-    return true;
+    // The unboxed comparison path uses ordered conditions; a NaN argument
+    // must stay in the interpreter to preserve JS comparison semantics.
+    return (*out == *out);
+}
+
+// Prepare the unboxed numeric frame.  This is the only place where JSValues
+// are inspected on the numeric path; after it returns, generated code operates
+// exclusively on doubles.  A non-number argument/local makes the function
+// stay in the interpreter, which keeps the fast path semantically conservative.
+extern "C" int wg_jsjit_numeric_enter(JitCtx *c, int arg_count, int var_count)
+{
+    c->fstack.resize(static_cast<size_t>(c->stack_size > 0 ? c->stack_size : 1));
+    c->fvar.resize(static_cast<size_t>(var_count > 0 ? var_count : 1));
+    c->farg.resize(static_cast<size_t>(arg_count > 0 ? arg_count : 1));
+    c->fdef.assign(static_cast<size_t>(var_count > 0 ? var_count : 0), 0);
+    c->fstack_data = c->fstack.data();
+    c->fvar_data = c->fvar.data();
+    c->farg_data = c->farg.data();
+    c->fdef_data = c->fdef.data();
+
+    for(int i = 0; i < arg_count; i++)
+    {
+        if(!is_number(c->arg_buf[i]))
+            return 0;
+        if(!value_to_double(c->ctx, c->arg_buf[i], &c->farg[i]))
+            return 0;
+    }
+
+    for(int i = 0; i < var_count; i++)
+    {
+        JSValue v = c->var_buf[i];
+        if(JS_IsUndefined(v))
+        {
+            c->fvar[i] = 0.0;
+            c->fdef[i] = 0;
+            continue;
+        }
+        if(!is_number(v))
+            return 0;
+        if(!value_to_double(c->ctx, v, &c->fvar[i]))
+            return 0;
+        c->fdef[i] = 1;
+    }
+    return 1;
+}
+
+extern "C" void wg_jsjit_numeric_return(JitCtx *c, double v)
+{
+    c->out = JS_NewFloat64(c->ctx, v);
+}
+
+extern "C" void wg_jsjit_numeric_return_undef(JitCtx *c)
+{
+    c->out = JS_UNDEFINED;
+}
+
+extern "C" int wg_jsjit_refill_fuel(JitCtx *c)
+{
+    const int chunk = 1024;
+    if(c->fuel < chunk)
+    {
+        c->bail = 1;
+        return 0;
+    }
+    c->fuel -= chunk;
+    return chunk;
 }
 
 int push_value(JitCtx *c, JSValue v)
@@ -337,6 +415,8 @@ struct JitEntry {
     int len = 0;
     int calls = 0;
     int bails = 0;
+    int numeric_rejects = 0;
+    int bail_reason = 0; // 1 entry guard, 2 fuel, 3 generated bail
     bool failed = false;
     std::vector<uint8_t> bytes;
     int (*code)(JitCtx *) = nullptr;
@@ -351,7 +431,7 @@ struct JitEntry {
 
 std::mutex g_cache_mu;
 std::unordered_map<const uint8_t *, std::shared_ptr<JitEntry>> g_cache;
-const int kHotCalls = 2;
+const int kHotCalls = 3;
 const size_t kMaxEntries = 64;
 
 // ---- helper functions called by generated code -----------------------------
@@ -844,6 +924,10 @@ static const sljit_sw OFF_ARG_BUF     = static_cast<sljit_sw>(offsetof(JitCtx, a
 static const sljit_sw OFF_ARG_COUNT   = static_cast<sljit_sw>(offsetof(JitCtx, arg_count));
 static const sljit_sw OFF_CPOOL       = static_cast<sljit_sw>(offsetof(JitCtx, cpool));
 static const sljit_sw OFF_CPOOL_COUNT = static_cast<sljit_sw>(offsetof(JitCtx, cpool_count));
+static const sljit_sw OFF_FSTACK_DATA = static_cast<sljit_sw>(offsetof(JitCtx, fstack_data));
+static const sljit_sw OFF_FVAR_DATA   = static_cast<sljit_sw>(offsetof(JitCtx, fvar_data));
+static const sljit_sw OFF_FARG_DATA   = static_cast<sljit_sw>(offsetof(JitCtx, farg_data));
+static const sljit_sw OFF_FDEF_DATA   = static_cast<sljit_sw>(offsetof(JitCtx, fdef_data));
 
 static void load_i32(sljit_compiler *cc, sljit_s32 dst, sljit_sw off)
 {
@@ -1205,8 +1289,844 @@ static void emit_if_fast(sljit_compiler *cc, const Instr &ii,
 }
 
 
+// ---- unboxed numeric code (P0..P4) -----------------------------------------
+//
+// The template above still pays for a 16-byte JSValue, a tag check and often a
+// helper call on every hot numeric bytecode.  QuickJS's own interpreter does
+// the same tag check, so a template cannot win on arithmetic loops.  The
+// second tier below compiles a numeric-only function into raw double
+// operations:
+//
+//   * locals/arguments are doubles in a private frame (P2)
+//   * the hottest three locals stay in floating-point registers (P4)
+//   * comparison + if_false/if_true becomes one compare + branch (P3)
+//   * add_loc / inc_loc / dec_loc are direct register arithmetic (P3)
+//   * a loop back-edge decrements a register-held fuel counter, not memory
+//
+// A non-number argument/local or an unsupported opcode simply leaves the
+// function in the interpreter; generated code never speculates past a guard.
+
+static sljit_s32 numeric_local_freg(int idx)
+{
+    return idx >= 0 && idx < 3 ? (SLJIT_FR0 + idx) : -1;
+}
+
+static void emit_numeric_tick(sljit_compiler *cc, std::vector<sljit_jump *> &bail_jumps)
+{
+    // Fuel is checked once every 1024 backedges, matching quickjs-jit's
+    // LOOP_POLL_INTERVAL.  S4 holds the remaining ticks in this chunk.
+    sljit_emit_op2(cc, SLJIT_SUB | SLJIT_SET_Z, SLJIT_S4, 0, SLJIT_S4, 0, SLJIT_IMM, 1);
+    sljit_jump *skip = sljit_emit_jump(cc, SLJIT_NOT_ZERO);
+    if(!skip)
+        return;
+    sljit_emit_op1(cc, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S0, 0);
+    sljit_emit_icall(cc, SLJIT_CALL, SLJIT_ARGS1(W, P), SLJIT_IMM,
+                     SLJIT_FUNC_ADDR(wg_jsjit_refill_fuel));
+    sljit_jump *exhausted = sljit_emit_cmp(cc, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+    if(exhausted)
+        bail_jumps.push_back(exhausted);
+    sljit_emit_op1(cc, SLJIT_MOV, SLJIT_S4, 0, SLJIT_R0, 0);
+    sljit_label *skip_label = sljit_emit_label(cc);
+    if(skip_label)
+        sljit_set_label(skip, skip_label);
+}
+
+static void emit_numeric_load_local(sljit_compiler *cc, int idx, int var_count,
+                                    std::vector<sljit_jump *> &bail_jumps)
+{
+    sljit_s32 fr = numeric_local_freg(idx);
+    load_ptr(cc, SLJIT_R4, OFF_FDEF_DATA);
+    sljit_emit_op1(cc, SLJIT_MOV_U8, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R4), idx);
+    sljit_jump *j = sljit_emit_cmp(cc, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+    if(j)
+        bail_jumps.push_back(j);
+
+    if(fr >= 0)
+        sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S2), 0, fr, 0);
+    else
+        sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S2), 0,
+                        SLJIT_MEM1(SLJIT_S3), idx * 8);
+    sljit_emit_op2(cc, SLJIT_ADD, SLJIT_S2, 0, SLJIT_S2, 0, SLJIT_IMM, 8);
+}
+
+static void emit_numeric_store_local(sljit_compiler *cc, int idx, bool pop,
+                                     std::vector<sljit_jump *> &bail_jumps)
+{
+    sljit_s32 fr = numeric_local_freg(idx);
+    if(fr >= 0)
+    {
+        sljit_emit_fop1(cc, SLJIT_MOV_F64, fr, 0, SLJIT_MEM1(SLJIT_S2), -8);
+    }
+    else
+    {
+        sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_FR3, 0, SLJIT_MEM1(SLJIT_S2), -8);
+        sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S3), idx * 8, SLJIT_FR3, 0);
+    }
+    load_ptr(cc, SLJIT_R4, OFF_FDEF_DATA);
+    sljit_emit_op1(cc, SLJIT_MOV_U8, SLJIT_MEM1(SLJIT_R4), idx, SLJIT_IMM, 1);
+    if(pop)
+        sljit_emit_op2(cc, SLJIT_SUB, SLJIT_S2, 0, SLJIT_S2, 0, SLJIT_IMM, 8);
+}
+
+static void emit_numeric_push_double(sljit_compiler *cc, double v)
+{
+    sljit_emit_fset64(cc, SLJIT_FR3, static_cast<sljit_f64>(v));
+    sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S2), 0, SLJIT_FR3, 0);
+    sljit_emit_op2(cc, SLJIT_ADD, SLJIT_S2, 0, SLJIT_S2, 0, SLJIT_IMM, 8);
+}
+
+static void emit_numeric_push_local(sljit_compiler *cc, int idx, int var_count,
+                                    std::vector<sljit_jump *> &bail_jumps)
+{
+    emit_numeric_load_local(cc, idx, var_count, bail_jumps);
+}
+
+static void emit_numeric_get_arg(sljit_compiler *cc, int idx)
+{
+    load_ptr(cc, SLJIT_R4, OFF_FARG_DATA);
+    sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S2), 0,
+                    SLJIT_MEM1(SLJIT_R4), idx * 8);
+    sljit_emit_op2(cc, SLJIT_ADD, SLJIT_S2, 0, SLJIT_S2, 0, SLJIT_IMM, 8);
+}
+
+static void emit_numeric_put_arg(sljit_compiler *cc, int idx, bool pop)
+{
+    load_ptr(cc, SLJIT_R4, OFF_FARG_DATA);
+    sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_R4), idx * 8,
+                    SLJIT_MEM1(SLJIT_S2), -8);
+    if(pop)
+        sljit_emit_op2(cc, SLJIT_SUB, SLJIT_S2, 0, SLJIT_S2, 0, SLJIT_IMM, 8);
+}
+
+static void emit_numeric_binary(sljit_compiler *cc, int op)
+{
+    sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_FR3, 0, SLJIT_MEM1(SLJIT_S2), -16);
+    sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_FR4, 0, SLJIT_MEM1(SLJIT_S2), -8);
+    sljit_s32 sop = SLJIT_ADD_F64;
+    if(op == OP_sub)
+        sop = SLJIT_SUB_F64;
+    else if(op == OP_mul)
+        sop = SLJIT_MUL_F64;
+    else if(op == OP_div)
+        sop = SLJIT_DIV_F64;
+    sljit_emit_fop2(cc, sop, SLJIT_FR3, 0, SLJIT_FR3, 0, SLJIT_FR4, 0);
+    sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S2), -16, SLJIT_FR3, 0);
+    sljit_emit_op2(cc, SLJIT_SUB, SLJIT_S2, 0, SLJIT_S2, 0, SLJIT_IMM, 8);
+}
+
+static void emit_numeric_unary(sljit_compiler *cc, int op)
+{
+    sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_FR3, 0, SLJIT_MEM1(SLJIT_S2), -8);
+    if(op == OP_neg)
+        sljit_emit_fop1(cc, SLJIT_NEG_F64, SLJIT_FR3, 0, SLJIT_FR3, 0);
+    else
+    {
+        sljit_emit_fset64(cc, SLJIT_FR4, 1.0);
+        sljit_emit_fop2(cc, op == OP_inc ? SLJIT_ADD_F64 : SLJIT_SUB_F64,
+                        SLJIT_FR3, 0, SLJIT_FR3, 0, SLJIT_FR4, 0);
+    }
+    sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S2), -8, SLJIT_FR3, 0);
+}
+
+static void emit_numeric_add_loc(sljit_compiler *cc, int idx, int var_count,
+                                 std::vector<sljit_jump *> &bail_jumps)
+{
+    sljit_s32 fr = numeric_local_freg(idx);
+    load_ptr(cc, SLJIT_R4, OFF_FDEF_DATA);
+    sljit_emit_op1(cc, SLJIT_MOV_U8, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R4), idx);
+    sljit_jump *j = sljit_emit_cmp(cc, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+    if(j)
+        bail_jumps.push_back(j);
+
+    sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_FR4, 0, SLJIT_MEM1(SLJIT_S2), -8);
+    if(fr >= 0)
+        sljit_emit_fop2(cc, SLJIT_ADD_F64, fr, 0, fr, 0, SLJIT_FR4, 0);
+    else
+    {
+        sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_FR3, 0, SLJIT_MEM1(SLJIT_S3), idx * 8);
+        sljit_emit_fop2(cc, SLJIT_ADD_F64, SLJIT_FR3, 0, SLJIT_FR3, 0, SLJIT_FR4, 0);
+        sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S3), idx * 8, SLJIT_FR3, 0);
+    }
+    sljit_emit_op2(cc, SLJIT_SUB, SLJIT_S2, 0, SLJIT_S2, 0, SLJIT_IMM, 8);
+}
+
+static void emit_numeric_inc_loc(sljit_compiler *cc, int idx, int delta,
+                                 std::vector<sljit_jump *> &bail_jumps)
+{
+    sljit_s32 fr = numeric_local_freg(idx);
+    load_ptr(cc, SLJIT_R4, OFF_FDEF_DATA);
+    sljit_emit_op1(cc, SLJIT_MOV_U8, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R4), idx);
+    sljit_jump *j = sljit_emit_cmp(cc, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+    if(j)
+        bail_jumps.push_back(j);
+
+    sljit_emit_fset64(cc, SLJIT_FR4, static_cast<sljit_f64>(delta));
+    if(fr >= 0)
+        sljit_emit_fop2(cc, SLJIT_ADD_F64, fr, 0, fr, 0, SLJIT_FR4, 0);
+    else
+    {
+        sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_FR3, 0, SLJIT_MEM1(SLJIT_S3), idx * 8);
+        sljit_emit_fop2(cc, SLJIT_ADD_F64, SLJIT_FR3, 0, SLJIT_FR3, 0, SLJIT_FR4, 0);
+        sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S3), idx * 8, SLJIT_FR3, 0);
+    }
+}
+
+static void emit_numeric_compare_branch(sljit_compiler *cc, int cmp_op, int branch_op,
+                                        int target, int off,
+                                        std::map<int, std::vector<sljit_jump *>> &forward_jumps,
+                                        std::map<int, sljit_label *> &labels,
+                                        std::vector<sljit_jump *> &bail_jumps)
+{
+    if(target <= off)
+        emit_numeric_tick(cc, bail_jumps);
+    sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_FR3, 0, SLJIT_MEM1(SLJIT_S2), -16);
+    sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_FR4, 0, SLJIT_MEM1(SLJIT_S2), -8);
+    sljit_emit_op2(cc, SLJIT_SUB, SLJIT_S2, 0, SLJIT_S2, 0, SLJIT_IMM, 16);
+    // UCOMISD's flag layout is only safely exposed through ordered-less.
+    // All four JS comparisons are therefore lowered to "x < y" (optionally
+    // with the operands swapped) plus an unconditional jump, so no unsupported
+    // odd float condition reaches sljit_emit_jump.
+    bool want_true = (branch_op == OP_if_true || branch_op == OP_if_true8);
+    bool less_branch = (cmp_op == OP_lt && want_true) ||
+                       (cmp_op == OP_lte && !want_true) ||
+                       (cmp_op == OP_gt && want_true) ||
+                       (cmp_op == OP_gte && !want_true);
+    bool swap = (cmp_op == OP_gt || cmp_op == OP_lte);
+    if(swap)
+        sljit_emit_fop1(cc, SLJIT_CMP_F64 | SLJIT_SET(SLJIT_ORDERED_LESS),
+                        SLJIT_FR4, 0, SLJIT_FR3, 0);
+    else
+        sljit_emit_fop1(cc, SLJIT_CMP_F64 | SLJIT_SET(SLJIT_ORDERED_LESS),
+                        SLJIT_FR3, 0, SLJIT_FR4, 0);
+
+    auto attach = [&](sljit_jump *j) {
+        if(!j)
+            return false;
+        auto it = labels.find(target);
+        if(it != labels.end())
+            sljit_set_label(j, it->second);
+        else
+            forward_jumps[target].push_back(j);
+        return true;
+    };
+
+    if(less_branch)
+    {
+        attach(sljit_emit_jump(cc, SLJIT_ORDERED_LESS));
+    }
+    else
+    {
+        sljit_jump *skip = sljit_emit_jump(cc, SLJIT_ORDERED_LESS);
+        attach(sljit_emit_jump(cc, SLJIT_JUMP));
+        sljit_label *skip_label = sljit_emit_label(cc);
+        if(skip && skip_label)
+            sljit_set_label(skip, skip_label);
+    }
+}
+
+static void emit_numeric_if(sljit_compiler *cc, int branch_op, int target, int off,
+                            std::map<int, std::vector<sljit_jump *>> &forward_jumps,
+                            std::map<int, sljit_label *> &labels,
+                            std::vector<sljit_jump *> &bail_jumps)
+{
+    if(target <= off)
+        emit_numeric_tick(cc, bail_jumps);
+    sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_FR3, 0, SLJIT_MEM1(SLJIT_S2), -8);
+    sljit_emit_fset64(cc, SLJIT_FR4, 0.0);
+    sljit_emit_op2(cc, SLJIT_SUB, SLJIT_S2, 0, SLJIT_S2, 0, SLJIT_IMM, 8);
+    bool want_true = (branch_op == OP_if_true || branch_op == OP_if_true8);
+    sljit_emit_fop1(cc, SLJIT_CMP_F64 | SLJIT_SET(SLJIT_ORDERED_EQUAL),
+                    SLJIT_FR3, 0, SLJIT_FR4, 0);
+
+    if(want_true)
+    {
+        sljit_jump *j = sljit_emit_jump(cc, SLJIT_ORDERED_NOT_EQUAL);
+        auto it = labels.find(target);
+        if(it != labels.end()) sljit_set_label(j, it->second);
+        else forward_jumps[target].push_back(j);
+    }
+    else
+    {
+        sljit_jump *j1 = sljit_emit_jump(cc, SLJIT_ORDERED_EQUAL);
+        sljit_jump *j2 = sljit_emit_jump(cc, SLJIT_UNORDERED);
+        auto it = labels.find(target);
+        if(it != labels.end())
+        {
+            sljit_set_label(j1, it->second);
+            sljit_set_label(j2, it->second);
+        }
+        else
+        {
+            forward_jumps[target].push_back(j1);
+            forward_jumps[target].push_back(j2);
+        }
+    }
+}
+
+static bool numeric_validate(const wg_js_jit_frame *f, const std::vector<Instr> &ins,
+                             const std::set<int> &targets)
+{
+    std::set<int> offsets;
+    for(const Instr &ii : ins)
+        offsets.insert(ii.off);
+    for(int t : targets)
+        if(offsets.find(t) == offsets.end())
+            return false;
+
+    for(size_t n = 0; n < ins.size(); n++)
+    {
+        const Instr &ii = ins[n];
+        switch(ii.op)
+        {
+        case OP_push_minus1:
+        case OP_push_0:
+        case OP_push_1:
+        case OP_push_2:
+        case OP_push_3:
+        case OP_push_4:
+        case OP_push_5:
+        case OP_push_6:
+        case OP_push_7:
+        case OP_push_i8:
+        case OP_push_i16:
+        case OP_push_i32:
+        case OP_get_loc0_loc1:
+        case OP_get_loc0:
+        case OP_get_loc1:
+        case OP_get_loc2:
+        case OP_get_loc3:
+        case OP_put_loc0:
+        case OP_put_loc1:
+        case OP_put_loc2:
+        case OP_put_loc3:
+        case OP_set_loc0:
+        case OP_set_loc1:
+        case OP_set_loc2:
+        case OP_set_loc3:
+        case OP_get_arg0:
+        case OP_get_arg1:
+        case OP_get_arg2:
+        case OP_get_arg3:
+        case OP_drop:
+        case OP_dup:
+        case OP_swap:
+        case OP_nip:
+        case OP_add:
+        case OP_sub:
+        case OP_mul:
+        case OP_div:
+        case OP_neg:
+        case OP_inc:
+        case OP_dec:
+        case OP_goto:
+        case OP_goto8:
+        case OP_goto16:
+        case OP_return:
+        case OP_return_undef:
+        case OP_nop:
+            break;
+        case OP_push_const:
+        case OP_push_const8:
+        {
+            int idx = ii.op == OP_push_const ? static_cast<int>(read_i32(f->bytecode + ii.off + 1))
+                                             : static_cast<int>(read_u8(f->bytecode + ii.off + 1));
+            if(idx < 0 || idx >= f->cpool_count || !is_number(static_cast<const JSValue *>(f->cpool)[idx]))
+                return false;
+            break;
+        }
+        case OP_get_loc:
+        case OP_get_loc8:
+        case OP_put_loc:
+        case OP_put_loc8:
+        case OP_set_loc:
+        case OP_set_loc8:
+        {
+            int idx = ii.op == OP_get_loc || ii.op == OP_put_loc || ii.op == OP_set_loc
+                          ? read_u16(f->bytecode + ii.off + 1)
+                          : read_u8(f->bytecode + ii.off + 1);
+            if(idx < 0 || idx >= f->var_count)
+                return false;
+            break;
+        }
+        case OP_get_arg:
+        case OP_put_arg:
+        case OP_set_arg:
+        {
+            int idx = read_u16(f->bytecode + ii.off + 1);
+            if(idx < 0 || idx >= f->arg_count)
+                return false;
+            // Arguments are not written back to the QuickJS frame.  Reject a
+            // function that mutates them so a later bail can never lose a
+            // mutation when the interpreter restarts from the function entry.
+            if(ii.op != OP_get_arg)
+                return false;
+            break;
+        }
+        case OP_add_loc:
+        case OP_inc_loc:
+        case OP_dec_loc:
+        {
+            int idx = read_u8(f->bytecode + ii.off + 1);
+            if(idx < 0 || idx >= f->var_count)
+                return false;
+            break;
+        }
+        case OP_lt:
+        case OP_lte:
+        case OP_gt:
+        case OP_gte:
+        {
+            if(n + 1 >= ins.size())
+                return false;
+            const Instr &next = ins[n + 1];
+            if(next.op != OP_if_true && next.op != OP_if_false &&
+               next.op != OP_if_true8 && next.op != OP_if_false8)
+                return false;
+            if(targets.find(next.off) != targets.end())
+                return false;
+            break;
+        }
+        case OP_if_true:
+        case OP_if_false:
+        case OP_if_true8:
+        case OP_if_false8:
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool numeric_const_value(const wg_js_jit_frame *f, const Instr &ii, double *out)
+{
+    const uint8_t *bc = f->bytecode;
+    switch(ii.op)
+    {
+    case OP_push_minus1:
+    case OP_push_0:
+    case OP_push_1:
+    case OP_push_2:
+    case OP_push_3:
+    case OP_push_4:
+    case OP_push_5:
+    case OP_push_6:
+    case OP_push_7:
+        *out = static_cast<double>(ii.op - OP_push_0);
+        return true;
+    case OP_push_i8:
+        *out = static_cast<double>(read_i8(bc + ii.off + 1));
+        return true;
+    case OP_push_i16:
+        *out = static_cast<double>(read_i16(bc + ii.off + 1));
+        return true;
+    case OP_push_i32:
+        *out = static_cast<double>(read_i32(bc + ii.off + 1));
+        return true;
+    case OP_push_const:
+    case OP_push_const8:
+    {
+        int idx = ii.op == OP_push_const ? static_cast<int>(read_i32(bc + ii.off + 1))
+                                         : static_cast<int>(read_u8(bc + ii.off + 1));
+        if(idx < 0 || idx >= f->cpool_count)
+            return false;
+        return value_to_double(static_cast<JSContext *>(f->context),
+                               static_cast<const JSValue *>(f->cpool)[idx], out);
+    }
+    default:
+        return false;
+    }
+}
+
+static bool build_numeric_code(const wg_js_jit_frame *f, JitEntry *entry)
+{
+    std::vector<Instr> ins;
+    std::set<int> targets;
+    if(getenv("WEBGLANCE_JIT_JS_DEBUG"))
+    {
+        fprintf(stderr, "[jsjit] numeric try len=%d\n", f->bytecode_len);
+        fflush(stderr);
+    }
+    if(!decode(f, ins, targets) || ins.empty())
+        return false;
+    if(!numeric_validate(f, ins, targets))
+    {
+        if(getenv("WEBGLANCE_JIT_JS_DEBUG"))
+        {
+            fprintf(stderr, "[jsjit] numeric reject len=%d vars=%d args=%d\n",
+                    f->bytecode_len, f->var_count, f->arg_count);
+            for(const Instr &ii : ins)
+                fprintf(stderr, "[jsjit]   off=%d op=%d size=%d target=%d\n",
+                        ii.off, ii.op, ii.size, ii.target);
+        }
+        return false;
+    }
+
+    sljit_compiler *cc = sljit_create_compiler(nullptr);
+    if(!cc)
+        return false;
+    sljit_emit_enter(cc, 0, SLJIT_ARGS1(W, P),
+                     SLJIT_ENTER_FLOAT(5) | 5, 5, 0);
+
+    std::map<int, sljit_label *> labels;
+    std::map<int, std::vector<sljit_jump *>> forward_jumps;
+    std::vector<sljit_jump *> bail_jumps;
+    bool failed = false;
+
+    // Entry guard: all arguments and already-initialized locals must be
+    // numbers.  This is the P1 type-feedback gate: a function with strings or
+    // objects stays in the interpreter instead of being blindly compiled.
+    sljit_emit_op1(cc, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S0, 0);
+    sljit_emit_op1(cc, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, f->arg_count);
+    sljit_emit_op1(cc, SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM, f->var_count);
+    sljit_emit_icall(cc, SLJIT_CALL, SLJIT_ARGS3(W, P, W, W), SLJIT_IMM,
+                     SLJIT_FUNC_ADDR(wg_jsjit_numeric_enter));
+    sljit_jump *enter_fail = sljit_emit_cmp(cc, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+    if(!enter_fail)
+        failed = true;
+    else
+        bail_jumps.push_back(enter_fail);
+
+    load_ptr(cc, SLJIT_S1, OFF_FSTACK_DATA);
+    load_ptr(cc, SLJIT_S3, OFF_FVAR_DATA);
+    sljit_emit_op1(cc, SLJIT_MOV, SLJIT_S2, 0, SLJIT_S1, 0);
+    sljit_emit_op1(cc, SLJIT_MOV, SLJIT_S4, 0, SLJIT_IMM, 1024);
+
+    if(f->var_count > 0)
+        sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_FR0, 0, SLJIT_MEM1(SLJIT_S3), 0);
+    if(f->var_count > 1)
+        sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_FR1, 0, SLJIT_MEM1(SLJIT_S3), 8);
+    if(f->var_count > 2)
+        sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_FR2, 0, SLJIT_MEM1(SLJIT_S3), 16);
+
+    const uint8_t *bc = f->bytecode;
+
+    for(size_t n = 0; n < ins.size() && !failed; n++)
+    {
+        const Instr &ii = ins[n];
+        if(targets.find(ii.off) != targets.end())
+        {
+            sljit_label *l = sljit_emit_label(cc);
+            if(!l)
+            {
+                failed = true;
+                break;
+            }
+            labels[ii.off] = l;
+            auto it = forward_jumps.find(ii.off);
+            if(it != forward_jumps.end())
+            {
+                for(sljit_jump *j : it->second)
+                    sljit_set_label(j, l);
+                forward_jumps.erase(it);
+            }
+        }
+
+        // P4 Tier2 lite: fold two adjacent numeric constants feeding one
+        // add/sub/mul into a single push.  This also hoists constant-only
+        // expressions out of loops, because they become a literal at compile
+        // time.  Skipped instructions must not be branch targets.
+        if(n + 2 < ins.size() &&
+           targets.find(ins[n + 1].off) == targets.end() &&
+           targets.find(ins[n + 2].off) == targets.end())
+        {
+            double a = 0.0, b = 0.0, folded = 0.0;
+            int bop = ins[n + 2].op;
+            if(numeric_const_value(f, ii, &a) && numeric_const_value(f, ins[n + 1], &b) &&
+               (bop == OP_add || bop == OP_sub || bop == OP_mul))
+            {
+                folded = bop == OP_add ? a + b : (bop == OP_sub ? a - b : a * b);
+                if(getenv("WEBGLANCE_JIT_JS_DEBUG"))
+                {
+                    fprintf(stderr, "[jsjit] fold off=%d op=%d %.17g\n", ii.off, bop, folded);
+                    fflush(stderr);
+                }
+                emit_numeric_push_double(cc, folded);
+                n += 2;
+                break;
+            }
+        }
+
+        switch(ii.op)
+        {
+        case OP_push_minus1:
+        case OP_push_0:
+        case OP_push_1:
+        case OP_push_2:
+        case OP_push_3:
+        case OP_push_4:
+        case OP_push_5:
+        case OP_push_6:
+        case OP_push_7:
+            emit_numeric_push_double(cc, static_cast<double>(ii.op - OP_push_0));
+            break;
+        case OP_push_i8:
+            emit_numeric_push_double(cc, static_cast<double>(read_i8(bc + ii.off + 1)));
+            break;
+        case OP_push_i16:
+            emit_numeric_push_double(cc, static_cast<double>(read_i16(bc + ii.off + 1)));
+            break;
+        case OP_push_i32:
+            emit_numeric_push_double(cc, static_cast<double>(read_i32(bc + ii.off + 1)));
+            break;
+        case OP_push_const:
+        case OP_push_const8:
+        {
+            int idx = ii.op == OP_push_const ? static_cast<int>(read_i32(bc + ii.off + 1))
+                                             : static_cast<int>(read_u8(bc + ii.off + 1));
+            double d = 0.0;
+            if(!value_to_double(static_cast<JSContext *>(f->context), static_cast<const JSValue *>(f->cpool)[idx], &d))
+            {
+                failed = true;
+                break;
+            }
+            emit_numeric_push_double(cc, d);
+            break;
+        }
+        case OP_get_loc:
+        case OP_get_loc8:
+        {
+            int idx = ii.op == OP_get_loc ? read_u16(bc + ii.off + 1) : read_u8(bc + ii.off + 1);
+            emit_numeric_push_local(cc, idx, f->var_count, bail_jumps);
+            break;
+        }
+        case OP_get_loc0:
+        case OP_get_loc1:
+        case OP_get_loc2:
+        case OP_get_loc3:
+        {
+            int idx = ii.op - OP_get_loc0;
+            emit_numeric_push_local(cc, idx, f->var_count, bail_jumps);
+            break;
+        }
+        case OP_get_loc0_loc1:
+            emit_numeric_push_local(cc, 0, f->var_count, bail_jumps);
+            emit_numeric_push_local(cc, 1, f->var_count, bail_jumps);
+            break;
+        case OP_put_loc:
+        case OP_put_loc8:
+        {
+            int idx = ii.op == OP_put_loc ? read_u16(bc + ii.off + 1) : read_u8(bc + ii.off + 1);
+            emit_numeric_store_local(cc, idx, true, bail_jumps);
+            break;
+        }
+        case OP_put_loc0:
+        case OP_put_loc1:
+        case OP_put_loc2:
+        case OP_put_loc3:
+            emit_numeric_store_local(cc, ii.op - OP_put_loc0, true, bail_jumps);
+            break;
+        case OP_set_loc:
+        case OP_set_loc8:
+        {
+            int idx = ii.op == OP_set_loc ? read_u16(bc + ii.off + 1) : read_u8(bc + ii.off + 1);
+            emit_numeric_store_local(cc, idx, false, bail_jumps);
+            break;
+        }
+        case OP_set_loc0:
+        case OP_set_loc1:
+        case OP_set_loc2:
+        case OP_set_loc3:
+            emit_numeric_store_local(cc, ii.op - OP_set_loc0, false, bail_jumps);
+            break;
+        case OP_get_arg:
+        {
+            int idx = read_u16(bc + ii.off + 1);
+            emit_numeric_get_arg(cc, idx);
+            break;
+        }
+        case OP_get_arg0:
+        case OP_get_arg1:
+        case OP_get_arg2:
+        case OP_get_arg3:
+            emit_numeric_get_arg(cc, ii.op - OP_get_arg0);
+            break;
+        case OP_drop:
+            sljit_emit_op2(cc, SLJIT_SUB, SLJIT_S2, 0, SLJIT_S2, 0, SLJIT_IMM, 8);
+            break;
+        case OP_dup:
+            sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_FR3, 0, SLJIT_MEM1(SLJIT_S2), -8);
+            sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S2), 0, SLJIT_FR3, 0);
+            sljit_emit_op2(cc, SLJIT_ADD, SLJIT_S2, 0, SLJIT_S2, 0, SLJIT_IMM, 8);
+            break;
+        case OP_swap:
+            sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_FR3, 0, SLJIT_MEM1(SLJIT_S2), -16);
+            sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_FR4, 0, SLJIT_MEM1(SLJIT_S2), -8);
+            sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S2), -16, SLJIT_FR4, 0);
+            sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S2), -8, SLJIT_FR3, 0);
+            break;
+        case OP_nip:
+            sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_FR3, 0, SLJIT_MEM1(SLJIT_S2), -8);
+            sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_MEM1(SLJIT_S2), -16, SLJIT_FR3, 0);
+            sljit_emit_op2(cc, SLJIT_SUB, SLJIT_S2, 0, SLJIT_S2, 0, SLJIT_IMM, 8);
+            break;
+        case OP_add:
+        case OP_sub:
+        case OP_mul:
+        case OP_div:
+            emit_numeric_binary(cc, ii.op);
+            break;
+        case OP_neg:
+        case OP_inc:
+        case OP_dec:
+            emit_numeric_unary(cc, ii.op);
+            break;
+        case OP_add_loc:
+        {
+            int idx = read_u8(bc + ii.off + 1);
+            emit_numeric_add_loc(cc, idx, f->var_count, bail_jumps);
+            break;
+        }
+        case OP_inc_loc:
+        case OP_dec_loc:
+        {
+            int idx = read_u8(bc + ii.off + 1);
+            emit_numeric_inc_loc(cc, idx, ii.op == OP_inc_loc ? 1 : -1, bail_jumps);
+            break;
+        }
+        case OP_lt:
+        case OP_lte:
+        case OP_gt:
+        case OP_gte:
+        {
+            // Superinstruction: compare + conditional branch in one operation.
+            if(n + 1 < ins.size())
+            {
+                const Instr &next = ins[n + 1];
+                emit_numeric_compare_branch(cc, ii.op, next.op, next.target, ii.off,
+                                            forward_jumps, labels, bail_jumps);
+                n++;
+            }
+            break;
+        }
+        case OP_if_true:
+        case OP_if_false:
+        case OP_if_true8:
+        case OP_if_false8:
+            emit_numeric_if(cc, ii.op, ii.target, ii.off, forward_jumps, labels, bail_jumps);
+            break;
+        case OP_goto:
+        case OP_goto8:
+        case OP_goto16:
+        {
+            if(ii.target <= ii.off)
+                emit_numeric_tick(cc, bail_jumps);
+            sljit_jump *j = sljit_emit_jump(cc, SLJIT_JUMP);
+            if(!j)
+            {
+                failed = true;
+                break;
+            }
+            auto it = labels.find(ii.target);
+            if(it != labels.end())
+                sljit_set_label(j, it->second);
+            else
+                forward_jumps[ii.target].push_back(j);
+            break;
+        }
+        case OP_return:
+            sljit_emit_fop1(cc, SLJIT_MOV_F64, SLJIT_FR0, 0, SLJIT_MEM1(SLJIT_S2), -8);
+            sljit_emit_op1(cc, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S0, 0);
+            sljit_emit_icall(cc, SLJIT_CALL, SLJIT_ARGS2V(P, F64), SLJIT_IMM,
+                             SLJIT_FUNC_ADDR(wg_jsjit_numeric_return));
+            sljit_emit_op1(cc, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, 1);
+            sljit_emit_return(cc, SLJIT_MOV, SLJIT_R0, 0);
+            break;
+        case OP_return_undef:
+            sljit_emit_op1(cc, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S0, 0);
+            sljit_emit_icall(cc, SLJIT_CALL, SLJIT_ARGS1V(P), SLJIT_IMM,
+                             SLJIT_FUNC_ADDR(wg_jsjit_numeric_return_undef));
+            sljit_emit_op1(cc, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, 1);
+            sljit_emit_return(cc, SLJIT_MOV, SLJIT_R0, 0);
+            break;
+        case OP_nop:
+            break;
+        default:
+            failed = true;
+            break;
+        }
+    }
+
+    if(!failed)
+    {
+        sljit_jump *j = sljit_emit_jump(cc, SLJIT_JUMP);
+        if(!j)
+            failed = true;
+        else
+            bail_jumps.push_back(j);
+    }
+
+    if(failed)
+    {
+        sljit_free_compiler(cc);
+        return false;
+    }
+
+    sljit_label *bail_label = sljit_emit_label(cc);
+    if(!bail_label)
+    {
+        sljit_free_compiler(cc);
+        return false;
+    }
+    for(sljit_jump *j : bail_jumps)
+        sljit_set_label(j, bail_label);
+    for(auto &it : forward_jumps)
+    {
+        // Any target that never appeared is a malformed function.
+        if(labels.find(it.first) == labels.end())
+        {
+            sljit_free_compiler(cc);
+            return false;
+        }
+        for(sljit_jump *j : it.second)
+            sljit_set_label(j, labels[it.first]);
+    }
+
+    sljit_emit_op1(cc, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S0, 0);
+    sljit_emit_icall(cc, SLJIT_CALL, SLJIT_ARGS1(W, P), SLJIT_IMM,
+                     SLJIT_FUNC_ADDR(wg_jsjit_bail));
+    sljit_emit_op1(cc, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, 0);
+    sljit_emit_return(cc, SLJIT_MOV, SLJIT_R0, 0);
+
+    if(getenv("WEBGLANCE_JIT_JS_DEBUG"))
+    {
+        fprintf(stderr, "[jsjit] generating numeric code len=%d\n", f->bytecode_len);
+        fflush(stderr);
+    }
+    void *code = sljit_generate_code(cc, 0, nullptr);
+    if(!code)
+    {
+        sljit_free_compiler(cc);
+        return false;
+    }
+    entry->code = reinterpret_cast<int (*)(JitCtx *)>(code);
+    entry->raw_code = code;
+    sljit_free_compiler(cc);
+    if(getenv("WEBGLANCE_JIT_JS_DEBUG"))
+    {
+        fprintf(stderr, "[jsjit] numeric code len=%d vars=%d args=%d ptr=%p\n",
+                f->bytecode_len, f->var_count, f->arg_count, code);
+        fflush(stderr);
+    }
+    return true;
+}
+
 bool build_code(const wg_js_jit_frame *f, JitEntry *entry)
 {
+    // P1: only numeric-stable functions are compiled.  The interpreter runs
+    // the first calls, then the unboxed tier's entry guard double-checks all
+    // arguments and initialized locals before any machine code runs.  The old
+    // tag-checking template is kept behind an opt-in switch for diagnostics;
+    // enabling it by default made string/object functions slower than the
+    // interpreter.
+    if(build_numeric_code(f, entry))
+        return true;
+    entry->numeric_rejects++;
+
+    const char *tmpl = getenv("WEBGLANCE_JIT_JS_TEMPLATE");
+    if(!tmpl || tmpl[0] == '0')
+        return false;
+
     if(f->func_kind != 0 || f->is_constructor || f->var_ref_count != 0 || f->closure_var_count != 0)
         return false;
 
@@ -1667,8 +2587,16 @@ extern "C" int wg_js_jit_try_run(const wg_js_jit_frame *f, void *out_value)
     // The generated code calls wg_jsjit_bail before returning 0, which
     // restores the snapshot and frees temporaries.
     e->bails++;
+    e->bail_reason = c.bail ? 1 : 3;
+    if(getenv("WEBGLANCE_JIT_JS_DEBUG"))
+    {
+        fprintf(stderr, "[jsjit] bail reason=%d bails=%d fuel=%d\n",
+                e->bail_reason, e->bails, c.fuel);
+        fflush(stderr);
+    }
     if(e->bails >= 2)
         e->failed = true;
     wg_jit_note_fallback(WG_JIT_JS);
     return 0;
 }
+

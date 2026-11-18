@@ -1757,9 +1757,9 @@ PCRE2 的 `regexJIT` 就用它；源码只有 `sljitLir.c` 与少量头文件，
 正则 JIT 只覆盖安全子集，不处理捕获组 / Unicode / ignorecase / multiline；选择器 JIT
 只加速 DOM API，没有 profiler 数据证明真实页面收益；缓存是整表清空，不是 LRU。
 
-体积（阶段 52）：`webglance.exe` 15,490,062 字节、`webglance.dll` 14,468,110 字节；便携包
-`webglance-0.1.0-win64.zip` **14,548,226 字节（13.87 MB）**，
-SHA256 `42D3421C493EE6ED53032612F7B5161FD42B241D0EB17AF9C369FB705D6D6DF6`。
+体积（阶段 53）：`webglance.exe` 15,511,054 字节、`webglance.dll` 14,489,102 字节；便携包
+`webglance-0.1.0-win64.zip` **14,568,761 字节（13.89 MB）**，
+SHA256 `8059ED7C227E80A91491F5E84511265F9A1B30AEBD0E88FC9087A3230CF1A2F6`。
 包内已加入 `licenses/sljit-LICENSE.txt`。
 
 ## 阶段 52 追加：QuickJS JS JIT 钩子（R1.1）
@@ -1787,3 +1787,26 @@ JS JIT 默认关闭，`WEBGLANCE_JIT_JS=1` 显式开启；`WEBGLANCE_JIT=0` 仍�
 - `--selftest-js`：`regex=8/7/32 selector=3/5/0 js=6/355/62`，全部通过；
 - `WEBGLANCE_JIT=0`：`regex=0/0/40 selector=0/0/0 js=0/0/0`，全部通过；
 - 性能：同一 6M 次循环页，默认 `122 ms`，`WEBGLANCE_JIT_JS=1` 为 `318 ms`，因此默认不开启 JS JIT。
+
+## 阶段 53 追加：QuickJS 非装箱数值 tier（P0～P4 收口）
+
+QuickJS 依赖不变：`deps/quickjs/`、上游 `f265a18a`、MIT；SLJIT 仍是
+`23d64b71b8f5fa51d774a01459770f7e1b68d371`、BSD-2-Clause。没有新增第三方依赖。
+
+`src/jit/jit_js.cpp` 新增非装箱数值编译器：
+
+- 表达式栈 / 局部 / 参数改为 raw `double`（`fstack` / `fvar` / `farg`），只在出口/回退装箱；
+- 前 3 个局部常驻 `SLJIT_FR0..FR2`，其余在 `fvar` 内存；
+- 入口 `wg_jsjit_numeric_enter` 一次性检查所有参数和已初始化局部是否为 number，NaN 也拒绝；
+- 比较+分支融合；只使用 `SLJIT_ORDERED_LESS`，`> / <= / >=` 用交换操作数或 less 取反+无条件跳降级；
+- `add_loc` / `inc_loc` / `dec_loc` 直接浮点运算，不再走 `wg_jsjit_add_loc`；
+- 常量折叠：连续两个数值常量 + `add/sub/mul` 在编译期折成一个 push；
+- 燃料 2,000,000，按 1024 次回边一批扣减；
+- 默认只编译数值稳定函数；旧模板仅在 `WEBGLANCE_JIT_JS_TEMPLATE=1` 时启用，避免字符串/对象函数变慢。
+
+阶段 53 实测：
+
+- `--selftest-js`：`regex=8/7/32 selector=3/5/0 js=4/174/42`，全部通过；
+- `WEBGLANCE_JIT=0`：`regex=0/0/40 selector=0/0/0 js=0/0/0`，全部通过；
+- 性能：同一 6M 次循环页，JS JIT 关闭 `122–128 ms`，`WEBGLANCE_JIT_JS=1` 为 `16–20 ms`（约 6–7x），`sum=299997000000` 正确；
+- 数值回归页 `_num1/_num1b/_num1s/_num_edge/_num_stress/_num_fold` 全部退出码 0。

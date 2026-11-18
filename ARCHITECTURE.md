@@ -13,7 +13,7 @@ webglance 嵌入层（host_api.cpp：子 HWND + DIB + 定时器/消息映射）
         ├── page：litehtml 布局 + olive.c 光栅化
         │      └── Lexbor：HTML 解析 / DOM
         ├── JS：QuickJS + DOM/Web API 绑定
-        ├── JIT：SLJIT（正则安全子集 + 简单 CSS 选择器 + QuickJS JS baseline；失败回退解释器/Lexbor）
+        ├── JIT：SLJIT（正则安全子集 + 简单 CSS 选择器 + QuickJS 非装箱数值 tier；失败回退解释器/Lexbor）
         ├── net：WinHTTP + gzip + cookie
         └── host 能力：Canvas 2D / SVG / WASM / 存储 / 日志 / 崩溃
 

@@ -1,15 +1,17 @@
-# JIT 后端（阶段 52）
+# JIT 后端（阶段 53：QuickJS 数值 JIT 收口）
 
 ## 1. 结论
 
-阶段 51 建立了共用 SLJIT 后端，先接正则和 CSS 选择器；阶段 52 放宽 R1，在 vendored QuickJS 上做**唯一一个单点钩子**，让 JS baseline JIT 真正接进 `JS_CallInternal`。
+阶段 51 建立了共用 SLJIT 后端，先接正则和 CSS 选择器；阶段 52 放宽 R1，在 vendored QuickJS 上做**唯一一个单点钩子**，让 JS baseline JIT 真正接进 `JS_CallInternal`。阶段 53 把 JS 前端从“带检查的 bytecode 模板”换成**非装箱数值专用编译器**，P0～P4 的数值路径全部落地。
 
 当前形态：
 
 - 生成、寄存器分配、指令编码、重定位、可执行内存：共用 vendored 的 SLJIT；
 - 三个前端：QuickJS 正则、DOM 简单选择器、QuickJS JS 字节码；
-- JS 前端是 **baseline / template JIT**：线性翻译热函数字节码，通用路径调 C helper，数值/局部变量/跳转做机器码内联；
-- JS JIT **默认关闭**，`WEBGLANCE_JIT_JS=1` 显式开启。原因是当前版本在纯数值长循环上仍慢于 QuickJS 解释器，详见第 8 节；
+- JS 前端默认只编译**纯数值稳定函数**：参数和已初始化局部全部是 number，字节码只含数值、局部、参数、循环、比较和分支；
+- 数值循环变量不装箱：前 3 个局部驻留 `SLJIT_FR0..FR2`，其余在 `fvar` 的 raw double 数组；表达式栈是 raw double；
+- 字符串/对象/属性/数组/调用/异常/闭包整函数不编译，留在 QuickJS 解释器；旧模板 JIT 仅在 `WEBGLANCE_JIT_JS_TEMPLATE=1` 时作为诊断后备启用；
+- JS JIT **默认关闭**，`WEBGLANCE_JIT_JS=1` 显式开启。阶段 53 在纯数值长循环上已明显快于解释器，但默认策略仍需真实页面数据后再拍板；
 - 正则与选择器 JIT 仍默认开启，`WEBGLANCE_JIT=0` 可一键关掉全部 JIT。
 
 ## 2. 共用什么、不共用什么
@@ -23,9 +25,9 @@
 
 不共用：
 
-- 前端 IR：正则用 Thompson NFA，选择器用“节点 + 约束检查”的直线代码，JS 用 QuickJS bytecode；
+- JS 前端 IR 是 QuickJS bytecode 上的**数值子集**：raw double 表达式栈、局部寄存器/内存、比较+分支超指令；没有对象/属性/调用 IR；
 - 失效条件：正则看 `source + flags + bytecode 指纹`，选择器看 selector 文本，JS 看 bytecode 指针 + 字节副本；
-- JS 的类型反馈、inline cache、deopt、栈映射、GC safepoint 一概没有；这是 baseline 模板，不是优化 JIT。
+- JS 前端有入口数值 guard、bail 计数和回退；对象属性/调用的 inline cache 不在数值子集内，需要单独的对象 IR 才能做。
 
 ## 3. SLJIT vendor
 
@@ -159,62 +161,58 @@ int wg_js_jit_try_run(const struct wg_js_jit_frame *f, void *out_value);
 
 ### 6.3 生成代码形态
 
-- SLJIT 模板 / baseline，不是 trace JIT；
-- 每个函数编译成一个 `int (*)(JitCtx *)`；
-- 机器码负责消除解释器 dispatch 和控制流；
-- 每个受支持 opcode 生成一次 C helper 调用，helper 操作 `JSValue` 栈、局部变量和参数；
-- 条件跳转由 SLJIT 比较 helper 返回的 truthy 值后直接跳到目标 label；
-- `goto` 直接跳；
-- 失败回退解释器。
+- 两个 tier：默认尝试**非装箱数值 tier**；只有 `WEBGLANCE_JIT_JS_TEMPLATE=1` 时才回退旧 SLJIT 模板；
+- 每个函数编译成一个 `int (*)(JitCtx *)`，进入时先调用 `wg_jsjit_numeric_enter`；
+- 数值 tier 不接受 `JSValue` 栈：表达式栈是 `double fstack`，局部是 `double fvar`，参数是 `double farg`；
+- 循环变量和前 3 个局部用 `SLJIT_FR0..FR2` 常驻，其余局部在 `fvar` 内存；进入/退出只在边界装箱；
+- 比较 + `if_true/if_false` 融合成一条比较后直接跳转，不再生成 bool 中间值；
+- `add_loc` / `inc_loc` / `dec_loc` 直接对浮点寄存器或 `fvar` 做加减；
+- `goto` 直接跳；失败走统一 bail 块。
 
-### 6.4 内联快路径
+### 6.4 数值 tier 的寄存器与快路径
 
-为降低“每个字节码一次 C helper”的开销，`jit_js.cpp` 对常见 opcode 生成机器码内联路径：
-
-- `push_minus1` / `push_0..7` / `push_i8` / `push_i16` / `push_i32`
-- `get_loc` / `get_loc8` / `get_loc0..3` / `get_loc0_loc1`
-- `put_loc` / `put_loc8` / `put_loc0..3` / `set_loc` / `set_loc0..3`
-- `get_arg` / `get_arg0..3` / `put_arg` / `put_arg0..3` / `set_arg` / `set_arg0..3`
-- `add` / `sub` / `mul` 的 int32 快路径，溢出或非 int 回退 helper
-- `lt` / `lte` / `gt` / `gte` 的 int32 快路径，生成 bool 结果
-- `add_loc` / `inc_loc` / `dec_loc` 的 int32 快路径
-- `if_true` / `if_false` / 短跳转的 int/bool 真值快路径
-- `goto` / 向后条件跳转的 fuel 内联递减
-
-快路径只处理非引用计数 tag；遇到引用值、非 int、溢出、栈容量不足时跳回 helper 或 bail。
-
-`SLJIT_S1` 保存 `stack_data`，`SLJIT_S2` 保存当前栈顶指针；helper 调用前后 `sync_sp` / `reload_sp`，避免每条字节码重复“load sp / shift / load base”。
+- `SLJIT_S0=JitCtx*`、`S1=fstack_data`、`S2=double 栈顶指针`、`S3=fvar_data`、`S4=fuel 计数`；
+- 浮点 scratch 必须通过 `SLJIT_ENTER_FLOAT(5)` 声明；`sljit_emit_enter` 写成 `SLJIT_ENTER_FLOAT(5) | 5`；
+- `SLJIT_FR0..FR2` 保存前 3 个局部，`FR3/FR4` 是算术临时；
+- `push_minus1/push_0..7/push_i8/i16/i32/push_const` 直接写 raw double；
+- `get_loc/get_arg` 直接读 `fvar`/`FR` 或 `farg`；`put_loc` 直接写回；
+- `add/sub/mul/div` 直接 `ADD_F64/SUB_F64/MUL_F64/DIV_F64`；
+- `neg/inc/dec` 直接浮点取负/加减 1；
+- 比较只使用 `SLJIT_ORDERED_LESS` 一种 x86 可安全暴露的 float 条件；`> / <= / >=` 通过交换操作数或“less 取反 + 无条件跳”降级，避免 `SLJIT_ORDERED_GREATER_EQUAL`、`UNORDERED_OR_GREATER` 等不兼容编码导致 `0xC0000409`；
+- 入口 `value_to_double` 拒绝 NaN；NaN 参数留在解释器，保证有序比较语义；
+- `sync_sp` / `reload_sp` 只在 helper、bail、deopt 边界出现，普通数值 opcode 不再反复写读内存。
 
 ### 6.5 受支持子集
 
-数值、局部变量、参数、常量、循环：
+默认数值 tier 只接受：
 
-- `push_minus1` / `push_0..7` / `push_i8/i16/i32`
-- `push_const` / `push_const8`
-- `push_true/false` / `undefined/null`
+- `push_minus1 / push_0..7 / push_i8/i16/i32`
+- `push_const / push_const8`（常量必须是 number）
 - `get_loc/put_loc/set_loc`、短 local opcode、`get_loc0_loc1`
-- `get_arg/put_arg/set_arg`、短 arg opcode
-- `drop/dup/swap/nip/nip1`
-- `add/sub/mul/div/mod/pow`
-- `and/or/xor/shl/sar/shr`
-- `neg/inc/dec`
-- `inc_loc/dec_loc/add_loc`
-- `lt/lte/gt/gte/eq/neq/strict_eq/strict_neq`
-- `if_true/if_false` 及短跳转
-- `goto/goto8/goto16`
-- `return/return_undef`
+- `get_arg` 和短 arg opcode
+- `drop / dup / swap / nip`
+- `add / sub / mul / div`
+- `neg / inc / dec`
+- `add_loc / inc_loc / dec_loc`
+- `lt / lte / gt / gte` 且必须紧跟 `if_true/if_false` 短跳转
+- `if_true / if_false` 及短跳转
+- `goto / goto8 / goto16`
+- `return / return_undef`
 - `nop`
+
+`numeric_validate` 在编译期拒绝：非数值常量、参数写入、位运算/取模/幂/相等比较、比较后没有条件分支、branch target 不在指令起点、局部索引越界。局部索引在编译期就是立即数，所以数值 tier 不需要运行时局部边界检查；`fdef` 只保留初始化状态检查。
 
 ### 6.6 拒绝的函数
 
-任何对象/属性/数组/闭包/`var_ref`/`call`/`throw`/`catch`/`gosub`/`with`/`this`/`typeof`/`instanceof`/`in`/`new`/`delete`/`for_in`/`for_of`/`iterator`/`generator`/`async` 相关 opcode，整个函数不编译，永久回退解释器。
+任何对象/属性/数组/闭包/`var_ref`/`call`/`throw`/`catch`/`gosub`/`with`/`this`/`typeof`/`instanceof`/`in`/`new`/`delete`/`for_in`/`for_of`/`iterator`/`generator`/`async` 相关 opcode，数值 tier 直接拒绝，函数留在 QuickJS 解释器。
 
 入口直接拒绝：`func_kind != 0`、构造器调用、`var_ref_count != 0`、`closure_var_count != 0`。
 
 ### 6.7 缓存与热度
 
 - 外部缓存最多 64 个函数；
-- 每个函数前 2 次调用走解释器，第 3 次达到阈值后编译并执行；
+- 每个函数前 3 次调用走解释器，第 3 次达到阈值后编译并执行（`kHotCalls = 3`）；
+- 入口 `wg_jsjit_numeric_enter` 一次性检查所有参数和已初始化局部是否为 number；不匹配直接留解释器；
 - 编译失败或运行时回退达到 2 次后标记 `failed`，不再尝试；
 - 缓存 key 用 `byte_code_buf` 指针，但 entry 保存 bytecode 字节副本；每次命中先比长度，再 `memcmp` 校验，避免 QuickJS 回收后同一地址复用导致旧机器码误命中；
 - 命中不匹配则替换 entry；
@@ -235,14 +233,23 @@ int wg_js_jit_try_run(const struct wg_js_jit_frame *f, void *out_value);
 2. 栈顶结果转移给 `out`；
 3. 不重复释放 `ret_val`。
 
-### 6.9 燃料保护
+### 6.9 燃料与边界
 
-`JitCtx.fuel` 当前为 `2000000`。`goto` 或向后条件跳转前递减，耗尽即 bail 回解释器。燃料递减已内联进机器码，不再每轮调用 helper。
+`JitCtx.fuel` 当前为 `2000000`，按 1024 次回边一批扣减（对齐 quickjs-jit 的 `LOOP_POLL_INTERVAL = 1024`）。机器码里用 `S4` 保存本批剩余 tick；每 1024 次回边才调用一次 `wg_jsjit_refill_fuel`，耗尽即 bail。
+
+数值 tier 的边界处理：
+
+- 局部索引：编译期立即数 + `fdef` 初始化检查；
+- 栈：`fstack` 容量按 QuickJS `stack_size` 预留，表达式栈指针只在已知 opcode 数量下移动；
+- 比较/分支：所有 target 必须是指令起点，`forward_jumps` 在收尾时校验每个 target 都有 label，否则整函数编译失败；
+- 燃料：只对向后分支和 `goto` 扣减，不改变正常循环语义。
 
 ## 7. 开关与统计
 
 - `WEBGLANCE_JIT=0`：所有 JIT 入口直接回退；
-- `WEBGLANCE_JIT_JS=1`：显式开启 JS baseline JIT；
+- `WEBGLANCE_JIT_JS=1`：显式开启 JS 数值 JIT；
+- `WEBGLANCE_JIT_JS_TEMPLATE=1`：允许数值 tier 失败后回退旧 SLJIT 模板（默认关闭，避免字符串/对象函数变慢）；
+- `WEBGLANCE_JIT_JS_DEBUG=1`：打印 `[jsjit] numeric try/reject/fold/code/bail`；
 - JS JIT 默认关闭；正则和选择器 JIT 默认开启；
 - `--selftest-js` 会在进程内设置 `WEBGLANCE_JIT_JS=1`，确保自检覆盖 JS JIT；
 - `wg_jit_stats()` 输出：
@@ -251,10 +258,10 @@ int wg_js_jit_try_run(const struct wg_js_jit_frame *f, void *out_value);
 regex=<compile>/<hit>/<fallback> selector=<compile>/<hit>/<fallback> js=<compile>/<hit>/<fallback>
 ```
 
-阶段 52 本机样本（`--selftest-js`）：
+阶段 53 本机样本（`--selftest-js`，数值-only 编译）：
 
 ```text
-[js-selftest] regex=8/7/32 selector=3/5/0 js=6/355/62
+[js-selftest] regex=8/7/32 selector=3/5/0 js=4/174/42
 ```
 
 `WEBGLANCE_JIT=0` 时：
@@ -265,35 +272,49 @@ regex=<compile>/<hit>/<fallback> selector=<compile>/<hit>/<fallback> js=<compile
 
 ## 8. 性能现状
 
-同一页 `build/_bench_jit.html`，60 次 `f(100000)`，共 600 万次循环：
+同一页 `build/_bench_jit.html`，60 次 `f(100000)`，共 600 万次循环，`sum=299997000000`：
 
-- JS JIT 关闭（默认）：`bench-ms=122`；
-- `WEBGLANCE_JIT_JS=1`：`bench-ms=318`。
+- JS JIT 关闭：`bench-ms=122–128`（本机多次样本）；
+- `WEBGLANCE_JIT_JS=1`：`bench-ms=16–20`；
+- 约 **6–7 倍**于解释器，且结果与解释器一致。
 
-当前 baseline 模板在纯数值长循环上仍慢于 QuickJS 解释器。原因不是单一 helper 调用，而是模板 JIT 仍然围绕 `JSValue` 栈做内存读写、每个 opcode 的边界检查和 helper 调度；在 6M 次短循环里，这些固定开销大于解释器直接线程分发的开销。因此：
+数值路径的关键收益：
 
-- JS JIT 默认关闭，避免真实页面回退；
-- 正则/选择器 JIT 不受影响；
-- 性能优化列为后续工作，不在本阶段强行打开默认开关。
+- 旧模板 318ms 的最大来源是 `s` 超过 int32 后变 Float64，`OP_add_loc` 仍只接受 int+int，后半段每轮走 helper；
+- 新 tier 从一开始就用 raw double，循环变量 `i/n/s` 不装箱，局部前 3 个常驻 XMM；
+- 比较+分支融合；回边燃料 1024 次一批；
+- 同页 `_num1.html`（`i<=n`）、`_num1b.html`（`i<n`）、`_num1s.html`（小 n）、`_num_edge.html`（四种比较/浮点/多局部）、`_num_stress.html`（while + 嵌套循环）均通过，退出码 0。
+
+仍然保留的门槛：
+
+- 只有纯数值函数进 JIT，字符串/对象/属性/调用仍解释执行；
+- 默认关闭，避免未覆盖场景的冷启动/回退成本；
+- 真实页面还需要三前端 A/B 基准，才能决定默认策略。
 
 ## 9. 验收
 
-`--selftest-js` 新增：
+`--selftest-js` 覆盖：
 
 - `jitLoop`：for 循环 + `add_loc` / `inc_loc`；
 - `jitCond`：while + if；
 - `jitArith`：参数和局部变量；
 - `jitBad`：字符串参数，验证运行时回退；
-- `jitCalc`：`% | & ^ << >> **`；
-- `jitCmp`：`< <= > >= === !==`。
+- `jitCalc`：`% | & ^ << >> **`（这些仍由解释器执行，数值 tier 拒绝）；
+- `jitCmp`：`< <= > >= === !==`；
+- `_num1.html`：`i<=n`，4 次 `f(100000)`，`n1=20000200000`；
+- `_num1b.html`：`i<n`，`n1b=19999800000`；
+- `_num1s.html`：`i<=n`，n=3，`n1s=24`；
+- `_num_edge.html`：`num-r=20000200000,20000200000,600000,30`；
+- `_num_stress.html`：`stress=40600`；
+- `_num_fold.html`：常量折叠后 `fold=1200000`。
 
 断言覆盖 `js1..js7` 与 `wg_jit_hit_count(WG_JIT_JS) > 0`。
 
-阶段 52 实测：
+阶段 53 实测：
 
 ```text
 [js-selftest] jit = re1:ok|...|sel5:ok|js1:ok|...|js7:ok
-[js-selftest] regex=8/7/32 selector=3/5/0 js=6/355/62
+[js-selftest] regex=8/7/32 selector=3/5/0 js=4/174/42
 [js-selftest] 结果：全部通过
 ```
 
@@ -306,9 +327,22 @@ iframe / 输入 / HTTP 回归：
 - `--selftest-input`：`input-rect=ok`、`check input-text=ok`、`check input-button=ok`；
 - HTTP `/frame-page`、`/frame-post-page`、`/frame-srcdoc`：退出码 0。
 
-## 10. 后续
+## 10. P0～P4 状态
 
-- 给 JS baseline 补对象/属性/调用 inline cache 和真正的寄存器分配，再评估默认开启；
+| 项 | 状态 | 说明 |
+| --- | --- | --- |
+| P0 Float64 快路径 / 去 helper / fuel 批量 | 完成 | raw double 栈、Float64 运算、入口 NaN 拒绝、1024 次回边批量燃料 |
+| P1 类型反馈 / 入口 guard | 完成（子集版） | 前 3 次解释、第 3 次编译；入口一次检查全部参数/已初始化局部；非数值整函数不编译；bail 计数与 debug 原因 |
+| P2 非装箱循环变量 / 寄存器 | 完成 | 前 3 个局部常驻 `FR0..FR2`，其余 raw double 内存；只在出口/回退装箱 |
+| P3 超指令 / 边界检查 / OSR | 部分 | 比较+分支、`add_loc`/`inc_loc`/`dec_loc` 超指令；局部索引和栈边界编译期/入口检查；**loop-header OSR 未实现**，当前是函数入口整函数编译 |
+| P4 SSA / Phi / LICM / IC | 部分 | 循环变量寄存器化等价于轻量 Phi；常量折叠/常量表达式提升已实现；对象属性/数组/调用 inline cache 未实现，数值子集不含这些 opcode |
+
+未做的两项都是**结构性限制**：QuickJS 单点钩子只在 `JS_CallInternal` 入口，真正 OSR 需要在回边处接管解释器帧；对象/调用 IC 需要对象 IR，不能塞进当前纯数值 tier。二者都需要扩大 R1 钩子和新增 IR，不在本阶段伪装成已完成。
+
+## 11. 后续
+
+- 若要 loop-header OSR：在 `JS_CallInternal` 回边增加第二钩子，携带 pc/stack/locals 的 frame state，编译 loop body 的独立入口；
+- 若要对象/属性/调用 IC：新增对象 IR 和 shape/数组快路径，数值 tier 之外单独做；
 - 评估选择器 JIT 的实际收益；目前没有 profiler 数据，先保证语义正确和可回退；
 - 若需要更强的公共 IR/优化器，MIR 是候选，但不是第一版；
 - 不改 QuickJS 的 GC/异常模型；JIT 只做“能安全接管的小函数”，其余全回退。

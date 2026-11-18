@@ -148,6 +148,8 @@ document.cookie 统一（含 HttpOnly、302 逐跳、落盘）；
 WebAssembly（WAMR 解释器，validate/compile/instantiate、
 导出函数/内存、函数导入、SIMD、GC）；原生桥 webglance（兼容 miniEle 别名；openFile/saveFile/readFile/
 download/notify/openExternal/platform/version、窗口控制、window.open 一窗一进程）。
+JIT：共用 SLJIT，默认开启正则安全子集和简单 CSS 选择器；QuickJS JS 非装箱数值 tier 默认关闭，
+WEBGLANCE_JIT_JS=1 开启，6M 次纯数值循环约 16-20 ms（解释器 122-128 ms）。
 
 DevTools：F12 打开 Eruda 3.4.3 面板（console / elements / network / resources /
 sources / info / snippets / settings）。面板随页面一起跑，可看 DOM 树、console 日志、
@@ -180,7 +182,8 @@ $licenseMap = @(
     @('deps\simde\COPYING', 'SIMDe-COPYING.txt'),
     @('deps\woff2\LICENSE', 'woff2-LICENSE.txt'),
     @('deps\woff2\brotli\LICENSE', 'brotli-LICENSE.txt'),
-    @('deps\libiconv\COPYING.LIB', 'libiconv-COPYING.LIB.txt')
+    @('deps\libiconv\COPYING.LIB', 'libiconv-COPYING.LIB.txt'),
+    @('deps\sljit\LICENSE', 'sljit-LICENSE.txt')
 )
 foreach($m in $licenseMap) {
     $src = Join-Path $root $m[0]
@@ -261,6 +264,7 @@ webglance 第三方组件与许可证
 - Brotli (decoder)     MIT                 https://github.com/google/brotli
 - libiconv             LGPL-2.1            https://www.gnu.org/software/libiconv/
                       （对应源码见 licenses\libiconv-1.18-source.zip，可按 LGPL 重新链接）
+- SLJIT                BSD-2-Clause        https://github.com/zherczeg/sljit
 - eruda                MIT                 https://github.com/liriliri/eruda
 - stb_image 等        Public Domain/MIT   https://github.com/nothings/stb
 

@@ -159,16 +159,17 @@
 
 边界：正则 JIT 只覆盖安全子集，不处理捕获组、Unicode、ignorecase、multiline；选择器 JIT 只加速 DOM API，不改 litehtml 样式匹配；没有 profiler 数据，收益需在真实页面测量；代码缓存是整表清空，不是 LRU。
 
-## 阶段 12：QuickJS JS baseline JIT（阶段 52）
+## 阶段 12：QuickJS JS JIT（阶段 52–53）
 
 - 放宽 R1（R1.1 例外）：只改 `deps/quickjs/quickjs.c`，在 `JS_CallInternal` 帧初始化后加一个 `wg_js_jit_try_run` 钩子；diff 落在 `patch/quickjs-js-jit-hook.patch`，可反向回退；
 - 桥接 ABI `src/jit/jit_js.h` 只暴露指针/长度/计数，不把 `JSFunctionBytecode` 私有布局带进 `src/jit`；
-- JS baseline 模板：线性翻译 QuickJS bytecode，通用路径调 C helper；数值/局部变量/参数/跳转/`add_loc`/`inc_loc`/比较做机器码内联；`stack_data` 与栈顶放 `SLJIT_S1` / `S2`；
-- 安全子集：数值、局部变量、参数、常量、循环；对象/属性/数组/闭包/调用/异常/`var_ref`/generator/async 整函数回退；
-- 缓存 64 个函数，前 2 次解释，第 3 次编译；bytecode 字节副本 + `memcmp` 防地址复用误命中；运行时回退 2 次标记失败；
-- 燃料 2,000,000 次跳转，耗尽回解释器；失败/异常统一恢复 arg/var 快照；
+- 阶段 52：JS baseline 模板，线性翻译 QuickJS bytecode，通用路径调 C helper；数值/局部变量/参数/跳转/`add_loc`/`inc_loc`/比较做机器码内联；
+- 阶段 53：换成**非装箱数值 tier**。表达式栈/局部/参数都是 raw double；前 3 个局部常驻 `SLJIT_FR0..FR2`；比较+分支融合；`add_loc`/`inc_loc`/`dec_loc` 直接浮点运算；入口一次性 number guard；常量折叠；旧模板仅在 `WEBGLANCE_JIT_JS_TEMPLATE=1` 时启用；
+- 安全子集：数值、局部变量、参数、常量、循环；对象/属性/数组/闭包/调用/异常/`var_ref`/generator/async 整函数留在解释器；
+- 缓存 64 个函数，前 3 次解释，第 3 次编译；bytecode 字节副本 + `memcmp` 防地址复用误命中；运行时回退 2 次标记失败；
+- 燃料 2,000,000 次跳转，按 1024 次回边一批扣减；失败/异常统一恢复 arg/var 快照；
 - 开关：JS JIT 默认关闭，`WEBGLANCE_JIT_JS=1` 开启；`WEBGLANCE_JIT=0` 关闭全部 JIT；`--selftest-js` 自动开启 JS JIT。
 
-验收：`--selftest-js` 输出 `regex=8/7/32 selector=3/5/0 js=6/355/62`，全部通过；`WEBGLANCE_JIT=0` 输出 `regex=0/0/40 selector=0/0/0 js=0/0/0`，全部通过；iframe/input/HTTP `/frame-page`、`/frame-post-page`、`/frame-srcdoc` 不退化。
+验收：`--selftest-js` 输出 `regex=8/7/32 selector=3/5/0 js=4/174/42`，全部通过；`WEBGLANCE_JIT=0` 输出 `regex=0/0/40 selector=0/0/0 js=0/0/0`，全部通过；`_num1/_num1b/_num1s/_num_edge/_num_stress/_num_fold` 全通过；iframe/input/HTTP `/frame-page`、`/frame-post-page`、`/frame-srcdoc` 不退化。
 
-边界：JS baseline 当前在 6M 次纯数值循环上 `318 ms`，慢于解释器 `122 ms`，因此默认关闭；下一步需要真正的寄存器分配、对象/属性/调用 inline cache 和栈映射，才考虑默认开启。正则/选择器 JIT 仍是默认开启，不做 JS 的 deopt/GC safepoint 通用框架。
+边界：6M 次纯数值循环已从解释器 122–128 ms 降到 16–20 ms（约 6–7x），但 loop-header OSR 未实现，对象/属性/调用 inline cache 未实现；这两项需要第二钩子/对象 IR，不在当前单点钩子范围内。JS JIT 仍默认关闭，等真实页面 A/B 后再决定。正则/选择器 JIT 仍是默认开启，不做 JS 的通用 deopt/GC safepoint 框架。
