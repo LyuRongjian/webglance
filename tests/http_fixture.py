@@ -10,6 +10,14 @@
   /final        重定向目标，title=redirect-title
   /gbk          Content-Type: text/html; charset=gbk
   /gbk-meta     无 charset 响应头，文档内 <meta charset="gbk">
+  /sjis         Shift_JIS（响应头声明）
+  /sjis-meta    无 charset 响应头，文档内 <meta charset="shift_jis">
+  /big5         Big5（响应头声明）
+  /gb18030      GB18030（响应头声明）
+  /cp1252       windows-1252（响应头声明）
+  /utf16le      UTF-16LE（响应头声明）
+  /unknown-meta 响应头 charset=x-bogus，回退文档内 <meta charset="gbk">
+  /bad-gbk      GBK 流里夹一个非法字节，验证 U+FFFD 替换
   /slow         延迟 1 秒返回，用于验证异步导航取消
   /big          256 KB 响应，用于验证 LOAD_PROGRESS
   /cookie-page  JS 写 document.cookie，再经 /cookie-server、/cookie-redirect 验证共享 jar
@@ -64,6 +72,27 @@ COOKIE_READ_PAGE = (
     "fetch('/echo-cookie').then(r=>r.text()).then(t=>{window.__cookie=t});"
     "</script></body></html>"
 ).encode("utf-8")
+
+
+def legacy_page(codec, charset, title, body, sample):
+    html = (
+        "<!doctype html><html><head><meta charset=\"%s\"><title>%s</title></head>"
+        "<body><p id=\"p\">%s</p><p>%s</p></body></html>" % (charset, title, body, sample)
+    )
+    return html.encode(codec)
+
+
+SJIS_PAGE = legacy_page("shift_jis", "shift_jis", "sjis-ok", "sjis-body", "シフトJIS 日本語")
+SJIS_META_PAGE = legacy_page("shift_jis", "shift_jis", "sjis-meta-ok", "sjis-meta-body", "メタ宣言")
+BIG5_PAGE = legacy_page("big5", "big5", "big5-ok", "big5-body", "繁體中文 測試")
+GB18030_PAGE = legacy_page("gb18030", "gb18030", "gb18030-ok", "gb18030-body", "中文𠀀")
+CP1252_PAGE = legacy_page("cp1252", "windows-1252", "cp1252-ok", "cp1252-body", "café €")
+UTF16LE_PAGE = legacy_page("utf-16le", "utf-16le", "utf16le-ok", "utf16le-body", "UTF-16LE 中文")
+UNKNOWN_META_PAGE = legacy_page("gbk", "gbk", "unknown-meta-ok", "unknown-meta-body", "回退成功")
+BAD_GBK_PAGE = (
+    b"<!doctype html><html><head><meta charset=\"gbk\"><title>bad-gbk-ok</title></head>"
+    b"<body><p id=\"p\">bad-gbk-body</p><p>\x81</p></body></html>"
+)
 
 import argparse
 import gzip
@@ -192,6 +221,22 @@ class Handler(BaseHTTPRequestHandler):
             self.send_bytes(GBK, "text/html; charset=gbk")
         elif path == "/gbk-meta":
             self.send_bytes(GBK_META, "text/html")
+        elif path == "/sjis":
+            self.send_bytes(SJIS_PAGE, "text/html; charset=shift_jis")
+        elif path == "/sjis-meta":
+            self.send_bytes(SJIS_META_PAGE, "text/html")
+        elif path == "/big5":
+            self.send_bytes(BIG5_PAGE, "text/html; charset=big5")
+        elif path == "/gb18030":
+            self.send_bytes(GB18030_PAGE, "text/html; charset=gb18030")
+        elif path == "/cp1252":
+            self.send_bytes(CP1252_PAGE, "text/html; charset=windows-1252")
+        elif path == "/utf16le":
+            self.send_bytes(UTF16LE_PAGE, "text/html; charset=utf-16le")
+        elif path == "/unknown-meta":
+            self.send_bytes(UNKNOWN_META_PAGE, "text/html; charset=x-bogus")
+        elif path == "/bad-gbk":
+            self.send_bytes(BAD_GBK_PAGE, "text/html; charset=gbk")
         elif path == "/pixel.png":
             self.send_bytes(PIXEL, "image/png")
         elif path == "/gzip":

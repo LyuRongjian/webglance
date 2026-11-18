@@ -22,7 +22,7 @@
 | CSS 变量、flex、grid | 可用 |
 | SVG 基础、Canvas 2D | 可用 |
 | ES2020、ESM、动态 import | 可用 |
-| fetch / XHR、302、charset（含 GBK） | 可用 |
+| fetch / XHR、302、charset（GBK/GB18030/Big5/Shift_JIS/windows-1252/UTF-16） | 可用 |
 | gzip / deflate / br 响应解压 | 可用 |
 | cookie（网络层与 `document.cookie` 共用 jar、持久化） | 可用（Domain/Path/Expires/Max-Age/Secure/HttpOnly/SameSite；Domain 边界走 libpsl） |
 | localStorage / sessionStorage | 可用（页面级落盘） |
@@ -56,7 +56,7 @@
 - ESM 构建产物、动态 import、fetch/XHR、302 跳转、cookie 登录态；
 - CSS 变量、flex/grid、常见表单控件、SVG 图标、Canvas 2D；
 - localStorage/sessionStorage 的读写和刷新后保持；
-- UTF-8 与 GBK 页面、gzip 响应；
+- UTF-8、GBK、GB18030、Big5、Shift_JIS、windows-1252、UTF-16 页面与 gzip 响应；
 - 1000×700 与 1280×800 两种窗口口径。
 
 现有三套语料：

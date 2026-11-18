@@ -110,3 +110,13 @@
 - SameSite 上下文接到顶层导航、fetch/XHR、外链脚本与样式表。
 
 验收：`ws-hello-ws`、`ws-hello-deflate`、SRI 正确/错误摘要、PSL/SameSite 探针、HTTP codec/gzip/cache/cors/redirect/GBK 回归；Windows 与 Android 侧都只依赖可移植 C/C++（平台壳除外）。
+
+## 阶段 8：字符集解码统一（阶段 48）
+
+- 新增 `src/text_encoding.{h,cpp}`：任意声明字符集 → UTF-8，Windows/Android 共用 libiconv；
+- `main.c` 与 `host_api.cpp` 删除 `MultiByteToWideChar` 代码页分支，改为同一适配层；
+- 支持 GBK/GB18030、Big5/Big5-HKSCS、Shift_JIS/CP932、EUC-KR/CP949、windows-1252、UTF-16LE/BE；
+- 非法字节替换 U+FFFD，未知编码回退到 `<meta charset>`，再回退原始字节；
+- libiconv 只编 `iconv.c` + 编码表，LGPL-2.1，源码随仓库分发。
+
+验收：GBK/GBK-meta/Shift_JIS/Shift_JIS-meta/Big5/GB18030/windows-1252/UTF-16LE/未知头回退/非法字节 全部解码正确；gzip、WOFF1、WebSocket、cookie、CORS 回归不退化。

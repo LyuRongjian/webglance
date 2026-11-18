@@ -13,6 +13,7 @@
 #include "net_win.h"
 #include "crash.h"
 #include "logsink.h"
+#include "text_encoding.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -176,64 +177,21 @@ static int find_charset(const char *s, int len, char *out, int cap)
     return 0;
 }
 
-static int charset_codepage(const char *charset)
+/* 把非 UTF-8 文档字节转成 UTF-8。失败返回 NULL，调用方保留原始字节。 */
+static char *decode_document_charset(const char *body, int len, const char *charset)
 {
-    if(!charset || !charset[0]) return 0;
-    if(strcmp(charset, "utf-8") == 0 || strcmp(charset, "utf8") == 0) return 65001;
-    if(strcmp(charset, "gbk") == 0 || strcmp(charset, "gb2312") == 0 ||
-       strcmp(charset, "gb_2312-80") == 0)
-        return 936;
-    if(strcmp(charset, "gb18030") == 0) return 54936;
-    if(strcmp(charset, "big5") == 0 || strcmp(charset, "big5-hkscs") == 0) return 950;
-    if(strcmp(charset, "shift_jis") == 0 || strcmp(charset, "sjis") == 0 ||
-       strcmp(charset, "windows-31j") == 0)
-        return 932;
-    if(strcmp(charset, "euc-kr") == 0 || strcmp(charset, "ks_c_5601-1987") == 0) return 949;
-    if(strcmp(charset, "windows-1252") == 0 || strcmp(charset, "iso-8859-1") == 0 ||
-       strcmp(charset, "latin1") == 0)
-        return 1252;
-    return 0;
-}
+    if(!body || len <= 0 || !charset || !charset[0]) return NULL;
 
-/* 把 MBCS 文档字节转成 UTF-8。失败返回 NULL，调用方保留原始字节。 */
-static char *decode_document_charset(const char *body, int len, int codepage, const char *charset)
-{
-#ifdef _WIN32
-    if(!body || len <= 0 || codepage <= 0 || codepage == 65001) return NULL;
-    int wlen = MultiByteToWideChar((UINT) codepage, 0, body, len, NULL, 0);
-    if(wlen <= 0) return NULL;
-    wchar_t *w = (wchar_t *) malloc(((size_t) wlen + 1) * sizeof(wchar_t));
-    if(!w) return NULL;
-    if(MultiByteToWideChar((UINT) codepage, 0, body, len, w, wlen) != wlen)
+    int  out_len = 0;
+    char err[128] = {0};
+    char *u = webglance_text_to_utf8(body, len, charset, &out_len, err, (int) sizeof(err));
+    if(!u)
     {
-        free(w);
+        if(err[0]) fprintf(stderr, "[main] 字符集解码失败（%s）：%s\n", charset, err);
         return NULL;
     }
-    w[wlen] = L'\0';
-    int ulen = WideCharToMultiByte(CP_UTF8, 0, w, wlen, NULL, 0, NULL, NULL);
-    if(ulen <= 0)
-    {
-        free(w);
-        return NULL;
-    }
-    char *u = (char *) malloc((size_t) ulen + 1);
-    if(u)
-    {
-        if(WideCharToMultiByte(CP_UTF8, 0, w, wlen, u, ulen, NULL, NULL) == ulen)
-            u[ulen] = '\0';
-        else
-        {
-            free(u);
-            u = NULL;
-        }
-    }
-    free(w);
-    if(u) fprintf(stderr, "[main] HTTP 文档按 %s 解码（%d → %d 字节）\n", charset, len, ulen);
+    fprintf(stderr, "[main] HTTP 文档按 %s 解码（%d → %d 字节）\n", charset, len, out_len);
     return u;
-#else
-    (void) body; (void) len; (void) codepage; (void) charset;
-    return NULL;
-#endif
 }
 
 static char *read_document(const char *loc, int *out_is_http, char *out_final, int final_cap)
@@ -285,18 +243,15 @@ static char *read_document(const char *loc, int *out_is_http, char *out_final, i
     /* 阶段38：Content-Type 优先；没有就看文档前 4 KB 的 <meta charset>。
      * 只对明确的非 UTF-8 编码转码，未知编码保留原字节，避免猜错。 */
     char charset[64] = {0};
-    int  codepage    = 0;
-    if(find_charset(headers, headers ? (int) strlen(headers) : 0, charset, (int) sizeof charset))
-        codepage = charset_codepage(charset);
-    if(codepage == 0)
+    int  found       = find_charset(headers, headers ? (int) strlen(headers) : 0, charset, (int) sizeof charset);
+    if(!found || !webglance_text_encoding_supported(charset))
     {
         int scan = len < 4096 ? len : 4096;
-        if(find_charset(body, scan, charset, (int) sizeof charset))
-            codepage = charset_codepage(charset);
+        found = find_charset(body, scan, charset, (int) sizeof charset);
     }
-    if(codepage > 0 && codepage != 65001)
+    if(found && strcmp(charset, "utf-8") != 0 && strcmp(charset, "utf8") != 0)
     {
-        char *converted = decode_document_charset(body, len, codepage, charset);
+        char *converted = decode_document_charset(body, len, charset);
         if(converted)
         {
             mini_ele_bytes_free(body);

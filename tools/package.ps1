@@ -179,7 +179,8 @@ $licenseMap = @(
     @('deps\wamr\LICENSE', 'WAMR-LICENSE.txt'),
     @('deps\simde\COPYING', 'SIMDe-COPYING.txt'),
     @('deps\woff2\LICENSE', 'woff2-LICENSE.txt'),
-    @('deps\woff2\brotli\LICENSE', 'brotli-LICENSE.txt')
+    @('deps\woff2\brotli\LICENSE', 'brotli-LICENSE.txt'),
+    @('deps\libiconv\COPYING.LIB', 'libiconv-COPYING.LIB.txt')
 )
 foreach($m in $licenseMap) {
     $src = Join-Path $root $m[0]
@@ -187,29 +188,11 @@ foreach($m in $licenseMap) {
         Copy-Item -LiteralPath $src -Destination (Join-Path $licDir $m[1]) -Force
     }
 }
-@'
-puff 2.3 (zlib inflate, deps\puff) -- zlib license
-Copyright (C) 2002-2013 Mark Adler, all rights reserved
-https://github.com/madler/zlib/tree/develop/contrib/puff
-
-This software is provided 'as-is', without any express or implied
-warranty.  In no event will the author be held liable for any damages
-arising from the use of this software.
-
-Permission is granted to anyone to use this software for any purpose,
-including commercial applications, and to alter it and redistribute it
-freely, subject to the following restrictions:
-
-1. The origin of this software must not be misrepresented; you must not
-   claim that you wrote the original software. If you use this software
-   in a product, an acknowledgment in the product documentation would be
-   appreciated but is not required.
-2. Altered source versions must be plainly marked as such, and must not be
-   misrepresented as being the original software.
-3. This notice may not be removed or altered from any source distribution.
-
-Mark Adler    madler@alumni.caltech.edu
-'@ | Set-Content -LiteralPath (Join-Path $licDir "puff-zlib-LICENSE.txt") -Encoding $utf8BomEnc
+# LGPL-2.1 静态链接：随包附 libiconv 对应源码，收件人可自行重编译/重链接。
+$libiconvSrc = Join-Path $root "deps\libiconv"
+if (Test-Path -LiteralPath $libiconvSrc) {
+    Compress-Archive -Path $libiconvSrc -DestinationPath (Join-Path $licDir "libiconv-1.18-source.zip") -CompressionLevel Optimal -Force
+}
 @'
 canvas_ity v1.00 -- ISC license
 Copyright (c) 2022 Andrew Kensler
@@ -274,9 +257,10 @@ webglance 第三方组件与许可证
 - WAMR (wasm-micro-runtime) Apache-2.0 WITH LLVM-exception
                                           https://github.com/bytecodealliance/wasm-micro-runtime
 - SIMDe                MIT                 https://github.com/simd-everywhere/simde
-- puff 2.3 (inflate)   zlib                https://github.com/madler/zlib/tree/develop/contrib/puff
 - woff2 (decoder)      MIT                 https://github.com/google/woff2
 - Brotli (decoder)     MIT                 https://github.com/google/brotli
+- libiconv             LGPL-2.1            https://www.gnu.org/software/libiconv/
+                      （对应源码见 licenses\libiconv-1.18-source.zip，可按 LGPL 重新链接）
 - eruda                MIT                 https://github.com/liriliri/eruda
 - stb_image 等        Public Domain/MIT   https://github.com/nothings/stb
 

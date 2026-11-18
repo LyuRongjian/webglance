@@ -89,6 +89,25 @@ if(WIN32)
     target_link_libraries(ixwebsocket PUBLIC ws2_32)
 endif()
 
+# --- libiconv（阶段48：字符集解码适配层）---
+# 只编 iconv 本体（lib/iconv.c + 编码表），不编命令行、测试、libcharset 探测链。
+# locale_charset() 由 localcharset_stub.c 固定返回 UTF-8；webglance 永远显式传
+# 源编码，不依赖系统 locale。LGPL-2.1，源码随仓库分发。
+add_library(libiconv STATIC
+    deps/libiconv/lib/iconv.c
+    deps/libiconv/localcharset_stub.c
+)
+target_include_directories(libiconv PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/libiconv
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/libiconv/lib
+)
+set_target_properties(libiconv PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+if(MSVC)
+    # GNU libiconv 的别名表用 (int)(long)&offset 存字符串池偏移；MSVC 不报这个。
+else()
+    target_compile_options(libiconv PRIVATE -Wno-pointer-to-int-cast)
+endif()
+
 # --- libdeflate（阶段47：HTTP `Content-Encoding: deflate` 的快速解压）---
 # 只编静态库，不编 gzip 命令行/测试；MIT，纯 C，Windows/Android 通用。
 set(LIBDEFLATE_BUILD_STATIC_LIB ON CACHE BOOL "" FORCE)
@@ -217,6 +236,7 @@ set(WEBGLANCE_ENGINE_SOURCES
     src/tray_icon.c
     src/eruda_asset.cpp
     src/logsink.cpp
+    src/text_encoding.cpp
 )
 
 add_library(webglance_engine OBJECT ${WEBGLANCE_ENGINE_SOURCES})
@@ -237,7 +257,7 @@ endif()
 # object library 不参与最终链接，但编译期同样需要 litehtml/lexbor/quickjs/wamr/SDL3
 # 的 usage requirements（include 路径与宏）。这一行以前由 exe 的 target_link_libraries 代劳，
 # 抽库后必须显式补回来。
-target_link_libraries(webglance_engine PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic)
+target_link_libraries(webglance_engine PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic libiconv)
 
 add_executable(webglance
     src/main.c
@@ -279,8 +299,8 @@ target_include_directories(webglance_embed PRIVATE
 )
 target_compile_definitions(webglance_embed PRIVATE WEBGLANCE_EMBED_EXPORTS)
 
-target_link_libraries(webglance PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic)
-target_link_libraries(webglance_embed PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic)
+target_link_libraries(webglance PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic libiconv)
+target_link_libraries(webglance_embed PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic libiconv)
 
 # 阶段43：最小宿主示例。它只 include include/webglance.h，用来证明 DLL + 子 HWND 路径。
 add_executable(webglance_embed_host samples/embed_host/main.cpp)

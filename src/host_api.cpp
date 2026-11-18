@@ -17,10 +17,12 @@
 #include "webglance.h"
 #include "page.h"
 #include "net_win.h"
+#include "text_encoding.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -347,38 +349,24 @@ static bool find_charset(const char *text, int len, std::string *out)
     return false;
 }
 
-static int charset_codepage(const std::string &charset)
-{
-    if(charset == "utf-8" || charset == "utf8") return 65001;
-    if(charset == "gbk" || charset == "gb2312" || charset == "gb_2312-80") return 936;
-    if(charset == "gb18030") return 54936;
-    if(charset == "big5" || charset == "big5-hkscs") return 950;
-    if(charset == "shift_jis" || charset == "sjis" || charset == "windows-31j") return 932;
-    if(charset == "euc-kr" || charset == "ks_c_5601-1987") return 949;
-    if(charset == "windows-1252" || charset == "iso-8859-1" || charset == "latin1") return 1252;
-    return 0;
-}
-
 /* 把非 UTF-8 的文档字节转成 UTF-8；失败返回空串，调用方保留原始字节。 */
-static std::string decode_document_charset(const char *body, int len, int codepage,
-                                           const std::string &charset)
+static std::string decode_document_charset(const char *body, int len, const std::string &charset)
 {
-    if(!body || len <= 0 || codepage <= 0 || codepage == 65001) return std::string();
+    if(!body || len <= 0) return std::string();
 
-    int wlen = MultiByteToWideChar((UINT) codepage, 0, body, len, nullptr, 0);
-    if(wlen <= 0) return std::string();
-    std::wstring wide((size_t) wlen, L'\0');
-    if(MultiByteToWideChar((UINT) codepage, 0, body, len, wide.data(), wlen) != wlen)
+    int  out_len = 0;
+    char err[128] = {0};
+    char *utf8 = webglance_text_to_utf8(body, len, charset.c_str(), &out_len, err, (int) sizeof(err));
+    if(!utf8)
+    {
+        if(err[0]) std::fprintf(stderr, "[host] 字符集解码失败（%s）：%s\n", charset.c_str(), err);
         return std::string();
+    }
 
-    int ulen = WideCharToMultiByte(CP_UTF8, 0, wide.data(), wlen, nullptr, 0, nullptr, nullptr);
-    if(ulen <= 0) return std::string();
-    std::string utf8((size_t) ulen, '\0');
-    if(WideCharToMultiByte(CP_UTF8, 0, wide.data(), wlen, utf8.data(), ulen, nullptr, nullptr) != ulen)
-        return std::string();
-    std::fprintf(stderr, "[host] HTTP 文档按 %s 解码（%d → %d 字节）\n",
-                 charset.c_str(), len, ulen);
-    return utf8;
+    std::string result(utf8, (size_t) out_len);
+    std::free(utf8);
+    std::fprintf(stderr, "[host] HTTP 文档按 %s 解码（%d → %d 字节）\n", charset.c_str(), len, out_len);
+    return result;
 }
 
 /* 文档 URL 的目录，用于相对资源基准；查询串/片段不参与。 */
@@ -445,19 +433,16 @@ static void perform_nav_job(std::shared_ptr<nav_job> job)
             final_url += job->source.substr(fragment_at);
 
         std::string charset;
-        int codepage = 0;
-        if(find_charset(headers, headers ? (int) std::strlen(headers) : 0, &charset))
-            codepage = charset_codepage(charset);
-        if(codepage == 0)
+        bool declared = find_charset(headers, headers ? (int) std::strlen(headers) : 0, &charset);
+        if(!declared || !webglance_text_encoding_supported(charset.c_str()))
         {
             int scan = len < 4096 ? len : 4096;
-            if(find_charset(body, scan, &charset))
-                codepage = charset_codepage(charset);
+            declared = find_charset(body, scan, &charset);
         }
 
-        if(codepage > 0 && codepage != 65001)
+        if(declared && charset != "utf-8" && charset != "utf8")
         {
-            std::string decoded = decode_document_charset(body, len, codepage, charset);
+            std::string decoded = decode_document_charset(body, len, charset);
             if(!decoded.empty()) html.swap(decoded);
         }
         if(html.empty()) html.assign(body, (size_t) len);
@@ -1036,20 +1021,17 @@ WEBGLANCE_API int webglance_navigate(webglance_t *handle, const char *url)
         final_url += fragment;
 
     std::string charset;
-    int codepage = 0;
-    if(find_charset(headers, headers ? (int) std::strlen(headers) : 0, &charset))
-        codepage = charset_codepage(charset);
-    if(codepage == 0)
+    bool declared = find_charset(headers, headers ? (int) std::strlen(headers) : 0, &charset);
+    if(!declared || !webglance_text_encoding_supported(charset.c_str()))
     {
         int scan = len < 4096 ? len : 4096;
-        if(find_charset(body, scan, &charset))
-            codepage = charset_codepage(charset);
+        declared = find_charset(body, scan, &charset);
     }
 
     std::string html;
-    if(codepage > 0 && codepage != 65001)
+    if(declared && charset != "utf-8" && charset != "utf8")
     {
-        std::string decoded = decode_document_charset(body, len, codepage, charset);
+        std::string decoded = decode_document_charset(body, len, charset);
         if(!decoded.empty()) html.swap(decoded);
     }
     if(html.empty()) html.assign(body, (size_t) len);

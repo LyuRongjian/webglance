@@ -12,9 +12,10 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 ## 当前状态
 
 - 基线：`mini-ele` 阶段 42（gzip 响应解压），源提交 `754895b`。
-- 首次构建：`build\webglance.exe`，约 14.26 MB（阶段 47，含 libpsl / libdeflate / BearSSL / IXWebSocket / mbedTLS / zlib）。
+- 首次构建：`build\webglance.exe`，约 15.2 MB（阶段 48，含 libpsl / libdeflate / BearSSL / IXWebSocket / mbedTLS / zlib / libiconv）。
 - 宿主嵌入：`build\webglance.dll` + `include\webglance.h` + `webglance_embed_host.exe` 最小闭环已落地；子 HWND 渲染、加载、求值、缩放、事件回调都有自检与抓图证据。
 - 宿主导航：`webglance_navigate` 支持同步 HTTP/HTTPS、302 最终 URL、响应头/`<meta>` charset、gzip/deflate/br 和相对资源基准；`webglance_navigate_async` 把抓取放到后台线程，`webglance_is_loading` 查在途状态，`webglance_cancel_navigation` 做协作式取消。
+- 字符集：HTTP 文档按响应头或 `<meta charset>` 解码，统一走 `src/text_encoding.cpp` + libiconv；覆盖 GBK/GB18030、Big5/Big5-HKSCS、Shift_JIS/CP932、EUC-KR/CP949、windows-1252、UTF-16LE/BE 等，非法字节替换为 U+FFFD，未知编码保留原始字节。
 - 登录态：网络层与 `document.cookie` 共用一份 cookie jar，支持 `Domain` / `Path` / `Expires` / `Max-Age` / `Secure` / `HttpOnly` / `SameSite=Lax|Strict|None`；`Domain` 校验走 libpsl（拒绝 `com`、`com.cn`、`github.io` 这类公共后缀）；顶层导航、子资源与 `fetch` 都带 SameSite 上下文；302 逐跳写入并带出 cookie；服务端 Set-Cookie 与页面 JS 写入落盘到 `%LOCALAPPDATA%\webglance\cookies.dat`，重启进程仍保持。
 - 网络：GET 200 公开响应按 `Cache-Control: max-age` 做进程内 LRU 缓存；过期后发 `If-None-Match` / `If-Modified-Since`，304 复用正文；跨域 fetch/XHR 自动 OPTIONS 预检并校验 `Access-Control-Allow-Origin` / `-Methods` / `-Headers`；`Content-Encoding: deflate` 走 libdeflate，`gzip` 与 `br` 分别走 zlib 和 Brotli。
 - 资源完整性：外链 `<script>` 与 `<link rel=stylesheet>` 的 `integrity` 都校验；Windows 用 BCrypt/CNG，非 Windows 用内置 BearSSL 哈希，不引 TLS 栈。
@@ -26,7 +27,7 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 
 “现代 Web 的主流网页能跑”按三层解释，避免把目标误读成“和 Chromium 一样”：
 
-- **A 层，必须可用**：现代管理后台/SPA 的常见栈。ES2020、ESM、fetch/XHR、表单、history/hash 路由、CSS 变量/flex/grid、SVG、Canvas 2D、localStorage/sessionStorage、统一且可持久化的 cookie jar、SameSite/PSL、外部样式与脚本、gzip/deflate/br、HTTP 内存缓存（ETag/Last-Modified/304）、UTF-8/GBK 页面、内联与外部 `@font-face`（ttf/otf/woff1/woff2）、WebSocket（ws/wss 文本/二进制/close、permessage-deflate）、SRI、`Intl.NumberFormat` / `DateTimeFormat` / `ListFormat` / `RelativeTimeFormat` 轻量实现。
+- **A 层，必须可用**：现代管理后台/SPA 的常见栈。ES2020、ESM、fetch/XHR、表单、history/hash 路由、CSS 变量/flex/grid、SVG、Canvas 2D、localStorage/sessionStorage、统一且可持久化的 cookie jar、SameSite/PSL、外部样式与脚本、gzip/deflate/br、HTTP 内存缓存（ETag/Last-Modified/304）、UTF-8/GBK/GB18030/Big5/Shift_JIS/windows-1252/UTF-16 页面、内联与外部 `@font-face`（ttf/otf/woff1/woff2）、WebSocket（ws/wss 文本/二进制/close、permessage-deflate）、SRI、`Intl.NumberFormat` / `DateTimeFormat` / `ListFormat` / `RelativeTimeFormat` 轻量实现。
 - **B 层，尽快补齐**：CORS 预检已在 fetch/XHR 共用路径落地（跨域 OPTIONS + ACAO/ACAM/ACAH 校验）；iframe 独立子文档、`position: sticky`、阴影/滤镜/动画过渡、窗口消息桥（`postMessage` 已支持同窗口异步派发）。
 - **C 层，明确后置**：WebGL、WebAudio、WebRTC、IndexedDB、Workers/Service Worker、成熟音视频、完整 CDP 调试。
 
@@ -131,6 +132,6 @@ webglance/
 
 ## 第三方与许可
 
-依赖策略：优先复用轻量、成熟、许可证兼容的开源实现，而不是从头自研；只有当没有合适库、或集成成本明显高于收益时才自己写。便携包体上限为 **20 MB**（阶段 47 未压缩二进制约 27 MB、zip 约 11–12 MB），新依赖必须能解释清楚为什么选它、许可证是否兼容、编译后增加多少体积。
+依赖策略：优先复用轻量、成熟、许可证兼容的开源实现，而不是从头自研；只有当没有合适库、或集成成本明显高于收益时才自己写。便携包体上限为 **20 MB**（阶段 48 未压缩二进制约 29 MB、zip 约 13.6 MB，其中含 1.6 MB libiconv 源码以便 LGPL 重链接），新依赖必须能解释清楚为什么选它、许可证是否兼容、编译后增加多少体积。
 
 第三方组件及版本记录见 `deps/VERSIONS.md`。各组件按自己的许可证分发；打包脚本会生成 `licenses/`。webglance 自身源码的许可尚未单独声明，发布前需要补齐。
