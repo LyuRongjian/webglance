@@ -309,6 +309,8 @@ pwsh -File tools\bench_jit_page.ps1 -Runs 5
 
 页面计时约 **2.9x**，JS 计算约 **3.3x**；两种模式 `sum=299997299997`、`rows=600` 完全一致。进程总耗时包含自检固定泵事件，不能直接当作页面加载时间，所以上表只取页内计时。
 
+另用 `webglance.exe --html benchmarks\jit_page_load.html --dump ...` 做一次离屏整链路（含字体加载、解析、布局、导出 PNG）的墙钟对照：JIT 关 414 ms、默认 326 ms；这条口径里启动/字体成本占大头，所以倍率只有约 1.27x，但差值 88 ms 与页内差值 85 ms 对得上。
+
 ### 8.2 WAMR Fast JIT 的边界
 
 这次同时评估了 WAMR Fast JIT，结论是**当前 Windows 构建不能无损开启**：
