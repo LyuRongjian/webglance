@@ -1659,3 +1659,49 @@ WebKit/CEF/Ultralight 这类整引擎。
 `webglance-0.1.0-win64.zip` **14,325,469 字节（13.66 MB）**，
 SHA256 `9EEFD3BD54F70837AC2ED2BC75F17A4D36718BBD3D8E83827A5B6E5F3A849BA3`。
 包内 `dist/embed/webglance_embed_host.exe --selftest-frame` 复验通过。
+
+## 阶段50：iframe 边界收口
+
+本阶段没有新增第三方依赖。改动集中在 `src/page.h`、`src/page_litehtml.cpp`、
+`src/js_dom.h`、`src/js_dom.cpp` 与 `samples/embed_host/main.cpp`：
+
+- `page_options` 新增 `disable_scripts` / `sandbox_present` / `sandbox_flags`，让
+  sandbox 在建页时就生效，而不是等 `page_create_internal` 返回后再补；
+- `parse_sandbox_flags()` 解析 `allow-scripts` / `allow-same-origin` / `allow-forms` /
+  `allow-top-navigation(-by-user-activation)` / `allow-popups(-to-escape-sandbox)` /
+  `allow-modals` / `allow-pointer-lock`；
+- 无 `allow-scripts` 的子帧不建 JS 引擎；无 `allow-same-origin` 的子帧 origin 置
+  `"null"`、`opaque_origin=1`，父页 `contentDocument` 恒 `null`，`contentWindow.eval`
+  也返回 `undefined`；
+- `sync_iframes()` 每轮 DOM 重建后扫描：新增/移除 iframe 建/销毁子 page，改
+  `src`/`srcdoc`/`sandbox` 只换子 page，保留 `frame-id`；`load_iframes()` 保留为兼容包装；
+- 子帧滚动条 12px overlay：按 `doc->height()-viewport` 判断，支持轨道点击跳转和拖动，
+  父页在 `frame_at` 之前先命中滚动条；直接画和临时缓冲两条路径都已接；
+- `window.open` 返回统一 WindowProxy：`closed` / `close()` / `focus()` / `blur()` /
+  `postMessage()` / `location` / `opener`；sandbox 无 `allow-popups` 时返回 `null`；
+- 关键修复：`js_eval_global_capture` 保存/恢复 `g_engine`。之前一次
+  `contentWindow.eval` 会把全局指针留在子引擎，父页销毁时 SIGSEGV（`0xC0000005`）；
+- `page_mouse_down` 的左键判断统一为 button 0（Win32 `WM_LBUTTONDOWN` 映射），
+  之前写成 1 导致滚动条命中后仍落进子帧；
+- 几何取证：`eval_rect` 返回中心点，新增原始 `left/top/width/height` 断言。
+
+验收：
+- `--selftest-frame`：`frame-geom=ok raw=20 20 400 300`、`frame-rect=ok click=1
+  child-out=child-click`、`frame-input=ab`，退出 0；
+- `--selftest-frame-dynamic`：`dynamic-create=one`、`dynamic-srcdoc=two`、
+  `dynamic-remove=0|0`、`sandbox-opaque=null`、`sandbox-same-origin=same`、
+  `sandbox-no-scripts=`、`sandbox-allow-scripts=ran`、
+  `window-open-proxy=[object Object]|false`、`sandbox-no-popups=null`、
+  `frame-scroll-y=1000`，退出 0；
+- `--capture-url /frame-page`：父标题、子帧 420×200 浅蓝、`frame-child-body` 不退化；
+- `_s50_scroll.html` 抓图：300×200 子帧右侧 overlay 滚动条可见。
+
+边界：`allow-forms` / `allow-top-navigation` / `allow-modals` 只解析位，表单提交、
+top 导航、原生弹窗本身尚未实现；`window.open` 的真实窗口仍是独立进程，跨进程拿不到
+`closed` 信号，`opener`/跨窗口 `postMessage` 未接。
+
+体积：`webglance.exe` 15,253,006 字节、`webglance.dll` 14,235,150 字节；便携包
+`webglance-0.1.0-win64.zip` **14,334,594 字节（13.67 MB）**，
+SHA256 `F2308C30B37CBA95240BB6CB3406245C40474CBAF9D523544E3377447573422B`。
+包内 `dist/embed/webglance_embed_host.exe --selftest-frame` 与
+`--selftest-frame-dynamic` 复验通过。

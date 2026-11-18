@@ -408,6 +408,19 @@ onclick='document.getElementById(&quot;out&quot;).textContent=&quot;child-click&
         "Math.round(r.left)+' '+Math.round(r.top)+' '+Math.round(r.width)+' '+Math.round(r.height)",
         &left, &top);
 
+    /* 阶段50：eval_rect 内部会把 left/top 换成中心点，单独再取一次原始几何，
+     * 防止以后又把 220,170 误判成偏移。iframe CSS left/top=20，width/height=400/300。 */
+    char raw_rect[128] = {0};
+    char raw_err[128]  = {0};
+    webglance_eval(g_page,
+        "var r=document.getElementById('f1').getBoundingClientRect();"
+        "Math.round(r.left)+' '+Math.round(r.top)+' '+Math.round(r.width)+' '+Math.round(r.height)",
+        raw_rect, (int) sizeof(raw_rect), raw_err, (int) sizeof(raw_err));
+    int gl = 0, gt = 0, gw = 0, gh = 0;
+    std::sscanf(raw_rect, "%d %d %d %d", &gl, &gt, &gw, &gh);
+    int geom_ok = (gl == 20 && gt == 20 && gw == 400 && gh == 300);
+    std::printf("frame-geom=%s raw=%s\n", geom_ok ? "ok" : "FAIL", raw_rect);
+
     char cr[256]  = {0};
     char cerr[256] = {0};
     int  crc = webglance_eval(g_page,
@@ -435,7 +448,7 @@ onclick='document.getElementById(&quot;out&quot;).textContent=&quot;child-click&
         "d?d.getElementById('out').textContent:'no-doc'",
         text, (int) sizeof(text), err, (int) sizeof(err));
     std::printf("frame-rect=%s click=1 child-out=%s\n", rect_ok ? "ok" : "FAIL", rc == 0 ? text : err);
-    int ok = rect_ok && rc == 0 && std::strcmp(text, "child-click") == 0;
+    int ok = geom_ok && rect_ok && rc == 0 && std::strcmp(text, "child-click") == 0;
 
     /* 子帧输入：点 input（子帧本地 20,70，200×30），再发两个 WM_CHAR。 */
     char ivalue[256] = {0};
@@ -453,6 +466,185 @@ onclick='document.getElementById(&quot;out&quot;).textContent=&quot;child-click&
         std::printf("frame-input=%s\n", irc == 0 ? ivalue : err);
         ok = ok && irc == 0 && std::strcmp(ivalue, "ab") == 0;
     }
+
+    webglance_destroy(g_page);
+    g_page = nullptr;
+    DestroyWindow(parent);
+    return ok ? 0 : 5;
+}
+
+static int run_selftest_frame_dynamic(void)
+{
+    HWND parent = make_parent(1000, 700, 0);
+    if(!parent) return 2;
+    webglance_options opts;
+    std::memset(&opts, 0, sizeof(opts));
+    opts.width = 1000;
+    opts.height = 700;
+    opts.background = 0xFFFFFFFFu;
+    g_page = webglance_create(parent, &opts, on_event, nullptr);
+    if(!g_page)
+    {
+        DestroyWindow(parent);
+        return 3;
+    }
+    if(webglance_load_html(g_page, "<!doctype html><html><body><div id='host'>seed</div></body></html>", nullptr,
+                           "file:///C:/webglance/selftest-frame-dynamic.html") != 0)
+    {
+        webglance_destroy(g_page);
+        DestroyWindow(parent);
+        return 4;
+    }
+    auto tick_for = [](int ms) {
+        DWORD end = GetTickCount() + (DWORD) ms;
+        while(GetTickCount() < end)
+        {
+            webglance_tick(g_page, (double) GetTickCount64());
+            pump_for(5);
+        }
+    };
+    char out[512] = {0};
+    char err[256] = {0};
+    int  ok = 1;
+
+    /* 动态新增：srcdoc 子帧。 */
+    webglance_eval(g_page,
+        R"JS(var f=document.createElement('iframe');f.id='d1';f.setAttribute('width','300');
+        f.setAttribute('height','200');f.setAttribute('srcdoc','<body><div id="x">one</div></body>');
+        document.body.appendChild(f);'created')JS",
+        out, (int) sizeof(out), err, (int) sizeof(err));
+    tick_for(300);
+    webglance_eval(g_page,
+        "var f=document.getElementById('d1');var d=f&&f.contentDocument;"
+        "d?d.getElementById('x').textContent:'no-doc'", out, (int) sizeof(out), err, (int) sizeof(err));
+    std::printf("dynamic-create=%s\n", out);
+    ok = ok && std::strcmp(out, "one") == 0;
+
+    /* 动态改 srcdoc：同一个 iframe 记录保留，子 page 重载。 */
+    webglance_eval(g_page,
+        R"JS(var f=document.getElementById('d1');f.setAttribute('srcdoc','<body><div id="x">two</div></body>');'changed')JS",
+        out, (int) sizeof(out), err, (int) sizeof(err));
+    tick_for(300);
+    webglance_eval(g_page,
+        "var f=document.getElementById('d1');var d=f&&f.contentDocument;"
+        "d?d.getElementById('x').textContent:'no-doc'", out, (int) sizeof(out), err, (int) sizeof(err));
+    std::printf("dynamic-srcdoc=%s\n", out);
+    ok = ok && std::strcmp(out, "two") == 0;
+
+    /* 动态移除：子 page 销毁，window.length 回到 0。 */
+    webglance_eval(g_page, "document.getElementById('d1').remove();'removed'", out, (int) sizeof(out), err,
+                   (int) sizeof(err));
+    tick_for(300);
+    webglance_eval(g_page, "String(document.querySelectorAll('iframe').length)+'|'+String(window.length)", out,
+                   (int) sizeof(out), err, (int) sizeof(err));
+    std::printf("dynamic-remove=%s\n", out);
+    ok = ok && std::strcmp(out, "0|0") == 0;
+
+    /* sandbox 无 allow-same-origin：contentDocument 必须是 null；
+     * 带 allow-same-origin 时才可读。 */
+    webglance_eval(g_page,
+        R"JS(var f=document.createElement('iframe');f.id='s1';f.setAttribute('sandbox','allow-scripts');
+        f.setAttribute('srcdoc','<body><div id="x">opaque</div></body>');document.body.appendChild(f);'s1')JS",
+        out, (int) sizeof(out), err, (int) sizeof(err));
+    tick_for(250);
+    webglance_eval(g_page, "String(document.getElementById('s1').contentDocument)", out, (int) sizeof(out), err,
+                   (int) sizeof(err));
+    std::printf("sandbox-opaque=%s\n", out);
+    ok = ok && std::strcmp(out, "null") == 0;
+
+    webglance_eval(g_page,
+        R"JS(var f=document.createElement('iframe');f.id='s2';
+        f.setAttribute('sandbox','allow-scripts allow-same-origin');
+        f.setAttribute('srcdoc','<body><div id="x">same</div></body>');document.body.appendChild(f);'s2')JS",
+        out, (int) sizeof(out), err, (int) sizeof(err));
+    tick_for(250);
+    webglance_eval(g_page,
+        "var f=document.getElementById('s2');var d=f&&f.contentDocument;"
+        "d?d.getElementById('x').textContent:'no-doc'", out, (int) sizeof(out), err, (int) sizeof(err));
+    std::printf("sandbox-same-origin=%s\n", out);
+    ok = ok && std::strcmp(out, "same") == 0;
+
+    /* sandbox 脚本闸门：空 sandbox 的 <script> 不执行，allow-scripts 才执行。
+     * 子页不能读父 DOM，所以用 postMessage 把"我执行了"送回父页。 */
+    webglance_eval(g_page,
+        "window.__sb='';window.addEventListener('message',function(e){window.__sb=String(e.data);});'armed'",
+        out, (int) sizeof(out), err, (int) sizeof(err));
+    webglance_eval(g_page,
+        R"JS(var f=document.createElement('iframe');f.id='s3';f.setAttribute('sandbox','');
+        f.setAttribute('srcdoc','<body><script>parent.postMessage("ran","*")</script></body>');
+        document.body.appendChild(f);'s3')JS",
+        out, (int) sizeof(out), err, (int) sizeof(err));
+    tick_for(350);
+    webglance_eval(g_page, "String(window.__sb)", out, (int) sizeof(out), err, (int) sizeof(err));
+    std::printf("sandbox-no-scripts=%s\n", out);
+    ok = ok && std::strcmp(out, "") == 0;
+
+    webglance_eval(g_page,
+        R"JS(var f=document.createElement('iframe');f.id='s4';f.setAttribute('sandbox','allow-scripts');
+        f.setAttribute('srcdoc','<body><script>parent.postMessage("ran","*")</script></body>');
+        document.body.appendChild(f);'s4')JS",
+        out, (int) sizeof(out), err, (int) sizeof(err));
+    tick_for(350);
+    webglance_eval(g_page, "String(window.__sb)", out, (int) sizeof(out), err, (int) sizeof(err));
+    std::printf("sandbox-allow-scripts=%s\n", out);
+    ok = ok && std::strcmp(out, "ran") == 0;
+
+    /* window.open 的 WindowProxy：顶层页永不为 null；没有 allow-popups 的
+     * sandbox 子帧里必须为 null。 */
+    webglance_eval(g_page, "var p=window.open();String(p)+'|'+String(p&&p.closed)", out, (int) sizeof(out), err,
+                   (int) sizeof(err));
+    std::printf("window-open-proxy=%s\n", out);
+    ok = ok && std::strcmp(out, "[object Object]|false") == 0;
+
+    webglance_eval(g_page, "window.__sb='';'armed'", out, (int) sizeof(out), err, (int) sizeof(err));
+    webglance_eval(g_page,
+        R"JS(var f=document.createElement('iframe');f.id='s5';f.setAttribute('sandbox','allow-scripts');
+        f.setAttribute('srcdoc','<body><script>parent.postMessage(String(window.open()),"*")</script></body>');
+        document.body.appendChild(f);'s5')JS",
+        out, (int) sizeof(out), err, (int) sizeof(err));
+    tick_for(350);
+    webglance_eval(g_page, "String(window.__sb)", out, (int) sizeof(out), err, (int) sizeof(err));
+    std::printf("sandbox-no-popups=%s\n", out);
+    ok = ok && std::strcmp(out, "null") == 0;
+
+    /* 子帧独立滚动条：造一个 300x200 的 iframe，内容 1200px 高；
+     * 把父页鼠标按在 iframe 右侧 overlay 滚动条上拖到底，读子帧 scrollY。 */
+    webglance_eval(g_page,
+        R"JS(var f=document.createElement('iframe');f.id='fsc';f.setAttribute('width','300');
+        f.setAttribute('height','200');
+        f.setAttribute('srcdoc','<style>body{margin:0}div{height:1200px;background:#dde}</style><div></div>');
+        document.body.appendChild(f);'fsc')JS",
+        out, (int) sizeof(out), err, (int) sizeof(err));
+    tick_for(350);
+    char rect[256] = {0};
+    webglance_eval(g_page,
+        "var r=document.getElementById('fsc').getBoundingClientRect();"
+        "Math.round(r.left)+' '+Math.round(r.top)+' '+Math.round(r.width)+' '+Math.round(r.height)",
+        rect, (int) sizeof(rect), err, (int) sizeof(err));
+    int rx = 0, ry = 0, rw = 0, rh = 0;
+    std::sscanf(rect, "%d %d %d %d", &rx, &ry, &rw, &rh);
+    std::printf("frame-scroll-rect=%s\n", rect);
+    webglance_eval(g_page,
+        "var f=document.getElementById('fsc');"
+        "f.contentWindow.eval(\"String(document.documentElement.scrollHeight)+'|'+String(window.innerHeight)\")",
+        out, (int) sizeof(out), err, (int) sizeof(err));
+    std::printf("frame-scroll-doc=%s\n", out);
+    std::fflush(stdout);
+
+    HWND child = (HWND) webglance_hwnd(g_page);
+    int  bx = rx + rw - 6;
+    int  by = ry + 8;
+    SendMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(bx, by));
+    SendMessageW(child, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(bx, ry + rh - 6));
+    SendMessageW(child, WM_LBUTTONUP, 0, MAKELPARAM(bx, ry + rh - 6));
+    tick_for(250);
+    webglance_eval(g_page,
+        "var f=document.getElementById('fsc');f.contentWindow.eval('String(Math.round(window.scrollY))')", out,
+        (int) sizeof(out), err, (int) sizeof(err));
+    std::printf("frame-scroll-y=%s\n", out);
+    std::fflush(stdout);
+    int sy = std::atoi(out);
+    ok = ok && sy > 0;
 
     webglance_destroy(g_page);
     g_page = nullptr;
@@ -1007,6 +1199,11 @@ int main(int, char **)
     if(args.size() >= 2 && args[1] == "--selftest-frame")
     {
         return run_selftest_frame();
+    }
+
+    if(args.size() >= 2 && args[1] == "--selftest-frame-dynamic")
+    {
+        return run_selftest_frame_dynamic();
     }
 
     if(args.size() >= 3 && args[1] == "--selftest")

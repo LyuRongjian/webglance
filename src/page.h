@@ -34,6 +34,12 @@ typedef struct {
      * "unable to fetch source code"。NULL/空 = 退回 page_url（保持旧行为）。 */
     const char *document_url;
     int         doc_history_len;   /* 阶段35：本标签文档级历史条数（含本文档），0 = 未知 */
+    /* 阶段50：sandbox 无 allow-scripts 的子帧不建 JS 引擎，也不跑文档脚本。
+     * 父页/普通页面保持 0。 */
+    int         disable_scripts;
+    /* 阶段50：sandbox 在建页前传入，脚本执行时 allow-popups 等已经生效。 */
+    int         sandbox_present;
+    unsigned    sandbox_flags;
 } page_options;
 
 page_t *page_create(const char *html, int width, int height, const page_options *opts);

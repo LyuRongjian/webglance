@@ -42,8 +42,8 @@
 | `Intl` 的完整 CLDR 数据 | 多语言货币/日期/复数规则的精细本地化 | 只有轻量 shim：数字、日期、列表、相对时间、排序和复数的最常用路径；不加载 ICU/CLDR |
 | WebSocket | 实时通知、协作、IM、部分后台推送 | 已实现 ws/wss 文本/二进制/close；IXWebSocket 传输层默认协商 permessage-deflate，支持子协议列表 |
 | SRI / HTTP2 显式协商 | 现代 CDN、部分资源完整性校验 | SRI 已覆盖外链脚本与样式表（Windows BCrypt / 非 Windows BearSSL）；HTTP/2 显式协商未做，仍由 WinHTTP 自动协商 |
-| iframe | 嵌入页、部分后台微前端 | 已支持同源/跨域 `src`、`srcdoc`、独立子文档与裁剪合成；`contentWindow` / 同源 `contentDocument` 是轻量 JS 代理，跨域只允许 `postMessage`；尚无 sandbox 属性语义 |
-| `window.open` 无 WindowProxy/opener/postMessage | OAuth 弹窗、支付回跳、父子页面通信失效 | 独立进程窗口，`window.opener` 恒为 `null`；iframe 内的 `postMessage` 已双向可用 |
+| iframe | 嵌入页、部分后台微前端 | 已支持同源/跨域 `src`、`srcdoc`、sandbox（scripts/same-origin/popups）、动态增删与改 `src`/`srcdoc`、子帧独立滚动条；`contentWindow` / 同源 `contentDocument` 是轻量 JS 代理，跨域和 opaque sandbox 只允许 `postMessage`；`allow-forms` / `allow-top-navigation` / `allow-modals` 只解析位，行为未接 |
+| `window.open` WindowProxy | OAuth 弹窗、支付回跳、父子页面通信 | 返回统一 WindowProxy（`closed`/`close`/`focus`/`postMessage`/`location`）；真实窗口仍是独立进程，跨进程 `opener`/`closed` 信号与跨窗口 `postMessage` 未接；`window.opener` 仍为 `null` |
 | 无 WebGL / WebAudio / WebRTC / IndexedDB / Workers / Service Worker | 可视化、音视频、离线缓存、复杂前端不可用 | 未实现 |
 | `position: sticky`、部分阴影/滤镜/动画 | 滚动吸顶、视觉细节偏差 | 未支持或仅部分支持 |
 | 无完整 CDP | 远程调试、自动化测试、断点/堆快照不可用 | Eruda 只提供页内面板 |
@@ -55,7 +55,7 @@
 - Vue 3 / React 18 管理后台的登录、列表、表单、弹窗、路由；
 - ESM 构建产物、动态 import、fetch/XHR、302 跳转、cookie 登录态；
 - CSS 变量、flex/grid、常见表单控件、SVG 图标、Canvas 2D；
-- 同源 iframe 子文档、`contentWindow`/`contentDocument` 读取、跨帧 `postMessage`；
+- 同源 iframe 子文档、sandbox、动态增删 iframe、子帧滚动条、`contentWindow`/`contentDocument` 读取、跨帧 `postMessage`；
 - localStorage/sessionStorage 的读写和刷新后保持；
 - UTF-8、GBK、GB18030、Big5、Shift_JIS、windows-1252、UTF-16 页面与 gzip 响应；
 - 1000×700 与 1280×800 两种窗口口径。
@@ -71,8 +71,8 @@
 ### B 层：现代内容页 / 常见站点（尽快补齐）
 
 - `position: sticky`；滚动吸顶、阴影/滤镜、基础动画；
-- iframe 的 sandbox 语义、跨域 DOM 访问隔离；
-- 父子窗口消息（`window.open` 侧）。
+- `window.open` 的跨进程 `opener`/`closed` 信号、跨窗口 `postMessage`；
+- sandbox 的 `allow-forms`/`allow-top-navigation`/`allow-modals` 行为（依赖表单提交和原生弹窗本身落地）。
 
 ### C 层：明确后置
 

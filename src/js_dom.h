@@ -186,6 +186,9 @@ struct js_host
     int  (*parent_post)(void *user, const char *json, const char *target_origin);
     int  (*self_id)(void *user, char *out, int cap);
     int  (*has_parent)(void *user);
+    /* 阶段50：sandbox 没有 allow-popups 时 window.open 返回 null。
+     * 非 sandbox 页面/没提供钩子时按允许处理。 */
+    int  (*allow_popups)(void *user);
 };
 
 struct js_engine;

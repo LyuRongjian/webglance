@@ -4609,10 +4609,41 @@ JSValue js_ws_close_host(JSContext* ctx, JSValueConst, int argc, JSValueConst* a
 
 /* 阶段17 第四十九片：window.open。子窗口是独立进程；不返回可操作的
  * WindowProxy（没有跨进程句柄），成功返回 null，调用方靠页面自身状态判断。 */
+/* 用页面里的 shim 造 WindowProxy；shim 缺失时退回 null（不会影响主流程）。 */
+static JSValue make_popup_proxy(JSContext* ctx, const std::string& url)
+{
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue fn     = JS_GetPropertyStr(ctx, global, "__wgMakePopupWindow");
+    if(!JS_IsFunction(ctx, fn))
+    {
+        JS_FreeValue(ctx, fn);
+        JS_FreeValue(ctx, global);
+        return JS_NULL;
+    }
+    JSValue arg = JS_NewString(ctx, url.c_str());
+    JSValue ret = JS_Call(ctx, fn, global, 1, &arg);
+    JS_FreeValue(ctx, arg);
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, global);
+    return ret;
+}
+
 JSValue window_open(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     std::string url = argc > 0 ? js_to_string(ctx, argv[0]) : std::string();
-    if(url.empty() || url == "about:blank" || url[0] == '#') return JS_NULL;
+
+    /* 阶段50：sandbox 没有 allow-popups 时拒绝开窗，返回 null 与浏览器一致。 */
+    js_engine* engine = engine_for_ctx(ctx);
+    if(engine && engine->host && engine->host->allow_popups &&
+        !engine->host->allow_popups(engine->host->user))
+    {
+        return JS_NULL;
+    }
+
+    /* about:blank / 空 URL 也要给 WindowProxy（浏览器同样返回窗口对象），
+     * 只是不额外起独立窗口进程。 */
+    if(url.empty() || url == "about:blank" || url[0] == '#')
+        return make_popup_proxy(ctx, url.empty() ? "about:blank" : url);
 
     int w = 800, h = 600;
     /* 第三参数按浏览器顺序是 features；只认 "width=..,height=.."
@@ -4634,7 +4665,7 @@ JSValue window_open(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
         }
     }
     mini_ele_spawn_window(url.c_str(), w, h);
-    return JS_NULL;
+    return make_popup_proxy(ctx, url);
 }
 
 /* scrollTo / scrollBy：两种调用形态都收
@@ -11151,7 +11182,11 @@ static void install_web_api_shim(JSContext* ctx)
       postMessage: function (data, targetOrigin) {
         __wgFramePost(fid, __wgFrameJSON(data), targetOrigin == null ? '*' : String(targetOrigin));
       },
-      eval: function (code) { return __wgFrameEval(fid, String(code)); },
+      /* 跨域/opaque 子帧不暴露 eval —— 它等价于拿到对方整个 DOM。 */
+      eval: function (code) {
+        return __wgFrameSameOrigin(fid) ? __wgFrameEval(fid, String(code)) : undefined;
+      },
+      get title() { return __wgFrameSameOrigin(fid) ? __wgFrameRead(fid, 'document', 'title') : ''; },
       get parent() { return g; },
       get top() { return g.top; },
       get frames() { return []; },
@@ -11194,8 +11229,33 @@ static void install_web_api_shim(JSContext* ctx)
     });
   } catch (e) {}
 
+  /* 阶段50：window.open 返回稳定的 WindowProxy。真实窗口是独立进程，跨进程
+   * 拿不到 closed 信号；这里保证脚本层面 window.open(...) 永远不是 null，
+   * 常见用法（判空、window.open(...).focus()/close()/location=）不会抛错。 */
+  var __wgPopupSeq = 0;
+  function __wgMakePopupWindow(url) {
+    var id = ++__wgPopupSeq;
+    var loc = { href: String(url || 'about:blank'), origin: 'null' };
+    var p = {
+      __popupId: id,
+      closed: false,
+      close: function () { this.closed = true; },
+      focus: function () {},
+      blur: function () {},
+      postMessage: function () {},
+      get location() { return loc; },
+      set location(v) { loc.href = String(v); },
+      get document() { return null; },
+      get opener() { return g; },
+      get parent() { return g; },
+      get top() { return g; },
+      get frames() { return []; },
+      get length() { return 0; }
+    };
+    return p;
+  }
   g.__wgMakeFrameWindow = __wgMakeFrameWindow;
-  g.__wgMakeFrameDocument = __wgMakeFrameDocument;
+  g.__wgMakePopupWindow = __wgMakePopupWindow;  g.__wgMakeFrameDocument = __wgMakeFrameDocument;
   g.__wgDeliverFrameMessage = function (json, origin, sourceId) {
     var data;
     try { data = JSON.parse(json); } catch (e) { data = json; }
@@ -13132,6 +13192,7 @@ bool js_eval_global_capture(js_engine* engine, const char* code, size_t len, con
         if(err && err_cap > 0) std::snprintf(err, (size_t) err_cap, "empty script or engine");
         return false;
     }
+    js_engine* saved_engine = g_engine;
     g_engine       = engine;
     engine->dirty  = false;
     JSContext* ctx = engine->ctx;
@@ -13146,6 +13207,7 @@ bool js_eval_global_capture(js_engine* engine, const char* code, size_t len, con
             std::snprintf(err, (size_t) err_cap, "%s", detail.c_str());
         JS_FreeValue(ctx, exception);
         JS_FreeValue(ctx, result);
+        g_engine = saved_engine;
         return false;
     }
     if(out && out_cap > 0)
@@ -13159,6 +13221,7 @@ bool js_eval_global_capture(js_engine* engine, const char* code, size_t len, con
     }
     JS_FreeValue(ctx, result);
     drain_microtasks(engine);
+    g_engine = saved_engine;
     return true;
 }
 

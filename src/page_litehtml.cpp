@@ -1514,14 +1514,31 @@ class olive_container : public document_container
 } /* namespace */
 
 struct page;
+/* 阶段50：iframe sandbox 位。缺省（有 sandbox 属性但不带任何 allow-*）全部关闭；
+ * 没写 sandbox 属性时这些位不参与判断。 */
+enum
+{
+    kSandboxScripts    = 1u << 0,
+    kSandboxSameOrigin = 1u << 1,
+    kSandboxForms      = 1u << 2,
+    kSandboxTopNav     = 1u << 3,
+    kSandboxPopups     = 1u << 4,
+    kSandboxModals     = 1u << 5,
+    kSandboxPointer    = 1u << 6,
+};
+
 /* 阶段49：一个 iframe 的宿主记录。litehtml 只给矩形，这里持有子 page 与消息身份。 */
 struct embedded_frame
 {
     lxb_dom_node_t *node = nullptr;
     page           *child = nullptr; /* 子 page 由父 page own */
     std::string     id;
-    std::string     src;
+    std::string     src;        /* 已解析的绝对 URL；动态 src 用它比对 */
+    std::string     srcdoc;     /* srcdoc 原值；动态改它也要重载 */
     std::string     origin;
+    unsigned        sandbox_flags = 0; /* 阶段50：allow-* 位；0 且 present=1 表示全禁 */
+    int             sandbox_present = 0;
+    int             opaque_origin   = 0; /* sandbox 未 allow-same-origin：origin 按 "null" */
     int             failed = 0;
 };
 
@@ -1677,7 +1694,14 @@ struct page {
     embedded_frame *hover_frame = nullptr; /* 当前指针下的 iframe */
     embedded_frame *active_frame = nullptr; /* 当前键盘/输入/Caret 归属的 iframe */
     embedded_frame *down_frame = nullptr;   /* 按下发生在哪个 iframe（抬起/点击按它闭环） */
+    embedded_frame *scroll_frame = nullptr; /* 阶段50：正在拖哪个子帧的滚动条 */
+    int             scroll_grab  = 0;       /* 拖滚动条时，拇指内的抓取偏移 */
     std::vector<frame_message> inbox;       /* 待派发的 postMessage */
+    /* 阶段50：本页自身作为 iframe 时的 sandbox 状态。只影响本页能发起的动作
+     * （popups / modals / top navigation），渲染与输入不受影响。 */
+    int             sandbox_present = 0;
+    unsigned        sandbox_flags   = 0;
+    int             opaque_origin   = 0;
 };
 
 /* 阶段17 第四十片：当前活动页。js_dom 的 img naturalWidth 属性要用页面容器里的
@@ -1710,6 +1734,32 @@ static bool node_is_iframe(lxb_dom_node_t *node)
     size_t            len = 0;
     const lxb_char_t *tag = lxb_dom_element_local_name(lxb_dom_interface_element(node), &len);
     return tag && len == 6 && std::memcmp(tag, "iframe", 6) == 0;
+}
+
+/* 阶段50：sandbox 是"空格分隔的 allow-* 列表"。写了属性但没有 allow-scripts
+ * 就意味着脚本全禁；这与浏览器"空 sandbox 最严格"的语义一致。 */
+static unsigned parse_sandbox_flags(const std::string &s)
+{
+    unsigned flags = 0;
+    size_t   i     = 0;
+    while(i < s.size())
+    {
+        while(i < s.size() && std::isspace((unsigned char) s[i])) i++;
+        size_t j = i;
+        while(j < s.size() && !std::isspace((unsigned char) s[j])) j++;
+        std::string tok = s.substr(i, j - i);
+        for(char &c : tok) c = (char) std::tolower((unsigned char) c);
+        if(tok == "allow-scripts") flags |= kSandboxScripts;
+        else if(tok == "allow-same-origin") flags |= kSandboxSameOrigin;
+        else if(tok == "allow-forms") flags |= kSandboxForms;
+        else if(tok == "allow-top-navigation" || tok == "allow-top-navigation-by-user-activation")
+            flags |= kSandboxTopNav;
+        else if(tok == "allow-popups" || tok == "allow-popups-to-escape-sandbox") flags |= kSandboxPopups;
+        else if(tok == "allow-modals") flags |= kSandboxModals;
+        else if(tok == "allow-pointer-lock") flags |= kSandboxPointer;
+        i = j;
+    }
+    return flags;
 }
 
 /* http(s) → scheme://host[:port]；file → file://；其它给空串。
@@ -1896,17 +1946,189 @@ static void destroy_frames(page *p)
     {
         if(f && f->child)
         {
+            if(getenv("WEBGLANCE_DIAG"))
+            {
+                std::fprintf(stderr, "[iframe] 销毁 %s（depth=%d）\n", f->id.c_str(),
+                             f->child->frame_depth);
+                std::fflush(stderr);
+            }
             page_destroy_internal(f->child);
             f->child = nullptr;
         }
     }
     p->frames.clear();
     p->hover_frame = p->active_frame = p->down_frame = nullptr;
+    p->scroll_frame = nullptr;
+    p->scroll_grab  = 0;
 }
 
-/* 阶段49：扫描父页 DOM 里的 iframe，逐个建子 page。子 page 内部再递归扫描，
- * 这样多级嵌套也是同一套代码。深度/数量上限只防"页面自己套自己"失控。 */
-static void load_iframes(page *p)
+/* 阶段50：把"一个 iframe 节点 → 子 page"的创建/重载抽出来。动态新增、动态改
+ * src/srcdoc、sandbox 变化都走这里；已有 frame 记录时保留 id 与代理身份，
+ * 只换掉子 page（等价于浏览器里的子帧导航）。 */
+static embedded_frame *find_frame_node(page *p, lxb_dom_node_t *node)
+{
+    if(!p || !node) return nullptr;
+    for(auto &f : p->frames)
+        if(f && f->node == node) return f.get();
+    return nullptr;
+}
+
+static void destroy_frame_child(page *p, embedded_frame *f)
+{
+    if(!f) return;
+    if(f->child)
+    {
+        page_destroy_internal(f->child);
+        f->child = nullptr;
+    }
+    if(p)
+    {
+        if(p->hover_frame == f) p->hover_frame = nullptr;
+        if(p->active_frame == f) p->active_frame = nullptr;
+        if(p->down_frame == f) p->down_frame = nullptr;
+        if(p->scroll_frame == f) p->scroll_frame = nullptr;
+    }
+}
+
+static bool create_or_reload_frame(page *p, lxb_dom_node_t *node, embedded_frame *existing)
+{
+    if(!p || !node) return false;
+    std::string src    = frame_attr(node, "src");
+    std::string srcdoc = frame_attr(node, "srcdoc");
+    std::string sattr  = frame_attr(node, "sandbox");
+    bool        s_present = !frame_attr(node, "sandbox").empty() ||
+                            lxb_dom_element_has_attribute(lxb_dom_interface_element(node),
+                                                          reinterpret_cast<const lxb_char_t *>("sandbox"),
+                                                          7);
+    unsigned sflags = s_present ? parse_sandbox_flags(sattr) : 0;
+    std::string resolved = resolve_frame_url(p, src);
+    std::string id;
+    if(existing && !existing->id.empty())
+        id = existing->id;
+    else
+    {
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "frame-%p", (void *) node);
+        id = buf;
+    }
+
+    std::string body, final_url;
+    bool        loaded = load_frame_document(p, resolved, srcdoc, body, final_url);
+
+    std::string base_dir, request_base, document_url;
+    if(final_url.compare(0, 7, "http://") == 0 || final_url.compare(0, 8, "https://") == 0)
+    {
+        base_dir     = url_dir(final_url);
+        request_base = base_dir;
+        document_url = final_url;
+    }
+    else if(final_url.compare(0, 7, "file://") == 0)
+    {
+        std::string path = file_url_to_path(final_url);
+        base_dir         = url_dir(local_path_to_file_url(path));
+        base_dir         = file_url_to_path(base_dir);
+        document_url     = local_path_to_file_url(path);
+    }
+    else if(!srcdoc.empty() && p->cont)
+    {
+        base_dir     = p->cont->base_dir;
+        document_url = !p->document_url.empty() ? p->document_url : p->page_url;
+    }
+    else if(p->cont)
+    {
+        base_dir = p->cont->base_dir;
+    }
+
+    int iw = 300, ih = 150;
+    std::string ws = frame_attr(node, "width");
+    std::string hs = frame_attr(node, "height");
+    if(!ws.empty() && ws.back() != '%') iw = std::atoi(ws.c_str());
+    if(!hs.empty() && hs.back() != '%') ih = std::atoi(hs.c_str());
+    if(iw <= 0) iw = 300;
+    if(ih <= 0) ih = 150;
+
+    page_options opts{};
+    opts.font_family       = p->cont ? p->cont->font_family.c_str() : nullptr;
+    opts.default_font_size = p->cont ? p->cont->default_font_size : 16;
+    opts.background        = p->background;
+    opts.parser            = 1;
+    opts.base_dir          = base_dir.empty() ? nullptr : base_dir.c_str();
+    opts.request_base      = request_base.empty() ? nullptr : request_base.c_str();
+    opts.document_url      = document_url.empty() ? nullptr : document_url.c_str();
+    /* sandbox 没有 allow-scripts：连 JS 引擎都不建，脚本与事件回调都不存在。 */
+    opts.disable_scripts   = (s_present && !(sflags & kSandboxScripts)) ? 1 : 0;
+    opts.sandbox_present   = s_present ? 1 : 0;
+    opts.sandbox_flags     = sflags;
+
+    page *child = page_create_internal(body.c_str(), iw, ih, &opts, p, id.c_str(), p->frame_depth + 1);
+    if(!child)
+    {
+        std::fprintf(stderr, "[iframe] 子 page 创建失败：%s\n", resolved.c_str());
+        return false;
+    }
+    child->parent_page    = p;
+    child->frame_id       = id;
+    child->sandbox_present = s_present ? 1 : 0;
+    child->sandbox_flags   = sflags;
+    /* 没有 allow-same-origin 的 sandbox 子帧按 opaque origin 处理：父页不能读 DOM，
+     * postMessage 的 origin 是 "null"。有 allow-same-origin 才沿用真实 origin。 */
+    child->opaque_origin = (s_present && !(sflags & kSandboxSameOrigin)) ? 1 : 0;
+    if(child->opaque_origin) child->origin = "null";
+
+    if(existing)
+    {
+        destroy_frame_child(p, existing);
+        existing->child          = child;
+        existing->src            = resolved;
+        existing->srcdoc         = srcdoc;
+        existing->origin         = child->origin;
+        existing->sandbox_present = s_present ? 1 : 0;
+        existing->sandbox_flags   = sflags;
+        existing->opaque_origin   = child->opaque_origin;
+        existing->failed          = loaded ? 0 : 1;
+        std::fprintf(stderr, "[iframe] 子帧重载 %s：%s（%dx%d，depth=%d）\n", id.c_str(),
+                     resolved.c_str(), iw, ih, child->frame_depth);
+    }
+    else
+    {
+        std::unique_ptr<embedded_frame> f(new embedded_frame());
+        f->node            = node;
+        f->child           = child;
+        f->id              = id;
+        f->src             = resolved;
+        f->srcdoc          = srcdoc;
+        f->origin          = child->origin;
+        f->sandbox_present = s_present ? 1 : 0;
+        f->sandbox_flags   = sflags;
+        f->opaque_origin   = child->opaque_origin;
+        f->failed          = loaded ? 0 : 1;
+        p->frames.push_back(std::move(f));
+        std::fprintf(stderr, "[iframe] 子帧 %s：%s（%dx%d，depth=%d）\n", id.c_str(),
+                     resolved.c_str(), iw, ih, child->frame_depth);
+    }
+    return true;
+}
+
+static bool frame_descriptor_changed(page *p, lxb_dom_node_t *node, embedded_frame *f)
+{
+    if(!p || !node || !f) return false;
+    std::string src    = frame_attr(node, "src");
+    std::string srcdoc = frame_attr(node, "srcdoc");
+    std::string sattr  = frame_attr(node, "sandbox");
+    bool        s_present = lxb_dom_element_has_attribute(lxb_dom_interface_element(node),
+                                                         reinterpret_cast<const lxb_char_t *>("sandbox"), 7);
+    unsigned    sflags = s_present ? parse_sandbox_flags(sattr) : 0;
+    std::string resolved = resolve_frame_url(p, src);
+    return f->src != resolved || f->srcdoc != srcdoc || f->sandbox_present != (s_present ? 1 : 0) ||
+           f->sandbox_flags != sflags;
+}
+
+/* 阶段49/50：扫描父页 DOM 里的 iframe，按 DOM 现状同步子帧树：
+ *   - DOM 里还有、记录没有 → 新建；
+ *   - 记录还在、DOM 里没了 → 销毁并移除；
+ *   - src / srcdoc / sandbox 变了 → 重载子 page，保留 id。
+ * 这样 createElement/appendChild/removeChild/setAttribute 都能生效，不再只在首次载入时扫一次。 */
+static void sync_iframes(page *p)
 {
     if(!p || !p->lex) return;
 
@@ -1920,93 +2142,49 @@ static void load_iframes(page *p)
         if(node_is_iframe(node)) nodes.push_back(node);
         for(lxb_dom_node_t *c = node->first_child; c; c = c->next)
         {
-            /* iframe 的 fallback 子内容不是独立文档，不往里扫 */
             if(node_is_iframe(node)) continue;
             stack.push_back(c);
         }
     }
 
+    /* 先删掉已经脱离 DOM 的 frame（以及它整棵子 page）。 */
+    for(size_t i = 0; i < p->frames.size();)
+    {
+        embedded_frame *f = p->frames[i].get();
+        bool alive = false;
+        for(lxb_dom_node_t *n : nodes)
+            if(f && f->node == n) { alive = true; break; }
+        if(!alive)
+        {
+            destroy_frame_child(p, f);
+            p->frames.erase(p->frames.begin() + (std::ptrdiff_t) i);
+            continue;
+        }
+        ++i;
+    }
+
     const int kMaxFrames = 16;
     for(lxb_dom_node_t *node : nodes)
     {
+        embedded_frame *f = find_frame_node(p, node);
+        if(f)
+        {
+            if(frame_descriptor_changed(p, node, f)) create_or_reload_frame(p, node, f);
+            continue;
+        }
         if((int) p->frames.size() >= kMaxFrames)
         {
             std::fprintf(stderr, "[iframe] 单页超过 %d 个 iframe，忽略剩余\n", kMaxFrames);
             break;
         }
-        std::string src     = frame_attr(node, "src");
-        std::string srcdoc  = frame_attr(node, "srcdoc");
-        std::string id;
-        {
-            char buf[64];
-            std::snprintf(buf, sizeof buf, "frame-%p", (void *) node);
-            id = buf;
-        }
-        std::string resolved = resolve_frame_url(p, src);
-        std::string body, final_url;
-        bool        loaded = load_frame_document(p, resolved, srcdoc, body, final_url);
-
-        std::string base_dir, request_base, document_url;
-        if(final_url.compare(0, 7, "http://") == 0 || final_url.compare(0, 8, "https://") == 0)
-        {
-            base_dir     = url_dir(final_url);
-            request_base = base_dir;
-            document_url = final_url;
-        }
-        else if(final_url.compare(0, 7, "file://") == 0)
-        {
-            std::string path = file_url_to_path(final_url);
-            base_dir         = url_dir(local_path_to_file_url(path));
-            base_dir         = file_url_to_path(base_dir);
-            document_url     = local_path_to_file_url(path);
-        }
-        else if(!srcdoc.empty() && p->cont)
-        {
-            base_dir     = p->cont->base_dir;
-            document_url = !p->document_url.empty() ? p->document_url : p->page_url;
-        }
-        else if(p->cont)
-        {
-            base_dir = p->cont->base_dir;
-        }
-
-        page_options opts{};
-        opts.font_family       = p->cont ? p->cont->font_family.c_str() : nullptr;
-        opts.default_font_size = p->cont ? p->cont->default_font_size : 16;
-        opts.background        = p->background;
-        opts.parser            = 1;
-        opts.base_dir          = base_dir.empty() ? nullptr : base_dir.c_str();
-        opts.request_base      = request_base.empty() ? nullptr : request_base.c_str();
-        opts.document_url      = document_url.empty() ? nullptr : document_url.c_str();
-
-        int iw = 300, ih = 150;
-        std::string ws = frame_attr(node, "width");
-        std::string hs = frame_attr(node, "height");
-        if(!ws.empty() && ws.back() != '%') iw = std::atoi(ws.c_str());
-        if(!hs.empty() && hs.back() != '%') ih = std::atoi(hs.c_str());
-        if(iw <= 0) iw = 300;
-        if(ih <= 0) ih = 150;
-
-        page *child = page_create_internal(body.c_str(), iw, ih, &opts, p, id.c_str(), p->frame_depth + 1);
-        if(!child)
-        {
-            std::fprintf(stderr, "[iframe] 子 page 创建失败：%s\n", resolved.c_str());
-            continue;
-        }
-        child->parent_page = p;
-        child->frame_id    = id;
-
-        std::unique_ptr<embedded_frame> f(new embedded_frame());
-        f->node   = node;
-        f->child  = child;
-        f->id     = id;
-        f->src    = resolved;
-        f->origin = child->origin;
-        f->failed = loaded ? 0 : 1;
-        p->frames.push_back(std::move(f));
-        std::fprintf(stderr, "[iframe] 子帧 %s：%s（%dx%d，depth=%d）\n", id.c_str(),
-                     resolved.c_str(), iw, ih, child->frame_depth);
+        create_or_reload_frame(p, node, nullptr);
     }
+}
+
+/* 兼容旧调用点：首次建页时就是"同步一遍"。 */
+static void load_iframes(page *p)
+{
+    sync_iframes(p);
 }
 
 
@@ -2274,6 +2452,102 @@ static void dirty_frame(page *p, embedded_frame *f)
     dirty_union_view(p, b.x, y, b.x + b.w, y + b.h);
 }
 
+/* 阶段50：子帧自己的竖向滚动条。宽度 12px，盖在内容右侧（overlay 风格，和现代
+ * 移动 WebView 一致），不改变子页 viewport 宽度；拖动时按拇指比例算目标 scroll_y。 */
+static int frame_scrollbar_width(const embedded_frame *f)
+{
+    return f && f->child && host_scroll_max(f->child) > 0 ? 12 : 0;
+}
+
+static void frame_scrollbar_geom(page *p, embedded_frame *f, frame_box b, int *thumb_y, int *thumb_h)
+{
+    (void) p;
+    int maxs = (f && f->child) ? host_scroll_max(f->child) : 0;
+    if(maxs <= 0)
+    {
+        *thumb_y = *thumb_h = 0;
+        return;
+    }
+    int track_h = b.h;
+    int h       = (int) ((long long) track_h * track_h / (track_h + maxs));
+    if(h < 24) h = 24;
+    if(h > track_h) h = track_h;
+    int top = 0;
+    if(track_h > h && maxs > 0)
+        top = (int) ((long long) (f->child->scroll_y) * (track_h - h) / maxs);
+    if(top < 0) top = 0;
+    if(top > track_h - h) top = track_h - h;
+    *thumb_y = top; /* 轨道内相对位置 */
+    *thumb_h = h;
+}
+
+static void draw_frame_scrollbar(uint32_t *pixels, int stride_px, page *p, embedded_frame *f,
+                                 frame_box b, int ox, int oy)
+{
+    int sw = frame_scrollbar_width(f);
+    if(!pixels || sw <= 0) return;
+    int sx = ox + b.w - sw;
+    int sy = oy;
+    int ey = oy + b.h;
+    for(int y = sy; y < ey; y++)
+    {
+        uint32_t *row = pixels + (size_t) y * (size_t) stride_px + (size_t) sx;
+        for(int x = 0; x < sw; x++) row[x] = 0xFFE8E8E8u;
+    }
+    int ty = 0, th = 0;
+    frame_scrollbar_geom(p, f, b, &ty, &th);
+    for(int y = sy + ty; y < sy + ty + th; y++)
+    {
+        uint32_t *row = pixels + (size_t) y * (size_t) stride_px + (size_t) sx;
+        for(int x = 0; x < sw; x++) row[x] = 0xFF9A9A9Au;
+    }
+}
+
+/* 命中子帧滚动条时返回 frame，并给出指针在轨道内的局部 y。 */
+static embedded_frame *frame_scrollbar_at(page *p, int x, int y, int *local_y)
+{
+    if(!p) return nullptr;
+    for(auto &f : p->frames)
+    {
+        frame_box b;
+        if(!f || !frame_box_for(p, f.get(), b)) continue;
+        int sw = frame_scrollbar_width(f.get());
+        if(sw <= 0) continue;
+        int sy = b.y - p->scroll_y;
+        if(x >= b.x + b.w - sw && x < b.x + b.w && y >= sy && y < sy + b.h)
+        {
+            if(getenv("WEBGLANCE_DIAG"))
+                std::fprintf(stderr, "[diag] scrollbar hit %s x=%d y=%d box=%d,%d %dx%d sw=%d\n",
+                             f->id.c_str(), x, y, b.x, sy, b.w, b.h, sw);
+            if(local_y) *local_y = y - sy;
+            return f.get();
+        }
+    }
+    return nullptr;
+}
+
+/* 拖动时按"拇指位置 → 比例"算目标 scroll_y；点轨道空白则先把拇指中心跳到指针处。 */
+static int frame_scrollbar_drag_to(page *p, embedded_frame *f, int local_y, int grab)
+{
+    if(!p || !f || !f->child) return 0;
+    frame_box b;
+    if(!frame_box_for(p, f, b)) return 0;
+    int maxs = host_scroll_max(f->child);
+    if(maxs <= 0) return 0;
+    int ty = 0, th = 0;
+    frame_scrollbar_geom(p, f, b, &ty, &th);
+    int top = local_y - grab;
+    if(top < 0) top = 0;
+    if(top > b.h - th) top = b.h - th;
+    int target = (b.h > th) ? (int) ((long long) top * maxs / (b.h - th)) : 0;
+    int delta  = target - f->child->scroll_y;
+    if(delta == 0) return 0;
+    page_scroll(f->child, delta);
+    dirty_frame(p, f);
+    return 1;
+}
+
+
 /* 把子页画到父缓冲。完全可见且脏区覆盖整块时直接画进父缓冲（零拷贝）；
  * 否则先画到临时缓冲再按交集拷贝，保证部分滚出视口/局部脏区不越界。 */
 static void draw_frames(page *p, uint32_t *pixels, int width, int height, int stride_px,
@@ -2306,11 +2580,13 @@ static void draw_frames(page *p, uint32_t *pixels, int width, int height, int st
         {
             page_render(f->child, pixels + (size_t) sy * (size_t) stride_px + (size_t) sx, b.w, b.h,
                         stride_px);
+            draw_frame_scrollbar(pixels, stride_px, p, f.get(), b, sx, sy);
         }
         else
         {
             std::vector<uint32_t> tmp((size_t) b.w * (size_t) b.h, 0xFFFFFFFFu);
             page_render(f->child, tmp.data(), b.w, b.h, b.w);
+            draw_frame_scrollbar(tmp.data(), b.w, p, f.get(), b, 0, 0);
             int copy_w = ix1 - ix0;
             for(int row = iy0; row < iy1; row++)
             {
@@ -2645,6 +2921,8 @@ static int host_frame_same_origin(void *user, const char *frame_id)
     page *p = static_cast<page *>(user);
     embedded_frame *f = frame_by_id(p, frame_id);
     if(!f || !f->child) return 0;
+    /* sandbox 未 allow-same-origin：不管 URL 是否相同都按 opaque origin 隔离。 */
+    if(f->opaque_origin || f->child->opaque_origin) return 0;
     if(getenv("WEBGLANCE_DIAG"))
         std::fprintf(stderr, "[diag] frame same-origin %s parent=[%s] child=[%s]\n", frame_id,
                      p->origin.c_str(), f->child->origin.c_str());
@@ -2710,6 +2988,15 @@ static int host_has_parent(void *user)
 {
     page *p = static_cast<page *>(user);
     return (p && p->parent_page) ? 1 : 0;
+}
+
+/* 阶段50：sandbox 没写 allow-popups（或没写 allow-modals）时，对应动作直接拒绝。
+ * 非 sandbox 页面一律允许。 */
+static int host_allow_popups(void *user)
+{
+    page *p = static_cast<page *>(user);
+    if(!p || !p->sandbox_present) return 1;
+    return (p->sandbox_flags & kSandboxPopups) ? 1 : 0;
 }
 
 /* 阶段13 第二片：fetch 的取字节出入口。页面层只判断"这是不是 http(s)"，
@@ -2817,6 +3104,8 @@ static page *page_create_internal(const char *html, int width, int height, const
         if(opts->background != 0) p->background = opts->background;
         if(opts->initial_hash) p->initial_hash = opts->initial_hash;
         if(opts->doc_history_len > 0) p->doc_history_len = opts->doc_history_len;
+        p->sandbox_present = opts->sandbox_present ? 1 : 0;
+        p->sandbox_flags   = opts->sandbox_flags;
     }
     /* 脚本执行前就要能查图片尺寸（img.naturalWidth），所以活动页在选项落地后就登记。 */
     g_active_page = p;
@@ -2885,6 +3174,13 @@ static page *page_create_internal(const char *html, int width, int height, const
         p->origin = url_origin(doc_url);
         if(p->origin.empty() && parent)
             p->origin = parent->origin; /* srcdoc / about:blank 继承父 origin */
+        /* 阶段50：opaque sandbox 在脚本执行前就把 origin 定成 "null"，
+         * 否则首屏 <script> 里的 postMessage/window.open 会按真实 origin 放行。 */
+        if(p->sandbox_present && !(p->sandbox_flags & kSandboxSameOrigin))
+        {
+            p->opaque_origin = 1;
+            p->origin        = "null";
+        }
     }
 
     /* 兼容档：Element Plus / pure-admin 这类后台模板的布局容器依赖浏览器 flex 的
@@ -2979,7 +3275,7 @@ static page *page_create_internal(const char *html, int width, int height, const
 
     /* 阶段3/4：建 JS 引擎（运行时随页面常驻），跑内联 <script>。
      * DOM 改过就按改后的 DOM 整棵重建——litehtml 的重建渲染树入口是私有的。 */
-    if(p->lex)
+    if(p->lex && !(opts && opts->disable_scripts))
     {
         /* 阶段7/10：把滚动位置以回调的形式交给 JS（整页滚动 + 元素级容器滚动都走这里） */
         p->js_host.user            = p;
@@ -3026,6 +3322,7 @@ static page *page_create_internal(const char *html, int width, int height, const
         p->js_host.parent_post       = host_parent_post;
         p->js_host.self_id           = host_self_id;
         p->js_host.has_parent        = host_has_parent;
+        p->js_host.allow_popups      = host_allow_popups;
 
         p->js = mini_ele::js_engine_create(p->lex, width, height, &p->js_host);
         if(p->cont) p->cont->js = p->js; /* 阶段34：<a> 点击转给 JS 层 */
@@ -3071,16 +3368,22 @@ void page_destroy(page_t *p)
 static void page_destroy_internal(page *p)
 {
     if(!p) return;
+    const bool diag = getenv("WEBGLANCE_DIAG") != nullptr;
+    if(diag) { std::fprintf(stderr, "[destroy] begin %p depth=%d\n", (void *) p, p->frame_depth); std::fflush(stderr); }
     if(g_active_page == p) g_active_page = nullptr;
     /* 阶段49：先销毁子帧。子 page 的 parent_page 是裸指针，父 page 还活着时它才有效。 */
     destroy_frames(p);
+    if(diag) { std::fprintf(stderr, "[destroy] frames done %p\n", (void *) p); std::fflush(stderr); }
     /* 顺序要紧：先放 JS（监听器里的函数对象指向 context），再放文档与 DOM */
     mini_ele::js_engine_destroy(p->js); /* 里面已经顺手 canvas_forget_document（阶段14） */
+    if(diag) { std::fprintf(stderr, "[destroy] js done %p\n", (void *) p); std::fflush(stderr); }
     /* JS 建不起来（降级路径）时画布也可能存在过，这里再保险一次——按文档清是幂等的 */
     mini_ele::canvas_forget_document(p->lex);
     p->doc.reset();
     mini_ele::lexbor_free_document(p->lex);
+    if(diag) { std::fprintf(stderr, "[destroy] doc done %p\n", (void *) p); std::fflush(stderr); }
     delete p->cont;
+    if(diag) { std::fprintf(stderr, "[destroy] cont done %p\n", (void *) p); std::fflush(stderr); }
     delete p;
 }
 
@@ -3551,6 +3854,9 @@ static int rebuild_if_dirty(page *p)
      * 滚动不影响布局，所以 render 之后再夹不用重新排一次。 */
     p->doc->render((pixel_t) p->width);
     scroll_state_restore(p);
+    /* 阶段50：DOM 重建后同步子帧树——新增/删除 iframe、改 src/srcdoc/sandbox
+     * 都在这里落地；子帧结构不参与父页布局，所以放在 render 之后即可。 */
+    sync_iframes(p);
 
     int max_scroll = (int) p->doc->height() - p->height;
     if(max_scroll < 0) max_scroll = 0;
@@ -4087,6 +4393,30 @@ int page_mouse_down(page_t *p, int x, int y, int button)
 {
     if(!p || !p->doc) return 0;
 
+    /* 阶段50：先看是不是点在子帧滚动条上。命中就由父页接管拖动，不把事件
+     * 投给子页（子页根本不知道这条 overlay 滚动条的存在）。 */
+    int local_sy = 0;
+    embedded_frame *sb = frame_scrollbar_at(p, x, y, &local_sy);
+    if(sb && sb->child && button == 0)
+    {
+        frame_box b;
+        int ty = 0, th = 0;
+        if(frame_box_for(p, sb, b))
+        {
+            frame_scrollbar_geom(p, sb, b, &ty, &th);
+            if(local_sy >= ty && local_sy < ty + th)
+                p->scroll_grab = local_sy - ty;
+            else
+            {
+                p->scroll_grab = th / 2;
+                frame_scrollbar_drag_to(p, sb, local_sy, p->scroll_grab);
+            }
+        }
+        p->scroll_frame = sb;
+        p->down_frame   = nullptr;
+        return 1;
+    }
+
     int             lx = 0, ly = 0;
     embedded_frame *f = frame_at(p, x, y, &lx, &ly);
     if(f && f->child)
@@ -4140,6 +4470,10 @@ int page_mouse_down(page_t *p, int x, int y, int button)
 int page_mouse_down_clicks(page_t *p, int x, int y, int button, int clicks)
 {
     if(!p || !p->doc) return 0;
+    {
+        int local_sy = 0;
+        if(frame_scrollbar_at(p, x, y, &local_sy)) return page_mouse_down(p, x, y, button);
+    }
     int             lx = 0, ly = 0;
     embedded_frame *f = frame_at(p, x, y, &lx, &ly);
     if(f && f->child)
@@ -4190,6 +4524,15 @@ int page_mouse_down_clicks(page_t *p, int x, int y, int button, int clicks)
 int page_mouse_up(page_t *p, int x, int y, int button)
 {
     if(!p || !p->doc) return 0;
+
+    if(p->scroll_frame)
+    {
+        embedded_frame *f = p->scroll_frame;
+        p->scroll_frame = nullptr;
+        p->scroll_grab  = 0;
+        dirty_frame(p, f);
+        return 1;
+    }
 
     if(p->down_frame && p->down_frame->child)
     {
@@ -5097,6 +5440,12 @@ int page_caret_rect(page_t *p, int *x, int *y, int *w, int *h)
 int page_mouse_drag(page_t *p, int x, int y)
 {
     if(!p || !p->doc) return 0;
+    if(p->scroll_frame)
+    {
+        frame_box b;
+        if(!frame_box_for(p, p->scroll_frame, b)) return 0;
+        return frame_scrollbar_drag_to(p, p->scroll_frame, y - (b.y - p->scroll_y), p->scroll_grab);
+    }
     if(p->down_frame && p->down_frame->child)
     {
         frame_box b;
@@ -5458,6 +5807,13 @@ int page_tick(page_t *p, double now_ms)
              * 又触发了下一批微任务」也能落地，上限防止页面自激。 */
             for(int i = 0; i < 4 && rebuild_if_dirty(p); i++) need = 1;
             if(p->canvas_pending) need = 1;
+        }
+        else
+        {
+            /* 阶段50：宿主 `webglance_eval` 直接改 DOM 时 JS 侧脏标记已经立起来，
+             * 但这一刻不一定有定时器在跑，`js_tick` 可能返回 0。不能让动态增删
+             * iframe 等到下一次脚本活动才生效，所以这里再探一次；无脏标记时零成本。 */
+            if(rebuild_if_dirty(p)) need = 1;
         }
     }
 

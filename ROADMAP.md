@@ -68,7 +68,7 @@
 - ~~外部 `@font-face` 加载~~（已完成：内联/外部、ttf/otf/woff1/woff2、相对路径与 HTTP、按 URL 缓存）；
 - `position: sticky`；
 - `box-shadow` / `filter` / 基础 transition/animation；
-- ~~iframe 渲染与嵌入~~（已完成：阶段 49，同源/跨域 `src`、`srcdoc`、独立子文档、裁剪合成、事件转发、`postMessage`）；
+- ~~iframe 渲染与嵌入~~（已完成：阶段 49/50，同源/跨域 `src`、`srcdoc`、sandbox、动态增删、子帧滚动条、事件转发、`postMessage`）；
 - ~~WebSocket 客户端~~（已完成：ws/wss、文本/二进制/close、独立接收线程）；
 - 常用 DOM/几何 API 补齐（`createElementNS`、NodeList、getBoundingClientRect 边角）。
 
@@ -132,3 +132,16 @@
 - 多引擎事件派发收口：新增 `engine_for_ctx`，事件派发期间 `g_engine` 切到当前上下文，避免子帧 `dispatchEvent` 落到父引擎导致 SIGSEGV。
 
 验收：无 JS iframe 抓图、`--selftest-frame` 点击转发、HTML `postMessage` ping/pong 抓图、HTTP `/frame-page`、`/frame-srcdoc`、`/frame-post-page` 全部通过；`--selftest-input` / `--selftest-js` 不退化。
+
+## 阶段 10：iframe 边界收口（阶段 50）
+
+- `sandbox` 属性：解析 `allow-scripts` / `allow-same-origin` / `allow-forms` / `allow-top-navigation(-by-user-activation)` / `allow-popups(-to-escape-sandbox)` / `allow-modals` / `allow-pointer-lock`；无 `allow-scripts` 的子帧不建 JS 引擎；无 `allow-same-origin` 的子帧按 opaque origin 处理，`contentDocument` 恒为 `null`，`contentWindow.eval` 也不可用；
+- 动态 iframe：`rebuild_if_dirty` 后 `sync_iframes` 扫描 DOM，新增/移除节点建/销毁子 page，改 `src`/`srcdoc`/`sandbox` 只换子 page、保留 `frame-id` 与代理身份；`load_iframes` 保留为兼容包装；
+- 子帧独立滚动条：12px overlay，按 `doc->height() - viewport` 判断是否需要，支持轨道点击跳转和拖动；父页在 `frame_at` 之前先命中滚动条；
+- `window.open`：统一返回 WindowProxy（`closed` / `close()` / `focus()` / `blur()` / `postMessage()` / `location` / `opener`），sandbox 无 `allow-popups` 时返回 `null`；
+- 修复跨引擎求值：`js_eval_global_capture` 保存/恢复 `g_engine`，避免一次 `contentWindow.eval` 把全局指针留在子引擎、父页销毁时 SIGSEGV；
+- 修正 iframe 几何取证：`eval_rect` 返回的是中心点，新增原始 `left/top/width/height` 断言，确认 20,20/400×300 无需改宿主。
+
+验收：`--selftest-frame` 输出 `frame-geom=ok raw=20 20 400 300`；`--selftest-frame-dynamic` 输出 `dynamic-create=one`、`dynamic-srcdoc=two`、`dynamic-remove=0|0`、`sandbox-opaque=null`、`sandbox-same-origin=same`、`sandbox-no-scripts=`、`sandbox-allow-scripts=ran`、`window-open-proxy=[object Object]|false`、`sandbox-no-popups=null`、`frame-scroll-y=1000`；HTTP `/frame-page` 抓图不退化。
+
+边界：`allow-forms` / `allow-top-navigation` / `allow-modals` 只解析位，表单提交、top 导航和原生弹窗本身尚未实现；`window.open` 的真实窗口仍是独立进程，跨进程拿不到 `closed` 信号，`opener`/跨窗口 `postMessage` 未接。
