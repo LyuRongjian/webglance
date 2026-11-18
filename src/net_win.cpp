@@ -28,16 +28,12 @@
 
 #include <brotli/decode.h>
 #include <libdeflate.h>
+#include <zlib.h>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winhttp.h>
-
-/* puff.h 没有 extern "C" 守卫，但 puff.c 是按 C 编的，这里补上（与 font_face.cpp 同口径）。 */
-extern "C" {
-#include "puff.h"
-}
 #endif
 
 namespace
@@ -46,8 +42,65 @@ const int kMaxResponseBytes = 8 * 1024 * 1024; /* 单个响应体上限，防止
 const int kMaxFileBytes     = 8 * 1024 * 1024;
 const long long kMaxDownloadBytes = 512LL * 1024 * 1024; /* 流式下载上限，防无限写盘 */
 
-/* 阶段42：HTTP 响应的 gzip 解压。puff 是一次性裸 deflate 解压，gzip 的头、尾
- * （10 字节固定头 + 可选字段 + 8 字节 trailer）由这里剥掉；输出长度取 trailer 的 ISIZE。 */
+/* 阶段47：HTTP 响应的 gzip 解压改用 zlib 的 gzip 窗口（16 + MAX_WBITS）。
+ * zlib 已经在树里（IXWebSocket permessage-deflate 用同一份），不再维护
+ * puff 这套“剥 gzip 头 + 裸 inflate + 对 ISIZE”的手写路径。 */
+bool gunzip_body(const std::string &in, std::string &out, std::string &why)
+{
+    if(in.size() < 18)
+    {
+        why = "gzip 数据太短";
+        return false;
+    }
+    if((unsigned char) in[0] != 0x1F || (unsigned char) in[1] != 0x8B || (unsigned char) in[2] != 8)
+    {
+        why = "不是 gzip 流";
+        return false;
+    }
+
+    z_stream zs;
+    std::memset(&zs, 0, sizeof(zs));
+    if(inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK)
+    {
+        why = "zlib 初始化 gzip 解压失败";
+        return false;
+    }
+
+    zs.next_in  = (Bytef *) in.data();
+    zs.avail_in = (uInt) in.size();
+
+    std::string result;
+    result.reserve(std::min<size_t>(in.size() * 4, (size_t) kMaxResponseBytes));
+
+    unsigned char buf[16384];
+    int           rc = Z_OK;
+    while(rc == Z_OK)
+    {
+        zs.next_out  = buf;
+        zs.avail_out = (uInt) sizeof(buf);
+        rc           = inflate(&zs, Z_NO_FLUSH);
+        if(rc != Z_OK && rc != Z_STREAM_END) break;
+
+        size_t produced = sizeof(buf) - zs.avail_out;
+        if(result.size() + produced > (size_t) kMaxResponseBytes)
+        {
+            why = "解压后超过 8 MB 上限";
+            inflateEnd(&zs);
+            return false;
+        }
+        result.append((const char *) buf, produced);
+    }
+    inflateEnd(&zs);
+
+    if(rc != Z_STREAM_END)
+    {
+        why = "zlib gzip 解压失败";
+        return false;
+    }
+    out.swap(result);
+    return true;
+}
+
 std::string ascii_lower(const std::string &s)
 {
     std::string out = s;
@@ -104,69 +157,6 @@ bool request_has_header(const std::string &headers, const char *name)
         pos = eol + 1;
     }
     return false;
-}
-
-bool gunzip_body(const std::string &in, std::string &out, std::string &why)
-{
-    if(in.size() < 18)
-    {
-        why = "gzip 数据太短";
-        return false;
-    }
-    if((unsigned char) in[0] != 0x1F || (unsigned char) in[1] != 0x8B || (unsigned char) in[2] != 8)
-    {
-        why = "不是 gzip 流";
-        return false;
-    }
-
-    unsigned char flg = (unsigned char) in[3];
-    size_t        pos = 10; /* ID1 ID2 CM FLG MTIME(4) XFL OS */
-    if(flg & 0x04) /* FEXTRA */
-    {
-        if(pos + 2 > in.size()) { why = "FEXTRA 截断"; return false; }
-        unsigned xlen = ((unsigned) (unsigned char) in[pos] << 8) | (unsigned char) in[pos + 1];
-        pos += 2 + xlen;
-    }
-    if(flg & 0x08) /* FNAME */
-    {
-        while(pos < in.size() && in[pos] != 0) pos++;
-        pos++;
-    }
-    if(flg & 0x10) /* FCOMMENT */
-    {
-        while(pos < in.size() && in[pos] != 0) pos++;
-        pos++;
-    }
-    if(flg & 0x02) pos += 2; /* FHCRC */
-    if(pos + 8 > in.size())
-    {
-        why = "gzip 头/尾越界";
-        return false;
-    }
-
-    size_t payload = in.size() - 8 - pos;
-    unsigned long isize = (unsigned long) (unsigned char) in[in.size() - 4] |
-                          ((unsigned long) (unsigned char) in[in.size() - 3] << 8) |
-                          ((unsigned long) (unsigned char) in[in.size() - 2] << 16) |
-                          ((unsigned long) (unsigned char) in[in.size() - 1] << 24);
-    if(isize > (unsigned long) kMaxResponseBytes)
-    {
-        why = "解压后超过 8 MB 上限";
-        return false;
-    }
-
-    std::vector<unsigned char> dest(isize ? isize : 1);
-    unsigned long              dest_len = isize;
-    unsigned long              src_len  = (unsigned long) payload;
-    const unsigned char       *src      = (const unsigned char *) in.data() + pos;
-    int                        rc       = puff(dest.data(), &dest_len, src, &src_len);
-    if(rc != 0 || dest_len != isize)
-    {
-        why = "puff 解压失败";
-        return false;
-    }
-    out.assign((const char *) dest.data(), (size_t) dest_len);
-    return true;
 }
 
 /* deflate：优先按 zlib 头（CMF/FLG）解；失败再按裸 deflate 解。

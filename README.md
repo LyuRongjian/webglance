@@ -16,7 +16,7 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 - 宿主嵌入：`build\webglance.dll` + `include\webglance.h` + `webglance_embed_host.exe` 最小闭环已落地；子 HWND 渲染、加载、求值、缩放、事件回调都有自检与抓图证据。
 - 宿主导航：`webglance_navigate` 支持同步 HTTP/HTTPS、302 最终 URL、响应头/`<meta>` charset、gzip/deflate/br 和相对资源基准；`webglance_navigate_async` 把抓取放到后台线程，`webglance_is_loading` 查在途状态，`webglance_cancel_navigation` 做协作式取消。
 - 登录态：网络层与 `document.cookie` 共用一份 cookie jar，支持 `Domain` / `Path` / `Expires` / `Max-Age` / `Secure` / `HttpOnly` / `SameSite=Lax|Strict|None`；`Domain` 校验走 libpsl（拒绝 `com`、`com.cn`、`github.io` 这类公共后缀）；顶层导航、子资源与 `fetch` 都带 SameSite 上下文；302 逐跳写入并带出 cookie；服务端 Set-Cookie 与页面 JS 写入落盘到 `%LOCALAPPDATA%\webglance\cookies.dat`，重启进程仍保持。
-- 网络：GET 200 公开响应按 `Cache-Control: max-age` 做进程内 LRU 缓存；过期后发 `If-None-Match` / `If-Modified-Since`，304 复用正文；跨域 fetch/XHR 自动 OPTIONS 预检并校验 `Access-Control-Allow-Origin` / `-Methods` / `-Headers`；`Content-Encoding: deflate` 走 libdeflate，`gzip` 走 puff，`br` 走 Brotli。
+- 网络：GET 200 公开响应按 `Cache-Control: max-age` 做进程内 LRU 缓存；过期后发 `If-None-Match` / `If-Modified-Since`，304 复用正文；跨域 fetch/XHR 自动 OPTIONS 预检并校验 `Access-Control-Allow-Origin` / `-Methods` / `-Headers`；`Content-Encoding: deflate` 走 libdeflate，`gzip` 与 `br` 分别走 zlib 和 Brotli。
 - 资源完整性：外链 `<script>` 与 `<link rel=stylesheet>` 的 `integrity` 都校验；Windows 用 BCrypt/CNG，非 Windows 用内置 BearSSL 哈希，不引 TLS 栈。
 - WebSocket：`ws://` / `wss://`、文本/二进制/close，IXWebSocket 传输层（mbedTLS TLS + zlib），默认协商 `permessage-deflate`，支持子协议列表；`WEBGLANCE_TLS_CA_FILE` 可指定 Android 用的 CA PEM。
 - 三套自检：`--selftest-js`、`--selftest-ui`、`--selftest-tray`。

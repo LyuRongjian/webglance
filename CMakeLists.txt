@@ -217,7 +217,6 @@ set(WEBGLANCE_ENGINE_SOURCES
     src/tray_icon.c
     src/eruda_asset.cpp
     src/logsink.cpp
-    deps/puff/puff.c
 )
 
 add_library(webglance_engine OBJECT ${WEBGLANCE_ENGINE_SOURCES})
@@ -230,7 +229,6 @@ target_include_directories(webglance_engine PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/clay
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/canvas_ity
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/nanosvg
-    ${CMAKE_CURRENT_SOURCE_DIR}/deps/puff
 )
 if(WEBGLANCE_WAMR_GC)
     target_compile_definitions(webglance_engine PRIVATE WASM_ENABLE_GC=1)
@@ -239,7 +237,7 @@ endif()
 # object library 不参与最终链接，但编译期同样需要 litehtml/lexbor/quickjs/wamr/SDL3
 # 的 usage requirements（include 路径与宏）。这一行以前由 exe 的 target_link_libraries 代劳，
 # 抽库后必须显式补回来。
-target_link_libraries(webglance_engine PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket)
+target_link_libraries(webglance_engine PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic)
 
 add_executable(webglance
     src/main.c
@@ -257,7 +255,6 @@ target_include_directories(webglance PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/clay
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/canvas_ity
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/nanosvg
-    ${CMAKE_CURRENT_SOURCE_DIR}/deps/puff
 )
 
 # 阶段43：宿主 DLL。对外只有 include/webglance.h 里的 C ABI；内部仍是同一套 page_t。
@@ -279,12 +276,11 @@ target_include_directories(webglance_embed PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/clay
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/canvas_ity
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/nanosvg
-    ${CMAKE_CURRENT_SOURCE_DIR}/deps/puff
 )
 target_compile_definitions(webglance_embed PRIVATE WEBGLANCE_EMBED_EXPORTS)
 
-target_link_libraries(webglance PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket)
-target_link_libraries(webglance_embed PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket)
+target_link_libraries(webglance PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic)
+target_link_libraries(webglance_embed PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic)
 
 # 阶段43：最小宿主示例。它只 include include/webglance.h，用来证明 DLL + 子 HWND 路径。
 add_executable(webglance_embed_host samples/embed_host/main.cpp)

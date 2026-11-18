@@ -24,11 +24,7 @@
 #include <vector>
 
 #include <woff2/decode.h>
-
-/* puff.h 没有 extern "C" 守卫，但 puff.c 是按 C 编的，这里补上 */
-extern "C" {
-#include "puff.h"
-}
+#include <zlib.h>
 
 namespace {
 
@@ -266,7 +262,7 @@ uint32_t be32(const unsigned char *p)
     return ((uint32_t) p[0] << 24) | ((uint32_t) p[1] << 16) | ((uint32_t) p[2] << 8) | (uint32_t) p[3];
 }
 
-/* WOFF 1.0 → sfnt（把每张表的 zlib 流用 puff 解出来，再按 sfnt 目录重排）。
+/* WOFF 1.0 → sfnt（每张表的 zlib 流交给 zlib，再按 sfnt 目录重排）。
  * WOFF 结构：44 字节头 + numTables × 20 字节目录；compLength < origLength 的表是压缩的。 */
 bool woff_to_sfnt(const unsigned char *woff, size_t len, std::vector<unsigned char> &out)
 {
@@ -302,26 +298,13 @@ bool woff_to_sfnt(const unsigned char *woff, size_t len, std::vector<unsigned ch
         data[i].resize(orig_len);
         if(comp_len < orig_len)
         {
-            /* puff 只吃裸 deflate，zlib 的两字节头得自己剥掉。
-             * 剥之前先校验：CM 必须 8（deflate）、(CMF<<8|FLG) % 31 == 0、不许带预置字典。 */
-            const unsigned char *src     = woff + off;
-            size_t               src_len = comp_len;
-            if(src_len < 2 || (src[0] & 0x0F) != 8 || (((unsigned) src[0] << 8) + src[1]) % 31 != 0 ||
-               (src[1] & 0x20) != 0)
-            {
-                fprintf(stderr, "[font-face] woff 表 %08X 的 zlib 头不合法（%02X %02X）\n", tables[i].tag, src[0],
-                        src_len > 1 ? src[1] : 0);
-                return false;
-            }
-            src += 2;
-            src_len -= 2;
-
+            /* 阶段47：WOFF 表本身是完整的 zlib 流，直接用 zlib 的 uncompress，
+             * 不再手工剥两字节头喂 puff。 */
             unsigned long dest_len = orig_len;
-            unsigned long in_len   = (unsigned long) src_len;
-            int           rc       = puff(data[i].data(), &dest_len, src, &in_len);
-            if(rc < 0 || dest_len != orig_len)
+            int           rc       = uncompress(data[i].data(), &dest_len, woff + off, comp_len);
+            if(rc != Z_OK || dest_len != orig_len)
             {
-                fprintf(stderr, "[font-face] woff 表 %08X 解压失败（puff rc=%d，%lu/%u 字节）\n",
+                fprintf(stderr, "[font-face] woff 表 %08X 解压失败（zlib rc=%d，%lu/%u 字节）\n",
                         tables[i].tag, rc, dest_len, (unsigned) orig_len);
                 return false;
             }

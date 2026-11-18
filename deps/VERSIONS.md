@@ -21,7 +21,7 @@
 | SDL3 | `deps/SDL3/` | https://github.com/libsdl-org/SDL | submodule @ `fff6448f` | 2026-11-13 | Zlib；源码内置构建 |
 | WAMR | `deps/wamr/` | https://github.com/bytecodealliance/wasm-micro-runtime | submodule @ `25bd7eb6`（tag `WAMR-2.4.5`） | 2026-11-16 | Apache-2.0 WITH LLVM-exception；阶段19 接入、阶段20 扩展为解释器 + FAST_INTERP + REF_TYPES，阶段21 再开 SIMD（SIMDe）与 GC；构建选项与补丁见文末「阶段19」「阶段20」「阶段21」 |
 | SIMDe | `deps/simde/` | https://github.com/simd-everywhere/simde | v0.8.2（vendored，删 `.git`/测试/CI） | 2026-11-17 | MIT；只保留 `simde/` 头文件、`COPYING`、`README.md`（469 文件、8,577,938 字节）；WAMR Fast 解释器在 Windows 上的 SIMD 实现靠它 |
-| puff | `deps/puff/` | https://github.com/madler/zlib（`contrib/puff/`，raw.githubusercontent.com） | 2.3（21 Jan 2013，文件入库） | 2026-11-17 | zlib 许可（Mark Adler）；`puff.c` 37,891 字节 + `puff.h` 1,415 字节；阶段25 用来把 Eruda 图标字体的 WOFF1 `GSUB` 表 inflate 回 sfnt（只吃裸 deflate，zlib 头由 `font_face.cpp` 自己剥） |
+| ~~puff~~ | ~~`deps/puff/`~~ | ~~zlib `contrib/puff`~~ | 2.3（2026-11-17 入库，2026-11-18 移除） | 阶段25 曾用于 WOFF1 表解压、阶段42 曾用于 HTTP gzip；阶段47 统一改走已在树内的 zlib，`deps/puff` 不再随源码分发 |
 | woff2 | `deps/woff2/` | https://github.com/google/woff2 | `master`（2026-11-18 浅克隆，文件入库） | 2026-11-18 | MIT；只保留 decoder 需要的 `include/woff2/decode.h`、`output.h` 与 `src/{table_tags,variable_length,woff2_common,woff2_dec,woff2_out}` 及头文件；不引入 encoder、CLI、测试 |
 | Brotli | `deps/woff2/brotli/` | https://github.com/google/brotli | submodule `db24a98aed38a16de78cc05ca15cdd8dc2a0d92d`（文件入库） | 2026-11-18 | MIT；只保留 `c/include/brotli` + `c/common` + `c/dec`，不编 `c/enc`、CLI、测试；供 woff2 解码使用。裁剪后 `deps/woff2` 共 49 文件、898,415 字节 |
 | stb_truetype.h | `deps/stb/` | https://github.com/nothings/stb | `master`（文件入库） | 2026-11-13 | Public Domain |
@@ -32,7 +32,7 @@
 | BearSSL（哈希子集） | `deps/bearssl/` | https://github.com/bearssl/bearssl | 0.6（tarball，文件入库） | 2026-11-18 | MIT；只取 `sha2small.c` + `sha2big.c`（SHA-224/256/384/512），不引 TLS/网络栈；非 Windows 的 SRI 后端 |
 | IXWebSocket | `deps/ixwebsocket/` | https://github.com/machinezone/IXWebSocket | 12.1.0（tarball，文件入库） | 2026-11-18 | BSD-3-Clause；WebSocket 传输层，默认启用 `permessage-deflate`；客户端/服务端同源，无 Boost |
 | mbedTLS | `deps/mbedtls/` | https://github.com/Mbed-TLS/mbedtls | 3.6.2（tarball，文件入库） | 2026-11-18 | Apache-2.0；IXWebSocket 的 TLS 后端；`framework` 子模块另取 `mbedtls-framework` main |
-| zlib | `deps/zlib/` | https://github.com/madler/zlib | 1.4（tarball，文件入库） | 2026-11-18 | zlib 许可；IXWebSocket 的 permessage-deflate 压缩后端 |
+| zlib | `deps/zlib/` | https://github.com/madler/zlib | 1.4（tarball，文件入库） | 2026-11-18 | zlib 许可；IXWebSocket 的 permessage-deflate 压缩后端，阶段47 起也负责 HTTP gzip 与 WOFF1 表解压 |
 
 > 阶段4（鼠标事件 / 命中测试 / 滚动）**没有引入任何新依赖**：命中测试用 litehtml 现成的
 > `on_mouse_*` 与 `get_over_element()`，事件派发与冒泡在已接入的 QuickJS 里做，光标用 SDL 系统光标。
