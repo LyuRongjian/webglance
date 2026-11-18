@@ -202,7 +202,7 @@ add_subdirectory(cmake/wamr EXCLUDE_FROM_ALL)
 # --- QuickJS（阶段3：JS 引擎）---
 # 只用核心四个 .c：dtoa / libregexp / libunicode / quickjs。
 # 不编译 quickjs-libc.c（那是 qjs 命令行工具的标准库，页面脚本用不到），
-# 也不改它一行源码（规矩 R1）。
+# 阶段52 起按 R1.1 只允许 jit_js.h 钩子这一处例外；其余仍不改源码。
 add_library(quickjs STATIC
     deps/quickjs/dtoa.c
     deps/quickjs/libregexp.c
@@ -210,6 +210,9 @@ add_library(quickjs STATIC
     deps/quickjs/quickjs.c
 )
 target_include_directories(quickjs PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/deps/quickjs)
+# R1.1: quickjs.c includes exactly one project header (jit_js.h) for the JIT
+# frame hook.  This does not expose QuickJS private types to src/jit.
+target_include_directories(quickjs PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/jit)
 target_compile_definitions(quickjs PRIVATE _GNU_SOURCE WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0601)
 set_target_properties(quickjs PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 
@@ -254,6 +257,7 @@ set(WEBGLANCE_ENGINE_SOURCES
     src/jit/jit_common.cpp
     src/jit/jit_regex.cpp
     src/jit/jit_selector.cpp
+    src/jit/jit_js.cpp
     src/native_win.c
     src/canvas_host.cpp
     src/image_win.c

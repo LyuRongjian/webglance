@@ -1073,6 +1073,9 @@ int main(int argc, char **argv)
         } else if(strcmp(argv[i], "--selftest-js") == 0)
         {
             selftest_js = 1;
+#ifdef _WIN32
+            _putenv_s("WEBGLANCE_JIT_JS", "1");
+#endif
         } else if(strcmp(argv[i], "--selftest-tabs") == 0)
         {
             selftest_tabs = 1;
@@ -2867,6 +2870,22 @@ int main(int argc, char **argv)
             "ck('sel3', document.querySelectorAll('#z').length, 1);"
             "ck('sel4', document.querySelector('li.x.y').textContent, 'b');"
             "ck('sel5', document.querySelectorAll('div span').length, 0);" /* 组合子 → Lexbor 回退 */
+            /* 阶段52：数值/局部变量/循环子集交给 QuickJS baseline JIT。
+               jitLoop / jitCond / jitArith 必须被多次调用才会越过热度阈值；
+               jitBad 故意用字符串参数，验证 JIT 在运行时回退且结果仍由解释器给出。 */
+            "function jitLoop(n){var i=0,s=0;for(i=0;i<n;i=i+1){s=s+i;}return s;}"
+            "function jitCond(n){var i=0,s=0;while(i<n){if(i<5){s=s+i;}i=i+1;}return s;}"
+            "function jitArith(a,b,c){var t=a+b;t=t*c;t=t-a;return t;}"
+            "function jitBad(x){return x+1;}"
+            "function jitCalc(a,b){var x=a+b;x=x-b;x=x*2;x=x/2;x=x%5;x=x|0;x=x&7;x=x^3;x=x<<1;x=x>>1;x=x**2;return x;}"
+            "function jitCmp(a,b){var r=0;if(a<b){r=r+1;}if(a<=b){r=r+2;}if(a>b){r=r+4;}if(a>=b){r=r+8;}if(a===b){r=r+16;}if(a!==b){r=r+32;}return r;}"
+            "var jr=0,k=0;for(k=0;k<60;k=k+1){jr=jitLoop(10);}ck('js1', jr, 45);"
+            "var jc=0;for(k=0;k<60;k=k+1){jc=jitCond(10);}ck('js2', jc, 10);"
+            "var ja=0;for(k=0;k<60;k=k+1){ja=jitArith(1,2,3);}ck('js3', ja, 8);"
+            "var jb='';for(k=0;k<10;k=k+1){jb=jitBad('s');}ck('js4', jb, 's1');"
+            "var jx=0;for(k=0;k<60;k=k+1){jx=jitCalc(1,2);}ck('js5', jx, 4);"
+            "var jy=0;for(k=0;k<60;k=k+1){jy=jitCalc(5,2);}ck('js6', jy, 9);"
+            "var jz=0;for(k=0;k<60;k=k+1){jz=jitCmp(2,3);}ck('js7', jz, 35);"
             "document.getElementById('r').textContent=out.join('|');"
             "</script></body></html>";
 
@@ -2877,7 +2896,7 @@ int main(int argc, char **argv)
             return 1;
         }
         {
-            char jitout[512];
+            char jitout[1024];
             char jitstats[256];
             page_element_text(jitp, "r", jitout, sizeof(jitout));
             printf("[js-selftest] jit = %s\n", jitout);
@@ -2887,10 +2906,17 @@ int main(int argc, char **argv)
                      "字面量/锚点正则走 JIT 且结果正确");
             JS_CHECK(strstr(jitout, "sel1:ok") != NULL && strstr(jitout, "sel2:ok") != NULL,
                      "简单选择器（tag/class/id compound）走 JIT 且结果正确");
+            JS_CHECK(strstr(jitout, "js1:ok") != NULL && strstr(jitout, "js2:ok") != NULL &&
+                     strstr(jitout, "js3:ok") != NULL && strstr(jitout, "js4:ok") != NULL &&
+                     strstr(jitout, "js5:ok") != NULL && strstr(jitout, "js6:ok") != NULL &&
+                     strstr(jitout, "js7:ok") != NULL,
+                     "JS baseline JIT 的循环/条件/算术/位运算结果与解释器一致");
             JS_CHECK(wg_jit_hit_count(WG_JIT_REGEX) > 0 || !wg_jit_enabled(),
                      "正则 JIT 至少命中一次（不是全回退）");
             JS_CHECK(wg_jit_hit_count(WG_JIT_SELECTOR) > 0 || !wg_jit_enabled(),
                      "选择器 JIT 至少命中一次（不是全回退）");
+            JS_CHECK(wg_jit_hit_count(WG_JIT_JS) > 0 || !wg_jit_enabled(),
+                     "JS JIT 至少命中一次（不是全回退）");
         }
         page_destroy(jitp);
 

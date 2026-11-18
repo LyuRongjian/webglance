@@ -47,6 +47,10 @@
 #include "quickjs.h"
 #include "libregexp.h"
 #include "dtoa.h"
+/* Stage 52 / R1.1: the single QuickJS JIT hook.  Keeping this include and the
+   call site below as the whole vendored delta is deliberate; see
+   patch/quickjs-js-jit-hook.patch and deps/VERSIONS.md. */
+#include "jit_js.h"
 
 #if defined(EMSCRIPTEN) || defined(_MSC_VER)
 #define DIRECT_DISPATCH  0
@@ -18182,6 +18186,33 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     sf->prev_frame = rt->current_stack_frame;
     rt->current_stack_frame = sf;
     ctx = b->realm; /* set the current realm */
+
+    /* Stage 52 / R1.1: try the baseline JIT after the interpreter has fully
+       initialized this frame.  A successful run transfers its return value and
+       goes straight to done:, so close_var_refs() and local_buf cleanup stay
+       exactly as the interpreter does them.  A bail restores arg_buf/var_buf
+       before returning 0, so execution can restart from byte_code_buf. */
+    {
+        wg_js_jit_frame jit_frame;
+        jit_frame.context = ctx;
+        jit_frame.bytecode = b->byte_code_buf;
+        jit_frame.bytecode_len = b->byte_code_len;
+        jit_frame.cpool = b->cpool;
+        jit_frame.cpool_count = b->cpool_count;
+        jit_frame.arg_buf = arg_buf;
+        jit_frame.var_buf = var_buf;
+        jit_frame.arg_count = b->arg_count;
+        jit_frame.var_count = b->var_count;
+        jit_frame.stack_size = b->stack_size;
+        jit_frame.is_constructor = (flags & JS_CALL_FLAG_CONSTRUCTOR) != 0;
+        jit_frame.func_kind = b->func_kind;
+        jit_frame.var_ref_count = b->var_ref_count;
+        jit_frame.closure_var_count = b->closure_var_count;
+        if (wg_js_jit_try_run(&jit_frame, &ret_val))
+            goto done;
+        sp = stack_buf;
+        pc = b->byte_code_buf;
+    }
 
 #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_STEP
     if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_STEP))

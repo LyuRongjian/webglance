@@ -1757,7 +1757,33 @@ PCRE2 的 `regexJIT` 就用它；源码只有 `sljitLir.c` 与少量头文件，
 正则 JIT 只覆盖安全子集，不处理捕获组 / Unicode / ignorecase / multiline；选择器 JIT
 只加速 DOM API，没有 profiler 数据证明真实页面收益；缓存是整表清空，不是 LRU。
 
-体积：`webglance.exe` 15,446,542 字节、`webglance.dll` 14,425,614 字节；便携包
-`webglance-0.1.0-win64.zip` **14,516,575 字节（13.84 MB）**，
-SHA256 `3B39683C5AF184DB14B4637C0F017857FAAFB2997988C45CBC3948865B63C07F`。
+体积（阶段 52）：`webglance.exe` 15,490,062 字节、`webglance.dll` 14,468,110 字节；便携包
+`webglance-0.1.0-win64.zip` **14,548,226 字节（13.87 MB）**，
+SHA256 `42D3421C493EE6ED53032612F7B5161FD42B241D0EB17AF9C369FB705D6D6DF6`。
 包内已加入 `licenses/sljit-LICENSE.txt`。
+
+## 阶段 52 追加：QuickJS JS JIT 钩子（R1.1）
+
+QuickJS 仍是 `deps/quickjs/`、上游 `f265a18a`、MIT；只编 `dtoa.c / libregexp.c / libunicode.c / quickjs.c`。
+阶段 52 放宽 R1，只改 `deps/quickjs/quickjs.c` 一个文件，做一次单点钩子：
+
+- `JS_CallInternal` 完成 `sf / arg_buf / var_buf / stack_buf / sp / pc / ctx` 初始化之后、`restart:` 之前，
+  调用 `wg_js_jit_try_run(&frame, &ret_val)`；
+- 成功写 `ret_val` 并 `goto done`，复用 QuickJS 原有 `close_var_refs` 与 `local_buf..sp` 清理；
+- 未接管或回退时把 `sp / pc` 重置到帧起点，继续解释器。
+
+diff 已导出到 `patch/quickjs-js-jit-hook.patch`，可反向应用回退：
+
+```powershell
+git apply --reverse --check patch/quickjs-js-jit-hook.patch
+git apply --reverse patch/quickjs-js-jit-hook.patch
+```
+
+JS JIT 默认关闭，`WEBGLANCE_JIT_JS=1` 显式开启；`WEBGLANCE_JIT=0` 仍可关闭全部 JIT。
+`--selftest-js` 在进程内设置 `WEBGLANCE_JIT_JS=1`。
+
+阶段 52 实测：
+
+- `--selftest-js`：`regex=8/7/32 selector=3/5/0 js=6/355/62`，全部通过；
+- `WEBGLANCE_JIT=0`：`regex=0/0/40 selector=0/0/0 js=0/0/0`，全部通过；
+- 性能：同一 6M 次循环页，默认 `122 ms`，`WEBGLANCE_JIT_JS=1` 为 `318 ms`，因此默认不开启 JS JIT。

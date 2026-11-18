@@ -12,6 +12,19 @@
 - 理由：一旦侵入第三方源码，上游更新就断了，回归风险无限放大（LVGL 那条路的教训）。
 - 唯一例外：为编译通过的**最小补丁**（缺头文件、平台宏），必须以 `patch/` 目录单独存放并记录原因。
 
+### R1.1 QuickJS JS JIT 钩子例外（阶段52 追加）
+
+- 作废 R1 对 `deps/quickjs/quickjs.c` 的“零修改”适用范围，仅限 `JS_CallInternal`
+  帧初始化之后的**单个 JIT 入口钩子**与所需的一个 `#include "jit_js.h"`。
+- 钩子只允许发生在 `ctx = b->realm` 之后、`restart:` 之前；成功返回必须走原有
+  `done:`，异常、generator、构造器调用必须继续走原有解释器路径。
+- 除 `quickjs.c` 这一处外，`deps/quickjs` 其余文件仍然零修改；其他 `deps/` 组件
+  仍然完全适用 R1。
+- 该改动必须以 `patch/quickjs-js-jit-hook.patch` 单独存档，并在
+  `deps/VERSIONS.md` 记录 diff 范围、回退方式和上游 commit。
+- 理由：`JS_CallInternal` 是 `static`，公共 API 没有函数调用钩子；不侵入这一处
+  就无法可靠接管 JS 字节码。例外范围刻意压到单点，回退时只需反向应用这一份 patch。
+
 ## R2 C / C++ 边界只有一处
 
 - 主程序、渲染、事件循环全部保持**纯 C**。
@@ -21,7 +34,7 @@
 
 ### R2.1 JIT 适配层（阶段51 追加）
 
-- `src/jit/jit_common.cpp`、`jit_regex.cpp`、`jit_selector.cpp` 是 R2 的唯一新增例外，只为机器码生成、缓存与 QuickJS/Lexbor 的 C++ 适配而存在。
+- `src/jit/jit_common.cpp`、`jit_regex.cpp`、`jit_selector.cpp`、`jit_js.cpp` 是 R2 的唯一新增例外，只为机器码生成、缓存与 QuickJS/Lexbor 的 C++ 适配而存在。
 - 对 C 侧只暴露 `src/jit/jit_common.h` 的 `extern "C"` 函数；`jit_selector.h` 只允许 C++ 的 `js_dom.cpp` 包含，不得进 `.c`。
 - 这一层不得持有 `page_t`、不得进入主循环、不得把 C++ 类型放进公开 C ABI。
 - 新增理由：SLJIT 的调用和缓存需要 `std::mutex` / `std::string` / `std::unordered_map`，硬写成 C 会把适配代码变成手写哈希表；例外范围限定在 `src/jit/`。
