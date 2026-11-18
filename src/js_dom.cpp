@@ -166,6 +166,9 @@ struct js_engine
     std::unordered_map<lxb_dom_node_t*, JSValue> wrappers;
     /* 阶段17 第二片：<template> 元素 → 它的 content 片段（不挂进 DOM，见"节点"一节的说明） */
     std::unordered_map<lxb_dom_node_t*, lxb_dom_node_t*> fragments;
+    /* 阶段55：Lexbor 选择器解析结果缓存。JIT 不支持的选择器（如 :nth-child）
+       每次 query 都重新 parse 太贵；列表由 parser 的内存持有，引擎销毁时统一放掉。 */
+    std::unordered_map<std::string, lxb_css_selector_list_t*> selector_list_cache;
     /* 阶段14：节点 → 2D 上下文对象。`getContext('2d')` 两次必须交出**同一个**对象
      * （浏览器就是这样，页面里 `ctx === canvas.getContext('2d')` 的写法很常见）。 */
     std::unordered_map<lxb_dom_node_t*, JSValue> canvas_ctxs;
@@ -354,6 +357,9 @@ void mut_note_nodes(js_engine* e, lxb_dom_node_t* target, const std::vector<lxb_
                     const std::string* old_value, int kind = MUT_CHILD_LIST)
 {
     diag_bump(DIAG_MUT_NOTE);
+    /* 选择器索引/结果缓存按 DOM 代际失效；这里必须放在 observer early-return 之前，
+       否则没有 MutationObserver 的页面不会失效。 */
+    wg_jit_selector_note_mutation();
     if(!e || e->observers.empty() || !target) return;
 
     for(mut_observer* ob : e->observers)
@@ -3938,6 +3944,27 @@ static lxb_selectors_t* css_matcher_for(js_engine* engine)
     return matcher;
 }
 
+static lxb_css_selector_list_t* css_list_for(js_engine* engine, const std::string& selector)
+{
+    if(!engine || selector.empty()) return nullptr;
+    auto it = engine->selector_list_cache.find(selector);
+    if(it != engine->selector_list_cache.end()) return it->second;
+
+    lxb_css_parser_t* parser = css_parser_for(engine);
+    if(!parser) return nullptr;
+    lxb_css_selector_list_t* list =
+        lxb_css_selectors_parse(parser, (const lxb_char_t*) selector.c_str(), selector.size());
+    if(!list) return nullptr;
+
+    if(engine->selector_list_cache.size() >= 64)
+    {
+        for(auto& kv : engine->selector_list_cache) lxb_css_selector_list_destroy(kv.second);
+        engine->selector_list_cache.clear();
+    }
+    engine->selector_list_cache.emplace(selector, list);
+    return list;
+}
+
 struct css_hits
 {
     std::vector<lxb_dom_node_t*> nodes;
@@ -3960,16 +3987,15 @@ static std::vector<lxb_dom_node_t*> css_find(js_engine* engine, lxb_dom_node_t* 
     std::vector<lxb_dom_node_t*> out;
     if(!root || selector.empty()) return out;
 
-    /* 阶段51：`#id` / `.class` / `tag` / 它们的单个 compound 组合先走 SLJIT。
-     * 带组合子、属性、伪类的 selector 返回 false，原样落到 Lexbor。 */
+    /* 阶段51：完整选择器链先走 SLJIT；不支持/回退时再用 Lexbor。
+       阶段55：Lexbor 的选择器解析结果按 selector 文本缓存在引擎里，避免重复 parse。 */
     if(wg_jit_selector_try_find(root, selector, stop_after, out)) return out;
 
     lxb_css_parser_t*  parser  = css_parser_for(engine);
     lxb_selectors_t*   matcher = css_matcher_for(engine);
     if(!parser || !matcher) return out;
 
-    lxb_css_selector_list_t* list =
-        lxb_css_selectors_parse(parser, (const lxb_char_t*) selector.c_str(), selector.size());
+    lxb_css_selector_list_t* list = css_list_for(engine, selector);
     if(!list)
     {
         std::fprintf(stderr, "[js] 选择器解析失败：%s\n", selector.c_str());
@@ -3979,7 +4005,6 @@ static std::vector<lxb_dom_node_t*> css_find(js_engine* engine, lxb_dom_node_t* 
     css_hits hits;
     hits.stop_after = stop_after;
     lxb_status_t status = lxb_selectors_find(matcher, root, list, css_hits_cb, &hits);
-    lxb_css_selector_list_destroy(list);
     /* 匹配半路出错时不交半截结果：宁可"没找到"，也不给调用方一棵错树 */
     if(status == LXB_STATUS_OK || status == LXB_STATUS_STOP) out.swap(hits.nodes);
     return out;
@@ -3996,14 +4021,12 @@ static bool css_matches(js_engine* engine, lxb_dom_node_t* node, const std::stri
     lxb_selectors_t*  matcher = css_matcher_for(engine);
     if(!parser || !matcher) return false;
 
-    lxb_css_selector_list_t* list =
-        lxb_css_selectors_parse(parser, (const lxb_char_t*) selector.c_str(), selector.size());
+    lxb_css_selector_list_t* list = css_list_for(engine, selector);
     if(!list) return false;
 
     css_hits hits;
     hits.stop_after = 1;
     lxb_status_t status = lxb_selectors_match_node(matcher, node, list, css_hits_cb, &hits);
-    lxb_css_selector_list_destroy(list);
     /* 找到后回调返回 STOP 让引擎收手，所以 STOP 也算成功，不是错误 */
     return (status == LXB_STATUS_OK || status == LXB_STATUS_STOP) && !hits.nodes.empty();
 }
@@ -12960,7 +12983,10 @@ void js_engine_destroy(js_engine* engine)
     if(g_engine == engine) g_engine = nullptr;
 
     /* 阶段17 第四片：选择器 parser 先放掉（`lxb_css_parser_destroy` **不会**顺带销毁
-     * 选择器模块，所以必须单独调一次 `selectors_destroy`，顺序不能反）。 */
+     * 选择器模块，所以必须单独调一次 `selectors_destroy`，顺序不能反）。
+     * 阶段55：缓存里的 selector list 也由这个 parser 的内存分配，先逐条放掉。 */
+    for(auto& kv : engine->selector_list_cache) lxb_css_selector_list_destroy(kv.second);
+    engine->selector_list_cache.clear();
     if(engine->css_parser)
     {
         lxb_css_parser_t* parser = static_cast<lxb_css_parser_t*>(engine->css_parser);

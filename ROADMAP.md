@@ -185,3 +185,22 @@
 - `\s` 遇到 8-bit NBSP（0xA0）回退解释器，保持 JS 空白语义；不改 vendored `regexJIT.c`。
 
 验收：`--selftest-js` 新增 `re11`–`re27`，输出 `regex=27/25/2 selector=4/10/0 js=4/174/39`，全部通过；`WEBGLANCE_JIT=0` 输出 `regex=0/0/57 selector=0/0/0 js=0/0/0`，同一套断言全部通过；`webglance_embed_host.exe --selftest-frame` / `--selftest-frame-dynamic` / `--selftest-input` 全通过；`benchmarks/jit_regex_advanced_page.html` 5 次中位数：scan 375 → 7 ms（53.6x）、class 686 → 61 ms（11.3x）、i 184 → 11 ms（16.7x），合计 1245 → 79 ms（15.8x），`n=0 m=0 k=40 len=444000` 一致。
+
+## 阶段 14：CSS 选择器全量扩展（阶段 55）
+
+- `src/jit/jit_selector.cpp` 从“单 compound”重写为完整选择器引擎：
+  - 组合子：后代空格、`>`、`+`、`~`；顶层逗号选择器列表；
+  - compound：`tag` / `*` / `#id` / `.class` / 多 class；
+  - 属性：`[attr]`、`=`、`~=`、`|=`、`^=`、`$=`、`*=`，引号/裸值、`i` / `s` flag；
+  - 伪类：`:first-child`、`:last-child`、`:first-of-type`、`:last-of-type`、`:only-child`、`:only-of-type`、`:empty`、`:root`、`:not()`、`:is()`、`:where()`，逻辑伪类参数可为完整列表并嵌套（深度上限 8）。
+- 匹配改成右到左回溯：`>` 查 parent，后代查所有祖先，`+` 查最近前一个元素兄弟，`~` 遍历更早兄弟；递归深度上限 64。
+- 祖先 BloomFilter：128 bit，FNV-1a 哈希 tag/id/class token，后代回溯前先做“肯定不存在”快速否定。
+- compound 谓词：SLJIT 内联 `node->type`，tag/id/class 合并为一次 `wg_jit_sel_core(node, core_desc*)`；属性/伪类留在 C 侧。
+- document 级索引：id/tag/class → node*，懒构建；单链且最右 compound 有 id/tag/class 时先用候选集；DOM 代际失效。
+- 结果缓存：`querySelectorAll` 按 selector + root 缓存，仅 `stop_after==0`、结果 ≤ 8192 节点，上限 128 条。
+- Lexbor 回退解析缓存：`js_engine` 按 selector 文本缓存 `lxb_css_selector_list_t*`，上限 64 条，引擎销毁时统一释放。
+- 开关：`WEBGLANCE_JIT_SELECTOR=0` 单独关闭选择器 JIT；默认开启。
+
+验收：`--selftest-js` 新增 `sel12`–`sel29`，输出 `regex=27/25/2 selector=24/94/0 js=4/174/39`，全部通过；`WEBGLANCE_JIT=0` 同一套断言全部通过；`--selftest-ui`、`--selftest-tabs`、`--selftest-frame`、`--selftest-frame-dynamic`、`--selftest-input` 全部退出码 0。基准 `benchmarks/jit_selector_chain_page.html` 5 次中位数 91 → 24 ms（3.79x）；`jit_regex_selector_page.html` 选择器 44 → 26 ms（1.69x），正则 3423 → 2359 ms（1.45x）。
+
+边界：仍回退 Lexbor 的语法包括 `:nth-child()` / `:nth-of-type()`、状态类伪类、伪元素、CSS 转义和命名空间；选择器 JIT 只加速 DOM API，不改 litehtml 的样式解析与布局匹配。

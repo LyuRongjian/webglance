@@ -1830,3 +1830,26 @@ QuickJS 依赖不变：`deps/quickjs/`、上游 `f265a18a`、MIT；SLJIT 仍是
 - `WEBGLANCE_JIT=0`：`regex=0/0/57 selector=0/0/0 js=0/0/0`，全部通过；
 - 正则扩展 A/B（`benchmarks/jit_regex_advanced_page.html`，5 次中位数，444000 字节、全不命中）：scan 375 → 7 ms（53.6x）、class 686 → 61 ms（11.3x）、i 184 → 11 ms（16.7x），合计 1245 → 79 ms（15.8x）；`n=0 m=0 k=40 len=444000` 一致。
 - 体积（阶段 54）：`webglance.exe` 15,522,830 字节、`webglance.dll` 14,499,854 字节；便携包 14,577,227 字节（13.90 MB），SHA256 `7C18631166E8DFAE9532978DDB173595C3302ECF21AAA81D09723A806CA3EA99`。
+
+## 阶段 55 追加：CSS 选择器全量扩展
+
+第三方依赖不变：QuickJS 仍是 `deps/quickjs/`、上游 `f265a18a`、MIT；SLJIT 仍是
+`23d64b71b8f5fa51d774a01459770f7e1b68d371`、BSD-2-Clause；WAMR 仍是 Fast Interp，没有新增依赖。
+
+`src/jit/jit_selector.cpp`：
+
+- 解析器支持后代 / `>` / `+` / `~`、顶层逗号列表、tag / `*` / `#id` / `.class`、属性 `[attr]` 及 `= ~= |= ^= $= *=`、`i`/`s` flag；
+- 伪类支持 `:first-child` / `:last-child` / `:first-of-type` / `:last-of-type` / `:only-child` / `:only-of-type` / `:empty` / `:root` / `:not` / `:is` / `:where`，逻辑伪类可嵌套（深度上限 8）；
+- 匹配改为右到左回溯，递归深度上限 64；祖先 BloomFilter（128 bit，FNV-1a）做后代快速否定；
+- SLJIT compound 谓词内联 `node->type`，tag/id/class 合并为一次 `wg_jit_sel_core(node, core_desc*)`；
+- document 级 id/tag/class 索引懒构建，DOM 代际 `g_generation` 失效；`querySelectorAll` 结果缓存（selector + root，≤8192 节点，上限 128 条）；
+- 未支持语法回退 Lexbor，`js_engine` 按 selector 文本缓存 `lxb_css_selector_list_t*`（上限 64 条），引擎销毁时释放；
+- 开关 `WEBGLANCE_JIT_SELECTOR=0` 单独关闭，默认开启。
+
+阶段 55 实测：
+
+- `--selftest-js`：`regex=27/25/2 selector=24/94/0 js=4/174/39`，`sel1`–`sel29` 全部通过；
+- `WEBGLANCE_JIT=0`：同一套断言全部通过；
+- 选择器链 A/B（`benchmarks/jit_selector_chain_page.html`，5 次中位数）：91 → 24 ms，约 3.79x，`n=0 m=421250` 一致；
+- 正则/选择器同页 A/B（`benchmarks/jit_regex_selector_page.html`，5 次中位数）：正则 3423 → 2359 ms（1.45x），选择器 44 → 26 ms（1.69x），`n=240000 m=364000` 一致；
+- 体积（阶段 55）：`webglance.exe` 15,574,542 字节、`webglance.dll` 14,500,030 字节；便携包 14,628,953 字节（13.95 MB），SHA256 `9C75CA8168DE2BF3256319CD2BF87E4D37C1D44E194C32EA7AA1B63FEA1A0C81`。

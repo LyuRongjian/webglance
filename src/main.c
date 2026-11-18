@@ -2851,6 +2851,7 @@ int main(int argc, char **argv)
         static const char *k_jit_page =
             "<html><body style=\"margin:0\">"
             "<div id=\"r\">r</div>"
+            "<div id=\"e0\"></div>"
             "<ul><li class=\"x\" data-k=\"1\">a</li><li class=\"x y\">b</li><li id=\"z\">c</li></ul>"
             "<ul id=\"u2\"><li class=\"q\">d<ul><li class=\"q\">e</li></ul></li><li class=\"q\">f</li></ul>"
             "<script>"
@@ -2887,14 +2888,39 @@ int main(int argc, char **argv)
             "ck('sel2', document.querySelectorAll('li.x.y').length, 1);"
             "ck('sel3', document.querySelectorAll('#z').length, 1);"
             "ck('sel4', document.querySelector('li.x.y').textContent, 'b');"
-            "ck('sel5', document.querySelectorAll('div span').length, 0);" /* 组合子 → Lexbor 回退 */
+            "ck('sel5', document.querySelectorAll('div span').length, 0);" /* 组合子链 */
             "ck('sel6', document.querySelector('li.q').matches('li.q'), true);"
             "var qs=document.querySelectorAll('li.q');"
             "ck('sel7', qs.length, 3);"                  /* 指针式先序：嵌套节点不能漏/重 */
             "ck('sel8', qs[0].textContent, 'de');"       /* document order：父在子前 */
             "ck('sel9', qs[1].textContent, 'e');"
-            "ck('sel10', document.querySelectorAll('#u2 li').length, 3);" /* 组合子 → Lexbor */
+            "ck('sel10', document.querySelectorAll('#u2 li').length, 3);"
             "ck('sel11', qs[2].textContent, 'f');"
+            /* 阶段55：组合子、属性、伪类、选择器列表、索引/结果缓存。 */
+            "ck('sel12', document.querySelectorAll('ul > li').length, 6);"
+            "ck('sel13', document.querySelectorAll('ul li').length, 6);"
+            "ck('sel14', document.querySelectorAll('li + li').length, 3);"
+            "ck('sel15', document.querySelectorAll('li ~ li').length, 3);"
+            "ck('sel16', document.querySelectorAll('[data-k=\"1\"]').length, 1);"
+            "ck('sel17', document.querySelectorAll('ul li:first-child').length, 3);"
+            "ck('sel18', document.querySelectorAll('li:not(.x)').length, 4);"
+            "ck('sel19', document.querySelectorAll(':is(#z, .y)').length, 2);"
+            "ck('sel20', document.querySelectorAll('li.x, #z').length, 3);"
+            "ck('sel21', document.querySelector('#z').matches('ul li'), true);"
+            "ck('sel22', document.querySelectorAll('li.q ul li').length, 1);"
+            "ck('sel24', document.querySelectorAll('li:nth-child(2)').length, 2);" /* Lexbor 解析缓存 */
+            "ck('sel25', document.querySelectorAll('li:last-child').length, 3);"
+            "ck('sel26', document.querySelectorAll('[class^=\"x\"]').length, 2);"
+            "ck('sel27', document.querySelectorAll('li[data-k]').length, 1);"
+            "ck('sel28', document.querySelectorAll('div:empty').length, 1);"
+            "ck('sel29', document.querySelectorAll(':root').length, 1);"
+            "var cache1=document.querySelectorAll('ul li').length;"
+            "var extra=document.createElement('li'); extra.className='x';"
+            "document.querySelector('#u2').appendChild(extra);"
+            "var cache2=document.querySelectorAll('ul li').length;"
+            "extra.parentNode.removeChild(extra);"
+            "var cache3=document.querySelectorAll('ul li').length;"
+            "ck('sel23', cache1 + '|' + cache2 + '|' + cache3, '6|7|6');"
             /* 阶段52：数值/局部变量/循环子集交给 QuickJS baseline JIT。
                jitLoop / jitCond / jitArith 必须被多次调用才会越过热度阈值；
                jitBad 故意用字符串参数，验证 JIT 在运行时回退且结果仍由解释器给出。 */
@@ -2930,15 +2956,17 @@ int main(int argc, char **argv)
             JS_CHECK(strstr(jitout, "re1:ok") != NULL && strstr(jitout, "re3:ok") != NULL,
                      "字面量/锚点正则走 JIT 且结果正确");
             JS_CHECK(strstr(jitout, "sel1:ok") != NULL && strstr(jitout, "sel2:ok") != NULL,
-                     "简单选择器（tag/class/id compound）走 JIT 且结果正确");
+                     "选择器 JIT（组合子/属性/伪类/缓存）走 JIT 且结果正确");
             JS_CHECK(strstr(jitout, "js1:ok") != NULL && strstr(jitout, "js2:ok") != NULL &&
                      strstr(jitout, "js3:ok") != NULL && strstr(jitout, "js4:ok") != NULL &&
                      strstr(jitout, "js5:ok") != NULL && strstr(jitout, "js6:ok") != NULL &&
                      strstr(jitout, "js7:ok") != NULL,
                      "JS baseline JIT 的循环/条件/算术/位运算结果与解释器一致");
+            const char *selenv = getenv("WEBGLANCE_JIT_SELECTOR");
+            bool selector_off = selenv && selenv[0] == '0' && selenv[1] == '\0';
             JS_CHECK(wg_jit_hit_count(WG_JIT_REGEX) > 0 || !wg_jit_enabled(),
                      "正则 JIT 至少命中一次（不是全回退）");
-            JS_CHECK(wg_jit_hit_count(WG_JIT_SELECTOR) > 0 || !wg_jit_enabled(),
+            JS_CHECK(wg_jit_hit_count(WG_JIT_SELECTOR) > 0 || !wg_jit_enabled() || selector_off,
                      "选择器 JIT 至少命中一次（不是全回退）");
             JS_CHECK(wg_jit_hit_count(WG_JIT_JS) > 0 || !wg_jit_enabled(),
                      "JS JIT 至少命中一次（不是全回退）");

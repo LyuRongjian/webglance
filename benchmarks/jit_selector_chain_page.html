@@ -1,0 +1,51 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>jit-selector-chain-wait</title>
+<script>window.__t0 = Date.now();</script>
+</head>
+<body>
+<div id="out">running</div>
+<div id="host"></div>
+<script>
+/* 600 行，每行两个 span：组合子、兄弟、属性、伪类都能命中真实结构。
+   选择器 JIT 打开时，tag/id/class 索引会先给出候选集，再右到左匹配。 */
+var host = document.getElementById('host');
+for (var i = 0; i < 600; i = i + 1) {
+  var row = document.createElement('div');
+  row.className = (i % 2 === 0) ? 'x' : 'y';
+  row.id = 'n' + i;
+  row.setAttribute('data-k', (i % 2 === 0) ? '1' : '0');
+  for (var j = 0; j < 2; j = j + 1) {
+    var item = document.createElement('span');
+    item.className = 'item';
+    item.textContent = 'row-' + i + '-' + j;
+    row.appendChild(item);
+  }
+  host.appendChild(row);
+}
+
+var q = function (s) { return document.querySelectorAll(s); };
+var t2 = Date.now();
+var m = 0;
+for (var a = 0; a < 200; a = a + 1) m = m + q('.x').length;
+for (var b = 0; b < 1000; b = b + 1) if (document.querySelector('#n' + (b % 600))) m = m + 1;
+for (var c = 0; c < 100; c = c + 1) m = m + q('div').length;
+for (var d = 0; d < 100; d = d + 1) m = m + q('div.x > span.item').length;
+for (var e = 0; e < 100; e = e + 1) m = m + q('div.x span.item').length;
+for (var f = 0; f < 100; f = f + 1) m = m + q('div.x + div').length;
+for (var g = 0; g < 100; g = g + 1) m = m + q('div.x ~ div').length;
+for (var h = 0; h < 100; h = h + 1) m = m + q('[data-k="1"]').length;
+for (var k = 0; k < 50; k = k + 1) m = m + q('div:not(.x)').length;
+for (var l = 0; l < 50; l = l + 1) m = m + q('div span:first-child').length;
+for (var n = 0; n < 50; n = n + 1) m = m + q('div.x, #n1').length;
+var t3 = Date.now();
+
+document.title = 'regex-ms=0|selector-ms=' + (t3 - t2) +
+                 '|total-ms=' + (Date.now() - window.__t0) + '|n=0|m=' + m;
+document.getElementById('out').textContent = document.title;
+console.log('[bench] ' + document.title);
+</script>
+</body>
+</html>

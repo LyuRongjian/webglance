@@ -149,8 +149,9 @@ WebAssembly（WAMR 解释器，validate/compile/instantiate、
 导出函数/内存、函数导入、SIMD、GC）；原生桥 webglance（兼容 miniEle 别名；openFile/saveFile/readFile/
 download/notify/openExternal/platform/version、窗口控制、window.open 一窗一进程）。
 JIT：共用 SLJIT，默认开启正则安全子集（阶段 54 扩到 ASCII \d/\w/\s、ASCII i 和字面量前缀预过滤）、
-简单 CSS 选择器和 QuickJS JS 非装箱数值 tier；WEBGLANCE_JIT_JS=0 可单独关闭 JS JIT，
-6M 次纯数值循环约 16-20 ms（解释器 122-128 ms）。
+完整 CSS 选择器（阶段 55 组合子/属性/伪类/列表 + 右到左匹配 + Bloom 祖先过滤 + 文档索引/缓存）和
+QuickJS JS 非装箱数值 tier；WEBGLANCE_JIT_JS=0 可单独关闭 JS JIT，WEBGLANCE_JIT_SELECTOR=0 可单独关闭选择器 JIT，
+6M 次纯数值循环约 16-20 ms（解释器 122-128 ms），选择器链基准约 91→24 ms（3.79x）。
 
 DevTools：F12 打开 Eruda 3.4.3 面板（console / elements / network / resources /
 sources / info / snippets / settings）。面板随页面一起跑，可看 DOM 树、console 日志、

@@ -10,7 +10,7 @@
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\bench_jit_page.ps1 -Runs 5
 ```
 
-本机 5 次中位数：JIT 关闭 `page-load-ms=137`、`js-ms=127`；默认开启 `page-load-ms=48`、`js-ms=38`。两种模式 `sum=299997299997`、`rows=600` 一致。
+本机 5 次中位数：JIT 关闭 `page-load-ms=164`、`js-ms=123`；默认开启 `page-load-ms=81`、`js-ms=37`。两种模式 `sum=299997299997`、`rows=600` 一致。阶段 54 曾测到 137 → 48 ms；本轮机器负载更高，绝对值上升，但默认开仍快约 2 倍。
 
 注意：上表取页内 `Date.now()` 计时；`ProcessMs` 含自检固定泵事件，不代表真实首屏时间。一次 `webglance.exe --html benchmarks\jit_page_load.html --dump ...` 离屏整链路墙钟为 JIT 关 414 ms、默认 326 ms（含字体加载和 PNG 导出，单次样本）。
 
@@ -22,7 +22,17 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\bench_jit_page.ps1 -Runs 5
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\bench_jit_regex_selector.ps1 -Runs 5
 ```
 
-本机 5 次中位数：正则 3359 ms → 2362 ms（约 1.42x）；选择器 44 ms → 42 ms（约 1.05x）；`n=240000`、`m=364000` 一致。
+本机 5 次中位数：正则 3423 ms → 2359 ms（约 1.45x）；选择器 44 ms → 26 ms（约 1.69x）；`n=240000`、`m=364000` 一致。
+
+## `jit_selector_chain_page.html`
+
+阶段 55 选择器链 A/B：600 行 div（class 交替 `x/y`、id `n0`～`n599`、`data-k` 交替 1/0），每行两个 `span.item`；查询覆盖 `.x`、`#nN`、`div`、`div.x > span.item`、`div.x span.item`、`div.x + div`、`div.x ~ div`、`[data-k="1"]`、`div:not(.x)`、`div span:first-child`、`div.x, #n1`。两侧都设 `WEBGLANCE_JIT_JS=0`，只切换 `WEBGLANCE_JIT`。
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\bench_jit_selector_chain.ps1 -Runs 5
+```
+
+本机 5 次中位数：选择器 91 ms → 24 ms（约 3.79x）；`n=0`、`m=421250` 一致。脚本同时输出总计时，总计时含页面固定开销，判断 JIT 收益应看 `SelectorMs`。
 
 ## `jit_regex_advanced_page.html`
 

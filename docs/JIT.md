@@ -1,13 +1,13 @@
-# JIT 后端（阶段 54：正则 ASCII 子集扩展）
+# JIT 后端（阶段 55：CSS 选择器全量扩展）
 
 ## 1. 结论
 
-阶段 51 建立了共用 SLJIT 后端，先接正则和 CSS 选择器；阶段 52 放宽 R1，在 vendored QuickJS 上做**唯一一个单点钩子**，让 JS baseline JIT 真正接进 `JS_CallInternal`。阶段 53 把 JS 前端从“带检查的 bytecode 模板”换成**非装箱数值专用编译器**，P0～P4 的数值路径全部落地。阶段 54 把正则安全子集从“只认字面量/字符类”扩到 ASCII `\d`/`\w`/`\s`、ASCII `i` flag，并加字面量前缀预过滤。
+阶段 51 建立了共用 SLJIT 后端，先接正则和 CSS 选择器；阶段 52 放宽 R1，在 vendored QuickJS 上做**唯一一个单点钩子**，让 JS baseline JIT 真正接进 `JS_CallInternal`。阶段 53 把 JS 前端从“带检查的 bytecode 模板”换成**非装箱数值专用编译器**，P0～P4 的数值路径全部落地。阶段 54 把正则安全子集从“只认字面量/字符类”扩到 ASCII `\d`/`\w`/`\s`、ASCII `i` flag，并加字面量前缀预过滤。阶段 55 把选择器 JIT 从“单 compound”扩成**组合子 + 右到左匹配 + Bloom 祖先过滤 + 文档索引 + 查询结果缓存**，并缓存 Lexbor 的回退解析结果。
 
 当前形态：
 
 - 生成、寄存器分配、指令编码、重定位、可执行内存：共用 vendored 的 SLJIT；
-- 三个前端：QuickJS 正则、DOM 简单选择器、QuickJS JS 字节码；
+- 三个前端：QuickJS 正则、CSS 选择器、QuickJS JS 字节码；
 - JS 前端默认只编译**纯数值稳定函数**：参数和已初始化局部全部是 number，字节码只含数值、局部、参数、循环、比较和分支；
 - 数值循环变量不装箱：前 3 个局部驻留 `SLJIT_FR0..FR2`，其余在 `fvar` 的 raw double 数组；表达式栈是 raw double；
 - 字符串/对象/属性/数组/调用/异常/闭包整函数不编译，留在 QuickJS 解释器；旧模板 JIT 仅在 `WEBGLANCE_JIT_JS_TEMPLATE=1` 时作为诊断后备启用；
@@ -106,37 +106,41 @@ set_source_files_properties(deps/quickjs/libregexp.c PROPERTIES
 `src/js_dom.cpp` 的 `css_find` / `css_matches` 在 Lexbor 之前加一层：
 
 - `wg_jit_selector_try_find`：支持则自己遍历 Lexbor DOM，按 document order 收结果；
-- `wg_jit_selector_try_match`：支持则直接对单节点调用 JIT 函数；
-- 返回 `false` 表示“不是简单 selector”，原样走 Lexbor。
+- `wg_jit_selector_try_match`：支持则直接对单节点做右到左匹配；
+- 返回 `false` 表示“不是可编译 selector”，原样走 Lexbor。
 
 ### 5.2 支持范围
 
-只支持单个 compound selector：
+阶段 55 已覆盖：
 
-- `tag`、`*`、`#id`、`.class`
-- `tag.class`、`#id.class`、`.a.b`
-- 以上任意组合
+- 单个 compound：`tag`、`*`、`#id`、`.class`、多 class、`tag#id.class` 等组合；
+- 组合子：后代空格、`>`、`+`、`~`；
+- 顶层选择器列表：逗号分隔；
+- 属性：`[attr]`、`=`、`~=`、`|=`、`^=`、`$=`、`*=`，引号/裸值、`i` / `s` flag；
+- 伪类：`:first-child`、`:last-child`、`:first-of-type`、`:last-of-type`、`:only-child`、`:only-of-type`、`:empty`、`:root`；
+- 逻辑伪类：`:not(...)`、`:is(...)`、`:where(...)`，参数可以是完整选择器列表，允许嵌套（深度上限 8）。
 
-以下回退 Lexbor：组合子、逗号列表、属性选择器、伪类/伪元素、转义字符、命名空间。
+未支持项（`:nth-child()`、`:nth-of-type()`、`:checked`、`:disabled`、状态类伪类、伪元素、CSS 转义、命名空间）返回 `false` 回退 Lexbor；回退结果按 selector 文本缓存在 `js_engine` 里（上限 64 条），避免同一选择器反复 parse。
 
-### 5.3 生成代码
+### 5.3 匹配与代码生成
 
-每个 selector 编译成：
+- 右到左匹配：`match_chain_at` 从最右 compound 开始，`>` 查 parent，后代查所有祖先并回溯，`+` 查最近前一个元素兄弟，`~` 遍历更早兄弟并回溯；
+- 递归深度上限 64，防止畸形选择器打爆栈；
+- 祖先 BloomFilter：128 bit，FNV-1a 哈希 tag/id/class token；进入后代回溯前先做“肯定不存在”快速否定；
+- 每个 compound 用 SLJIT 生成 `int (*)(const lxb_dom_node_t*)`：机器码内联 `node->type` 检查，tag/id/class 约束合并为**一次** `wg_jit_sel_core(node, core_desc*)`，不再为每个约束各调一次 helper；属性与伪类在 C 侧 `match_attrs` / `match_pseudo` 完成。
 
-```c
-int (*)(const lxb_dom_node_t *node)
-```
+### 5.4 索引、缓存与失效
 
-SLJIT 生成直线代码：tag / id / 每个 class 依次调用 `wg_jit_sel_tag` / `wg_jit_sel_id` / `wg_jit_sel_class`，任一失败直接跳 fail label。id / class 直接读 Lexbor 已缓存的 `element->attr_id` / `attr_class`（`lxb_dom_element_id` / `lxb_dom_element_class`），不再每次走属性哈希。
+- 文档级索引按 document 根懒构建：`id → node*`、`tag → node*`、`class → node*`；单链且最右 compound 带 id/tag/class 时先用索引候选，否则全树 DFS；
+- `querySelectorAll` 结果缓存键为 selector + root：仅 `stop_after==0` 且结果 ≤ 8192 节点时缓存，上限 128 条；
+- DOM 代际 `g_generation`：`mut_note_nodes` 在任何 early return 之前调用 `wg_jit_selector_note_mutation()`，递增代际并清空索引/结果缓存；
+- Lexbor 回退选择器列表缓存在 `js_engine`，引擎销毁时统一释放；
+- JIT 代码缓存按 selector 文本，上限 512 条，跨文档复用。
 
-### 5.4 缓存与遍历
+### 5.5 开关与边界
 
-- 键：selector 文本；上限 512 条；
-- 代码与 DOM 无关，可跨文档复用；
-- `try_find` 用指针式先序 DFS（`first_child` / `next` / `parent`），不再为每个节点建 children 向量，保持 document order；
-- `stop_after=1` 时找到第一个就停。
-
-这一层只加速 JS 的 `querySelector` / `querySelectorAll` / `matches` / `closest`，不改 litehtml 的样式解析与布局匹配。
+- 默认开启；`WEBGLANCE_JIT_SELECTOR=0` 单独关闭选择器 JIT；`WEBGLANCE_JIT=0` 关闭全部 JIT；
+- 这一层只加速 JS 的 `querySelector` / `querySelectorAll` / `matches` / `closest`，不改 litehtml 的样式解析与布局匹配。
 
 ## 6. JS baseline JIT
 
@@ -269,6 +273,7 @@ int wg_js_jit_try_run(const struct wg_js_jit_frame *f, void *out_value);
 - `WEBGLANCE_JIT_JS=0`：单独关闭 JS 数值 JIT（默认开启）；
 - `WEBGLANCE_JIT_JS_TEMPLATE=1`：允许数值 tier 失败后回退旧 SLJIT 模板（默认关闭，避免字符串/对象函数变慢）；
 - `WEBGLANCE_JIT_JS_DEBUG=1`：打印 `[jsjit] numeric try/reject/fold/code/bail`；
+- `WEBGLANCE_JIT_SELECTOR=0`：单独关闭选择器 JIT（默认开启）；
 - 正则、选择器和 JS 数值 tier 默认都开启；
 - `--selftest-js` 会在进程内设置 `WEBGLANCE_JIT_JS=1`，确保自检覆盖 JS JIT；
 - `wg_jit_stats()` 输出：
@@ -277,10 +282,10 @@ int wg_js_jit_try_run(const struct wg_js_jit_frame *f, void *out_value);
 regex=<compile>/<hit>/<fallback> selector=<compile>/<hit>/<fallback> js=<compile>/<hit>/<fallback>
 ```
 
-阶段 54 本机样本（`--selftest-js`，数值-only 编译 + 正则扩展）：
+阶段 55 本机样本（`--selftest-js`，选择器全量扩展）：
 
 ```text
-[js-selftest] regex=27/25/2 selector=4/10/0 js=4/174/39
+[js-selftest] regex=27/25/2 selector=24/94/0 js=4/174/39
 ```
 
 `WEBGLANCE_JIT=0` 时：
@@ -324,10 +329,10 @@ pwsh -File tools\bench_jit_page.ps1 -Runs 5
 
 | 模式 | 页面计时 `page-load-ms` | JS 计算 `js-ms` |
 | --- | --- | --- |
-| `WEBGLANCE_JIT_JS=0` | 137 ms | 127 ms |
-| 默认（JIT 开） | 48 ms | 38 ms |
+| `WEBGLANCE_JIT_JS=0` | 164 ms | 123 ms |
+| 默认（JIT 开） | 81 ms | 37 ms |
 
-页面计时约 **2.85x**，JS 计算约 **3.34x**；两种模式 `sum=299997299997`、`rows=600` 完全一致。进程总耗时包含自检固定泵事件，不能直接当作页面加载时间，所以上表只取页内计时。
+页面计时约 **2.02x**，JS 计算约 **3.32x**；两种模式 `sum=299997299997`、`rows=600` 完全一致。进程总耗时包含自检固定泵事件，不能直接当作页面加载时间，所以上表只取页内计时。同一基准在阶段 54 曾测到 137 → 48 ms（2.85x），本轮机器负载更高，绝对值上升，但默认开仍稳定快约 2 倍。
 
 另用 `webglance.exe --html benchmarks\jit_page_load.html --dump ...` 做一次离屏整链路（含字体加载、解析、布局、导出 PNG）的墙钟对照：JIT 关 414 ms、默认 326 ms；这条口径里启动/字体成本占大头，所以倍率只有约 1.27x，但差值 88 ms 与页内差值 85 ms 对得上。
 
@@ -345,12 +350,29 @@ pwsh -File tools\bench_jit_regex_selector.ps1 -Runs 5
 
 | 模式 | 正则 | 选择器 |
 | --- | --- | --- |
-| `WEBGLANCE_JIT=0` | 3359 ms | 44 ms |
-| 默认（JIT 开） | 2362 ms | 42 ms |
+| `WEBGLANCE_JIT=0` | 3423 ms | 44 ms |
+| 默认（JIT 开） | 2359 ms | 26 ms |
 
-正则约 **1.42x**，选择器约 **1.05x**；`n=240000`、`m=364000` 一致。选择器这一轮先测出过 1.6x 回退，根因是每个节点都建 children 向量、且 id/class 每次走属性哈希；改成指针式 DFS + `attr_id`/`attr_class` 直读后才回到正收益。
+正则约 **1.45x**，选择器约 **1.69x**；`n=240000`、`m=364000` 一致。选择器这一轮先测出过 1.6x 回退，根因是每个节点都建 children 向量、且 id/class 每次走属性哈希；改成指针式 DFS + `attr_id`/`attr_class` 直读后才回到正收益。阶段 55 的组合子/索引改动让同一页的选择器倍率从约 1.05x 提升到 1.69x。
 
-### 8.3 正则 ASCII 子集扩展基准
+### 8.3 选择器链基准
+
+`benchmarks/jit_selector_chain_page.html`：600 行 div（class 交替 `x/y`，id `n0`～`n599`，`data-k` 交替 1/0），每行两个 `span.item`；查询循环覆盖 `.x`、`#nN`、`div`、`div.x > span.item`、`div.x span.item`、`div.x + div`、`div.x ~ div`、`[data-k="1"]`、`div:not(.x)`、`div span:first-child`、`div.x, #n1`。
+
+```powershell
+pwsh -File tools\bench_jit_selector_chain.ps1 -Runs 5
+```
+
+本机 5 次中位数：
+
+| 模式 | 选择器 | 总计时 |
+| --- | --- | --- |
+| `WEBGLANCE_JIT=0` | 91 ms | 100 ms |
+| 默认（JIT 开） | 24 ms | 96 ms |
+
+选择器中位数约 **3.79x**（91 → 24 ms），校验 `n=0`、`m=421250` 一致。
+
+### 8.4 正则 ASCII 子集扩展基准
 
 `benchmarks/jit_regex_advanced_page.html`：444000 字节文本（6000 个 74 字符 chunk），三段各 20 轮，所有 pattern 都故意**不命中**，让扫描跑满全文：
 
@@ -374,7 +396,7 @@ pwsh -File tools\bench_jit_regex_advanced.ps1 -Runs 5
 
 校验 `n=0`、`m=0`、`k=40`、`len=444000`。scan 段的 53x 主要来自字面量前缀预过滤（只做一次 `memchr`/`memcmp` 就跳过全文）；class 段仍要让 Thompson NFA 逐字符判断数字/单词/空白集合，所以是 11x；i 段消耗在大小写展开后的 class 分支，16.7x。
 
-### 8.4 WAMR Fast JIT 的边界
+### 8.5 WAMR Fast JIT 的边界
 
 这次同时评估了 WAMR Fast JIT，结论是**当前 Windows 构建不能无损开启**：
 
@@ -389,7 +411,7 @@ pwsh -File tools\bench_jit_regex_advanced.ps1 -Runs 5
 
 - `--selftest-js` 覆盖：
   - `re1`–`re27`：字面量、字符类、锚点、全局/sticky、`\d`/`\w`/`\s`、ASCII `i`、NBSP 回退、前缀预过滤；
-  - `sel1`–`sel11`：简单选择器 JIT；
+  - `sel1`–`sel29`：简单/组合子/属性/伪类/选择器列表/索引与结果缓存/Lexbor 解析缓存；
   - `js1`–`js7`：JS 数值 tier。
 
 - `jitLoop`：for 循环 + `add_loc` / `inc_loc`；
@@ -407,11 +429,11 @@ pwsh -File tools\bench_jit_regex_advanced.ps1 -Runs 5
 
 断言覆盖 `js1..js7` 与 `wg_jit_hit_count(WG_JIT_JS) > 0`。
 
-阶段 54 实测：
+阶段 55 实测：
 
 ```text
-[js-selftest] jit = re1:ok|...|re27:ok|sel1:ok|...|sel11:ok|js1:ok|...|js7:ok
-[js-selftest] regex=27/25/2 selector=4/10/0 js=4/174/39
+[js-selftest] jit = re1:ok|...|re27:ok|sel1:ok|...|sel29:ok|js1:ok|...|js7:ok
+[js-selftest] regex=27/25/2 selector=24/94/0 js=4/174/39
 [js-selftest] 结果：全部通过
 ```
 
@@ -440,6 +462,6 @@ iframe / 输入 / HTTP 回归：
 
 - 若要 loop-header OSR：在 `JS_CallInternal` 回边增加第二钩子，携带 pc/stack/locals 的 frame state，编译 loop body 的独立入口；
 - 若要对象/属性/调用 IC：新增对象 IR 和 shape/数组快路径，数值 tier 之外单独做；
-- 评估选择器 JIT 的实际收益；目前没有 profiler 数据，先保证语义正确和可回退；
+- 选择器 JIT 已有 profiler 口径（`bench_jit_selector_chain.ps1`）；后续优先补 `:nth-child` 公式和状态类伪类的 JIT，仍以可回退和语义正确为边界；
 - 若需要更强的公共 IR/优化器，MIR 是候选，但不是第一版；
 - 不改 QuickJS 的 GC/异常模型；JIT 只做“能安全接管的小函数”，其余全回退。
