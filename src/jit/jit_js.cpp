@@ -2516,8 +2516,10 @@ extern "C" int wg_js_jit_try_run(const wg_js_jit_frame *f, void *out_value)
     static int enabled = -1;
     if(enabled < 0)
     {
+        /* 阶段53 起数值 tier 默认开启；旧的 tag-checking 模板仍默认关闭。
+           WEBGLANCE_JIT_JS=0 可单独关掉 JS JIT，WEBGLANCE_JIT=0 关掉全部 JIT。 */
         const char *s = getenv("WEBGLANCE_JIT_JS");
-        enabled = (s && s[0] != '0') ? 1 : 0;
+        enabled = (!s || s[0] != '0') ? 1 : 0;
     }
     if(!enabled)
         return 0;

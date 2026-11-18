@@ -11,8 +11,7 @@
 - JS 前端默认只编译**纯数值稳定函数**：参数和已初始化局部全部是 number，字节码只含数值、局部、参数、循环、比较和分支；
 - 数值循环变量不装箱：前 3 个局部驻留 `SLJIT_FR0..FR2`，其余在 `fvar` 的 raw double 数组；表达式栈是 raw double；
 - 字符串/对象/属性/数组/调用/异常/闭包整函数不编译，留在 QuickJS 解释器；旧模板 JIT 仅在 `WEBGLANCE_JIT_JS_TEMPLATE=1` 时作为诊断后备启用；
-- JS JIT **默认关闭**，`WEBGLANCE_JIT_JS=1` 显式开启。阶段 53 在纯数值长循环上已明显快于解释器，但默认策略仍需真实页面数据后再拍板；
-- 正则与选择器 JIT 仍默认开启，`WEBGLANCE_JIT=0` 可一键关掉全部 JIT。
+- JS JIT **默认开启**（数值 tier），`WEBGLANCE_JIT_JS=0` 可单独关闭；正则与选择器 JIT 也默认开启，`WEBGLANCE_JIT=0` 一键关掉全部 JIT；
 
 ## 2. 共用什么、不共用什么
 
@@ -247,10 +246,10 @@ int wg_js_jit_try_run(const struct wg_js_jit_frame *f, void *out_value);
 ## 7. 开关与统计
 
 - `WEBGLANCE_JIT=0`：所有 JIT 入口直接回退；
-- `WEBGLANCE_JIT_JS=1`：显式开启 JS 数值 JIT；
+- `WEBGLANCE_JIT_JS=0`：单独关闭 JS 数值 JIT（默认开启）；
 - `WEBGLANCE_JIT_JS_TEMPLATE=1`：允许数值 tier 失败后回退旧 SLJIT 模板（默认关闭，避免字符串/对象函数变慢）；
 - `WEBGLANCE_JIT_JS_DEBUG=1`：打印 `[jsjit] numeric try/reject/fold/code/bail`；
-- JS JIT 默认关闭；正则和选择器 JIT 默认开启；
+- 正则、选择器和 JS 数值 tier 默认都开启；
 - `--selftest-js` 会在进程内设置 `WEBGLANCE_JIT_JS=1`，确保自检覆盖 JS JIT；
 - `wg_jit_stats()` 输出：
 
@@ -288,8 +287,38 @@ regex=<compile>/<hit>/<fallback> selector=<compile>/<hit>/<fallback> js=<compile
 仍然保留的门槛：
 
 - 只有纯数值函数进 JIT，字符串/对象/属性/调用仍解释执行；
-- 默认关闭，避免未覆盖场景的冷启动/回退成本；
-- 真实页面还需要三前端 A/B 基准，才能决定默认策略。
+- 非数值热函数会在第 3 次调用尝试一次数值编译，失败后标记 `failed`，之后直接回解释器；
+- loop-header OSR 与对象/属性/调用 IC 仍未实现。
+
+### 8.1 页面加载 A/B（默认开 vs 显式关）
+
+基准页 `benchmarks/jit_page_load.html`：head 里记 `t0`，页面内跑 60 次 `benchSum(100000)`（6M 次数值循环），再动态建 600 行表格并强制读一次布局；标题写回 `page-load-ms`、`js-ms`、`sum` 与 `rows`。
+
+运行：
+
+```powershell
+pwsh -File tools\bench_jit_page.ps1 -Runs 5
+```
+
+本机 5 次中位数：
+
+| 模式 | 页面计时 `page-load-ms` | JS 计算 `js-ms` |
+| --- | --- | --- |
+| `WEBGLANCE_JIT_JS=0` | 138 ms | 126 ms |
+| 默认（JIT 开） | 48 ms | 38 ms |
+
+页面计时约 **2.9x**，JS 计算约 **3.3x**；两种模式 `sum=299997299997`、`rows=600` 完全一致。进程总耗时包含自检固定泵事件，不能直接当作页面加载时间，所以上表只取页内计时。
+
+### 8.2 WAMR Fast JIT 的边界
+
+这次同时评估了 WAMR Fast JIT，结论是**当前 Windows 构建不能无损开启**：
+
+- WAMR 上游 `runtime_lib.cmake` 对 `WAMR_BUILD_PLATFORM=windows` 直接打印 “Fast JIT currently not supported on Windows” 并把开关清零；
+- 强行在 MinGW 下编 Fast JIT 后，`jit_emit_function.c` 在 `WASM_ENABLE_GC=1` 下拿 `WASMType` 当 `WASMFuncType` 用，找不到 `param_count/result_count/types`；
+- `wasm_interp_classic.c` 在 `WASM_ENABLE_FAST_INTERP=0` + SIMD 下缺 `HANDLE_WASM_OP_SELECT_128` 等标签；
+- Fast JIT 与 GC/SIMD 的这套组合并非官方支持矩阵，强行修会把 WebAssembly GC/SIMD 现有能力拆掉。
+
+因此 WAMR 侧保持现状：`WASM_ENABLE_INTERP=1` + `WASM_ENABLE_FAST_INTERP=1`，即 WAMR 的快速解释器；没有为了一个未获 Windows 支持的 JIT 去关闭 GC/SIMD。若后续接受“无 GC/SIMD”的独立实验构建，再单开 `WEBGLANCE_WAMR_FAST_JIT` profile 评估。
 
 ## 9. 验收
 
@@ -332,7 +361,7 @@ iframe / 输入 / HTTP 回归：
 | 项 | 状态 | 说明 |
 | --- | --- | --- |
 | P0 Float64 快路径 / 去 helper / fuel 批量 | 完成 | raw double 栈、Float64 运算、入口 NaN 拒绝、1024 次回边批量燃料 |
-| P1 类型反馈 / 入口 guard | 完成（子集版） | 前 3 次解释、第 3 次编译；入口一次检查全部参数/已初始化局部；非数值整函数不编译；bail 计数与 debug 原因 |
+| P1 类型反馈 / 入口 guard | 完成（子集版） | 前 2 次解释、第 3 次编译；入口一次检查全部参数/已初始化局部；非数值整函数不编译；bail 计数与 debug 原因 |
 | P2 非装箱循环变量 / 寄存器 | 完成 | 前 3 个局部常驻 `FR0..FR2`，其余 raw double 内存；只在出口/回退装箱 |
 | P3 超指令 / 边界检查 / OSR | 部分 | 比较+分支、`add_loc`/`inc_loc`/`dec_loc` 超指令；局部索引和栈边界编译期/入口检查；**loop-header OSR 未实现**，当前是函数入口整函数编译 |
 | P4 SSA / Phi / LICM / IC | 部分 | 循环变量寄存器化等价于轻量 Phi；常量折叠/常量表达式提升已实现；对象属性/数组/调用 inline cache 未实现，数值子集不含这些 opcode |

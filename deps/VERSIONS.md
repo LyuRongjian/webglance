@@ -1779,7 +1779,7 @@ git apply --reverse --check patch/quickjs-js-jit-hook.patch
 git apply --reverse patch/quickjs-js-jit-hook.patch
 ```
 
-JS JIT 默认关闭，`WEBGLANCE_JIT_JS=1` 显式开启；`WEBGLANCE_JIT=0` 仍可关闭全部 JIT。
+JS JIT 默认关闭，`WEBGLANCE_JIT_JS=1` 显式开启；`WEBGLANCE_JIT=0` 仍可关闭全部 JIT。（阶段 53 已改为默认开启，`WEBGLANCE_JIT_JS=0` 关闭。）
 `--selftest-js` 在进程内设置 `WEBGLANCE_JIT_JS=1`。
 
 阶段 52 实测：
@@ -1809,4 +1809,6 @@ QuickJS 依赖不变：`deps/quickjs/`、上游 `f265a18a`、MIT；SLJIT 仍是
 - `--selftest-js`：`regex=8/7/32 selector=3/5/0 js=4/174/42`，全部通过；
 - `WEBGLANCE_JIT=0`：`regex=0/0/40 selector=0/0/0 js=0/0/0`，全部通过；
 - 性能：同一 6M 次循环页，JS JIT 关闭 `122–128 ms`，`WEBGLANCE_JIT_JS=1` 为 `16–20 ms`（约 6–7x），`sum=299997000000` 正确；
+- 默认策略改为开启：不设置环境变量即启用 JS 数值 tier，`WEBGLANCE_JIT_JS=0` 单独关闭；
+- 页面级 A/B（`benchmarks/jit_page_load.html`，5 次中位数）：关闭 138 ms / JS 126 ms，默认 48 ms / JS 38 ms，约 2.9x / 3.3x；
 - 数值回归页 `_num1/_num1b/_num1s/_num_edge/_num_stress/_num_fold` 全部退出码 0。

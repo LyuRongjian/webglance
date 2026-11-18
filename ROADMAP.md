@@ -168,8 +168,8 @@
 - 安全子集：数值、局部变量、参数、常量、循环；对象/属性/数组/闭包/调用/异常/`var_ref`/generator/async 整函数留在解释器；
 - 缓存 64 个函数，前 2 次解释，第 3 次编译；bytecode 字节副本 + `memcmp` 防地址复用误命中；运行时回退 2 次标记失败；
 - 燃料 2,000,000 次跳转，按 1024 次回边一批扣减；失败/异常统一恢复 arg/var 快照；
-- 开关：JS JIT 默认关闭，`WEBGLANCE_JIT_JS=1` 开启；`WEBGLANCE_JIT=0` 关闭全部 JIT；`--selftest-js` 自动开启 JS JIT。
+- 开关：JS JIT 默认开启，`WEBGLANCE_JIT_JS=0` 关闭；`WEBGLANCE_JIT=0` 关闭全部 JIT；`--selftest-js` 自动开启 JS JIT。
 
 验收：`--selftest-js` 输出 `regex=8/7/32 selector=3/5/0 js=4/174/42`，全部通过；`WEBGLANCE_JIT=0` 输出 `regex=0/0/40 selector=0/0/0 js=0/0/0`，全部通过；`_num1/_num1b/_num1s/_num_edge/_num_stress/_num_fold` 全通过；iframe/input/HTTP `/frame-page`、`/frame-post-page`、`/frame-srcdoc` 不退化。
 
-边界：6M 次纯数值循环已从解释器 122–128 ms 降到 16–20 ms（约 6–7x），但 loop-header OSR 未实现，对象/属性/调用 inline cache 未实现；这两项需要第二钩子/对象 IR，不在当前单点钩子范围内。JS JIT 仍默认关闭，等真实页面 A/B 后再决定。正则/选择器 JIT 仍是默认开启，不做 JS 的通用 deopt/GC safepoint 框架。
+边界：6M 次纯数值循环已从解释器 122–128 ms 降到 16–20 ms（约 6–7x）；页面级基准 `benchmarks/jit_page_load.html` 5 次中位数为 138 ms → 48 ms（约 2.9x），JS 计算 126 ms → 38 ms（约 3.3x），校验值一致。loop-header OSR 未实现，对象/属性/调用 inline cache 未实现；这两项需要第二钩子/对象 IR，不在当前单点钩子范围内。WAMR Fast JIT 因上游不支持 Windows 且与 GC/SIMD 冲突，未接入；WAMR 保持 Fast Interp。正则/选择器 JIT 默认开启，不做 JS 的通用 deopt/GC safepoint 框架。

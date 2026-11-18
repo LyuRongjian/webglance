@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>jit-page-load-wait</title>
+<script>window.__benchT0 = Date.now();</script>
+<style>
+  body { margin: 0; font: 13px/1.5 "Microsoft YaHei", sans-serif; color: #1f2937; background: #f6f8fb; }
+  #bar { padding: 14px 18px; background: #111827; color: #e5e7eb; }
+  #out { padding: 10px 18px; color: #0f766e; font-weight: 600; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border-bottom: 1px solid #dbe3ee; padding: 4px 10px; text-align: left; }
+  th { background: #e8eef7; position: sticky; top: 0; }
+  tr:nth-child(even) td { background: #fbfcfe; }
+</style>
+</head>
+<body>
+<div id="bar">webglance JIT 页面加载基准（6M 次数值循环 + 600 行动态表格 + 强制布局）</div>
+<div id="out">running</div>
+<table id="grid">
+  <thead><tr><th>#</th><th>序号</th><th>平方</th><th>标签</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<script>
+function benchSum(n) {
+  var s = 0;
+  for (var i = 0; i < n; i = i + 1) {
+    s = s + i * 1.000001;
+  }
+  return s;
+}
+
+var js0 = Date.now();
+var total = 0;
+for (var k = 0; k < 60; k = k + 1) {
+  total = total + benchSum(100000);
+}
+var js1 = Date.now();
+
+var tbody = document.getElementById('rows');
+for (var r = 0; r < 600; r = r + 1) {
+  var tr = document.createElement('tr');
+  var c0 = document.createElement('td'); c0.textContent = String(r + 1);
+  var c1 = document.createElement('td'); c1.textContent = 'row-' + r;
+  var c2 = document.createElement('td'); c2.textContent = String((r + 1) * (r + 1));
+  var c3 = document.createElement('td'); c3.textContent = (r % 3 === 0) ? 'alpha' : 'beta';
+  tr.appendChild(c0); tr.appendChild(c1); tr.appendChild(c2); tr.appendChild(c3);
+  tbody.appendChild(tr);
+}
+
+/* 读一次布局，避免把布局成本漏在计时窗口外 */
+var forced = document.body.getBoundingClientRect().height;
+var ms = Date.now() - window.__benchT0;
+var js = js1 - js0;
+
+document.title = 'page-load-ms=' + ms + '|js-ms=' + js + '|sum=' + Math.round(total) +
+                 '|rows=' + tbody.children.length + '|h=' + Math.round(forced);
+document.getElementById('out').textContent = document.title;
+console.log('[bench] ' + document.title);
+</script>
+</body>
+</html>
