@@ -363,6 +363,87 @@ static int run_selftest_input(void)
     return (text_ok && button_ok) ? 0 : 5;
 }
 
+static int run_selftest_frame()
+{
+    HWND parent = make_parent(1000, 700, 0);
+    if(!parent) return 2;
+
+    webglance_options opts;
+    std::memset(&opts, 0, sizeof(opts));
+    opts.width       = 1000;
+    opts.height      = 700;
+    opts.background  = 0xFFFFFFFFu;
+
+    g_page = webglance_create(parent, &opts, on_event, nullptr);
+    if(!g_page)
+    {
+        DestroyWindow(parent);
+        return 3;
+    }
+
+    const char *html =
+        R"HTML(<!doctype html><html><head><meta charset='utf-8'><title>frame-selftest</title>
+<style>body{margin:0}iframe{position:absolute;left:20px;top:20px;width:400px;height:300px;border:0}</style>
+</head><body>
+<iframe id='f1' width='400' height='300' srcdoc="&lt;!doctype html&gt;&lt;html&gt;&lt;body style='margin:0' onclick='document.getElementById(&quot;out&quot;).textContent=&quot;child-click&quot;'&gt;
+&lt;button id='b' style='position:absolute;left:20px;top:20px;width:120px;height:36px'
+onclick='document.getElementById(&quot;out&quot;).textContent=&quot;child-click&quot;'&gt;go&lt;/button&gt;
+&lt;div id='out' style='position:absolute;left:20px;top:70px'&gt;idle&lt;/div&gt;
+&lt;div id='hit' style='position:absolute;left:0;top:0;width:400px;height:300px'
+onclick='document.getElementById(&quot;out&quot;).textContent=&quot;child-click&quot;'&gt;&lt;/div&gt;
+&lt;/body&gt;&lt;/html&gt;"></iframe>
+<div id='out'>idle</div></body></html>)HTML";
+
+    if(webglance_load_html(g_page, html, nullptr, "file:///C:/webglance/selftest-frame.html") != 0)
+    {
+        webglance_destroy(g_page);
+        g_page = nullptr;
+        DestroyWindow(parent);
+        return 4;
+    }
+    pump_for(400);
+
+    int left = 0, top = 0;
+    int rect_ok = eval_rect(g_page,
+        "var r=document.getElementById('f1').getBoundingClientRect();"
+        "Math.round(r.left)+' '+Math.round(r.top)+' '+Math.round(r.width)+' '+Math.round(r.height)",
+        &left, &top);
+
+    char cr[256]  = {0};
+    char cerr[256] = {0};
+    int  crc = webglance_eval(g_page,
+        R"JS(var f=document.getElementById('f1');f.contentWindow.eval("JSON.stringify((function(){var r=document.getElementById('b').getBoundingClientRect();return [Math.round(r.left),Math.round(r.top),Math.round(r.width),Math.round(r.height)];})())"))JS",
+        cr, (int) sizeof(cr), cerr, (int) sizeof(cerr));
+    int cl = 0, ct = 0, cw = 0, ch = 0;
+    if(crc != 0 || std::sscanf(cr, "[%d,%d,%d,%d]", &cl, &ct, &cw, &ch) != 4 ||
+        cw <= 0 || ch <= 0)
+    {
+        std::printf("child-rect=%s err=%s\n", crc == 0 ? cr : "FAIL", cerr);
+        rect_ok = 0;
+    }
+
+    HWND child = (HWND) webglance_hwnd(g_page);
+    if(rect_ok)
+        click_child(child, left + cl + cw / 2, top + ct + ch / 2);
+    pump_for(200);
+
+    char text[256] = {0};
+    char err[256]  = {0};
+    int  rc = webglance_eval(g_page,
+        "var f=document.getElementById('f1');"
+        "var d=f?f.contentDocument:null;"
+        "d?d.getElementById('out').textContent:'no-doc'",
+        text, (int) sizeof(text), err, (int) sizeof(err));
+    std::printf("frame-rect=%s click=%d child-out=%s\n", rect_ok ? "ok" : "FAIL", rect_ok ? 1 : 0,
+                rc == 0 ? text : err);
+    int ok = rect_ok && rc == 0 && std::strcmp(text, "child-click") == 0;
+
+    webglance_destroy(g_page);
+    g_page = nullptr;
+    DestroyWindow(parent);
+    return ok ? 0 : 5;
+}
+
 static int run_selftest(const char *path)
 {
     HWND parent = make_parent(1000, 700, 0);
@@ -905,6 +986,11 @@ int main(int, char **)
     if(args.size() >= 2 && args[1] == "--selftest-input")
     {
         return run_selftest_input();
+    }
+
+    if(args.size() >= 2 && args[1] == "--selftest-frame")
+    {
+        return run_selftest_frame();
     }
 
     if(args.size() >= 3 && args[1] == "--selftest")

@@ -1590,3 +1590,72 @@ SHA256 `64815D82D88C48ED99D759F21ED81F1F7D4E6220F326245DC8C06056E926E503`。
 边界：Android 侧未在本机交叉编译（无 NDK/toolchain）；`config.h` 固定
 `WORDS_LITTLEENDIAN=1`，现代 Android arm64/x86 为小端，未覆盖大端设备。
 `ISO-2022-JP`、`EUC-JP`、`windows-874` 等别名未加，但 libiconv 认识的名字仍可直接用。
+
+## 阶段49：iframe 嵌套浏览上下文
+
+本阶段没有新增第三方依赖；iframe 是自己实现的嵌套浏览上下文，参考 Ladybird
+`Navigable`、WebKit `FrameTree`/`FrameLoader`、Servo `WindowProxy` 的分层，没有引入
+WebKit/CEF/Ultralight 这类整引擎。
+
+`src/page_litehtml.cpp`：
+- 新增 `el_iframe`（替换元素，默认 300×150，读 `width`/`height` 属性）和 `embedded_frame`
+  树；`page` 增加 `parent_page` / `frame_depth` / `frame_id` / `origin` / `frames` /
+  `inbox`；
+- `load_frame_document()`：`srcdoc` 优先，空/`about:blank` 生成空文档，HTTP(S) 走
+  `mini_ele_http_request` 并设置 cookie 上下文，`file:///` 走本地文件；非 2xx/空体生成
+  “iframe 加载失败”错误页；非 UTF-8 正文走阶段48 的 libiconv 适配层；
+- `load_iframes()` DFS 扫描，单页上限 16 个，子页独立 `page_create_internal`；
+- `draw_frames()` 按 iframe 矩形裁剪合成，完全可见且脏区覆盖整块时零拷贝直画，否则
+  临时缓冲 `memcpy`；
+- 鼠标移动/按下/抬起/双击/拖拽/滚轮、文本输入、编辑光标、Tab 焦点、按键按坐标或
+  `active_frame` 转发到子页；
+- JS 宿主回调 `frame_count` / `frame_id_at` / `frame_id_for_node` / `frame_same_origin` /
+  `frame_eval` / `frame_post` / `parent_post` / `self_id` / `has_parent`；
+- `page_tick()` 每帧最多排空 64 条跨帧消息，再递归子帧；子帧有变化时按 iframe 矩形
+  置脏。**注意不要在这里 `js_take_dirty`**：它会清掉脏标记，稍后
+  `rebuild_if_dirty()` 再取就取不到，消息里改的 DOM 不会重建。
+
+`src/js_dom.cpp` / `js_dom.h`：
+- 元素原型新增 `contentWindow` / `contentDocument` 访问器；同源时 `contentDocument`
+  可用，跨域直接 `JS_NULL`；
+- `contentWindow` 是一个稳定身份的轻量代理：`document`、`location`、`postMessage`、
+  `eval`、`parent`、`top`、`frames`、`length`；`contentDocument` 代理 `title`、`body`、
+  `documentElement`、`getElementById`、`querySelector`、`location`；
+- 原生桥函数用 `JS_NewCFunctionMagic(..., JS_CFUNC_generic_magic, 0)` 注册，普通
+  `JS_NewCFunction` 不能带 magic；
+- 页面层双向消息队列通过 `__wgDeliverFrameMessage` 造 `MessageEvent('message')` 派发；
+- **多引擎事件收口**：新增 `engine_for_ctx()`，`dispatch_js_event()` 在派发期间把
+  `g_engine` 切到当前上下文，结束后恢复。子帧 `g.dispatchEvent` 若继续用父页
+  `g_engine`，会跨 realm 调用直接 SIGSEGV（阶段49 实测 0xC0000005）。
+- `js_deliver_frame_message()` 只在匿名 namespace 内定义会链接 undefined，最终拆成
+  内部实现 + 外部导出包装。
+
+`samples/embed_host/main.cpp`：
+- 新增 `--selftest-frame`，父页 `srcdoc` 子帧里放整面点击区和按钮，向子窗口发
+  `WM_MOUSEMOVE` / `WM_LBUTTONDOWN` / `WM_LBUTTONUP`，再经
+  `contentDocument.getElementById('out').textContent` 回读子 DOM，必须得到
+  `child-click`。
+
+`tests/http_fixture.py` 新增：
+- `/frame-page` + `/frame-child`：HTTP 同源子帧；
+- `/frame-srcdoc`：`srcdoc` 内联子帧；
+- `/frame-post-page` + `/frame-post-child`：父→子 ping、子→父 pong，父页写回
+  `post-post-child-title`。
+
+验收：
+- `webglance_embed_host.exe --selftest-frame` 输出 `frame-rect=ok click=1
+  child-out=child-click`，退出 0；
+- `--selftest-input` / `--selftest-js` 不退化；
+- `--capture-url /frame-page`：父页标题、子帧 420×200 浅蓝背景、`frame-child-body` 可见；
+- `--capture-url /frame-srcdoc`：`srcdoc-child-body` 可见；
+- `--capture-url /frame-post-page`：子帧 `post-child-got`、父页
+  `post-parent-post-child-title` 同时可见；
+- 本地 `_s49_frames2.html`：子帧 `got:ping` / `sent-pong`、父页 `pong:s49-child-title`。
+
+边界：sandbox 属性语义、跨域 DOM 隔离、动态增删 iframe / 动态改 `src`、子帧独立滚动条
+外观、`window.open` 的 WindowProxy 统一还没做；子帧目前与父页同进程、同 UI 线程。
+
+体积：`webglance.exe` 15,243,278 字节、`webglance.dll` 14,225,422 字节；便携包
+`webglance-0.1.0-win64.zip` **14,325,361 字节（13.66 MB）**，
+SHA256 `811BF647DEA324E9CC42DA6C5DC23365035F840EB95CC5573F35DEE919BC7395`。
+包内 `dist/embed/webglance_embed_host.exe --selftest-frame` 复验通过。

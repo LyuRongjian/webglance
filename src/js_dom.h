@@ -164,6 +164,28 @@ struct js_host
      * 宿主只接受本地 file:///，接受返回 1，主循环下一帧建标签并载入。
      * JS 层仍然不自己建/销毁页面。 */
     int  (*request_new_tab)(void *user, const char *url);
+
+    /* 阶段49：iframe 桥。页面层持有子帧树，JS 层只按 frame id 发消息/求值。
+     *  frame_count：当前页面的**直接**子帧数（对应 window.length / window.frames）。
+     *  frame_id_at：第 index 个子帧的稳定 id（"frame-…"）；越界返回 0。
+     *  frame_id_for_node：给定父 DOM 里的 <iframe> 节点，返回它对应的子帧 id；不是已加载的
+     *                     iframe 返回 0（contentWindow 据此给 null）。
+     *  frame_same_origin：子帧与当前页同源返回 1（contentDocument 只在同源时给对象）。
+     *  frame_eval：在同源子帧的全局作用域求值，结果写 out；失败把异常写 err 返回 0。
+     *  frame_post：向子帧投递消息（json 是已序列化的结构化数据；target_origin 里 "*" 表示不校验）。
+     *  parent_post：向父页投递消息（顶层调用返回 0，JS 层按无父处理）。
+     *  self_id：当前页在父页里的 frame id；顶层返回 0/空串。
+     *  has_parent：当前页是子帧返回 1。 */
+    int  (*frame_count)(void *user);
+    int  (*frame_id_at)(void *user, int index, char *out, int cap);
+    int  (*frame_id_for_node)(void *user, lxb_dom_node_t *node, char *out, int cap);
+    int  (*frame_same_origin)(void *user, const char *frame_id);
+    int  (*frame_eval)(void *user, const char *frame_id, const char *code, char *out, int out_cap,
+                       char *err, int err_cap);
+    int  (*frame_post)(void *user, const char *frame_id, const char *json, const char *target_origin);
+    int  (*parent_post)(void *user, const char *json, const char *target_origin);
+    int  (*self_id)(void *user, char *out, int cap);
+    int  (*has_parent)(void *user);
 };
 
 struct js_engine;
@@ -291,6 +313,12 @@ bool js_eval_global(js_engine *engine, const char *code, size_t len, const char 
  * 成功时 out 是 JS_ToCString 的文本（对象是 `[object Object]`），失败时 err 是异常文本。 */
 bool js_eval_global_capture(js_engine *engine, const char *code, size_t len, const char *name,
                             char *out, int out_cap, char *err, int err_cap);
+
+/* 阶段49：把父/子帧投递过来的消息派发给本页 window（message 事件）。
+ * json 是 JSON 文本（JS 侧 JSON.parse 后作为 event.data）；origin 是发送方 origin；
+ * source_id 是发送方 frame id，空串表示父页（顶层）。页面层在 page_tick 里排空 inbox 时调。 */
+bool js_deliver_frame_message(js_engine *engine, const char *json, const char *origin,
+                              const char *source_id);
 } // namespace mini_ele
 
 #endif // WEBGLANCE_JS_DOM_H

@@ -12,7 +12,7 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 ## 当前状态
 
 - 基线：`mini-ele` 阶段 42（gzip 响应解压），源提交 `754895b`。
-- 首次构建：`build\webglance.exe`，约 15.2 MB（阶段 48，含 libpsl / libdeflate / BearSSL / IXWebSocket / mbedTLS / zlib / libiconv）。
+- 首次构建：`build\webglance.exe`，约 14.5 MB（阶段 49，含 libpsl / libdeflate / BearSSL / IXWebSocket / mbedTLS / zlib / libiconv）；便携 zip 13.66 MB。
 - 宿主嵌入：`build\webglance.dll` + `include\webglance.h` + `webglance_embed_host.exe` 最小闭环已落地；子 HWND 渲染、加载、求值、缩放、事件回调都有自检与抓图证据。
 - 宿主导航：`webglance_navigate` 支持同步 HTTP/HTTPS、302 最终 URL、响应头/`<meta>` charset、gzip/deflate/br 和相对资源基准；`webglance_navigate_async` 把抓取放到后台线程，`webglance_is_loading` 查在途状态，`webglance_cancel_navigation` 做协作式取消。
 - 字符集：HTTP 文档按响应头或 `<meta charset>` 解码，统一走 `src/text_encoding.cpp` + libiconv，Windows 与 Android 共用同一实现；覆盖 GBK/GB18030、Big5/Big5-HKSCS、Shift_JIS/CP932、EUC-KR/CP949、windows-1252、UTF-16LE/BE 等，非法字节替换为 U+FFFD，未知编码保留原始字节。
@@ -21,14 +21,14 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 - 资源完整性：外链 `<script>` 与 `<link rel=stylesheet>` 的 `integrity` 都校验；Windows 用 BCrypt/CNG，非 Windows 用内置 BearSSL 哈希，不引 TLS 栈。
 - WebSocket：`ws://` / `wss://`、文本/二进制/close，IXWebSocket 传输层（mbedTLS TLS + zlib），默认协商 `permessage-deflate`，支持子协议列表；`WEBGLANCE_TLS_CA_FILE` 可指定 Android 用的 CA PEM。
 - 三套自检：`--selftest-js`、`--selftest-ui`、`--selftest-tray`。
-- 已继承：HTML/CSS 布局与绘制、ESM、fetch/XHR、302/charset、gzip、CSS 变量/grid/flex、SVG 基础、Canvas 2D、WASM SIMD/GC、多标签、托盘、Eruda 面板、便携打包。
+- 已继承：HTML/CSS 布局与绘制、ESM、fetch/XHR、302/charset、gzip、CSS 变量/grid/flex、SVG 基础、Canvas 2D、WASM SIMD/GC、多标签、托盘、Eruda 面板、iframe 子帧（同源 DOM 代理 + 跨帧 postMessage）、便携打包。
 
 ## 兼容性契约
 
 “现代 Web 的主流网页能跑”按三层解释，避免把目标误读成“和 Chromium 一样”：
 
-- **A 层，必须可用**：现代管理后台/SPA 的常见栈。ES2020、ESM、fetch/XHR、表单、history/hash 路由、CSS 变量/flex/grid、SVG、Canvas 2D、localStorage/sessionStorage、统一且可持久化的 cookie jar、SameSite/PSL、外部样式与脚本、gzip/deflate/br、HTTP 内存缓存（ETag/Last-Modified/304）、UTF-8/GBK/GB18030/Big5/Shift_JIS/windows-1252/UTF-16 页面、内联与外部 `@font-face`（ttf/otf/woff1/woff2）、WebSocket（ws/wss 文本/二进制/close、permessage-deflate）、SRI、`Intl.NumberFormat` / `DateTimeFormat` / `ListFormat` / `RelativeTimeFormat` 轻量实现。
-- **B 层，尽快补齐**：CORS 预检已在 fetch/XHR 共用路径落地（跨域 OPTIONS + ACAO/ACAM/ACAH 校验）；iframe 独立子文档、`position: sticky`、阴影/滤镜/动画过渡、窗口消息桥（`postMessage` 已支持同窗口异步派发）。
+- **A 层，必须可用**：现代管理后台/SPA 的常见栈。ES2020、ESM、fetch/XHR、表单、history/hash 路由、CSS 变量/flex/grid、SVG、Canvas 2D、localStorage/sessionStorage、统一且可持久化的 cookie jar、SameSite/PSL、外部样式与脚本、gzip/deflate/br、HTTP 内存缓存（ETag/Last-Modified/304）、UTF-8/GBK/GB18030/Big5/Shift_JIS/windows-1252/UTF-16 页面、内联与外部 `@font-face`（ttf/otf/woff1/woff2）、WebSocket（ws/wss 文本/二进制/close、permessage-deflate）、SRI、`Intl.NumberFormat` / `DateTimeFormat` / `ListFormat` / `RelativeTimeFormat` 轻量实现、同源 iframe 子文档与跨帧 `postMessage`。
+- **B 层，尽快补齐**：`position: sticky`、阴影/滤镜/动画过渡、iframe 的 sandbox/跨域 DOM 隔离、`window.open` 的 WindowProxy/opener。
 - **C 层，明确后置**：WebGL、WebAudio、WebRTC、IndexedDB、Workers/Service Worker、成熟音视频、完整 CDP 调试。
 
 不在范围内：像素级复刻 Chromium、DRM/受保护媒体、依赖 Chromium 私有 API 的页面、完整 DevTools 协议。详细清单见 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)。
@@ -125,13 +125,13 @@ webglance/
 1. 嵌入 API 第二阶段已落地：HTTP/异步导航、协作式取消、`LOAD_PROGRESS`、宿主输入/焦点自检、MSVC `.lib`；
 2. cookie 已统一并落盘：网络请求、`document.cookie`、302 跳转共用一份 jar，HttpOnly 不暴露给脚本；`SameSite` 与 PSL 已接；
 3. WebSocket（IXWebSocket + permessage-deflate）、CORS、deflate/br、HTTP 缓存已落地（外部字体 URL 已接，内联与外部 woff2 均支持）；SRI 已覆盖外链脚本与样式表；
-4. `window.open` 的跨窗口消息桥；iframe 独立子文档；`position: sticky` 与阴影/滤镜；
+4. `window.open` 的跨窗口消息桥；iframe 的 sandbox/跨域隔离；`position: sticky` 与阴影/滤镜；
 5. 以真实站点和管理后台组成固定验收集。
 
 详见 [ROADMAP.md](ROADMAP.md)。
 
 ## 第三方与许可
 
-依赖策略：优先复用轻量、成熟、许可证兼容的开源实现，而不是从头自研；只有当没有合适库、或集成成本明显高于收益时才自己写。便携包体上限为 **20 MB**（阶段 48 未压缩二进制约 29 MB、zip 约 13.6 MB，其中含 1.6 MB libiconv 源码以便 LGPL 重链接），新依赖必须能解释清楚为什么选它、许可证是否兼容、编译后增加多少体积。
+依赖策略：优先复用轻量、成熟、许可证兼容的开源实现，而不是从头自研；只有当没有合适库、或集成成本明显高于收益时才自己写。便携包体上限为 **20 MB**（阶段 49 未压缩 `webglance.exe` 15,243,278 字节、zip 14,325,361 字节 / 13.66 MB，其中含 1.6 MB libiconv 源码以便 LGPL 重链接），新依赖必须能解释清楚为什么选它、许可证是否兼容、编译后增加多少体积。
 
 第三方组件及版本记录见 `deps/VERSIONS.md`。各组件按自己的许可证分发；打包脚本会生成 `licenses/`。webglance 自身源码的许可尚未单独声明，发布前需要补齐。

@@ -25,6 +25,10 @@
   /cookie-server 响应带 HttpOnly Set-Cookie
   /cookie-redirect 302 + Set-Cookie -> /final-cookie
   /echo-cookie  回显请求里的 Cookie 头
+  /frame-page   父页 + 同源 iframe（src=/frame-child）
+  /frame-child  子帧 HTML，验证子帧渲染与嵌套浏览上下文
+  /frame-srcdoc srcdoc 内联子帧
+  /frame-post-page / /frame-post-child  跨帧 postMessage 双向队列
 """
 
 CODEC_PAGE = (
@@ -70,6 +74,49 @@ COOKIE_READ_PAGE = (
     "<!doctype html><html><head><meta charset=\"utf-8\"><title>cookie-read-title</title></head>"
     "<body><p id=\"p\">cookie-read-body</p><script>"
     "fetch('/echo-cookie').then(r=>r.text()).then(t=>{window.__cookie=t});"
+    "</script></body></html>"
+).encode("utf-8")
+
+
+FRAME_CHILD = (
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>frame-child-title</title>"
+    "<style>body{margin:8px;background:#eef7ff}</style></head>"
+    "<body><h3>子帧 HTTP</h3><p id=\"p\">frame-child-body</p></body></html>"
+).encode("utf-8")
+
+FRAME_PAGE = (
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>frame-parent-title</title></head>"
+    "<body><h2>父页 HTTP iframe</h2>"
+    "<iframe id=\"f1\" src=\"/frame-child\" width=\"420\" height=\"200\"></iframe>"
+    "<p id=\"out\">frame-parent-body</p></body></html>"
+).encode("utf-8")
+
+FRAME_SRCDOC = (
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>srcdoc-parent</title></head>"
+    "<body><h2>srcdoc 父页</h2>"
+    "<iframe id=\"f1\" width=\"420\" height=\"200\" "
+    "srcdoc=\"&lt;!doctype html&gt;&lt;html&gt;&lt;body style='background:#eef7ff'&gt;"
+    "&lt;p id='p'&gt;srcdoc-child-body&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;\"></iframe>"
+    "<p id=\"out\">srcdoc-parent-body</p></body></html>"
+).encode("utf-8")
+
+FRAME_POST_CHILD = (
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>post-child-title</title></head>"
+    "<body><p id=\"p\">post-child-wait</p><script>"
+    "window.addEventListener('message',function(e){var d=e.data||{};"
+    "if(d.kind==='ping'){document.getElementById('p').textContent='post-child-got';"
+    "e.source.postMessage({kind:'pong',title:document.title},'*');}});"
+    "</script></body></html>"
+).encode("utf-8")
+
+FRAME_POST_PAGE = (
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>post-parent-title</title></head>"
+    "<body><h2>postMessage 父页</h2>"
+    "<iframe id=\"f1\" src=\"/frame-post-child\" width=\"420\" height=\"200\"></iframe>"
+    "<p id=\"out\">post-parent-wait</p><script>"
+    "window.addEventListener('message',function(e){var d=e.data||{};"
+    "if(d.kind==='pong'){document.getElementById('out').textContent='post-parent-'+d.title;}});"
+    "setTimeout(function(){document.getElementById('f1').contentWindow.postMessage({kind:'ping'},'*');},50);"
     "</script></body></html>"
 ).encode("utf-8")
 
@@ -256,6 +303,16 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/echo-cookie":
             text = "cookie=" + self.headers.get("Cookie", "") + "\n"
             self.send_bytes(text.encode("utf-8"), "text/plain; charset=utf-8")
+        elif path == "/frame-page":
+            self.send_bytes(FRAME_PAGE, "text/html; charset=utf-8")
+        elif path == "/frame-child":
+            self.send_bytes(FRAME_CHILD, "text/html; charset=utf-8")
+        elif path == "/frame-srcdoc":
+            self.send_bytes(FRAME_SRCDOC, "text/html; charset=utf-8")
+        elif path == "/frame-post-page":
+            self.send_bytes(FRAME_POST_PAGE, "text/html; charset=utf-8")
+        elif path == "/frame-post-child":
+            self.send_bytes(FRAME_POST_CHILD, "text/html; charset=utf-8")
         elif path == "/slow":
             time.sleep(1.0)
             self.send_bytes(

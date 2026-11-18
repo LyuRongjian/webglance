@@ -16,6 +16,7 @@
 #include "eruda_asset.h" /* 阶段24：内嵌的 Eruda 3.4.3（DevTools 面板） */
 #include "font_face.h"   /* 阶段25/45：@font-face（内联 data URI 与外部 URL 字体） */
 #include "sri.h"         /* 阶段47：外链资源 SRI 校验 */
+#include "text_encoding.h" /* 阶段49：iframe 子文档字符集解码 */
 
 /* 阶段17 第二十六片：SVG 图标要把 DOM 子树序列化回独立 SVG。这里直接读 Lexbor 的
  * 公开 C API（只读，不碰第三方源码）。 */
@@ -36,6 +37,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -261,6 +263,48 @@ bool file_exists(const std::string &path)
     std::ifstream f(path, std::ios::binary);
     return f.is_open();
 }
+
+/* 阶段49：iframe 的布局替身。
+ * litehtml 上游只有标签识别，没有 iframe 元素；这里补一个"替换元素"：
+ * - 默认 300x150，width/height 属性能映射成 CSS 尺寸；
+ * - 本身不画子内容，真正的子文档由 page 层渲染到这个内容盒里。
+ * 不改 deps/litehtml：通过 document_container::create_element 返回我们自己的类。 */
+class el_iframe : public html_tag
+{
+  public:
+    explicit el_iframe(const document::ptr &doc) : html_tag(doc)
+    {
+        m_css.set_display(display_inline_block);
+    }
+
+    bool is_replaced() const override { return true; }
+
+    void parse_attributes() override
+    {
+        const char *str = get_attr("width");
+        if(str && str[0]) map_to_dimension_property(_width_, str);
+        str = get_attr("height");
+        if(str && str[0]) map_to_dimension_property(_height_, str);
+    }
+
+    void get_content_size(size &sz, pixel_t /*max_width*/) override
+    {
+        sz.width  = 300;
+        sz.height = 150;
+        const char *str = get_attr("width");
+        if(str && str[0] && str[std::strlen(str) - 1] != '%')
+        {
+            int v = std::atoi(str);
+            if(v > 0) sz.width = v;
+        }
+        str = get_attr("height");
+        if(str && str[0] && str[std::strlen(str) - 1] != '%')
+        {
+            int v = std::atoi(str);
+            if(v > 0) sz.height = v;
+        }
+    }
+};
 
 class olive_container : public document_container
 {
@@ -1457,8 +1501,12 @@ class olive_container : public document_container
         }
     }
 
-    element::ptr create_element(const char *, const string_map &, const std::shared_ptr<document> &) override
+    element::ptr create_element(const char *tag_name, const string_map &, const std::shared_ptr<document> &doc) override
     {
+        /* 阶段49：iframe 交给自定义替换元素；其余标签仍返回 nullptr，
+         * 让 litehtml 走它自己的 el_para / el_image / el_style 等特化类。 */
+        if(tag_name && std::strcmp(tag_name, "iframe") == 0)
+            return std::make_shared<el_iframe>(doc);
         return nullptr;
     }
 };
@@ -1466,6 +1514,26 @@ class olive_container : public document_container
 } /* namespace */
 
 struct page;
+/* 阶段49：一个 iframe 的宿主记录。litehtml 只给矩形，这里持有子 page 与消息身份。 */
+struct embedded_frame
+{
+    lxb_dom_node_t *node = nullptr;
+    page           *child = nullptr; /* 子 page 由父 page own */
+    std::string     id;
+    std::string     src;
+    std::string     origin;
+    int             failed = 0;
+};
+
+/* 阶段49：跨 iframe 的消息队列。source_id 为空 = 来自父窗口；
+ * 非空 = 来自某个子 frame（父页收到时用它重建 MessageEvent.source）。 */
+struct frame_message
+{
+    std::string json;
+    std::string origin;
+    std::string source_id;
+};
+
 /* 阶段8：一个元素的布局快照条目（文档坐标 + 内容指纹，见 lexbor_node_signature） */
 struct page_snap
 {
@@ -1599,11 +1667,348 @@ struct page {
      * 记一份能省掉"回读 JS 再判断"的往返，也避免"JS 还没建好面板"时状态错位）。 */
     int             devtools_injected = 0;
     int             devtools_visible  = 0;
+    /* 阶段49：iframe 树。父 page 持有子 page；子 page 只持 parent_page 裸指针
+     * （销毁顺序固定为"先子后父"，见 page_destroy）。 */
+    page *parent_page = nullptr;
+    int   frame_depth = 0;
+    std::string frame_id;      /* 本页在父页里的 frame id；顶层为空 */
+    std::string origin;        /* 文档 origin（http(s) 用 scheme://host:port，file 用 file://） */
+    std::vector<std::unique_ptr<embedded_frame>> frames;
+    embedded_frame *hover_frame = nullptr; /* 当前指针下的 iframe */
+    embedded_frame *active_frame = nullptr; /* 当前键盘/输入/Caret 归属的 iframe */
+    embedded_frame *down_frame = nullptr;   /* 按下发生在哪个 iframe（抬起/点击按它闭环） */
+    std::vector<frame_message> inbox;       /* 待派发的 postMessage */
 };
 
 /* 阶段17 第四十片：当前活动页。js_dom 的 img naturalWidth 属性要用页面容器里的
  * 图片缓存，但 JS 层拿不到 page_t；单页面外壳下用一个指针足够。 */
 static struct page *g_active_page = nullptr;
+
+/* 阶段49：page_create 的内部版本。parent/frame_id 让子 page 在跑脚本前就拿到
+ * "我在哪个 iframe 里"，window.parent / postMessage 才有落脚点。 */
+extern "C" {
+static page *page_create_internal(const char *html, int width, int height, const page_options *opts,
+                                  page *parent, const char *frame_id, int frame_depth);
+static void page_destroy_internal(page *p);
+}
+
+/* ------------------------------ 阶段49：iframe 基础工具 ------------------------------ */
+
+static std::string frame_attr(lxb_dom_node_t *node, const char *name)
+{
+    if(!node || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return std::string();
+    size_t             vlen = 0;
+    const lxb_char_t *v = lxb_dom_element_get_attribute(lxb_dom_interface_element(node),
+                                                        reinterpret_cast<const lxb_char_t *>(name),
+                                                        std::strlen(name), &vlen);
+    return v ? std::string(reinterpret_cast<const char *>(v), vlen) : std::string();
+}
+
+static bool node_is_iframe(lxb_dom_node_t *node)
+{
+    if(!node || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return false;
+    size_t            len = 0;
+    const lxb_char_t *tag = lxb_dom_element_local_name(lxb_dom_interface_element(node), &len);
+    return tag && len == 6 && std::memcmp(tag, "iframe", 6) == 0;
+}
+
+/* http(s) → scheme://host[:port]；file → file://；其它给空串。
+ * 同源判断只用它，不尝试把 file 页面做成真正 opaque origin。 */
+static std::string url_origin(const std::string &url)
+{
+    if(url.compare(0, 7, "http://") == 0 || url.compare(0, 8, "https://") == 0)
+    {
+        size_t scheme = url.find("://");
+        size_t slash  = url.find('/', scheme + 3);
+        return slash == std::string::npos ? url : url.substr(0, slash);
+    }
+    if(url.compare(0, 7, "file://") == 0) return "file://";
+    return std::string();
+}
+
+static std::string strip_query_hash(const std::string &url)
+{
+    size_t cut = url.find_first_of("?#");
+    return cut == std::string::npos ? url : url.substr(0, cut);
+}
+
+static std::string url_dir(const std::string &url)
+{
+    std::string u = strip_query_hash(url);
+    size_t      slash = u.find_last_of('/');
+    if(slash == std::string::npos) return u;
+    return u.substr(0, slash + 1);
+}
+
+static std::string local_path_to_file_url(std::string path)
+{
+    for(size_t i = 0; i < path.size(); i++)
+        if(path[i] == '\\') path[i] = '/';
+    if(path.compare(0, 8, "file:///") == 0) return path;
+    if(path.size() >= 2 && std::isalpha((unsigned char) path[0]) && path[1] == ':')
+        return "file:///" + path;
+    if(!path.empty() && path[0] == '/') return "file://" + path;
+    return path;
+}
+
+static std::string file_url_to_path(const std::string &url)
+{
+    if(url.compare(0, 8, "file:///") == 0) return url.substr(8);
+    if(url.compare(0, 7, "file://") == 0) return url.substr(7);
+    return url;
+}
+
+/* 从响应头/文档前 4KB 找 charset（与 main.c/host_api.cpp 同口径的轻量版）。 */
+static bool find_charset(const char *s, int len, std::string &out)
+{
+    out.clear();
+    if(!s || len <= 0) return false;
+    for(int i = 0; i + 8 <= len; i++)
+    {
+        if(!((s[i] == 'c' || s[i] == 'C') && (s[i + 1] == 'h' || s[i + 1] == 'H') &&
+             (s[i + 2] == 'a' || s[i + 2] == 'A') && (s[i + 3] == 'r' || s[i + 3] == 'R') &&
+             (s[i + 4] == 's' || s[i + 4] == 'S') && (s[i + 5] == 'e' || s[i + 5] == 'E') &&
+             (s[i + 6] == 't' || s[i + 6] == 'T')))
+            continue;
+        int j = i + 7;
+        while(j < len && (s[j] == ' ' || s[j] == '\t')) j++;
+        if(j >= len || s[j] != '=') continue;
+        j++;
+        while(j < len && (s[j] == ' ' || s[j] == '\t' || s[j] == '"' || s[j] == '\'')) j++;
+        int k = j;
+        while(k < len && (std::isalnum((unsigned char) s[k]) || s[k] == '-' || s[k] == '_' || s[k] == '.')) k++;
+        if(k > j)
+        {
+            out.assign(s + j, (size_t) (k - j));
+            for(char &c : out) c = (char) std::tolower((unsigned char) c);
+            return true;
+        }
+    }
+    return false;
+}
+
+static std::string decode_frame_body(const char *body, int len, const char *headers)
+{
+    if(!body || len <= 0) return std::string();
+    std::string charset;
+    bool        found = find_charset(headers, headers ? (int) std::strlen(headers) : 0, charset);
+    if(!found || !webglance_text_encoding_supported(charset.c_str()))
+    {
+        int scan = len < 4096 ? len : 4096;
+        found    = find_charset(body, scan, charset);
+    }
+    if(!found || charset.empty() || charset == "utf-8" || charset == "utf8")
+        return std::string(body, (size_t) len);
+
+    int  out_len = 0;
+    char err[128] = {0};
+    char *utf8 = webglance_text_to_utf8(body, len, charset.c_str(), &out_len, err, (int) sizeof err);
+    if(!utf8)
+    {
+        std::fprintf(stderr, "[iframe] 子文档字符集解码失败（%s）：%s\n", charset.c_str(),
+                     err[0] ? err : "未知错误");
+        return std::string(body, (size_t) len);
+    }
+    std::string result(utf8, (size_t) out_len);
+    std::free(utf8);
+    return result;
+}
+
+static std::string resolve_frame_url(page *p, const std::string &src)
+{
+    if(src.empty() || src == "about:blank") return "about:blank";
+    if(src.compare(0, 8, "file:///") == 0 || src.compare(0, 7, "http://") == 0 ||
+       src.compare(0, 8, "https://") == 0 || src.compare(0, 5, "data:") == 0)
+        return src;
+    if(!p || !p->cont) return src;
+    std::string base = !p->document_url.empty() ? p->document_url : p->page_url;
+    return p->cont->resolve_url(src.c_str(), base.c_str());
+}
+
+static bool load_frame_document(page *parent, const std::string &src, const std::string &srcdoc,
+                                std::string &body_out, std::string &final_url_out)
+{
+    if(!srcdoc.empty())
+    {
+        body_out      = srcdoc;
+        final_url_out = parent && !parent->document_url.empty() ? parent->document_url : "about:srcdoc";
+        return true;
+    }
+    if(src.empty() || src == "about:blank")
+    {
+        body_out      = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body></body></html>";
+        final_url_out = "about:blank";
+        return true;
+    }
+
+    char *body = nullptr;
+    int   len = 0, status = 0;
+    char *headers = nullptr;
+    char *final_url = nullptr;
+    char  err[256] = {0};
+    int   rc = -1;
+
+    if(src.compare(0, 7, "http://") == 0 || src.compare(0, 8, "https://") == 0)
+    {
+        /* iframe 是子帧导航：SameSite Lax 不因它放行跨站 cookie。 */
+        if(parent) mini_ele_cookie_set_context(parent->document_url.c_str(), "GET", 0);
+        rc = mini_ele_http_request(src.c_str(), "GET", nullptr, nullptr, 0, 15000, &body, &len, &status,
+                                   &headers, &final_url, err, (int) sizeof err);
+    }
+    else
+    {
+        std::string local = src;
+        if(local.compare(0, 8, "file:///") == 0) local = file_url_to_path(local);
+        rc = mini_ele_file_request(parent && parent->cont ? parent->cont->base_dir.c_str() : nullptr,
+                                   local.c_str(), &body, &len, &status, &headers, err, (int) sizeof err);
+    }
+
+    if(rc != 0 || !body || len <= 0 || status < 200 || status >= 300)
+    {
+        std::fprintf(stderr, "[iframe] 子文档加载失败：%s（HTTP %d，%s）\n", src.c_str(), status,
+                     err[0] ? err : "空响应");
+        if(body) mini_ele_bytes_free(body);
+        if(headers) mini_ele_bytes_free(headers);
+        if(final_url) mini_ele_bytes_free(final_url);
+        body_out      = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>iframe error</title>"
+                        "</head><body style=\"font:13px sans-serif;color:#888;padding:8px\">iframe 加载失败</body></html>";
+        final_url_out = src;
+        return false;
+    }
+
+    std::string charset;
+    bool        found = find_charset(headers, headers ? (int) std::strlen(headers) : 0, charset);
+    (void) found;
+    body_out = decode_frame_body(body, len, headers);
+    if(final_url && final_url[0]) final_url_out = final_url;
+    else final_url_out = src;
+
+    if(body) mini_ele_bytes_free(body);
+    if(headers) mini_ele_bytes_free(headers);
+    if(final_url) mini_ele_bytes_free(final_url);
+    return true;
+}
+
+static void destroy_frames(page *p)
+{
+    if(!p) return;
+    for(auto &f : p->frames)
+    {
+        if(f && f->child)
+        {
+            page_destroy_internal(f->child);
+            f->child = nullptr;
+        }
+    }
+    p->frames.clear();
+    p->hover_frame = p->active_frame = p->down_frame = nullptr;
+}
+
+/* 阶段49：扫描父页 DOM 里的 iframe，逐个建子 page。子 page 内部再递归扫描，
+ * 这样多级嵌套也是同一套代码。深度/数量上限只防"页面自己套自己"失控。 */
+static void load_iframes(page *p)
+{
+    if(!p || !p->lex) return;
+
+    std::vector<lxb_dom_node_t *> nodes;
+    std::vector<lxb_dom_node_t *> stack;
+    stack.push_back(lxb_dom_interface_node(&p->lex->dom_document));
+    while(!stack.empty())
+    {
+        lxb_dom_node_t *node = stack.back();
+        stack.pop_back();
+        if(node_is_iframe(node)) nodes.push_back(node);
+        for(lxb_dom_node_t *c = node->first_child; c; c = c->next)
+        {
+            /* iframe 的 fallback 子内容不是独立文档，不往里扫 */
+            if(node_is_iframe(node)) continue;
+            stack.push_back(c);
+        }
+    }
+
+    const int kMaxFrames = 16;
+    for(lxb_dom_node_t *node : nodes)
+    {
+        if((int) p->frames.size() >= kMaxFrames)
+        {
+            std::fprintf(stderr, "[iframe] 单页超过 %d 个 iframe，忽略剩余\n", kMaxFrames);
+            break;
+        }
+        std::string src     = frame_attr(node, "src");
+        std::string srcdoc  = frame_attr(node, "srcdoc");
+        std::string id;
+        {
+            char buf[64];
+            std::snprintf(buf, sizeof buf, "frame-%p", (void *) node);
+            id = buf;
+        }
+        std::string resolved = resolve_frame_url(p, src);
+        std::string body, final_url;
+        bool        loaded = load_frame_document(p, resolved, srcdoc, body, final_url);
+
+        std::string base_dir, request_base, document_url;
+        if(final_url.compare(0, 7, "http://") == 0 || final_url.compare(0, 8, "https://") == 0)
+        {
+            base_dir     = url_dir(final_url);
+            request_base = base_dir;
+            document_url = final_url;
+        }
+        else if(final_url.compare(0, 7, "file://") == 0)
+        {
+            std::string path = file_url_to_path(final_url);
+            base_dir         = url_dir(local_path_to_file_url(path));
+            base_dir         = file_url_to_path(base_dir);
+            document_url     = local_path_to_file_url(path);
+        }
+        else if(!srcdoc.empty() && p->cont)
+        {
+            base_dir     = p->cont->base_dir;
+            document_url = !p->document_url.empty() ? p->document_url : p->page_url;
+        }
+        else if(p->cont)
+        {
+            base_dir = p->cont->base_dir;
+        }
+
+        page_options opts{};
+        opts.font_family       = p->cont ? p->cont->font_family.c_str() : nullptr;
+        opts.default_font_size = p->cont ? p->cont->default_font_size : 16;
+        opts.background        = p->background;
+        opts.parser            = 1;
+        opts.base_dir          = base_dir.empty() ? nullptr : base_dir.c_str();
+        opts.request_base      = request_base.empty() ? nullptr : request_base.c_str();
+        opts.document_url      = document_url.empty() ? nullptr : document_url.c_str();
+
+        int iw = 300, ih = 150;
+        std::string ws = frame_attr(node, "width");
+        std::string hs = frame_attr(node, "height");
+        if(!ws.empty() && ws.back() != '%') iw = std::atoi(ws.c_str());
+        if(!hs.empty() && hs.back() != '%') ih = std::atoi(hs.c_str());
+        if(iw <= 0) iw = 300;
+        if(ih <= 0) ih = 150;
+
+        page *child = page_create_internal(body.c_str(), iw, ih, &opts, p, id.c_str(), p->frame_depth + 1);
+        if(!child)
+        {
+            std::fprintf(stderr, "[iframe] 子 page 创建失败：%s\n", resolved.c_str());
+            continue;
+        }
+        child->parent_page = p;
+        child->frame_id    = id;
+
+        std::unique_ptr<embedded_frame> f(new embedded_frame());
+        f->node   = node;
+        f->child  = child;
+        f->id     = id;
+        f->src    = resolved;
+        f->origin = child->origin;
+        f->failed = loaded ? 0 : 1;
+        p->frames.push_back(std::move(f));
+        std::fprintf(stderr, "[iframe] 子帧 %s：%s（%dx%d，depth=%d）\n", id.c_str(),
+                     resolved.c_str(), iw, ih, child->frame_depth);
+    }
+}
+
 
 /* 从 HTML 源码里取 `<title>…</title>` 的文本（去首尾空白、压掉换行、解几个常见实体）。
  * 为什么不从 DOM 取：lexbor 与 gumbo 两条路径的树不一样，而标题只在 <head> 出现一次，
@@ -1817,6 +2222,104 @@ static void dirty_doc_box(page *p, const position &box)
     int x0 = (int) box.x;
     int y0 = (int) box.y - p->scroll_y;
     dirty_union_view(p, x0, y0, x0 + (int) box.width, y0 + (int) box.height);
+}
+
+/* ------------------------------ 阶段49：iframe 几何 / 合成 / 命中 ------------------------------ */
+
+struct frame_box
+{
+    int x = 0, y = 0, w = 0, h = 0;
+};
+
+static bool frame_box_for(page *p, embedded_frame *f, frame_box &out)
+{
+    if(!p || !p->doc || !f || !f->node) return false;
+    litehtml::element *el = mini_ele::lexbor_element_for_node(p->map, f->node);
+    if(!el) return false;
+    std::shared_ptr<litehtml::render_item> ri = el->get_render_item();
+    if(!ri) return false;
+    position placement = ri->get_placement();
+    out.x = (int) placement.x;
+    out.y = (int) placement.y;
+    out.w = (int) ri->pos().width;
+    out.h = (int) ri->pos().height;
+    return out.w > 0 && out.h > 0;
+}
+
+/* 指针是否落在某个 iframe 的内容盒里；命中时顺带给子页本地坐标。 */
+static embedded_frame *frame_at(page *p, int x, int y, int *local_x, int *local_y)
+{
+    if(!p) return nullptr;
+    for(auto &f : p->frames)
+    {
+        frame_box b;
+        if(!frame_box_for(p, f.get(), b)) continue;
+        int top = b.y - p->scroll_y;
+        if(x >= b.x && x < b.x + b.w && y >= top && y < top + b.h)
+        {
+            if(local_x) *local_x = x - b.x;
+            if(local_y) *local_y = y - top;
+            return f.get();
+        }
+    }
+    return nullptr;
+}
+
+static void dirty_frame(page *p, embedded_frame *f)
+{
+    if(!p || !f) return;
+    frame_box b;
+    if(!frame_box_for(p, f, b)) return;
+    int y = b.y - p->scroll_y;
+    dirty_union_view(p, b.x, y, b.x + b.w, y + b.h);
+}
+
+/* 把子页画到父缓冲。完全可见且脏区覆盖整块时直接画进父缓冲（零拷贝）；
+ * 否则先画到临时缓冲再按交集拷贝，保证部分滚出视口/局部脏区不越界。 */
+static void draw_frames(page *p, uint32_t *pixels, int width, int height, int stride_px,
+                        int clip_x0, int clip_y0, int clip_x1, int clip_y1)
+{
+    if(!p || !pixels || width <= 0 || height <= 0) return;
+    for(auto &f : p->frames)
+    {
+        if(!f || !f->child) continue;
+        frame_box b;
+        if(!frame_box_for(p, f.get(), b)) continue;
+        int sx = b.x;
+        int sy = b.y - p->scroll_y;
+        int ix0 = std::max(clip_x0, sx);
+        int iy0 = std::max(clip_y0, sy);
+        int ix1 = std::min(clip_x1, sx + b.w);
+        int iy1 = std::min(clip_y1, sy + b.h);
+        ix0     = std::max(ix0, 0);
+        iy0     = std::max(iy0, 0);
+        ix1     = std::min(ix1, width);
+        iy1     = std::min(iy1, height);
+        if(ix0 >= ix1 || iy0 >= iy1) continue;
+
+        if(f->child->width != b.w || f->child->height != b.h)
+            page_set_viewport(f->child, b.w, b.h);
+
+        bool direct = (sx >= 0 && sy >= 0 && sx + b.w <= width && sy + b.h <= height &&
+                       ix0 == sx && iy0 == sy && ix1 == sx + b.w && iy1 == sy + b.h);
+        if(direct)
+        {
+            page_render(f->child, pixels + (size_t) sy * (size_t) stride_px + (size_t) sx, b.w, b.h,
+                        stride_px);
+        }
+        else
+        {
+            std::vector<uint32_t> tmp((size_t) b.w * (size_t) b.h, 0xFFFFFFFFu);
+            page_render(f->child, tmp.data(), b.w, b.h, b.w);
+            int copy_w = ix1 - ix0;
+            for(int row = iy0; row < iy1; row++)
+            {
+                uint32_t *dst = pixels + (size_t) row * (size_t) stride_px + (size_t) ix0;
+                uint32_t *src = tmp.data() + (size_t) (row - sy) * (size_t) b.w + (size_t) (ix0 - sx);
+                std::memcpy(dst, src, (size_t) copy_w * sizeof(uint32_t));
+            }
+        }
+    }
 }
 
 /* ------------------------------ 阶段8：重建后的局部重绘 ------------------------------ */
@@ -2099,6 +2602,116 @@ static size_t host_document_url(void *user, char *out, int cap)
     out[n] = '\0';
     return n;
 }
+
+/* 阶段49：iframe JS 桥的宿主侧。帧树只在页面层，JS 层按 id 找直接子帧；
+ * 嵌套帧由各自的父页转发，跨层不遍历，避免一个 id 在整棵树里被误解。 */
+static embedded_frame *frame_by_id(page *p, const char *id)
+{
+    if(!p || !id || !id[0]) return nullptr;
+    for(auto &f : p->frames)
+        if(f->id == id) return f.get();
+    return nullptr;
+}
+
+static int host_frame_count(void *user)
+{
+    page *p = static_cast<page *>(user);
+    return p ? (int) p->frames.size() : 0;
+}
+
+static int host_frame_id_at(void *user, int index, char *out, int cap)
+{
+    page *p = static_cast<page *>(user);
+    if(!p || !out || cap <= 0 || index < 0 || index >= (int) p->frames.size()) return 0;
+    std::snprintf(out, (size_t) cap, "%s", p->frames[(size_t) index]->id.c_str());
+    return 1;
+}
+
+static int host_frame_id_for_node(void *user, lxb_dom_node_t *node, char *out, int cap)
+{
+    page *p = static_cast<page *>(user);
+    if(!p || !node || !out || cap <= 0) return 0;
+    for(auto &f : p->frames)
+        if(f->node == node)
+        {
+            std::snprintf(out, (size_t) cap, "%s", f->id.c_str());
+            return 1;
+        }
+    return 0;
+}
+
+static int host_frame_same_origin(void *user, const char *frame_id)
+{
+    page *p = static_cast<page *>(user);
+    embedded_frame *f = frame_by_id(p, frame_id);
+    if(!f || !f->child) return 0;
+    if(getenv("WEBGLANCE_DIAG"))
+        std::fprintf(stderr, "[diag] frame same-origin %s parent=[%s] child=[%s]\n", frame_id,
+                     p->origin.c_str(), f->child->origin.c_str());
+    return f->child->origin == p->origin ? 1 : 0;
+}
+
+static int host_frame_eval(void *user, const char *frame_id, const char *code, char *out, int out_cap,
+                           char *err, int err_cap)
+{
+    page *p = static_cast<page *>(user);
+    embedded_frame *f = frame_by_id(p, frame_id);
+    if(!f || !f->child || !f->child->js || !code) return 0;
+
+    if(out && out_cap > 0) out[0] = '\0';
+    if(err && err_cap > 0) err[0] = '\0';
+    bool ok = mini_ele::js_eval_global_capture(f->child->js, code, std::strlen(code), "iframe-eval", out, out_cap,
+                                               err, err_cap);
+    return ok ? 1 : 0;
+}
+
+static int host_frame_post(void *user, const char *frame_id, const char *json, const char *target_origin)
+{
+    page *p = static_cast<page *>(user);
+    embedded_frame *f = frame_by_id(p, frame_id);
+    if(!p || !f || !f->child || !json) return 0;
+    if(target_origin && target_origin[0] && std::strcmp(target_origin, "*") != 0 &&
+       f->child->origin != target_origin)
+        return 0;
+
+    frame_message m;
+    m.json      = json;
+    m.origin    = p->origin;
+    m.source_id = p->frame_id;
+    f->child->inbox.push_back(std::move(m));
+    return 1;
+}
+
+static int host_parent_post(void *user, const char *json, const char *target_origin)
+{
+    page *p = static_cast<page *>(user);
+    if(!p || !p->parent_page || !json) return 0;
+    if(target_origin && target_origin[0] && std::strcmp(target_origin, "*") != 0 &&
+       p->parent_page->origin != target_origin)
+        return 0;
+
+    frame_message m;
+    m.json      = json;
+    m.origin    = p->origin;
+    m.source_id = p->frame_id;
+    p->parent_page->inbox.push_back(std::move(m));
+    return 1;
+}
+
+static int host_self_id(void *user, char *out, int cap)
+{
+    page *p = static_cast<page *>(user);
+    if(!p || !out || cap <= 0) return 0;
+    std::snprintf(out, (size_t) cap, "%s", p->frame_id.c_str());
+    return p->frame_id.empty() ? 0 : 1;
+}
+
+static int host_has_parent(void *user)
+{
+    page *p = static_cast<page *>(user);
+    return (p && p->parent_page) ? 1 : 0;
+}
+
 /* 阶段13 第二片：fetch 的取字节出入口。页面层只判断"这是不是 http(s)"，
  * 真正的请求与文件读取都在 net_win.cpp（windows.h / winhttp.h 不能进这个 TU，见 R39）。
  * **同步**：调用它的脚本会阻塞到响应回来或超时——不开线程是 R12 的取舍。 */
@@ -2168,6 +2781,12 @@ static void host_net_free(void *user, char *p_bytes)
 
 page_t *page_create(const char *html, int width, int height, const page_options *opts)
 {
+    return page_create_internal(html, width, height, opts, nullptr, nullptr, 0);
+}
+
+static page *page_create_internal(const char *html, int width, int height, const page_options *opts,
+                                  page *parent, const char *frame_id, int frame_depth)
+{
     if(!html)
     {
         std::fprintf(stderr, "[page] html 为空\n");
@@ -2177,6 +2796,9 @@ page_t *page_create(const char *html, int width, int height, const page_options 
     if(height <= 0) height = 600;
 
     page *p = new page();
+    p->parent_page = parent;
+    p->frame_depth = frame_depth;
+    if(frame_id) p->frame_id = frame_id;
     p->cont = new olive_container();
     p->width  = width;
     p->height = height;
@@ -2254,6 +2876,15 @@ page_t *page_create(const char *html, int width, int height, const page_options 
         p->request_base = opts->request_base;
         while(!p->request_base.empty() && p->request_base.back() == '/') p->request_base.pop_back();
         std::fprintf(stderr, "[net] 请求基准 = %s\n", p->request_base.c_str());
+    }
+
+    /* 阶段49：origin 在跑脚本前就定下来。iframe.contentDocument 的同源判断、
+     * postMessage 的 targetOrigin 都靠它；不在每次取用时重新猜。 */
+    {
+        std::string doc_url = !p->document_url.empty() ? p->document_url : p->page_url;
+        p->origin = url_origin(doc_url);
+        if(p->origin.empty() && parent)
+            p->origin = parent->origin; /* srcdoc / about:blank 继承父 origin */
     }
 
     /* 兼容档：Element Plus / pure-admin 这类后台模板的布局容器依赖浏览器 flex 的
@@ -2337,6 +2968,15 @@ page_t *page_create(const char *html, int width, int height, const page_options 
         return nullptr;
     }
 
+    /* 阶段49：先建子帧，再跑父页脚本。父页脚本里的 iframe.contentWindow 才拿得到东西；
+     * 子页脚本由子 page_create_internal 自己按文档顺序跑。 */
+    if(p->lex)
+    {
+        g_active_page = p;
+        load_iframes(p);
+        g_active_page = p;
+    }
+
     /* 阶段3/4：建 JS 引擎（运行时随页面常驻），跑内联 <script>。
      * DOM 改过就按改后的 DOM 整棵重建——litehtml 的重建渲染树入口是私有的。 */
     if(p->lex)
@@ -2376,6 +3016,16 @@ page_t *page_create(const char *html, int width, int height, const page_options 
         p->js_host.request_history_go = host_request_history_go; /* 阶段35：跨文档 back/forward */
         p->js_host.history_length     = host_history_length;
         p->js_host.request_new_tab    = host_request_new_tab;    /* 阶段36：target=_blank 新标签 */
+        /* 阶段49：iframe 桥 */
+        p->js_host.frame_count       = host_frame_count;
+        p->js_host.frame_id_at       = host_frame_id_at;
+        p->js_host.frame_id_for_node = host_frame_id_for_node;
+        p->js_host.frame_same_origin = host_frame_same_origin;
+        p->js_host.frame_eval        = host_frame_eval;
+        p->js_host.frame_post        = host_frame_post;
+        p->js_host.parent_post       = host_parent_post;
+        p->js_host.self_id           = host_self_id;
+        p->js_host.has_parent        = host_has_parent;
 
         p->js = mini_ele::js_engine_create(p->lex, width, height, &p->js_host);
         if(p->cont) p->cont->js = p->js; /* 阶段34：<a> 点击转给 JS 层 */
@@ -2415,8 +3065,15 @@ page_t *page_create(const char *html, int width, int height, const page_options 
 
 void page_destroy(page_t *p)
 {
+    page_destroy_internal(p);
+}
+
+static void page_destroy_internal(page *p)
+{
     if(!p) return;
     if(g_active_page == p) g_active_page = nullptr;
+    /* 阶段49：先销毁子帧。子 page 的 parent_page 是裸指针，父 page 还活着时它才有效。 */
+    destroy_frames(p);
     /* 顺序要紧：先放 JS（监听器里的函数对象指向 context），再放文档与 DOM */
     mini_ele::js_engine_destroy(p->js); /* 里面已经顺手 canvas_forget_document（阶段14） */
     /* JS 建不起来（降级路径）时画布也可能存在过，这里再保险一次——按文档清是幂等的 */
@@ -3344,6 +4001,36 @@ int page_mouse_move(page_t *p, int x, int y)
 {
     if(!p || !p->doc) return 0;
 
+    int             lx = 0, ly = 0;
+    embedded_frame *f = frame_at(p, x, y, &lx, &ly);
+    if(f && f->child)
+    {
+        p->last_mx   = x;
+        p->last_my   = y;
+        p->has_mouse = 1;
+        if(p->hover_frame && p->hover_frame != f)
+        {
+            if(p->hover_frame->child) page_mouse_leave(p->hover_frame->child);
+            dirty_frame(p, p->hover_frame);
+        }
+        p->hover_frame = f;
+        if(p->over_node != f->node)
+        {
+            if(p->js && p->over_node) mini_ele::js_dispatch(p->js, p->over_node, "mouseout", x, y, 0);
+            if(p->js) mini_ele::js_dispatch(p->js, f->node, "mouseover", x, y, 0);
+            p->over_node = f->node;
+        }
+        page_mouse_move(f->child, lx, ly);
+        dirty_frame(p, f);
+        return 1;
+    }
+    if(p->hover_frame)
+    {
+        if(p->hover_frame->child) page_mouse_leave(p->hover_frame->child);
+        dirty_frame(p, p->hover_frame);
+        p->hover_frame = nullptr;
+    }
+
     p->last_mx   = x;
     p->last_my   = y;
     p->has_mouse = 1;
@@ -3371,8 +4058,15 @@ int page_mouse_move(page_t *p, int x, int y)
 int page_mouse_leave(page_t *p)
 {
     if(!p || !p->doc) return 0;
+    bool need = false;
+    if(p->hover_frame && p->hover_frame->child)
+    {
+        need = page_mouse_leave(p->hover_frame->child) != 0;
+        dirty_frame(p, p->hover_frame);
+        p->hover_frame = nullptr;
+    }
+    need |= p->doc->on_mouse_leave([p](const position &box) { dirty_doc_box(p, box); });
     p->has_mouse = 0;
-    bool need = p->doc->on_mouse_leave([p](const position &box) { dirty_doc_box(p, box); });
     if(p->over_node)
     {
         if(p->js) mini_ele::js_dispatch(p->js, p->over_node, "mouseout", 0, 0, 0);
@@ -3392,6 +4086,21 @@ static int         caret_clamp(int caret, size_t len);
 int page_mouse_down(page_t *p, int x, int y, int button)
 {
     if(!p || !p->doc) return 0;
+
+    int             lx = 0, ly = 0;
+    embedded_frame *f = frame_at(p, x, y, &lx, &ly);
+    if(f && f->child)
+    {
+        p->active_frame = f;
+        p->down_frame   = f;
+        p->hover_frame  = f;
+        if(p->edit_node) page_focus_set(p, nullptr);
+        page_mouse_down(f->child, lx, ly, button);
+        dirty_frame(p, f);
+        return 1;
+    }
+    p->down_frame   = nullptr;
+    p->active_frame = nullptr;
 
     bool need = p->doc->on_lbutton_down((pixel_t) x, (pixel_t) (y + p->scroll_y), (pixel_t) x, (pixel_t) y,
                                         [p](const position &box) { dirty_doc_box(p, box); });
@@ -3430,6 +4139,19 @@ int page_mouse_down(page_t *p, int x, int y, int button)
 /* 阶段17 第十二片：双击选词 / 三击选行。只有编辑框里有意义；其他地方保持普通点击。 */
 int page_mouse_down_clicks(page_t *p, int x, int y, int button, int clicks)
 {
+    if(!p || !p->doc) return 0;
+    int             lx = 0, ly = 0;
+    embedded_frame *f = frame_at(p, x, y, &lx, &ly);
+    if(f && f->child)
+    {
+        p->active_frame = f;
+        p->down_frame   = f;
+        p->hover_frame  = f;
+        if(p->edit_node) page_focus_set(p, nullptr);
+        page_mouse_down_clicks(f->child, lx, ly, button, clicks);
+        dirty_frame(p, f);
+        return 1;
+    }
     int need = page_mouse_down(p, x, y, button);
     if(!need || !p || !p->edit_node || p->edit_node != p->focus_node || button != 1 || clicks < 2) return need;
 
@@ -3468,6 +4190,19 @@ int page_mouse_down_clicks(page_t *p, int x, int y, int button, int clicks)
 int page_mouse_up(page_t *p, int x, int y, int button)
 {
     if(!p || !p->doc) return 0;
+
+    if(p->down_frame && p->down_frame->child)
+    {
+        frame_box b;
+        if(frame_box_for(p, p->down_frame, b))
+        {
+            page_mouse_up(p->down_frame->child, x - b.x, y - (b.y - p->scroll_y), button);
+            dirty_frame(p, p->down_frame);
+        }
+        p->down_frame = nullptr;
+        return 1;
+    }
+    p->down_frame = nullptr;
 
     bool need = p->doc->on_lbutton_up((pixel_t) x, (pixel_t) (y + p->scroll_y), (pixel_t) x, (pixel_t) y,
                                       [p](const position &box) { dirty_doc_box(p, box); });
@@ -3552,6 +4287,15 @@ void page_scroll_to(page_t *p, int y)
 int page_wheel(page_t *p, int x, int y, int delta_y)
 {
     if(!p || !p->doc || delta_y == 0) return 0;
+
+    int             lx = 0, ly = 0;
+    embedded_frame *f = frame_at(p, x, y, &lx, &ly);
+    if(f && f->child)
+    {
+        page_wheel(f->child, lx, ly, delta_y);
+        dirty_frame(p, f);
+        return 1;
+    }
 
     int need = 0;
     bool prevented = false;
@@ -4218,6 +4962,8 @@ static int edit_apply_key(page *p, const char *key, int mods)
 int page_text_input(page_t *p, const char *utf8)
 {
     if(!p || !utf8 || !utf8[0]) return 0;
+    if(p->active_frame && p->active_frame->child)
+        return page_text_input(p->active_frame->child, utf8);
     if(!p->edit_node || p->edit_node != p->focus_node) return 0; /* 没有可编辑控件：不接 */
     if(edit_readonly(p->edit_node)) return 0;
 
@@ -4292,7 +5038,10 @@ int page_text_input(page_t *p, const char *utf8)
  * SDL 每次组合内容变化都会来一条；提交时系统先发一条空串，再发 TEXT_INPUT。 */
 int page_text_editing(page_t *p, const char *utf8, int sel_start, int sel_len)
 {
-    if(!p || !p->edit_node || p->edit_node != p->focus_node) return 0;
+    if(!p) return 0;
+    if(p->active_frame && p->active_frame->child)
+        return page_text_editing(p->active_frame->child, utf8, sel_start, sel_len);
+    if(!p->edit_node || p->edit_node != p->focus_node) return 0;
     std::string t = utf8 ? utf8 : "";
     if(t == p->edit_preedit && sel_start == p->preedit_sel_start && sel_len == p->preedit_sel_len) return 0;
 
@@ -4308,11 +5057,30 @@ int page_text_editing(page_t *p, const char *utf8, int sel_start, int sel_len)
 
 int page_editing(page_t *p)
 {
-    return (p && p->edit_node && p->edit_node == p->focus_node) ? 1 : 0;
+    if(!p) return 0;
+    if(p->active_frame && p->active_frame->child) return page_editing(p->active_frame->child);
+    return (p->edit_node && p->edit_node == p->focus_node) ? 1 : 0;
 }
 
 int page_caret_rect(page_t *p, int *x, int *y, int *w, int *h)
 {
+    if(!p) return 0;
+    if(p->active_frame && p->active_frame->child)
+    {
+        int cx = 0, cy = 0, cw = 0, ch = 0;
+        if(!page_caret_rect(p->active_frame->child, &cx, &cy, &cw, &ch)) return 0;
+        frame_box b;
+        if(frame_box_for(p, p->active_frame, b))
+        {
+            cx += b.x;
+            cy += b.y - p->scroll_y;
+        }
+        if(x) *x = cx;
+        if(y) *y = cy;
+        if(w) *w = cw;
+        if(h) *h = ch;
+        return 1;
+    }
     int cx = 0, cy = 0, ch = 0;
     if(!edit_caret_rect(p, &cx, &cy, &ch)) return 0;
     if(x) *x = cx;
@@ -4328,8 +5096,17 @@ int page_caret_rect(page_t *p, int *x, int *y, int *w, int *h)
  * 因为按下那一下已经把光标定到落点了。 */
 int page_mouse_drag(page_t *p, int x, int y)
 {
+    if(!p || !p->doc) return 0;
+    if(p->down_frame && p->down_frame->child)
+    {
+        frame_box b;
+        if(!frame_box_for(p, p->down_frame, b)) return 0;
+        int need = page_mouse_drag(p->down_frame->child, x - b.x, y - (b.y - p->scroll_y));
+        dirty_frame(p, p->down_frame);
+        return need;
+    }
     (void) y;
-    if(!p || !p->doc || !p->edit_node || p->edit_node != p->focus_node) return 0;
+    if(!p->edit_node || p->edit_node != p->focus_node) return 0;
 
     int b = edit_byte_at_x(p, p->edit_node, x);
     if(b < 0) return 0;
@@ -4557,6 +5334,8 @@ static void host_set_sel(void *user, lxb_dom_node_t *node, int start, int end)
 int page_focus_step(page_t *p, int backwards)
 {
     if(!p || !p->lex) return 0;
+    if(p->active_frame && p->active_frame->child)
+        return page_focus_step(p->active_frame->child, backwards);
 
     std::vector<lxb_dom_node_t *> list;
     mini_ele::lexbor_collect_tabbables(mini_ele::lexbor_document_node(p->lex), list);
@@ -4600,7 +5379,10 @@ int page_focus_id(page_t *p, char *out, int cap)
  * 页面 preventDefault 拦不住它们（与浏览器里"网页拦不住浏览器快捷键"同侧）。 */
 int page_key(page_t *p, int down, const char *key, int key_code, int mods, int repeat, int *prevented_out)
 {
-    if(!p || !p->js || !p->lex || !key) return 0;
+    if(!p || !key) return 0;
+    if(p->active_frame && p->active_frame->child)
+        return page_key(p->active_frame->child, down, key, key_code, mods, repeat, prevented_out);
+    if(!p->js || !p->lex) return 0;
 
     lxb_dom_node_t *target = p->focus_node;
     if(!target) target = mini_ele::lexbor_document_node(p->lex);
@@ -4634,27 +5416,58 @@ int page_key(page_t *p, int down, const char *key, int key_code, int mods, int r
  * 返回 1 表示回调改了 DOM、已经重建渲染树；阶段8 起脏区由 diff 决定，不再是整屏。 */
 int page_tick(page_t *p, double now_ms)
 {
-    if(!p || !p->js) return 0;
-    /* 阶段16：按键去重标记只在"一次按键"内有意义。TEXT_INPUT 与 keydown 总在同一批事件里，
-     * 到下一帧还没被消费掉就是过期的——留着会误吞掉后面的输入法字符。 */
-    p->edit_key_char = 0;
-    /* 阶段24 诊断：一次 tick 里的脚本执行最多给 6 秒，超了由 QuickJS 抛异常中断，
-     * 免得整进程挂死只能等外部杀（WEBGLANCE_DIAG 没开时这行是空操作）。 */
-    mini_ele::js_diag_arm(6000.0);
-    bool ran = mini_ele::js_tick(p->js, now_ms) > 0;
-    /* 阶段14：脚本没跑也要看画布——页面可能在别处（比如 load 之后的一次绘制、
-     * 或者上一帧贴图时画布又变了）留下 canvas_pending。这时返回 1 让调用方重绘；
-     * 真正要不要重建渲染树仍由 dirty 说了算（rebuild_if_dirty 里自己判断）。 */
-    if(!ran && !p->canvas_pending) return 0;
-    /* 阶段17 第十七片：不要再拿 p->dirty（重绘脏区）当重建前提。React/Ant 的 DOM
-     * 提交发生在微任务/定时器里，`js_tick` 跑完时 p->dirty 可能还是 0，而 JS 侧
-     * dirty 已经立起来了；用 p->dirty 挡一道就会把这次重建饿掉，页面停在旧渲染树，
-     * 之后量到的按钮/卡片几何全是 0、点击也命中不到。多跑几轮是为了让「重建本身
-     * 又触发了下一批微任务」也能落地，上限防止页面自激。 */
-    int rebuilt = 0;
-    for(int i = 0; i < 4 && rebuild_if_dirty(p); i++) rebuilt = 1;
-    if(rebuilt) return 1;
-    return p->canvas_pending ? 1 : 0;
+    if(!p) return 0;
+    int need = 0;
+    bool msg  = false;
+
+    /* 阶段49：先排空本页的跨帧消息，再推本页定时器，最后递归子帧。
+     * 消息队列只在页面层，JS 层不直接改另一个 realm。 */
+    for(int i = 0; i < 64 && !p->inbox.empty(); ++i)
+    {
+        frame_message m = std::move(p->inbox.front());
+        p->inbox.erase(p->inbox.begin());
+        if(p->js)
+        {
+            mini_ele::js_deliver_frame_message(p->js, m.json.c_str(), m.origin.c_str(), m.source_id.c_str());
+            /* 不能在这里 js_take_dirty：它会把脏标记清掉，稍后 rebuild_if_dirty 再取就
+             * 拿不到，跨帧消息里改的 DOM 永远不会重建（阶段49 实测）。交给 rebuild 去消费。 */
+            p->dirty = 1;
+            need = 1;
+            msg  = true;
+        }
+    }
+
+    if(p->js)
+    {
+        /* 阶段16：按键去重标记只在"一次按键"内有意义。TEXT_INPUT 与 keydown 总在同一批事件里，
+         * 到下一帧还没被消费掉就是过期的——留着会误吞掉后面的输入法字符。 */
+        p->edit_key_char = 0;
+        /* 阶段24 诊断：一次 tick 里的脚本执行最多给 6 秒，超了由 QuickJS 抛异常中断，
+         * 免得整进程挂死只能等外部杀（WEBGLANCE_DIAG 没开时这行是空操作）。 */
+        mini_ele::js_diag_arm(6000.0);
+        bool ran = mini_ele::js_tick(p->js, now_ms) > 0;
+        /* 阶段14：脚本没跑也要看画布——页面可能在别处（比如 load 之后的一次绘制、
+         * 或者上一帧贴图时画布又变了）留下 canvas_pending。这时返回 1 让调用方重绘；
+         * 真正要不要重建渲染树仍由 dirty 说了算（rebuild_if_dirty 里自己判断）。 */
+        if(ran || msg || p->canvas_pending)
+        {
+            /* 阶段17 第十七片：不要再拿 p->dirty（重绘脏区）当重建前提。React/Ant 的 DOM
+             * 提交发生在微任务/定时器里，`js_tick` 跑完时 p->dirty 可能还是 0，而 JS 侧
+             * dirty 已经立起来了；用 p->dirty 挡一道就会把这次重建饿掉，页面停在旧渲染树，
+             * 之后量到的按钮/卡片几何全是 0、点击也命中不到。多跑几轮是为了让「重建本身
+             * 又触发了下一批微任务」也能落地，上限防止页面自激。 */
+            for(int i = 0; i < 4 && rebuild_if_dirty(p); i++) need = 1;
+            if(p->canvas_pending) need = 1;
+        }
+    }
+
+    for(auto &f : p->frames)
+        if(f->child && page_tick(f->child, now_ms))
+        {
+            dirty_frame(p, f.get());
+            need = 1;
+        }
+    return need;
 }
 
 /* 阶段7：测试用只读接口——取某个 id 元素的 textContent。
@@ -5357,6 +6170,8 @@ int page_render(page_t *p, uint32_t *pixels, int width, int height, int stride_p
     draw_canvases(p, ctx);
     draw_edit_caret(p, ctx);
     compat_apply_element_filters(p, pixels, width, height, stride_px);
+    /* 阶段49：子页画在父页内容之上；父页的 filter 不应作用到 iframe 内部。 */
+    draw_frames(p, pixels, width, height, stride_px, 0, 0, width, height);
     draw_degraded_banner(p, ctx, width);
 
     p->cont->ctx = nullptr;
@@ -5458,6 +6273,7 @@ int page_render_dirty(page_t *p, uint32_t *pixels, int width, int height, int st
         p->doc->draw((uint_ptr) ctx, 0, 0, &clip);
         compat_draw_menu_items(p, ctx, clip);
     compat_draw_svg_icons(p, ctx, clip);
+        draw_frames(p, pixels, width, height, stride_px, 0, 0, width, height);
         draw_edit_caret(p, ctx);
         std::fprintf(stderr, "[page] 重绘 %dx%d（整屏，原因：%s）\n", width, height,
                      p->dirty_why ? p->dirty_why : (p->degraded ? "降级" : "首帧"));
@@ -5489,6 +6305,7 @@ int page_render_dirty(page_t *p, uint32_t *pixels, int width, int height, int st
             position clip((pixel_t) dx, (pixel_t) (dy + p->scroll_y), (pixel_t) dw, (pixel_t) dh);
             p->doc->draw((uint_ptr) ctx, 0, 0, &clip);
             draw_canvases(p, ctx);
+            draw_frames(p, pixels, width, height, stride_px, dx, dy, dx + dw, dy + dh);
             draw_edit_caret(p, ctx);
             render_pop_clip(ctx);
         }

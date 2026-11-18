@@ -462,6 +462,17 @@ js_engine*           g_engine    = nullptr;
 /* 阶段13 第三片：同一进程里可能同时有多个引擎（自检就是两个页面实例）。
  * 这张表只为 `storage` 事件服务：写库的一方要能找到"同一个库的别的页面"。 */
 std::vector<js_engine*> g_engines;
+
+/* 阶段49：同一进程里现在会同时存在父页和子帧两个引擎。
+ * 事件派发/脚本求值期间的原生回调必须落到“当前上下文所属引擎”，
+ * 否则子帧里 dispatchEvent 会拿父页的 g_engine，跨 realm 调用直接崩。 */
+static js_engine* engine_for_ctx(JSContext* ctx)
+{
+    if(!ctx) return g_engine;
+    for(size_t i = 0; i < g_engines.size(); i++)
+        if(g_engines[i] && g_engines[i]->ctx == ctx) return g_engines[i];
+    return g_engine;
+}
 /* 阶段15 第三片：原来的全局 g_dirty 已移进 js_engine（每台引擎一份，见 struct）。 */
 JSClassID            g_element_class = 0;
 JSClassID            g_style_class   = 0;
@@ -1340,6 +1351,176 @@ JSValue element_set_reflected_attr(JSContext* ctx, JSValueConst this_val, int ar
         }
     }
     return JS_UNDEFINED;
+}
+
+/* ======================= 阶段49：iframe JS 桥 =======================
+ * 子帧有自己的 Lexbor 文档和 QuickJS realm。父页不直接拿到子 DOM 节点，只用
+ * frame id 向页面层发消息/求值：页面层是唯一知道帧树的地方，JS 层不持有 page_t。 */
+static int frame_node_id(JSContext* ctx, JSValueConst this_val, char* out, int cap)
+{
+    out[0] = 0;
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || !g_engine || !g_engine->host || !g_engine->host->frame_id_for_node) return 0;
+    return g_engine->host->frame_id_for_node(g_engine->host->user, node, out, cap);
+}
+
+JSValue element_get_content_window(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    char id[96];
+    if(!frame_node_id(ctx, this_val, id, (int) sizeof(id))) return JS_NULL;
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue fn     = JS_GetPropertyStr(ctx, global, "__wgMakeFrameWindow");
+    if(!JS_IsFunction(ctx, fn))
+    {
+        JS_FreeValue(ctx, fn);
+        JS_FreeValue(ctx, global);
+        return JS_NULL;
+    }
+    JSValue arg = JS_NewString(ctx, id);
+    JSValue ret = JS_Call(ctx, fn, global, 1, &arg);
+    JS_FreeValue(ctx, arg);
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, global);
+    return ret;
+}
+
+JSValue element_get_content_document(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    char id[96];
+    if(!frame_node_id(ctx, this_val, id, (int) sizeof(id))) return JS_NULL;
+    if(!g_engine || !g_engine->host || !g_engine->host->frame_same_origin ||
+       !g_engine->host->frame_same_origin(g_engine->host->user, id))
+        return JS_NULL;
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue fn     = JS_GetPropertyStr(ctx, global, "__wgMakeFrameDocument");
+    if(!JS_IsFunction(ctx, fn))
+    {
+        JS_FreeValue(ctx, fn);
+        JS_FreeValue(ctx, global);
+        return JS_NULL;
+    }
+    JSValue arg = JS_NewString(ctx, id);
+    JSValue ret = JS_Call(ctx, fn, global, 1, &arg);
+    JS_FreeValue(ctx, arg);
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, global);
+    return ret;
+}
+
+static const mini_ele::js_host* frame_host()
+{
+    return (g_engine && g_engine->host) ? g_engine->host : nullptr;
+}
+
+static JSValue js_frame_count_fn(JSContext* ctx, JSValueConst, int, JSValueConst*, int)
+{
+    const mini_ele::js_host* h = frame_host();
+    if(!h || !h->frame_count) return JS_NewInt32(ctx, 0);
+    return JS_NewInt32(ctx, h->frame_count(h->user));
+}
+
+static JSValue js_frame_id_at_fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int)
+{
+    if(argc < 1) return JS_NewString(ctx, "");
+    const mini_ele::js_host* h = frame_host();
+    if(!h || !h->frame_id_at) return JS_NewString(ctx, "");
+    char out[96] = {0};
+    int  idx     = 0;
+    JS_ToInt32(ctx, &idx, argv[0]);
+    if(!h->frame_id_at(h->user, idx, out, (int) sizeof(out))) return JS_NewString(ctx, "");
+    return JS_NewString(ctx, out);
+}
+
+static JSValue js_frame_same_origin_fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int)
+{
+    if(argc < 1) return JS_FALSE;
+    const mini_ele::js_host* h = frame_host();
+    if(!h || !h->frame_same_origin) return JS_FALSE;
+    std::string id = js_to_string(ctx, argv[0]);
+    return JS_NewBool(ctx, h->frame_same_origin(h->user, id.c_str()) != 0);
+}
+
+static JSValue js_frame_post_fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int)
+{
+    if(argc < 2) return JS_FALSE;
+    const mini_ele::js_host* h = frame_host();
+    if(!h || !h->frame_post) return JS_FALSE;
+    std::string id   = js_to_string(ctx, argv[0]);
+    std::string json = js_to_string(ctx, argv[1]);
+    std::string to   = argc >= 3 ? js_to_string(ctx, argv[2]) : std::string("*");
+    return JS_NewBool(ctx, h->frame_post(h->user, id.c_str(), json.c_str(), to.c_str()) != 0);
+}
+
+static JSValue js_parent_post_fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int)
+{
+    if(argc < 1) return JS_FALSE;
+    const mini_ele::js_host* h = frame_host();
+    if(!h || !h->parent_post) return JS_FALSE;
+    std::string json = js_to_string(ctx, argv[0]);
+    std::string to   = argc >= 2 ? js_to_string(ctx, argv[1]) : std::string("*");
+    return JS_NewBool(ctx, h->parent_post(h->user, json.c_str(), to.c_str()) != 0);
+}
+
+static JSValue js_frame_eval_fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int)
+{
+    if(argc < 2) return JS_NULL;
+    const mini_ele::js_host* h = frame_host();
+    if(!h || !h->frame_eval) return JS_NULL;
+    std::string id   = js_to_string(ctx, argv[0]);
+    std::string code = js_to_string(ctx, argv[1]);
+    char        out[65536] = {0};
+    char        err[1024]  = {0};
+    if(!h->frame_eval(h->user, id.c_str(), code.c_str(), out, (int) sizeof(out), err, (int) sizeof(err)))
+        return JS_NULL;
+    return JS_NewString(ctx, out);
+}
+
+static JSValue js_self_id_fn(JSContext* ctx, JSValueConst, int, JSValueConst*, int)
+{
+    const mini_ele::js_host* h = frame_host();
+    if(!h || !h->self_id) return JS_NewString(ctx, "");
+    char out[96] = {0};
+    h->self_id(h->user, out, (int) sizeof(out));
+    return JS_NewString(ctx, out);
+}
+
+static JSValue js_has_parent_fn(JSContext* ctx, JSValueConst, int, JSValueConst*, int)
+{
+    const mini_ele::js_host* h = frame_host();
+    if(!h || !h->has_parent) return JS_FALSE;
+    return JS_NewBool(ctx, h->has_parent(h->user) != 0);
+}
+
+bool deliver_frame_message_impl(js_engine* engine, const char* json, const char* origin, const char* source_id)
+{
+    if(!engine || !engine->ctx || !json) return false;
+    JSContext* ctx    = engine->ctx;
+    JSValue    global = JS_GetGlobalObject(ctx);
+    JSValue    fn     = JS_GetPropertyStr(ctx, global, "__wgDeliverFrameMessage");
+    if(!JS_IsFunction(ctx, fn))
+    {
+        JS_FreeValue(ctx, fn);
+        JS_FreeValue(ctx, global);
+        return false;
+    }
+    JSValue args[3] = {JS_NewString(ctx, json), JS_NewString(ctx, origin ? origin : ""),
+                       JS_NewString(ctx, source_id ? source_id : "")};
+    js_engine* saved = g_engine;
+    g_engine         = engine;
+    JSValue ret     = JS_Call(ctx, fn, global, 3, args);
+    g_engine         = saved;
+    for(auto& a : args) JS_FreeValue(ctx, a);
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, global);
+    if(JS_IsException(ret))
+    {
+        JS_FreeValue(ctx, ret);
+        return false;
+    }
+    JS_FreeValue(ctx, ret);
+    return true;
 }
 
 /* 阶段17 第四十片：img.naturalWidth / naturalHeight / complete。
@@ -5896,6 +6077,10 @@ void define_element_class(JSContext* ctx)
     /* 阶段17 第五十三片续：img.width / height（写入反射到属性并触发重排） */
     define_accessor("width", element_get_dimension, element_set_dimension, 0);
     define_accessor("height", element_get_dimension, element_set_dimension, 1);
+    /* 阶段49：<iframe> 的 contentWindow / contentDocument。子帧不是父 DOM 的子树，
+     * 这里交出的是页面层支撑的轻量代理（见 install_web_api_shim 的 __wgMakeFrame*）。 */
+    define_accessor("contentWindow", element_get_content_window, nullptr);
+    define_accessor("contentDocument", element_get_content_document, nullptr);
 
     /* 浏览器元素原型上每个事件都有一个 `on<type>` 槽位。React 用
      * `'oninput' in div` 探测是否支持 input 事件，探不到就退回 IE 的 keyup 轮询，
@@ -9377,6 +9562,8 @@ bool dispatch_js_event(js_engine* engine, lxb_dom_node_t* target, JSValueConst e
     if(!engine || !engine->ctx || !target || !JS_IsObject(ev)) return false;
 
     JSContext*  ctx     = engine->ctx;
+    js_engine*  saved   = g_engine;
+    g_engine            = engine;
     std::string type    = get_string_prop(ctx, ev, "type");
     bool        bubbles = get_bool_prop(ctx, ev, "bubbles");
 
@@ -9422,6 +9609,7 @@ bool dispatch_js_event(js_engine* engine, lxb_dom_node_t* target, JSValueConst e
     JS_SetPropertyStr(ctx, ev, "defaultPrevented", JS_NewBool(ctx, engine->prevented));
     if(type == "click" && !engine->prevented) default_click_action(engine, target);
     drain_microtasks(engine); /* 派发结束 = 一个 task 结束 */
+    g_engine = saved;
     return engine->prevented;
 }
 
@@ -9730,14 +9918,18 @@ JSValue element_dispatch_event(JSContext* ctx, JSValueConst this_val, int argc, 
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
     if(!node || argc < 1) return JS_FALSE;
-    return JS_NewBool(ctx, !dispatch_js_event(g_engine, node, argv[0]));
+    return JS_NewBool(ctx, !dispatch_js_event(engine_for_ctx(ctx), node, argv[0]));
 }
 
 JSValue document_dispatch_event(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
-    lxb_dom_node_t* root = doc_root_node();
+    js_engine*     engine = engine_for_ctx(ctx);
+    js_engine*     saved  = g_engine;
+    if(engine) g_engine = engine;
+    lxb_dom_node_t* root  = doc_root_node();
+    if(engine) g_engine = saved;
     if(!root || argc < 1) return JS_FALSE;
-    return JS_NewBool(ctx, !dispatch_js_event(g_engine, root, argv[0]));
+    return JS_NewBool(ctx, !dispatch_js_event(engine, root, argv[0]));
 }
 
 /* 阶段17 第四十六片：document.execCommand('copy')。只做页面选区复制；
@@ -9907,6 +10099,12 @@ void define_observer_class(JSContext* ctx)
 }
 
 } // namespace
+
+/* 阶段49：给页面层的 iframe 消息投递入口（实现在匿名命名空间里，这里只做导出口）。 */
+bool js_deliver_frame_message(js_engine* engine, const char* json, const char* origin, const char* source_id)
+{
+    return deliver_frame_message_impl(engine, json, origin, source_id);
+}
 
 /* 阶段23 第一片：给页面层/主循环读日志的只读出口。idx 从 0（最旧）开始。 */
 int js_console_count(js_engine* e)
@@ -10855,6 +11053,159 @@ static void install_web_api_shim(JSContext* ctx)
       }, 0);
     };
   }
+
+  /* 阶段49：iframe 轻量代理。子帧是独立 realm，父页拿不到它的节点；
+   * contentWindow/contentDocument 由这几个工厂造对象，读写都走 __wgFrameEval
+   * 到子引擎里执行，消息走 __wgFramePost / __wgParentPost 交给页面层排队。 */
+  function __wgFrameJSON(data) {
+    try { var s = JSON.stringify(data); return s === undefined ? 'null' : s; }
+    catch (e) { return JSON.stringify(String(data)); }
+  }
+  function __wgFrameExpr(id) {
+    return 'document.getElementById(' + JSON.stringify(String(id)) + ')';
+  }
+  function __wgFrameRead(fid, expr, prop) {
+    var s = __wgFrameEval(fid,
+      '(function(){var e=' + expr + ';if(!e)return null;' +
+      'return e.' + prop + ' == null ? "" : String(e.' + prop + ');})()');
+    return s == null ? '' : s;
+  }
+  function __wgFrameWrite(fid, expr, prop, value) {
+    __wgFrameEval(fid,
+      '(function(){var e=' + expr + ';if(e)e.' + prop + '=' + JSON.stringify(String(value)) + ';})()');
+  }
+  function __wgFrameCall(fid, expr, method, arg) {
+    var s = __wgFrameEval(fid,
+      '(function(){var e=' + expr + ';if(!e||typeof e.' + method + '!=="function")return null;' +
+      'return e.' + method + '(' + JSON.stringify(String(arg)) + ');})()');
+    return s == null ? null : s;
+  }
+  function __wgMakeFrameElement(fid, id) {
+    var expr = __wgFrameExpr(id);
+    return {
+      __frameId: fid,
+      get id() { return String(id); },
+      get textContent() { return __wgFrameRead(fid, expr, 'textContent'); },
+      set textContent(v) { __wgFrameWrite(fid, expr, 'textContent', v); },
+      get innerText() { return __wgFrameRead(fid, expr, 'innerText'); },
+      set innerText(v) { __wgFrameWrite(fid, expr, 'innerText', v); },
+      get innerHTML() { return __wgFrameRead(fid, expr, 'innerHTML'); },
+      set innerHTML(v) { __wgFrameWrite(fid, expr, 'innerHTML', v); },
+      get value() { return __wgFrameRead(fid, expr, 'value'); },
+      set value(v) { __wgFrameWrite(fid, expr, 'value', v); },
+      getAttribute: function (name) { return __wgFrameCall(fid, expr, 'getAttribute', name); },
+      setAttribute: function (name, value) {
+        __wgFrameEval(fid, '(function(){var e=' + expr + ';if(e)e.setAttribute(' +
+          JSON.stringify(String(name)) + ',' + JSON.stringify(String(value)) + ');})()');
+      },
+      style: {
+        setProperty: function (name, value) {
+          __wgFrameEval(fid, '(function(){var e=' + expr + ';if(e&&e.style)e.style.setProperty(' +
+            JSON.stringify(String(name)) + ',' + JSON.stringify(String(value)) + ');})()');
+        }
+      }
+    };
+  }
+  function __wgMakeFrameBody(fid) {
+    var expr = 'document.body';
+    return {
+      __frameId: fid,
+      get textContent() { return __wgFrameRead(fid, expr, 'textContent'); },
+      set textContent(v) { __wgFrameWrite(fid, expr, 'textContent', v); },
+      get innerHTML() { return __wgFrameRead(fid, expr, 'innerHTML'); },
+      set innerHTML(v) { __wgFrameWrite(fid, expr, 'innerHTML', v); },
+      get children() { return []; },
+      appendChild: function () { return null; }
+    };
+  }
+  function __wgMakeFrameDocument(fid) {
+    return {
+      __frameId: fid,
+      get title() { return __wgFrameRead(fid, 'document', 'title'); },
+      get body() { return __wgMakeFrameBody(fid); },
+      get documentElement() { return __wgMakeFrameBody(fid); },
+      getElementById: function (id) { return __wgMakeFrameElement(fid, id); },
+      querySelector: function (sel) {
+        var id = __wgFrameEval(fid,
+          '(function(){var e=document.querySelector(' + JSON.stringify(String(sel)) +
+          ');return e&&e.id?e.id:"";})()');
+        return id ? __wgMakeFrameElement(fid, id) : null;
+      },
+      get location() { return __wgMakeFrameWindow(fid).location; }
+    };
+  }
+  var __wgFrameWindows = {};
+  function __wgMakeFrameWindow(fid) {
+    if (!fid) return null;
+    if (__wgFrameWindows[fid]) return __wgFrameWindows[fid];
+    var w = {
+      __frameId: fid,
+      get document() {
+        return __wgFrameSameOrigin(fid) ? __wgMakeFrameDocument(fid) : null;
+      },
+      get location() {
+        var href = __wgFrameRead(fid, 'location', 'href');
+        var origin = __wgFrameRead(fid, 'location', 'origin');
+        return { href: href, origin: origin };
+      },
+      postMessage: function (data, targetOrigin) {
+        __wgFramePost(fid, __wgFrameJSON(data), targetOrigin == null ? '*' : String(targetOrigin));
+      },
+      eval: function (code) { return __wgFrameEval(fid, String(code)); },
+      get parent() { return g; },
+      get top() { return g.top; },
+      get frames() { return []; },
+      get length() { return 0; }
+    };
+    __wgFrameWindows[fid] = w;
+    return w;
+  }
+
+  /* 子帧眼里的父窗口：不暴露父 DOM，只保留 postMessage。 */
+  var __wgParentWindow = {
+    postMessage: function (data, targetOrigin) {
+      __wgParentPost(__wgFrameJSON(data), targetOrigin == null ? '*' : String(targetOrigin));
+    },
+    get document() { return null; },
+    get frames() { return []; },
+    get length() { return 0; },
+    get parent() { return this; },
+    get top() { return this; }
+  };
+  if (__wgHasParent()) {
+    try { g.parent = __wgParentWindow; g.top = __wgParentWindow; } catch (e) {}
+  }
+
+  try {
+    Object.defineProperty(g, 'frames', {
+      get: function () {
+        var a = [], n = __wgFrameCount();
+        for (var i = 0; i < n; i++) {
+          var id = __wgFrameIdAt(i);
+          if (id) a.push(__wgMakeFrameWindow(id));
+        }
+        return a;
+      },
+      configurable: true
+    });
+    Object.defineProperty(g, 'length', {
+      get: function () { return __wgFrameCount(); },
+      configurable: true
+    });
+  } catch (e) {}
+
+  g.__wgMakeFrameWindow = __wgMakeFrameWindow;
+  g.__wgMakeFrameDocument = __wgMakeFrameDocument;
+  g.__wgDeliverFrameMessage = function (json, origin, sourceId) {
+    var data;
+    try { data = JSON.parse(json); } catch (e) { data = json; }
+    var source = sourceId ? __wgMakeFrameWindow(sourceId) : (__wgHasParent() ? g.parent : g);
+    var ev = new MessageEvent('message', {
+      data: data, origin: String(origin == null ? '' : origin),
+      source: source, lastEventId: ''
+    });
+    if (typeof g.dispatchEvent === 'function') g.dispatchEvent(ev);
+  };
 
   /* 现代页面常做的几个小探测：crypto、requestIdleCallback、structuredClone、
    * document.fonts.ready、visualViewport。都做成轻量 shim，避免直接 TypeError。 */
@@ -12403,6 +12754,31 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
                       JS_NewCFunction2(ctx, image_constructor, "Image", 2, JS_CFUNC_constructor, 0));
     JS_SetPropertyStr(ctx, global, "__miniClipboard",
                       JS_NewCFunction(ctx, js_mini_clipboard, "__miniClipboard", 2));
+    /* 阶段49：iframe 桥的原生入口（页面层是帧树的唯一持有者）。 */
+    JS_SetPropertyStr(ctx, global, "__wgFrameCount",
+                      JS_NewCFunctionMagic(ctx, js_frame_count_fn, "__wgFrameCount", 0,
+                                           JS_CFUNC_generic_magic, 0));
+    JS_SetPropertyStr(ctx, global, "__wgFrameIdAt",
+                      JS_NewCFunctionMagic(ctx, js_frame_id_at_fn, "__wgFrameIdAt", 1,
+                                           JS_CFUNC_generic_magic, 0));
+    JS_SetPropertyStr(ctx, global, "__wgFrameSameOrigin",
+                      JS_NewCFunctionMagic(ctx, js_frame_same_origin_fn, "__wgFrameSameOrigin", 1,
+                                           JS_CFUNC_generic_magic, 0));
+    JS_SetPropertyStr(ctx, global, "__wgFramePost",
+                      JS_NewCFunctionMagic(ctx, js_frame_post_fn, "__wgFramePost", 3,
+                                           JS_CFUNC_generic_magic, 0));
+    JS_SetPropertyStr(ctx, global, "__wgParentPost",
+                      JS_NewCFunctionMagic(ctx, js_parent_post_fn, "__wgParentPost", 2,
+                                           JS_CFUNC_generic_magic, 0));
+    JS_SetPropertyStr(ctx, global, "__wgFrameEval",
+                      JS_NewCFunctionMagic(ctx, js_frame_eval_fn, "__wgFrameEval", 2,
+                                           JS_CFUNC_generic_magic, 0));
+    JS_SetPropertyStr(ctx, global, "__wgSelfId",
+                      JS_NewCFunctionMagic(ctx, js_self_id_fn, "__wgSelfId", 0,
+                                           JS_CFUNC_generic_magic, 0));
+    JS_SetPropertyStr(ctx, global, "__wgHasParent",
+                      JS_NewCFunctionMagic(ctx, js_has_parent_fn, "__wgHasParent", 0,
+                                           JS_CFUNC_generic_magic, 0));
     install_web_api_shim(ctx);
     install_url_shim(ctx);
     install_element_url_shim(ctx);

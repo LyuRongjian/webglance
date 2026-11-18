@@ -68,7 +68,7 @@
 - ~~外部 `@font-face` 加载~~（已完成：内联/外部、ttf/otf/woff1/woff2、相对路径与 HTTP、按 URL 缓存）；
 - `position: sticky`；
 - `box-shadow` / `filter` / 基础 transition/animation；
-- iframe 渲染与嵌入；
+- ~~iframe 渲染与嵌入~~（已完成：阶段 49，同源/跨域 `src`、`srcdoc`、独立子文档、裁剪合成、事件转发、`postMessage`）；
 - ~~WebSocket 客户端~~（已完成：ws/wss、文本/二进制/close、独立接收线程）；
 - 常用 DOM/几何 API 补齐（`createElementNS`、NodeList、getBoundingClientRect 边角）。
 
@@ -120,3 +120,15 @@
 - libiconv 只编 `iconv.c` + 编码表，LGPL-2.1，源码随仓库分发。
 
 验收：GBK/GBK-meta/Shift_JIS/Shift_JIS-meta/Big5/GB18030/windows-1252/UTF-16LE/未知头回退/非法字节 全部解码正确；gzip、WOFF1、WebSocket、cookie、CORS 回归不退化。
+
+## 阶段 9：iframe 嵌套浏览上下文（阶段 49）
+
+- `el_iframe` 替换元素 + 父页 `frames` 树：每个子帧独立 `Document`、QuickJS realm、base URL、origin、事件循环与渲染缓冲；
+- `src` / `srcdoc` 子帧加载：HTTP(S) 走同一网络层与 cookie 上下文，`file:///` 走本地文件，失败页兜底；
+- 父页按 iframe 矩形裁剪合成，完全可见时零拷贝直画；子帧尺寸变化自动 `page_set_viewport`；
+- 鼠标、滚轮、键盘、文本输入、焦点按坐标转发到子帧，父子焦点切换回退；
+- JS 桥：`contentWindow` / `contentDocument` 轻量代理，同源读写走 `js_eval_global_capture` 到子引擎，跨域只暴露 `postMessage`；
+- 页面层双向消息队列，`page_tick` 每帧排空 inbox 并递归子帧；`MessageEvent.source` 指向父/子代理；
+- 多引擎事件派发收口：新增 `engine_for_ctx`，事件派发期间 `g_engine` 切到当前上下文，避免子帧 `dispatchEvent` 落到父引擎导致 SIGSEGV。
+
+验收：无 JS iframe 抓图、`--selftest-frame` 点击转发、HTML `postMessage` ping/pong 抓图、HTTP `/frame-page`、`/frame-srcdoc`、`/frame-post-page` 全部通过；`--selftest-input` / `--selftest-js` 不退化。

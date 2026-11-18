@@ -42,9 +42,9 @@
 | `Intl` 的完整 CLDR 数据 | 多语言货币/日期/复数规则的精细本地化 | 只有轻量 shim：数字、日期、列表、相对时间、排序和复数的最常用路径；不加载 ICU/CLDR |
 | WebSocket | 实时通知、协作、IM、部分后台推送 | 已实现 ws/wss 文本/二进制/close；IXWebSocket 传输层默认协商 permessage-deflate，支持子协议列表 |
 | SRI / HTTP2 显式协商 | 现代 CDN、部分资源完整性校验 | SRI 已覆盖外链脚本与样式表（Windows BCrypt / 非 Windows BearSSL）；HTTP/2 显式协商未做，仍由 WinHTTP 自动协商 |
-| `window.open` 无 WindowProxy/opener/postMessage | OAuth 弹窗、支付回跳、父子页面通信失效 | 独立进程窗口，`window.opener` 恒为 `null` |
+| iframe | 嵌入页、部分后台微前端 | 已支持同源/跨域 `src`、`srcdoc`、独立子文档与裁剪合成；`contentWindow` / 同源 `contentDocument` 是轻量 JS 代理，跨域只允许 `postMessage`；尚无 sandbox 属性语义 |
+| `window.open` 无 WindowProxy/opener/postMessage | OAuth 弹窗、支付回跳、父子页面通信失效 | 独立进程窗口，`window.opener` 恒为 `null`；iframe 内的 `postMessage` 已双向可用 |
 | 无 WebGL / WebAudio / WebRTC / IndexedDB / Workers / Service Worker | 可视化、音视频、离线缓存、复杂前端不可用 | 未实现 |
-| iframe | 嵌入页、部分后台微前端不可用 | 未确认有实际 iframe 渲染/嵌入能力，按缺口处理 |
 | `position: sticky`、部分阴影/滤镜/动画 | 滚动吸顶、视觉细节偏差 | 未支持或仅部分支持 |
 | 无完整 CDP | 远程调试、自动化测试、断点/堆快照不可用 | Eruda 只提供页内面板 |
 
@@ -55,6 +55,7 @@
 - Vue 3 / React 18 管理后台的登录、列表、表单、弹窗、路由；
 - ESM 构建产物、动态 import、fetch/XHR、302 跳转、cookie 登录态；
 - CSS 变量、flex/grid、常见表单控件、SVG 图标、Canvas 2D；
+- 同源 iframe 子文档、`contentWindow`/`contentDocument` 读取、跨帧 `postMessage`；
 - localStorage/sessionStorage 的读写和刷新后保持；
 - UTF-8、GBK、GB18030、Big5、Shift_JIS、windows-1252、UTF-16 页面与 gzip 响应；
 - 1000×700 与 1280×800 两种窗口口径。
@@ -69,8 +70,9 @@
 
 ### B 层：现代内容页 / 常见站点（尽快补齐）
 
-- iframe 嵌入；`position: sticky`；滚动吸顶、阴影/滤镜、基础动画；
-- 父子窗口消息。
+- `position: sticky`；滚动吸顶、阴影/滤镜、基础动画；
+- iframe 的 sandbox 语义、跨域 DOM 访问隔离；
+- 父子窗口消息（`window.open` 侧）。
 
 ### C 层：明确后置
 
