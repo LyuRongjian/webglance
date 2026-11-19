@@ -5938,6 +5938,34 @@ static bool js_webgl_bytes(JSContext* ctx, JSValueConst value, std::vector<unsig
     return false;
 }
 
+/* ImageData.data：浏览器是 Uint8ClampedArray，本工程的 canvas.getImageData()
+ * 返回普通数组。两条路径都收，长度不足 need 视为无效。 */
+static bool js_webgl_rgba_bytes(JSContext* ctx, JSValueConst value, size_t need,
+                                std::vector<unsigned char>* out)
+{
+    out->clear();
+    if(need == 0 || JS_IsNull(value) || JS_IsUndefined(value)) return false;
+    std::vector<unsigned char> bytes;
+    if(js_webgl_bytes(ctx, value, &bytes))
+    {
+        if(bytes.size() < need) return false;
+        out->assign(bytes.begin(), bytes.begin() + (ptrdiff_t) need);
+        return true;
+    }
+    int64_t len = 0;
+    if(JS_GetLength(ctx, value, &len) < 0 || len < (int64_t) need) return false;
+    out->resize(need);
+    for(size_t i = 0; i < need; ++i)
+    {
+        JSValue item = JS_GetPropertyUint32(ctx, value, (uint32_t) i);
+        int32_t v    = 0;
+        JS_ToInt32(ctx, &v, item);
+        JS_FreeValue(ctx, item);
+        (*out)[i] = (unsigned char) (v < 0 ? 0 : (v > 255 ? 255 : v));
+    }
+    return true;
+}
+
 static bool js_webgl_floats(JSContext* ctx, JSValueConst value, std::vector<float>* out)
 {
     out->clear();
@@ -6542,6 +6570,47 @@ static JSValue js_webgl_create_texture(JSContext* ctx, JSValueConst this_val, in
     return gl ? js_webgl_id(ctx, webgl_create_texture(gl)) : JS_NULL;
 }
 
+static JSValue js_webgl_create_framebuffer(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    webgl_ctx* gl = this_webgl(ctx, this_val);
+    return gl ? js_webgl_id(ctx, webgl_create_framebuffer(gl)) : JS_NULL;
+}
+
+static JSValue js_webgl_delete_framebuffer(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    webgl_ctx* gl = this_webgl(ctx, this_val);
+    if(gl) webgl_delete_framebuffer(gl, js_webgl_arg_id(ctx, argc, argv, 0));
+    return JS_UNDEFINED;
+}
+
+static JSValue js_webgl_bind_framebuffer(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    webgl_ctx* gl = this_webgl(ctx, this_val);
+    if(gl)
+        webgl_bind_framebuffer(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0),
+                               js_webgl_arg_id(ctx, argc, argv, 1));
+    return JS_UNDEFINED;
+}
+
+static JSValue js_webgl_framebuffer_texture2d(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    webgl_ctx* gl = this_webgl(ctx, this_val);
+    if(gl)
+        webgl_framebuffer_texture2d(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0),
+                                    (unsigned) js_webgl_arg_int(ctx, argc, argv, 1),
+                                    (unsigned) js_webgl_arg_int(ctx, argc, argv, 2),
+                                    js_webgl_arg_id(ctx, argc, argv, 3), js_webgl_arg_int(ctx, argc, argv, 4));
+    return JS_UNDEFINED;
+}
+
+static JSValue js_webgl_check_framebuffer_status(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    webgl_ctx* gl = this_webgl(ctx, this_val);
+    return JS_NewInt32(ctx, gl ? (int32_t) webgl_check_framebuffer_status(gl,
+                                                                        (unsigned) js_webgl_arg_int(ctx, argc, argv, 0))
+                              : 0x8CD6);
+}
+
 static JSValue js_webgl_bind_texture(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
@@ -6562,19 +6631,57 @@ static JSValue js_webgl_tex_image2d(JSContext* ctx, JSValueConst this_val, int a
     if(!gl) return JS_UNDEFINED;
 
     /* 6 参数重载：texImage2D(target, level, internalformat, format, type, source)
-     * 本工程没有 Image 对象，source 只接受 canvas 元素（含离屏 WebGL canvas）。 */
+     * source 支持 canvas、<img>（走页面图片缓存）和 ImageData（含 canvas.getImageData()
+     * 返回的 `{width,height,data}` 普通数组）。 */
     if(argc == 6)
     {
+        int target = js_webgl_arg_int(ctx, argc, argv, 0);
+        int level  = js_webgl_arg_int(ctx, argc, argv, 1);
+        int ifmt   = js_webgl_arg_int(ctx, argc, argv, 2);
+        unsigned fmt = (unsigned) js_webgl_arg_int(ctx, argc, argv, 3);
+        unsigned typ = (unsigned) js_webgl_arg_int(ctx, argc, argv, 4);
+
         lxb_dom_node_t* src_node = this_element(ctx, argv[5]);
-        canvas_entry*   src      = canvas_for(src_node);
-        if(!src) return JS_UNDEFINED;
-        int                  sw = 0, sh = 0;
-        const unsigned char* sp = canvas_pixels(src, &sw, &sh);
-        if(!sp || sw <= 0 || sh <= 0) return JS_UNDEFINED;
-        webgl_tex_image2d_canvas(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0),
-                                 js_webgl_arg_int(ctx, argc, argv, 1), js_webgl_arg_int(ctx, argc, argv, 2),
-                                 sw, sh, 0, (unsigned) js_webgl_arg_int(ctx, argc, argv, 3),
-                                 (unsigned) js_webgl_arg_int(ctx, argc, argv, 4), sp);
+        canvas_entry*   src       = canvas_for(src_node);
+        if(src)
+        {
+            int                  sw = 0, sh = 0;
+            const unsigned char* sp = canvas_pixels(src, &sw, &sh);
+            if(!sp || sw <= 0 || sh <= 0) return JS_UNDEFINED;
+            webgl_tex_image2d_canvas(gl, (unsigned) target, level, ifmt, sw, sh, 0, fmt, typ, sp);
+            return JS_UNDEFINED;
+        }
+
+        if(src_node && node_local_name(src_node) == "img")
+        {
+            lxb_dom_element_t* element = as_element(src_node);
+            std::string        src_url = element ? get_attr_string(element, "src") : std::string();
+            int                  iw = 0, ih = 0;
+            const unsigned char* ip = nullptr;
+            if(!src_url.empty() && page_active_image_pixels(src_url.c_str(), &iw, &ih, &ip) && ip && iw > 0 && ih > 0)
+                webgl_tex_image2d_canvas(gl, (unsigned) target, level, ifmt, iw, ih, 0, fmt, typ, ip);
+            return JS_UNDEFINED;
+        }
+
+        int32_t iw = 0, ih = 0;
+        if(JS_IsObject(argv[5]))
+        {
+            JSValue wv = JS_GetPropertyStr(ctx, argv[5], "width");
+            JSValue hv = JS_GetPropertyStr(ctx, argv[5], "height");
+            JS_ToInt32(ctx, &iw, wv);
+            JS_ToInt32(ctx, &ih, hv);
+            JS_FreeValue(ctx, wv);
+            JS_FreeValue(ctx, hv);
+        }
+        if(iw > 0 && ih > 0 && iw <= 4096 && ih <= 4096)
+        {
+            JSValue                    data = JS_GetPropertyStr(ctx, argv[5], "data");
+            std::vector<unsigned char> bytes;
+            bool ok = js_webgl_rgba_bytes(ctx, data, (size_t) iw * (size_t) ih * 4, &bytes);
+            JS_FreeValue(ctx, data);
+            if(ok)
+                webgl_tex_image2d_canvas(gl, (unsigned) target, level, ifmt, iw, ih, 0, fmt, typ, bytes.data());
+        }
         return JS_UNDEFINED;
     }
 
@@ -6597,17 +6704,55 @@ static JSValue js_webgl_tex_sub_image2d(JSContext* ctx, JSValueConst this_val, i
     /* 7 参数重载：texSubImage2D(target, level, xoffset, yoffset, format, type, source) */
     if(argc == 7)
     {
+        int target = js_webgl_arg_int(ctx, argc, argv, 0);
+        int level  = js_webgl_arg_int(ctx, argc, argv, 1);
+        int xoff   = js_webgl_arg_int(ctx, argc, argv, 2);
+        int yoff   = js_webgl_arg_int(ctx, argc, argv, 3);
+        unsigned fmt = (unsigned) js_webgl_arg_int(ctx, argc, argv, 4);
+        unsigned typ = (unsigned) js_webgl_arg_int(ctx, argc, argv, 5);
+
         lxb_dom_node_t* src_node = this_element(ctx, argv[6]);
-        canvas_entry*   src      = canvas_for(src_node);
-        if(!src) return JS_UNDEFINED;
-        int                  sw = 0, sh = 0;
-        const unsigned char* sp = canvas_pixels(src, &sw, &sh);
-        if(!sp || sw <= 0 || sh <= 0) return JS_UNDEFINED;
-        webgl_tex_sub_image2d_canvas(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0),
-                                     js_webgl_arg_int(ctx, argc, argv, 1), js_webgl_arg_int(ctx, argc, argv, 2),
-                                     js_webgl_arg_int(ctx, argc, argv, 3), sw, sh,
-                                     (unsigned) js_webgl_arg_int(ctx, argc, argv, 4),
-                                     (unsigned) js_webgl_arg_int(ctx, argc, argv, 5), sp);
+        canvas_entry*   src       = canvas_for(src_node);
+        if(src)
+        {
+            int                  sw = 0, sh = 0;
+            const unsigned char* sp = canvas_pixels(src, &sw, &sh);
+            if(!sp || sw <= 0 || sh <= 0) return JS_UNDEFINED;
+            webgl_tex_sub_image2d_canvas(gl, (unsigned) target, level, xoff, yoff, sw, sh, fmt, typ, sp);
+            return JS_UNDEFINED;
+        }
+
+        if(src_node && node_local_name(src_node) == "img")
+        {
+            lxb_dom_element_t* element = as_element(src_node);
+            std::string        src_url = element ? get_attr_string(element, "src") : std::string();
+            int                  iw = 0, ih = 0;
+            const unsigned char* ip = nullptr;
+            if(!src_url.empty() && page_active_image_pixels(src_url.c_str(), &iw, &ih, &ip) && ip && iw > 0 && ih > 0)
+                webgl_tex_sub_image2d_canvas(gl, (unsigned) target, level, xoff, yoff, iw, ih, fmt, typ, ip);
+            return JS_UNDEFINED;
+        }
+
+        int32_t iw = 0, ih = 0;
+        if(JS_IsObject(argv[6]))
+        {
+            JSValue wv = JS_GetPropertyStr(ctx, argv[6], "width");
+            JSValue hv = JS_GetPropertyStr(ctx, argv[6], "height");
+            JS_ToInt32(ctx, &iw, wv);
+            JS_ToInt32(ctx, &ih, hv);
+            JS_FreeValue(ctx, wv);
+            JS_FreeValue(ctx, hv);
+        }
+        if(iw > 0 && ih > 0 && iw <= 4096 && ih <= 4096)
+        {
+            JSValue                    data = JS_GetPropertyStr(ctx, argv[6], "data");
+            std::vector<unsigned char> bytes;
+            bool ok = js_webgl_rgba_bytes(ctx, data, (size_t) iw * (size_t) ih * 4, &bytes);
+            JS_FreeValue(ctx, data);
+            if(ok)
+                webgl_tex_sub_image2d_canvas(gl, (unsigned) target, level, xoff, yoff, iw, ih, fmt, typ,
+                                             bytes.data());
+        }
         return JS_UNDEFINED;
     }
 
@@ -6927,6 +7072,11 @@ void define_webgl_class(JSContext* ctx)
         {"texParameteri", js_webgl_tex_parameteri, 3},
         {"generateMipmap", js_webgl_generate_mipmap, 1},
         {"deleteTexture", js_webgl_delete_texture, 1},
+        {"createFramebuffer", js_webgl_create_framebuffer, 0},
+        {"deleteFramebuffer", js_webgl_delete_framebuffer, 1},
+        {"bindFramebuffer", js_webgl_bind_framebuffer, 2},
+        {"framebufferTexture2D", js_webgl_framebuffer_texture2d, 5},
+        {"checkFramebufferStatus", js_webgl_check_framebuffer_status, 1},
         {"flush", js_webgl_noop, 0},
         {"finish", js_webgl_noop, 0},
         {"isContextLost", js_webgl_false, 0},
@@ -7001,6 +7151,9 @@ void define_webgl_class(JSContext* ctx)
         {"OUT_OF_MEMORY", 0x0505}, {"INVALID_FRAMEBUFFER_OPERATION", 0x0506},
         {"CONTEXT_LOST_WEBGL", 0x9242},
         {"FRAMEBUFFER", 0x8D40}, {"RENDERBUFFER", 0x8D41}, {"FRAMEBUFFER_COMPLETE", 0x8CD5},
+        {"FRAMEBUFFER_INCOMPLETE_ATTACHMENT", 0x8CD6}, {"FRAMEBUFFER_UNSUPPORTED", 0x8CDD},
+        {"COLOR_ATTACHMENT0", 0x8CE0}, {"DEPTH_ATTACHMENT", 0x8D00},
+        {"MAX_COLOR_ATTACHMENTS", 0x8CDF}, {"MAX_RENDERBUFFER_SIZE", 0x84E8},
         {"UNPACK_FLIP_Y_WEBGL", 0x9240}, {"UNPACK_PREMULTIPLY_ALPHA_WEBGL", 0x9241},
         {"UNPACK_COLORSPACE_CONVERSION_WEBGL", 0x9243}, {"BROWSER_DEFAULT_WEBGL", 0x9244},
     };

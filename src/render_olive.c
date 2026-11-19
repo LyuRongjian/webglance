@@ -1360,6 +1360,13 @@ int render_image_height(render_image_t *img)
     return img ? img->height : 0;
 }
 
+/* 阶段64：把已解码的 RGBA8 像素借给 WebGL 纹理上传。
+ * 返回内部缓存指针，生命周期跟 render_image_t 一致，调用方不得 free。 */
+const unsigned char *render_image_rgba(render_image_t *img)
+{
+    return img ? img->rgba : NULL;
+}
+
 /* 双线性采样 + 裁剪 */
 void render_draw_image(render_ctx_t *ctx, render_image_t *img, int x, int y, int w, int h, float opacity)
 {

@@ -132,6 +132,7 @@ render_image_t *render_image_load_memory(const unsigned char *bytes, int len, co
 void            render_image_free(render_image_t *img);
 int             render_image_width(render_image_t *img);
 int             render_image_height(render_image_t *img);
+const unsigned char *render_image_rgba(render_image_t *img);
 void            render_draw_image(render_ctx_t *ctx, render_image_t *img,
                                   int x, int y, int w, int h, float opacity);
 /* 阶段17 第六十四片：<img> 按 border-radius 裁切。

@@ -161,6 +161,10 @@ int page_element_text(page_t *p, const char *id, char *out, int cap);
  * 返回 1 表示拿到尺寸。 */
 int page_active_image_size(const char *src, int *out_w, int *out_h);
 
+/* 阶段64：取当前页面里一张图片的已解码 RGBA8 像素（左上原点、非预乘、stride=w*4）。
+ * 指针归页面图片缓存所有，调用方不得释放。返回 1 表示拿到像素。 */
+int page_active_image_pixels(const char *src, int *out_w, int *out_h, const unsigned char **out_rgba);
+
 /* 阶段17 第四十五片：把拖入的文件路径交给落点处的上传控件。
  * x/y 是窗口坐标（和 page_mouse_down 同口径）。返回 1 表示落点确实是上传区并已派发事件。 */
 int page_drop_file(page_t *p, const char *path, int x, int y);

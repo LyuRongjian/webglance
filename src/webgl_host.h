@@ -72,6 +72,14 @@ void     webgl_delete_texture(webgl_ctx *gl, unsigned texture);
 void     webgl_bind_texture(webgl_ctx *gl, unsigned target, unsigned texture);
 void     webgl_active_texture(webgl_ctx *gl, unsigned unit);
 
+/* --- framebuffer / render-to-texture（阶段64） --- */
+unsigned webgl_create_framebuffer(webgl_ctx *gl);
+void     webgl_delete_framebuffer(webgl_ctx *gl, unsigned framebuffer);
+void     webgl_bind_framebuffer(webgl_ctx *gl, unsigned target, unsigned framebuffer);
+int      webgl_framebuffer_texture2d(webgl_ctx *gl, unsigned target, unsigned attachment,
+                                     unsigned textarget, unsigned texture, int level);
+unsigned webgl_check_framebuffer_status(webgl_ctx *gl, unsigned target);
+
 void webgl_enable_vertex_attrib(webgl_ctx *gl, unsigned index, int enabled);
 void webgl_vertex_attrib_pointer(webgl_ctx *gl, unsigned index, int size, unsigned type, int normalized,
                                  int stride, size_t offset);

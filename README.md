@@ -12,7 +12,7 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 ## 当前状态
 
 - 基线：`mini-ele` 阶段 42（gzip 响应解压），源提交 `754895b`。
-- 首次构建：`build\webglance.exe`，约 17.41 MB（阶段 63，含 PortableGL / libpsl / libdeflate / BearSSL / IXWebSocket / mbedTLS / zlib / libiconv / SLJIT / SQLite / miniaudio）；便携 zip 15.98 MB（本机未含 pure-admin dist；含语料时约 16.4 MB）。
+- 首次构建：`build\webglance.exe`，约 17.42 MB（阶段 64，含 PortableGL / libpsl / libdeflate / BearSSL / IXWebSocket / mbedTLS / zlib / libiconv / SLJIT / SQLite / miniaudio）；便携 zip 15.99 MB（本机未含 pure-admin dist；含语料时约 16.4 MB）。
 - 宿主嵌入：`build\webglance.dll` + `include\webglance.h` + `webglance_embed_host.exe` 最小闭环已落地；子 HWND 渲染、加载、求值、缩放、事件回调都有自检与抓图证据。
 - 宿主导航：`webglance_navigate` 支持同步 HTTP/HTTPS、302 最终 URL、响应头/`<meta>` charset、gzip/deflate/br 和相对资源基准；`webglance_navigate_async` 把抓取放到后台线程，`webglance_is_loading` 查在途状态，`webglance_cancel_navigation` 做协作式取消。
 - 字符集：HTTP 文档按响应头或 `<meta charset>` 解码，统一走 `src/text_encoding.cpp` + libiconv，Windows 与 Android 共用同一实现；覆盖 GBK/GB18030、Big5/Big5-HKSCS、Shift_JIS/CP932、EUC-KR/CP949、windows-1252、UTF-16LE/BE 等，非法字节替换为 U+FFFD，未知编码保留原始字节。
@@ -29,9 +29,9 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 
 “现代 Web 的主流网页能跑”按三层解释，避免把目标误读成“和 Chromium 一样”：
 
-- **A 层，必须可用**：现代管理后台/SPA 的常见栈。ES2020、ESM、fetch/XHR、表单、history/hash 路由、CSS 变量/flex/grid、SVG、Canvas 2D、WebGL 1 常用路径（`getContext("webgl")`、shader/program/buffer/attribute/uniform/draw/readPixels、Canvas 纹理源、`texSubImage2D`、颜色×纹理 shader、状态/查询 API，软件后端 PortableGL；受限 GLSL 形状与常量映射见 `docs/COMPATIBILITY.md`）、localStorage/sessionStorage、统一且可持久化的 cookie jar、SameSite/PSL、外部样式与脚本、gzip/deflate/br、HTTP 内存缓存（ETag/Last-Modified/304）、UTF-8/GBK/GB18030/Big5/Shift_JIS/windows-1252/UTF-16 页面、内联与外部 `@font-face`（ttf/otf/woff1/woff2）、WebSocket（ws/wss 文本/二进制/close、permessage-deflate）、SRI、`Intl.NumberFormat` / `DateTimeFormat` / `ListFormat` / `RelativeTimeFormat` 轻量实现、同源 iframe 子文档、`sandbox`（scripts/same-origin/popups）、动态增删 iframe / 动态改 `src`·`srcdoc`、子帧独立滚动条、跨帧 `postMessage`。
+- **A 层，必须可用**：现代管理后台/SPA 的常见栈。ES2020、ESM、fetch/XHR、表单、history/hash 路由、CSS 变量/flex/grid、SVG、Canvas 2D、WebGL 1 常用路径（`getContext("webgl")`、shader/program/buffer/attribute/uniform/draw/readPixels、Canvas/`<img>`/`ImageData` 纹理源、`texSubImage2D`、颜色×纹理 shader、FBO/render-to-texture、最多 4 个 `sampler2D` 的同 UV 乘法组合、状态/查询 API，软件后端 PortableGL；受限 GLSL 形状与常量映射见 `docs/COMPATIBILITY.md`）、localStorage/sessionStorage、统一且可持久化的 cookie jar、SameSite/PSL、外部样式与脚本、gzip/deflate/br、HTTP 内存缓存（ETag/Last-Modified/304）、UTF-8/GBK/GB18030/Big5/Shift_JIS/windows-1252/UTF-16 页面、内联与外部 `@font-face`（ttf/otf/woff1/woff2）、WebSocket（ws/wss 文本/二进制/close、permessage-deflate）、SRI、`Intl.NumberFormat` / `DateTimeFormat` / `ListFormat` / `RelativeTimeFormat` 轻量实现、同源 iframe 子文档、`sandbox`（scripts/same-origin/popups）、动态增删 iframe / 动态改 `src`·`srcdoc`、子帧独立滚动条、跨帧 `postMessage`。
 - **B 层，尽快补齐**：`position: sticky` 已支持顶部 header 子集（`top:0`/`top:Npx`，只吸顶不处理左右/底部/嵌套滚动容器），阴影/滤镜/动画过渡继续补；`window.open` 的 `closed`/`close`/`focus` 已接真实子进程，跨进程 `opener` 与父子 `postMessage` 仍缺；sandbox 的 `allow-forms`/`allow-top-navigation` 行为（当前只解析位，表单提交与 top 导航本身尚未实现）。
-- **C 层，明确后置**：WebGL 的 FBO、多纹理、复杂 GLSL 与 `HTMLImageElement` / `ImageData` 纹理源；WebGPU、WebRTC、Service Worker、成熟音视频解码、完整 CDP 调试；WebAudio / IndexedDB / Workers 目前只到阶段 57 的轻量常用子集，不是完整语义。
+- **C 层，明确后置**：WebGL 的复杂 GLSL 与任意纹理组合；WebGPU、WebRTC、Service Worker、成熟音视频解码、完整 CDP 调试；WebAudio / IndexedDB / Workers 目前只到阶段 57 的轻量常用子集，不是完整语义。
 
 不在范围内：像素级复刻 Chromium、DRM/受保护媒体、依赖 Chromium 私有 API 的页面、完整 DevTools 协议。详细清单见 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)。
 

@@ -1094,6 +1094,29 @@ class olive_container : public document_container
         return 1;
     }
 
+    /* 阶段64：给 WebGL 的 HTMLImageElement 纹理源借像素。和 intrinsic_size 共用一份解码缓存，
+     * 返回的指针归缓存所有。http(s) 未缓存时走同步加载，不追求浏览器的异步/CORS 语义。 */
+    int image_pixels(const char *src, int *out_w, int *out_h, const unsigned char **out_rgba)
+    {
+        if(out_w) *out_w = 0;
+        if(out_h) *out_h = 0;
+        if(out_rgba) *out_rgba = nullptr;
+        if(!src || !src[0]) return 0;
+        std::string url = resolve_url(src, nullptr);
+        auto        it  = images.find(url);
+        render_image_t *img = it == images.end() ? nullptr : it->second;
+        if(!img)
+        {
+            img = image_from_url(url);
+            if(!img) return 0;
+            images[url] = img;
+        }
+        if(out_w) *out_w = render_image_width(img);
+        if(out_h) *out_h = render_image_height(img);
+        if(out_rgba) *out_rgba = render_image_rgba(img);
+        return *out_rgba ? 1 : 0;
+    }
+
     void load_image(const char *src, const char *baseurl, bool) override
     {
         std::string url = resolve_url(src, baseurl);
@@ -6781,6 +6804,15 @@ int page_active_image_size(const char *src, int *out_w, int *out_h)
     if(out_h) *out_h = 0;
     if(!g_active_page || !g_active_page->cont || !src || !src[0]) return 0;
     return g_active_page->cont->intrinsic_size(src, out_w, out_h);
+}
+
+int page_active_image_pixels(const char *src, int *out_w, int *out_h, const unsigned char **out_rgba)
+{
+    if(out_w) *out_w = 0;
+    if(out_h) *out_h = 0;
+    if(out_rgba) *out_rgba = nullptr;
+    if(!g_active_page || !g_active_page->cont || !src || !src[0]) return 0;
+    return g_active_page->cont->image_pixels(src, out_w, out_h, out_rgba);
 }
 
 } /* extern "C" */

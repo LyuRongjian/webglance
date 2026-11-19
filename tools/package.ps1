@@ -157,8 +157,8 @@ SVG/WebP、data URI、http(s)）；内联 @font-face 的 ttf/otf/woff1/woff2；c
 document.cookie 统一（含 HttpOnly、302 逐跳、落盘）；
 WebAssembly（WAMR 解释器，validate/compile/instantiate、
 导出函数/内存、函数导入、SIMD、GC）；Canvas 2D；WebGL 1 常用路径（getContext("webgl")、
-shader/program/buffer/attribute/uniform/draw/readPixels、Canvas 纹理源、texSubImage2D、颜色×纹理
-shader、查询/状态 API，PortableGL 软件后端，受限 GLSL
+shader/program/buffer/attribute/uniform/draw/readPixels、Canvas/<img>/ImageData 纹理源、texSubImage2D、颜色×纹理
+shader、FBO/render-to-texture、最多 4 个 sampler2D 的同 UV 乘法组合、查询/状态 API，PortableGL 软件后端，受限 GLSL
 形状与常量映射见 docs/COMPATIBILITY.md）；原生桥 webglance（兼容 miniEle 别名；openFile/saveFile/readFile/
 download/notify/openExternal/platform/version、窗口控制、window.open 一窗一进程）。
 JIT：共用 SLJIT，默认开启正则安全子集（阶段 54 扩到 ASCII \d/\w/\s、ASCII i；阶段 56 增加
@@ -176,7 +176,7 @@ webglance.exe --html page.html --dump out.png --dump-log
 （打印 [console:级别] 文本）。离屏直开面板：加 --devtools。日志只在内存，进程退出即丢。
 
 明确不支持：真正的 HTTP 服务器、CORS/SameSite/PSL 等完整安全模型、单进程多窗口与 WindowProxy、
-完整 WebGL 的 FBO/多纹理/复杂 GLSL/HTMLImageElement 与 ImageData 纹理源、音视频、PDF、扩展。细节见 README/ARCHITECTURE。
+完整 WebGL 的复杂 GLSL 与任意纹理组合、音视频、PDF、扩展。细节见 README/ARCHITECTURE。
 "@
 $readme | Set-Content -LiteralPath (Join-Path $stage "README.txt") -Encoding $utf8BomEnc
 

@@ -56,6 +56,14 @@ struct texture_obj
     unsigned type     = GL_UNSIGNED_BYTE;
 };
 
+struct framebuffer_obj
+{
+    unsigned gl_id       = 0;
+    unsigned texture_key = 0;
+    int      width       = 0;
+    int      height      = 0;
+};
+
 struct attrib_info
 {
     std::string name;
@@ -69,6 +77,7 @@ struct uniform_info
     std::string type;
     int         offset = -1; /* 在 uniform_data[] 里的 float 下标 */
     int         size   = 0;  /* float 个数 */
+    int         sampler_slot = -1; /* sampler2D 的槽位，0..3；-1 表示非采样器 */
 };
 
 /* C 侧 shader 函数拿到的 uniform 块。布局必须稳定，别塞 std::string。 */
@@ -87,6 +96,10 @@ struct webgl_uniforms
     int      frag_mode = 0; /* 0=常量色，1=varying 色，2=纯纹理，3=色 * 纹理 */
     int      tex_unit  = 0;
     unsigned tex_name  = 0;
+    /* 有限多纹理：最多 4 个 sampler2D，共用同一组 texcoord varying。 */
+    int      sampler_count = 0;
+    int      sampler_units[4] = {0, 0, 0, 0};
+    unsigned sampler_tex[4]   = {0, 0, 0, 0};
     float    data[128];
 };
 
@@ -152,12 +165,22 @@ static void webgl_fragment_shader(float *fs_input, Shader_Builtins *builtins, vo
             color = pgl_vec4{fs_input[0], fs_input[1], fs_input[2], fs_input[3]};
             break;
         case 2:
-            color = texture2D(u->tex_name, fs_input[0], fs_input[1]);
-            break;
         case 3:
-            color = mult_v4s(pgl_vec4{fs_input[0], fs_input[1], fs_input[2], fs_input[3]},
-                            texture2D(u->tex_name, fs_input[4], fs_input[5]));
+        {
+            int uv_off = u->frag_mode == 3 ? 4 : 0;
+            pgl_vec4 texel = make_v4(1.0f, 1.0f, 1.0f, 1.0f);
+            for(int i = 0; i < u->sampler_count && i < 4; ++i)
+            {
+                pgl_vec4 t = texture2D(u->sampler_tex[i], fs_input[uv_off + 0], fs_input[uv_off + 1]);
+                texel = i == 0 ? t
+                              : pgl_vec4{texel.x * t.x, texel.y * t.y, texel.z * t.z, texel.w * t.w};
+            }
+            if(u->frag_mode == 3)
+                color = mult_v4s(pgl_vec4{fs_input[0], fs_input[1], fs_input[2], fs_input[3]}, texel);
+            else
+                color = texel;
             break;
+        }
         default:
             break;
     }
@@ -394,10 +417,13 @@ struct webgl_ctx
     std::map<unsigned, program_obj> programs; /* std::map：program_obj 地址必须稳定（uniform 指针挂在这里） */
     std::unordered_map<unsigned, buffer_obj>  buffers;
     std::unordered_map<unsigned, texture_obj> textures;
+    std::map<unsigned, framebuffer_obj> framebuffers;
 
     unsigned current_program = 0;
     unsigned bound_array_buffer = 0;
     unsigned bound_element_buffer = 0;
+    unsigned bound_framebuffer = 0;
+    unsigned bound_framebuffer_id = 0;
     unsigned bound_textures[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     unsigned bound_texture_keys[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     int      active_unit = 0;
@@ -440,6 +466,7 @@ static GLenum pgl_target(unsigned v)
         case 0x8893: return GL_ELEMENT_ARRAY_BUFFER;
         case 0x0DE1: return GL_TEXTURE_2D;
         case 0x8513: return GL_TEXTURE_CUBE_MAP;
+        case 0x8D40: return GL_FRAMEBUFFER;
         default: return (GLenum) v;
     }
 }
@@ -749,7 +776,11 @@ const unsigned char *webgl_pixels(webgl_ctx *gl, int *width, int *height)
     if(gl->rgba.size() != need) gl->rgba.resize(need);
     if(gl->flip.size() != need) gl->flip.resize(need);
 
+    /* 画面永远来自默认 framebuffer；JS 可能正绑着 FBO，读回后要恢复绑定。 */
+    GLuint bound = gl->bound_framebuffer_id;
+    if(bound) glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glReadPixels(0, 0, gl->w, gl->h, GL_RGBA, GL_UNSIGNED_BYTE, gl->flip.data());
+    if(bound) glBindFramebuffer(GL_FRAMEBUFFER, bound);
     for(int y = 0; y < gl->h; ++y)
     {
         const unsigned char *src = gl->flip.data() + (size_t) (gl->h - 1 - y) * (size_t) gl->w * 4;
@@ -968,11 +999,24 @@ static int compile_link_shim(webgl_ctx *gl, program_obj *p)
     for(const attrib_info &v : varys)
         if(v.type == "vec4" && contains_word(fs_expr, v.name)) { fs_var_color = true; break; }
 
+    /* 有限多纹理：按 fragment 里实际出现的 sampler2D 分配 0..3 槽位。
+     * 所有采样器共用 vTex（常见 lightmap/detail map 组合），不做任意 GLSL。 */
+    int sampler_count = 0;
+    for(uniform_info &u : p->uniforms)
+        if(u.type == "sampler2D" && contains_word(fs_expr, u.name) && sampler_count < 4)
+            u.sampler_slot = sampler_count++;
+    p->uni.sampler_count = sampler_count;
+
     p->uni.out_color = (color >= 0) ? 1 : (fs_var_color ? 1 : 0);
     p->uni.out_tex   = fs_tex ? 1 : 0;
     if(fs_tex && tex < 0)
     {
         p->info = "fragment 用了 texture2D，但 vertex shader 没有 vec2 texcoord attribute";
+        return 0;
+    }
+    if(fs_tex && sampler_count == 0)
+    {
+        p->info = "fragment 用了 texture2D，但没有找到 sampler2D uniform";
         return 0;
     }
 
@@ -1275,6 +1319,84 @@ void webgl_active_texture(webgl_ctx *gl, unsigned unit)
     glActiveTexture(pgl_texture_unit(unit));
 }
 
+/* ---------------------------------------------------------------- framebuffer */
+unsigned webgl_create_framebuffer(webgl_ctx *gl)
+{
+    if(!gl) return 0;
+    make_current(gl);
+    GLuint id = 0;
+    glGenFramebuffers(1, &id);
+    if(!id) return 0;
+    unsigned key = gl->next_id++;
+    gl->framebuffers.emplace(key, framebuffer_obj{id, 0, 0, 0});
+    return key;
+}
+
+void webgl_delete_framebuffer(webgl_ctx *gl, unsigned framebuffer)
+{
+    if(!gl) return;
+    auto it = gl->framebuffers.find(framebuffer);
+    if(it == gl->framebuffers.end()) return;
+    make_current(gl);
+    glDeleteFramebuffers(1, &it->second.gl_id);
+    if(gl->bound_framebuffer == framebuffer)
+    {
+        gl->bound_framebuffer = 0;
+        gl->bound_framebuffer_id = 0;
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+    gl->framebuffers.erase(it);
+}
+
+void webgl_bind_framebuffer(webgl_ctx *gl, unsigned target, unsigned framebuffer)
+{
+    if(!gl) return;
+    make_current(gl);
+    GLuint id = 0;
+    if(framebuffer)
+    {
+        auto it = gl->framebuffers.find(framebuffer);
+        if(it != gl->framebuffers.end()) id = it->second.gl_id;
+    }
+    gl->bound_framebuffer = framebuffer;
+    gl->bound_framebuffer_id = id;
+    glBindFramebuffer(pgl_target(target), id);
+}
+
+int webgl_framebuffer_texture2d(webgl_ctx *gl, unsigned target, unsigned attachment, unsigned textarget,
+                                unsigned texture, int level)
+{
+    if(!gl) return 0;
+    auto it = gl->textures.find(texture);
+    GLuint tex_id = it == gl->textures.end() ? 0 : it->second.gl_id;
+    GLenum att = GL_COLOR_ATTACHMENT0;
+    if(attachment == 0x8D00u) att = GL_DEPTH_ATTACHMENT;
+    else if(attachment != 0x8CE0u) return 0;
+    make_current(gl);
+    glFramebufferTexture2D(pgl_target(target), att, pgl_target(textarget), tex_id, level);
+    if(gl->bound_framebuffer)
+    {
+        auto f = gl->framebuffers.find(gl->bound_framebuffer);
+        if(f != gl->framebuffers.end())
+        {
+            f->second.texture_key = texture;
+            if(it != gl->textures.end())
+            {
+                f->second.width = it->second.width;
+                f->second.height = it->second.height;
+            }
+        }
+    }
+    return 1;
+}
+
+unsigned webgl_check_framebuffer_status(webgl_ctx *gl, unsigned target)
+{
+    if(!gl) return 0x8CD6u;
+    make_current(gl);
+    return glCheckFramebufferStatus(pgl_target(target)) == GL_FRAMEBUFFER_COMPLETE ? 0x8CD5u : 0x8CD6u;
+}
+
 void webgl_enable_vertex_attrib(webgl_ctx *gl, unsigned index, int enabled)
 {
     if(!gl) return;
@@ -1356,17 +1478,35 @@ void webgl_uniform1i(webgl_ctx *gl, unsigned program, int location, int v)
     size_t off = 0;
     if(!uniform_offset(p, location, 1, &off)) return;
     p->uni.data[off] = (float) v;
+    for(const uniform_info &u : p->uniforms)
+    {
+        if(u.offset == location && u.sampler_slot >= 0)
+        {
+            if(v >= 0 && v < 8) p->uni.sampler_units[u.sampler_slot] = v;
+            return;
+        }
+    }
     if(v >= 0 && v < 8) p->uni.tex_unit = v;
 }
 
 /* ---------------------------------------------------------------- draw */
+static void bind_sampler_textures(webgl_ctx *gl, program_obj *p)
+{
+    if(!gl || !p || p->uni.frag_mode < 2) return;
+    for(int i = 0; i < p->uni.sampler_count && i < 4; ++i)
+    {
+        int unit = p->uni.sampler_units[i];
+        p->uni.sampler_tex[i] = (unit >= 0 && unit < 8) ? gl->bound_textures[unit] : 0;
+    }
+    if(p->uni.sampler_count > 0) p->uni.tex_name = p->uni.sampler_tex[0];
+}
+
 void webgl_draw_arrays(webgl_ctx *gl, unsigned mode, int first, int count)
 {
     if(!gl || !count) return;
     make_current(gl);
     program_obj *p = find_program(gl, gl->current_program);
-    if(p && p->uni.frag_mode >= 2)
-        p->uni.tex_name = gl->bound_textures[p->uni.tex_unit < 0 ? 0 : p->uni.tex_unit];
+    bind_sampler_textures(gl, p);
     glDrawArrays(pgl_draw_mode(mode), first, count);
     webgl_touch(gl);
 }
@@ -1376,8 +1516,7 @@ void webgl_draw_elements(webgl_ctx *gl, unsigned mode, int count, unsigned type,
     if(!gl || !count) return;
     make_current(gl);
     program_obj *p = find_program(gl, gl->current_program);
-    if(p && p->uni.frag_mode >= 2)
-        p->uni.tex_name = gl->bound_textures[p->uni.tex_unit < 0 ? 0 : p->uni.tex_unit];
+    bind_sampler_textures(gl, p);
     glDrawElements(pgl_draw_mode(mode), count, pgl_type(type), (const void *) (uintptr_t) offset);
     webgl_touch(gl);
 }
@@ -1539,12 +1678,13 @@ int webgl_get_parameter_int(webgl_ctx *gl, unsigned pname, int fallback)
         case 0x8DFD: return 64;
         case 0x851C: return gl->max_texture_size;      /* MAX_CUBE_MAP_TEXTURE_SIZE */
         case 0x84E8: return gl->max_texture_size;      /* MAX_RENDERBUFFER_SIZE */
+        case 0x8CDF: return 1;                          /* MAX_COLOR_ATTACHMENTS */
         case 0x8B8D: return (int) gl->current_program;  /* CURRENT_PROGRAM */
         case 0x8894: return (int) gl->bound_array_buffer; /* ARRAY_BUFFER_BINDING */
         case 0x8895: return (int) gl->bound_element_buffer; /* ELEMENT_ARRAY_BUFFER_BINDING */
         case 0x8069: return (int) gl->bound_texture_keys[gl->active_unit]; /* TEXTURE_BINDING_2D */
         case 0x84E0: return gl->active_unit + 0x84C0;  /* ACTIVE_TEXTURE */
-        case 0x8CA6: return 0;                         /* FRAMEBUFFER_BINDING */
+        case 0x8CA6: return (int) gl->bound_framebuffer; /* FRAMEBUFFER_BINDING */
         case 0x0D05: return gl->pack_alignment;        /* PACK_ALIGNMENT */
         case 0x0CF5: return gl->unpack_alignment;      /* UNPACK_ALIGNMENT */
         case 0x9240: return gl->unpack_flip_y ? 1 : 0; /* UNPACK_FLIP_Y_WEBGL */
@@ -1585,6 +1725,17 @@ void webgl_tex_image2d(webgl_ctx *gl, unsigned target, int level, int internal_f
     make_current(gl);
     glTexImage2D(pgl_target(target), level, (GLint) pgl_format((unsigned) internal_format), w, h, border,
                  pgl_format(format), pgl_type(type), data);
+    if(target == 0x0DE1u)
+    {
+        auto it = gl->textures.find(gl->bound_texture_keys[gl->active_unit]);
+        if(it != gl->textures.end())
+        {
+            it->second.width = w;
+            it->second.height = h;
+            it->second.format = format;
+            it->second.type = type;
+        }
+    }
 }
 
 /* 阶段63：canvas -> texture 源。canvas_pixels() 给的是自上而下的 RGBA8，
