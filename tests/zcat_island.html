@@ -296,6 +296,8 @@ try {
       gl.uniform4f(uColor, col[0], col[1], col[2], 1.0);
       gl.drawArrays(gl.TRIANGLES, i * 3, 3);
     }
+    /* 标准 WebGL 的帧末提示；ZCat 在这里把本帧命令缓冲一次性落盘。 */
+    gl.finish();
   }
 
   canvas.addEventListener('mousedown', function(e) {

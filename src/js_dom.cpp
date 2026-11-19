@@ -5183,6 +5183,14 @@ static void webgl_mark_drawn(webgl_ctx* gl)
     if(e) canvas_changed(e);
 }
 
+/* 阶段69：ZCat 一帧内只标脏一次。第一个 draw 前 frame 为空，标脏；后续 draw 不再
+ * 触碰 DOM 脏区。PortableGL 保持每次 draw 标脏，行为不变。 */
+static void webgl_after_draw(webgl_ctx* gl, int was_empty)
+{
+    if(!gl) return;
+    if(!webgl_is_zcat(gl) || was_empty) webgl_mark_drawn(gl);
+}
+
 /* 少参数按 0 处理（浏览器对 fillRect(x,y,undefined,undefined) 也是画不出东西，不报错） */
 static void arg_f64(JSContext* ctx, int argc, JSValueConst* argv, int i, double* out)
 {
@@ -6415,10 +6423,11 @@ static JSValue js_webgl_draw_arrays_instanced(JSContext* ctx, JSValueConst this_
     webgl_ctx* gl = this_webgl(ctx, this_val);
     if(gl)
     {
+        int was_empty = webgl_zcat_frame_empty(gl);
         webgl_draw_arrays_instanced(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0),
                                     js_webgl_arg_int(ctx, argc, argv, 1), js_webgl_arg_int(ctx, argc, argv, 2),
                                     js_webgl_arg_int(ctx, argc, argv, 3));
-        webgl_mark_drawn(gl);
+        webgl_after_draw(gl, was_empty);
     }
     return JS_UNDEFINED;
 }
@@ -6428,12 +6437,13 @@ static JSValue js_webgl_draw_elements_instanced(JSContext* ctx, JSValueConst thi
     webgl_ctx* gl = this_webgl(ctx, this_val);
     if(gl)
     {
+        int was_empty = webgl_zcat_frame_empty(gl);
         webgl_draw_elements_instanced(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0),
                                       js_webgl_arg_int(ctx, argc, argv, 1),
                                       (unsigned) js_webgl_arg_int(ctx, argc, argv, 2),
                                       (size_t) js_webgl_arg_int(ctx, argc, argv, 3),
                                       js_webgl_arg_int(ctx, argc, argv, 4));
-        webgl_mark_drawn(gl);
+        webgl_after_draw(gl, was_empty);
     }
     return JS_UNDEFINED;
 }
@@ -6699,9 +6709,10 @@ static JSValue js_webgl_draw_arrays(JSContext* ctx, JSValueConst this_val, int a
     webgl_ctx* gl = this_webgl(ctx, this_val);
     if(gl)
     {
+        int was_empty = webgl_zcat_frame_empty(gl);
         webgl_draw_arrays(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0), js_webgl_arg_int(ctx, argc, argv, 1),
                           js_webgl_arg_int(ctx, argc, argv, 2));
-        webgl_mark_drawn(gl);
+        webgl_after_draw(gl, was_empty);
     }
     return JS_UNDEFINED;
 }
@@ -6711,11 +6722,22 @@ static JSValue js_webgl_draw_elements(JSContext* ctx, JSValueConst this_val, int
     webgl_ctx* gl = this_webgl(ctx, this_val);
     if(gl)
     {
+        int was_empty = webgl_zcat_frame_empty(gl);
         webgl_draw_elements(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0), js_webgl_arg_int(ctx, argc, argv, 1),
                             (unsigned) js_webgl_arg_int(ctx, argc, argv, 2),
                             (size_t) js_webgl_arg_int(ctx, argc, argv, 3));
-        webgl_mark_drawn(gl);
+        webgl_after_draw(gl, was_empty);
     }
+    return JS_UNDEFINED;
+}
+
+/* gl.finish()/gl.flush() 是标准 WebGL 的帧末提示：ZCat 在这里把命令缓冲落盘。
+ * 页面不调用也没关系，画布真正贴图前 webgl_pixels() 会兜底 flush。
+ * 标脏已由本帧第一个 draw 或 clear 完成，这里不再重复触碰 DOM 脏区。 */
+static JSValue js_webgl_flush(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    webgl_ctx* gl = this_webgl(ctx, this_val);
+    if(gl) webgl_flush(gl);
     return JS_UNDEFINED;
 }
 
@@ -7520,8 +7542,8 @@ void define_webgl_class(JSContext* ctx)
         {"bindFramebuffer", js_webgl_bind_framebuffer, 2},
         {"framebufferTexture2D", js_webgl_framebuffer_texture2d, 5},
         {"checkFramebufferStatus", js_webgl_check_framebuffer_status, 1},
-        {"flush", js_webgl_noop, 0},
-        {"finish", js_webgl_noop, 0},
+        {"flush", js_webgl_flush, 0},
+        {"finish", js_webgl_flush, 0},
         {"isContextLost", js_webgl_false, 0},
         {"getContextAttributes", js_webgl_get_context_attributes, 0},
     };

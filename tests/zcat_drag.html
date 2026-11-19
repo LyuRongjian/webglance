@@ -131,8 +131,8 @@ try {
     var mv = mul(translate(0, 0, -4.2), mul(rotateX(rotX), mul(rotateY(rotY), scale(0.80))));
     gl.uniformMatrix4fv(uMVP, false, new Float32Array(mul(p, mv)));
 
-    /* 每个三角面单独一次 draw，按面心 z 从远到近排序，换一个面一个颜色。
-       ZCat 每次 draw 会先描边再填面，所以 20 个面像 Zdog 的彩色折面。 */
+    /* 每个三角面单独一次 draw；页面排序是给 PortableGL 用的，ZCat 会在帧末
+       把跨 draw 的三角形再全局排序一次。 */
     var order = [];
     for (var i = 0; i < faces.length; i++) {
       var a = faces[i][0], b = faces[i][1], c = faces[i][2];
@@ -156,6 +156,7 @@ try {
       gl.uniform4f(uColor, col[0], col[1], col[2], 1.0);
       gl.drawElements(gl.TRIANGLES, 3, gl.UNSIGNED_SHORT, f * 6);
     }
+    gl.finish();  /* ZCat 帧末统一排序/填充；PortableGL 上是 no-op */
   }
 
   function finish(msg) {
