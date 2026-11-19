@@ -9,7 +9,7 @@
  *   - 平涂与可选隐藏线描边
  *
  * 与 WebGL 宿主解耦：目标像素缓冲、viewport、像素打包位移都由调用方通过
- * `Target` 传入；本模块不包含 portablegl / webgl_host 的任何头文件。
+ * `Target` 传入；本模块不包含外部 GL 后端 / 宿主程序的任何头文件。
  */
 #ifndef WEBGLANCE_ZCAT_H
 #define WEBGLANCE_ZCAT_H
@@ -49,6 +49,17 @@ struct Target
         *b = (unsigned char) ((p >> bshift) & 0xFFu);
         *a = (unsigned char) ((p >> ashift) & 0xFFu);
     }
+};
+
+/* ZCat 自有帧缓冲：像素只归 ZCat，不向外部 GL 后端取 backbuf。 */
+struct Framebuffer
+{
+    int      width = 0;
+    int      height = 0;
+    std::vector<uint32_t> pixels;
+
+    void resize(int w, int h);
+    void clear(uint32_t value = 0u);
 };
 
 struct Triangle

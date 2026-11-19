@@ -474,6 +474,7 @@ struct webgl_ctx
     canvas_entry *owner = nullptr;
     glContext     gl;
     pix_t        *backbuf = nullptr;
+    zcat::Framebuffer zcat_fb;
     int           w = 0;
     int           h = 0;
     int           version = 0;
@@ -537,18 +538,19 @@ static unsigned glsl_bound_texture(webgl_ctx *gl, int unit)
 
 static webgl_ctx *g_current = nullptr;
 
-/* ZCat 只认 32 位打包像素；当前构建的 PortableGL 默认是 ABGR32。 */
+/* ZCat 只认自己的 32 位打包像素：0xAARRGGBB，和 PortableGL 的默认格式解耦。 */
 static zcat::Target zcat_target(webgl_ctx *gl)
 {
     zcat::Target t;
     if(!gl) return t;
     t.width = gl->w;
     t.height = gl->h;
-    t.pixels = (uint32_t *) gl->backbuf;
-    t.rshift = PGL_RSHIFT;
-    t.gshift = PGL_GSHIFT;
-    t.bshift = PGL_BSHIFT;
-    t.ashift = PGL_ASHIFT;
+    /* ZCat 走自己的 32 位帧缓冲；backbuf 只服务 legacy PortableGL 路径。 */
+    t.pixels = gl->zcat ? gl->zcat_fb.pixels.data() : nullptr;
+    t.rshift = 16;
+    t.gshift = 8;
+    t.bshift = 0;
+    t.ashift = 24;
     for(int i = 0; i < 4; ++i) t.viewport[i] = gl->viewport[i];
     t.depth_test = gl->depth_test;
     return t;
@@ -560,6 +562,13 @@ static bool zcat_flush(webgl_ctx *gl)
     bool touched = gl->zcat_painter.flush(zcat_target(gl));
     if(touched) webgl_touch(gl);
     return touched;
+}
+
+static void zcat_alloc_backbuf(webgl_ctx *gl, int width, int height)
+{
+    if(!gl) return;
+    gl->zcat_fb.resize(width, height);
+    gl->zcat_painter.release_depth();
 }
 
 /* WebGL 的常量是 Khronos 标准值；PortableGL 的 GLenum 是它自己的枚举序号，
@@ -963,9 +972,10 @@ webgl_ctx *webgl_create(canvas_entry *owner, int width, int height)
     const char *zcat_zbuf = std::getenv("WEBGLANCE_ZCAT_ZBUF");
     bool zcat_zbuf_on = !(zcat_zbuf && std::strcmp(zcat_zbuf, "0") == 0);
     gl->zcat_painter.configure(zcat_outline, zcat_trace_on, zcat_zbuf_on);
+    if(gl->zcat) zcat_alloc_backbuf(gl, width, height);
     if(gl->zcat) std::fprintf(stderr, "[zcat] C 软件画家后端接管 WebGL（近似渲染，edge=%d zbuf=%d）\n", zcat_outline ? 1 : 0, zcat_zbuf_on ? 1 : 0);
 
-    std::fprintf(stderr, "[webgl] PortableGL %dx%d 软件后端就绪\n", width, height);
+    std::fprintf(stderr, "[webgl] %s %dx%d 软件后端就绪\n", gl->zcat ? "ZCat 自有帧缓冲" : "PortableGL", width, height);
     return gl;
 }
 
@@ -984,7 +994,14 @@ void webgl_set_webgl2(webgl_ctx *gl, int enabled)
     if(gl) gl->webgl2 = enabled != 0;
 }
 int webgl_is_webgl2(const webgl_ctx *gl) { return (gl && gl->webgl2) ? 1 : 0; }
-void webgl_set_zcat(webgl_ctx *gl, int enabled) { if(gl) gl->zcat = enabled != 0; }
+void webgl_set_zcat(webgl_ctx *gl, int enabled)
+{
+    if(!gl) return;
+    bool on = enabled != 0;
+    if(on && gl->zcat_fb.pixels.size() != (size_t) gl->w * (size_t) gl->h)
+        zcat_alloc_backbuf(gl, gl->w, gl->h);
+    gl->zcat = on;
+}
 int webgl_is_zcat(const webgl_ctx *gl) { return (gl && gl->zcat) ? 1 : 0; }
 int webgl_zcat_frame_empty(const webgl_ctx *gl)
 {
@@ -1005,7 +1022,27 @@ int webgl_resize(webgl_ctx *gl, int width, int height)
     }
     if(gl->w == width && gl->h == height) return 1;
 
-    if(gl->zcat) zcat_flush(gl);
+    if(gl->zcat)
+    {
+        /* ZCat 的 framebuffer 完全归自己所有：resize 不碰 PortableGL 的 backbuf。 */
+        zcat_flush(gl);
+        gl->w = width;
+        gl->h = height;
+        zcat_alloc_backbuf(gl, width, height);
+        gl->rgba.clear();
+        gl->flip.clear();
+        gl->viewport[0] = 0;
+        gl->viewport[1] = 0;
+        gl->viewport[2] = width;
+        gl->viewport[3] = height;
+        gl->scissor[0] = 0;
+        gl->scissor[1] = 0;
+        gl->scissor[2] = width;
+        gl->scissor[3] = height;
+        webgl_touch(gl);
+        return 1;
+    }
+
     make_current(gl);
     if(!pglResizeFramebuffer(width, height)) return 0;
 
@@ -1048,7 +1085,27 @@ canvas_entry *webgl_owner(webgl_ctx *gl)
 const unsigned char *webgl_pixels(webgl_ctx *gl, int *width, int *height)
 {
     if(!gl) return nullptr;
-    if(gl->zcat) zcat_flush(gl);
+    if(gl->zcat)
+    {
+        if(gl->zcat_fb.pixels.size() != (size_t) gl->w * (size_t) gl->h)
+            zcat_alloc_backbuf(gl, gl->w, gl->h);
+        zcat_flush(gl);
+        size_t need = (size_t) gl->w * (size_t) gl->h * 4;
+        if(gl->rgba.size() != need) gl->rgba.resize(need);
+        zcat::Target target = zcat_target(gl);
+        for(size_t i = 0, n = (size_t) gl->w * (size_t) gl->h; i < n; ++i)
+        {
+            unsigned char r, g, b, a;
+            target.unpack(gl->zcat_fb.pixels[i], &r, &g, &b, &a);
+            gl->rgba[i * 4 + 0] = r;
+            gl->rgba[i * 4 + 1] = g;
+            gl->rgba[i * 4 + 2] = b;
+            gl->rgba[i * 4 + 3] = a;
+        }
+        if(width) *width = gl->w;
+        if(height) *height = gl->h;
+        return gl->rgba.data();
+    }
     make_current(gl);
 
     size_t need = (size_t) gl->w * (size_t) gl->h * 4;
@@ -2862,9 +2919,15 @@ const char *webgl_get_string(webgl_ctx *gl, unsigned pname)
     switch(pname)
     {
         case 0x1F00: return "webglance";                 /* VENDOR */
-        case 0x1F01: return gl && gl->webgl2 ? "webglance PortableGL (WebGL2 Lite)" : "webglance PortableGL";
-        case 0x1F02: return gl && gl->webgl2 ? "WebGL 2.0 (webglance WebGL2 Lite)" : "WebGL 1.0 (webglance PortableGL)";
-        case 0x8B8C: return gl && gl->webgl2 ? "WebGL GLSL ES 3.00 (webglance 受限解释器)" : "WebGL GLSL ES 1.0 (shim)";
+        case 0x1F01:
+            if(gl && gl->zcat) return "webglance ZCat";
+            return gl && gl->webgl2 ? "webglance PortableGL (WebGL2 Lite)" : "webglance PortableGL";
+        case 0x1F02:
+            if(gl && gl->zcat) return gl->webgl2 ? "WebGL 2.0 (webglance ZCat)" : "WebGL 1.0 (webglance ZCat)";
+            return gl && gl->webgl2 ? "WebGL 2.0 (webglance WebGL2 Lite)" : "WebGL 1.0 (webglance PortableGL)";
+        case 0x8B8C:
+            if(gl && gl->zcat) return "WebGL GLSL ES 3.00 (webglance ZCat 受限解释器)";
+            return gl && gl->webgl2 ? "WebGL GLSL ES 3.00 (webglance 受限解释器)" : "WebGL GLSL ES 1.0 (shim)";
         case 0x1F03: return "";                          /* EXTENSIONS */
         default: return "";
     }
@@ -2873,7 +2936,34 @@ const char *webgl_get_string(webgl_ctx *gl, unsigned pname)
 void webgl_read_pixels(webgl_ctx *gl, int x, int y, int w, int h, unsigned format, unsigned type, void *out)
 {
     if(!gl || !out) return;
-    if(gl->zcat) zcat_flush(gl);
+    if(gl->zcat)
+    {
+        if(gl->zcat_fb.pixels.size() != (size_t) gl->w * (size_t) gl->h)
+            zcat_alloc_backbuf(gl, gl->w, gl->h);
+        zcat_flush(gl);
+        if(format != 0x1908u || type != 0x1401u || w <= 0 || h <= 0) return; /* RGBA / UNSIGNED_BYTE */
+        unsigned char *dst = (unsigned char *) out;
+        zcat::Target target = zcat_target(gl);
+        for(int row = 0; row < h; ++row)
+        {
+            int src_y = gl->h - 1 - (y + row);
+            if(src_y < 0 || src_y >= gl->h) continue;
+            for(int col = 0; col < w; ++col)
+            {
+                int src_x = x + col;
+                if(src_x < 0 || src_x >= gl->w) continue;
+                unsigned char r, g, b, a;
+                target.unpack(gl->zcat_fb.pixels[(size_t) src_y * (size_t) gl->w + (size_t) src_x],
+                              &r, &g, &b, &a);
+                size_t at = ((size_t) row * (size_t) w + (size_t) col) * 4;
+                dst[at + 0] = r;
+                dst[at + 1] = g;
+                dst[at + 2] = b;
+                dst[at + 3] = a;
+            }
+        }
+        return;
+    }
     make_current(gl);
     glReadPixels(x, y, w, h, pgl_format(format), pgl_type(type), out);
 }

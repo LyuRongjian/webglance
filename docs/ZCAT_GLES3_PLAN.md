@@ -1,6 +1,6 @@
 # ZCat GLES3.x 覆盖矩阵与实现计划
 
-> 基线：2026-11-19，`master` @ `7911b36`（ZCat 已拆到 `src/zcat`）。
+> 基线：2026-11-19，`master` @ `a8dc4dc`（覆盖矩阵），P0-0 帧缓冲独立化已在工作树完成。
 > API 清单来源：`deps/SDL3/src/video/khronos/GLES3/gl3.h`、`gl31.h`、`gl32.h`，去重后 **358 个入口**。
 > 约束：**ZCat 新路径不 include / 不调用 PortableGL，不以 PortableGL 兜底**；PortableGL 只作为行为对照。现有非 ZCat 的 legacy 路径暂按“不动”处理，是否整体移除另行确认。
 
@@ -41,13 +41,13 @@
 
 但 **ZCat 还没有真正“脱离 PortableGL”**：
 
-- `webgl_create` 仍创建 `glContext`，`webgl_resize` 仍调 `pglResizeFramebuffer`，`zcat_target()` 的像素指针仍来自 `pglGetBackBuffer()`。
-- 因此“ZCat 不依赖 PortableGL”目前只在绘制算法层成立，在**帧缓冲分配层还不成立**。
-- 这是 P0 的第一件事：给 ZCat 自己的 framebuffer/context，`webgl_*` 的 ZCat 分支不再触碰任何 `pgl*` 符号。
+- P0-0 已把**帧缓冲**收回 ZCat：`src/zcat` 新增 `Framebuffer`，`Target` 的像素来自 `zcat_fb.pixels`；ZCat 的 `clear`、`pixels`、`readPixels`、`resize` 分支不再调用 `pglGetBackBuffer` / `pglResizeFramebuffer`。
+- 仍保留的依赖：`webgl_create` 仍初始化 `glContext`，shader / buffer / texture / uniform 等宿主方法仍调用 `pgl*`，用于 legacy 资源对象和现有 WebGL1/2 页面。这些不是 ZCat 的绘制兜底，但仍是下一阶段要拆掉的部分。
+- 因此“ZCat 不依赖 PortableGL”目前在**帧缓冲和绘制算法层成立**，在**资源对象/上下文层尚未成立**。
 
 ## 4. 缺口清单
 
-1. **独立上下文与帧缓冲**：ZCat 自己的 `Framebuffer`、resize、readback、clear、像素格式；不再用 `pglGetBackBuffer()`。
+1. **独立上下文与帧缓冲**：ZCat 自己的 `Framebuffer`、resize、readback、clear、像素格式已落地（P0-0）；下一步是自有资源对象与真正的 GLES 上下文，彻底移除 `glContext`。
 2. **API 分发与校验**：358 个入口的表驱动 dispatch；参数、枚举、对象名、错误码、状态机。
 3. **资源对象**：buffer / VAO / texture / sampler / renderbuffer / FBO / shader / program / query / sync / transform feedback 的命名、引用计数、删除语义。
 4. **GLSL ES 3.00**：词法/语法、内建函数、精度限定、uniform block、顶点/片元插值；不能继续只靠“shader 形状识别”。
@@ -62,11 +62,12 @@
 
 ## 5. 分阶段建议
 
-### P0-0：ZCat 真正独立（先做）
+### P0-0：ZCat 真正独立（已完成）
 
-- 在 `src/zcat` 增加自有 `Context`/`Framebuffer`，由 `webgl_*` 向 ZCat 要像素，而不是向 PortableGL 要。
-- ZCat 分支内禁止出现 `pgl*`、`glContext`、`pix_t`。
-- 验收：`zcat_cube` / `zcat_island` / `zcat_drag` 效果不变；grep `src/zcat` 无 PortableGL 符号。
+- 在 `src/zcat` 增加自有 `Framebuffer`；ZCat 的像素、clear、readPixels、resize 全部走自有缓冲。
+- ZCat 分支内不再出现 `pglGetBackBuffer` / `pglResizeFramebuffer`；`src/zcat` 无 PortableGL 符号。
+- 已落地：`zcat::Framebuffer` + `Target` 自有像素；`webgl_pixels` / `webgl_read_pixels` 直接解包自有缓冲；`webgl_resize` 的 ZCat 分支不碰 pgl。
+- 验收：`zcat_cube` / `zcat_island` / `zcat_drag` 效果不变；`readPixels` 上下方向与颜色正确；`canvas.width/height` resize 后仍可读回。
 
 ### P0-A：API 面全覆盖（可调用、不崩）
 

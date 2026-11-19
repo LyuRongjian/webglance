@@ -9,6 +9,18 @@ namespace mini_ele
 namespace zcat
 {
 
+void Framebuffer::resize(int w, int h)
+{
+    width = w;
+    height = h;
+    pixels.assign((size_t) w * (size_t) h, 0u);
+}
+
+void Framebuffer::clear(uint32_t value)
+{
+    std::fill(pixels.begin(), pixels.end(), value);
+}
+
 void Painter::configure(bool outline, bool trace, bool zbuf_enabled)
 {
     outline_ = outline;
