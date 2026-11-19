@@ -1,0 +1,173 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>WebGL canvas texture smoke</title>
+<style>
+  body { margin: 0; background: #20242c; color: #e8eefc; font: 14px/1.6 Consolas, monospace; }
+  #wrap { padding: 16px; }
+  canvas { display: block; border: 1px solid #5a6478; background: #000; }
+  #c { width: 320px; height: 240px; }
+  #tex, #tiny { position: absolute; left: -200px; top: 0; border: 0; }
+  #out { margin-top: 10px; white-space: pre; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c" width="320" height="240"></canvas>
+  <canvas id="tex" width="2" height="2"></canvas>
+  <canvas id="tiny" width="1" height="1"></canvas>
+  <div id="out">running…</div>
+</div>
+<script>
+var out = document.getElementById('out');
+var canvas = document.getElementById('c');
+var texCanvas = document.getElementById('tex');
+var tinyCanvas = document.getElementById('tiny');
+
+var tctx = texCanvas.getContext('2d');
+tctx.fillStyle = '#ff0000'; tctx.fillRect(0, 0, 1, 1);
+tctx.fillStyle = '#00ff00'; tctx.fillRect(1, 0, 1, 1);
+tctx.fillStyle = '#0000ff'; tctx.fillRect(0, 1, 1, 1);
+tctx.fillStyle = '#ffff00'; tctx.fillRect(1, 1, 1, 1);
+var xctx = tinyCanvas.getContext('2d');
+xctx.fillStyle = '#000000'; xctx.fillRect(0, 0, 1, 1);
+
+var gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+if(!gl) { out.textContent = 'FAIL no-context'; throw new Error('no webgl'); }
+
+var vsSrc =
+  'attribute vec4 aPos;\n' +
+  'attribute vec4 aColor;\n' +
+  'attribute vec2 aUV;\n' +
+  'uniform mat4 uMVP;\n' +
+  'varying vec4 vColor;\n' +
+  'varying vec2 vTex;\n' +
+  'void main(void) {\n' +
+  '  gl_Position = uMVP * aPos;\n' +
+  '  vColor = aColor;\n' +
+  '  vTex = aUV;\n' +
+  '}\n';
+
+var fsSrc =
+  'precision mediump float;\n' +
+  'uniform sampler2D uTex;\n' +
+  'varying vec4 vColor;\n' +
+  'varying vec2 vTex;\n' +
+  'void main(void) {\n' +
+  '  gl_FragColor = vColor * texture2D(uTex, vTex);\n' +
+  '}\n';
+
+function shader(type, src) {
+  var s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if(!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('shader: ' + gl.getShaderInfoLog(s));
+  return s;
+}
+
+var vs = shader(gl.VERTEX_SHADER, vsSrc);
+var fs = shader(gl.FRAGMENT_SHADER, fsSrc);
+var prog = gl.createProgram();
+gl.attachShader(prog, vs);
+gl.attachShader(prog, fs);
+gl.linkProgram(prog);
+if(!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('link: ' + gl.getProgramInfoLog(prog));
+gl.useProgram(prog);
+
+var posLoc = gl.getAttribLocation(prog, 'aPos');
+var colLoc = gl.getAttribLocation(prog, 'aColor');
+var uvLoc  = gl.getAttribLocation(prog, 'aUV');
+var mvpLoc = gl.getUniformLocation(prog, 'uMVP');
+var texLoc = gl.getUniformLocation(prog, 'uTex');
+var ident = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+gl.uniformMatrix4fv(mvpLoc, false, ident);
+gl.uniform1i(texLoc, 0);
+
+var pos = new Float32Array([-0.8,-0.8,0,1,  0.8,-0.8,0,1,  0.8,0.8,0,1,  -0.8,0.8,0,1]);
+var col = new Float32Array([1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1]);
+var uv  = new Float32Array([0,0, 1,0, 1,1, 0,1]);
+var idx = new Uint16Array([0,1,2, 0,2,3]);
+
+function buf(data) {
+  var b = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  return b;
+}
+buf(pos); gl.enableVertexAttribArray(posLoc); gl.vertexAttribPointer(posLoc, 4, gl.FLOAT, false, 0, 0);
+buf(col); gl.enableVertexAttribArray(colLoc); gl.vertexAttribPointer(colLoc, 4, gl.FLOAT, false, 0, 0);
+buf(uv);  gl.enableVertexAttribArray(uvLoc);  gl.vertexAttribPointer(uvLoc, 2, gl.FLOAT, false, 0, 0);
+var ib = gl.createBuffer();
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+
+gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+var tex = gl.createTexture();
+gl.activeTexture(gl.TEXTURE0);
+gl.bindTexture(gl.TEXTURE_2D, tex);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, 9728);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, 9728);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, 33071);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, 33071);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, texCanvas);
+
+gl.clearColor(0.1, 0.2, 0.3, 1.0);
+gl.clear(gl.COLOR_BUFFER_BIT);
+gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
+
+function px(x, y) {
+  var p = new Uint8Array(4);
+  gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, p);
+  return p;
+}
+var tl = px(80, 180), tr = px(240, 180), bl = px(80, 60), br = px(240, 60);
+
+/* texSubImage2D：1x1 黑块替换纹理 (0,0)，屏幕左下角应变成黑色 */
+gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, tinyCanvas);
+gl.clear(gl.COLOR_BUFFER_BIT);
+gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
+var bl2 = px(80, 60);
+
+/* 查询/状态 API */
+var vp = gl.getParameter(gl.VIEWPORT);
+var cc = gl.getParameter(gl.COLOR_CLEAR_VALUE);
+var dr = gl.getParameter(gl.DEPTH_RANGE);
+var src = gl.getShaderSource(vs);
+var attached = gl.getAttachedShaders(prog);
+var activeAttr = gl.getActiveAttrib(prog, 0);
+var activeUni = gl.getActiveUniform(prog, 0);
+var elemBinding = gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING);
+gl.enable(gl.DEPTH_TEST);
+var depthOn = gl.getParameter(gl.DEPTH_TEST);
+gl.disable(gl.DEPTH_TEST);
+var depthOff = gl.getParameter(gl.DEPTH_TEST);
+gl.blendEquation(gl.FUNC_ADD);
+gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
+gl.clearDepth(0.5);
+gl.depthRange(0.0, 1.0);
+
+var err = gl.getError();
+function near(p, r, g, b) { return Math.abs(p[0]-r) < 24 && Math.abs(p[1]-g) < 24 && Math.abs(p[2]-b) < 24; }
+var pass = near(tl,255,0,0) && near(tr,0,255,0) && near(bl,0,0,255) && near(br,255,255,0) &&
+           near(bl2,0,0,0) && err === 0 &&
+           vp && vp.length === 4 && vp[2] === 320 && vp[3] === 240 &&
+           cc && cc.length === 4 && dr && dr.length === 2 &&
+           src.indexOf('attribute vec4 aPos') >= 0 && attached && attached.length === 2 &&
+           activeAttr && activeAttr.name && activeUni && activeUni.name &&
+           elemBinding !== 0 && depthOn === 1 && depthOff === 0;
+
+out.textContent = (pass ? 'PASS' : 'FAIL') +
+  ' tl=' + Array.prototype.join.call(tl, ',') +
+  ' tr=' + Array.prototype.join.call(tr, ',') +
+  ' bl=' + Array.prototype.join.call(bl, ',') +
+  ' br=' + Array.prototype.join.call(br, ',') +
+  ' bl2=' + Array.prototype.join.call(bl2, ',') +
+  ' viewport=' + (vp ? vp.join(',') : 'null') +
+  ' attached=' + (attached ? attached.length : 'null') +
+  ' attr=' + (activeAttr ? activeAttr.name : 'null') +
+  ' uni=' + (activeUni ? activeUni.name : 'null') +
+  ' error=' + err;
+</script>
+</body>
+</html>

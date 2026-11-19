@@ -40,6 +40,7 @@ void     webgl_delete_shader(webgl_ctx *gl, unsigned shader);
 int      webgl_shader_source(webgl_ctx *gl, unsigned shader, const char *source);
 int      webgl_compile_shader(webgl_ctx *gl, unsigned shader);
 const char *webgl_shader_info(webgl_ctx *gl, unsigned shader);
+const char *webgl_shader_source_text(webgl_ctx *gl, unsigned shader);
 int      webgl_shader_compiled(webgl_ctx *gl, unsigned shader);
 unsigned webgl_shader_type(webgl_ctx *gl, unsigned shader);
 
@@ -51,6 +52,11 @@ const char *webgl_program_info(webgl_ctx *gl, unsigned program);
 int      webgl_program_linked(webgl_ctx *gl, unsigned program);
 int      webgl_program_active_attribs(webgl_ctx *gl, unsigned program);
 int      webgl_program_active_uniforms(webgl_ctx *gl, unsigned program);
+int      webgl_program_shader(webgl_ctx *gl, unsigned program, int fragment);
+int      webgl_get_active_attrib(webgl_ctx *gl, unsigned program, int index,
+                                 const char **name, unsigned *type);
+int      webgl_get_active_uniform(webgl_ctx *gl, unsigned program, int index,
+                                  const char **name, unsigned *type);
 int      webgl_use_program(webgl_ctx *gl, unsigned program);
 int      webgl_get_attrib_location(webgl_ctx *gl, unsigned program, const char *name);
 int      webgl_get_uniform_location(webgl_ctx *gl, unsigned program, const char *name);
@@ -88,6 +94,10 @@ void webgl_enable(webgl_ctx *gl, unsigned cap, int enabled);
 void webgl_depth_func(webgl_ctx *gl, unsigned func);
 void webgl_blend_func(webgl_ctx *gl, unsigned src, unsigned dst);
 void webgl_blend_func_separate(webgl_ctx *gl, unsigned src_rgb, unsigned dst_rgb, unsigned src_a, unsigned dst_a);
+void webgl_blend_equation(webgl_ctx *gl, unsigned mode);
+void webgl_blend_equation_separate(webgl_ctx *gl, unsigned mode_rgb, unsigned mode_alpha);
+void webgl_clear_depth(webgl_ctx *gl, float depth);
+void webgl_depth_range(webgl_ctx *gl, float near_val, float far_val);
 void webgl_cull_face(webgl_ctx *gl, unsigned mode);
 void webgl_front_face(webgl_ctx *gl, unsigned mode);
 void webgl_color_mask(webgl_ctx *gl, int r, int g, int b, int a);
@@ -97,11 +107,20 @@ void webgl_scissor(webgl_ctx *gl, int x, int y, int w, int h);
 void webgl_pixel_storei(webgl_ctx *gl, unsigned pname, int value);
 unsigned webgl_get_error(webgl_ctx *gl);
 int webgl_get_parameter_int(webgl_ctx *gl, unsigned pname, int fallback);
+int webgl_get_parameter_array(webgl_ctx *gl, unsigned pname, float *out, int max);
 const char *webgl_get_string(webgl_ctx *gl, unsigned pname);
 
 void webgl_read_pixels(webgl_ctx *gl, int x, int y, int w, int h, unsigned format, unsigned type, void *out);
 void webgl_tex_image2d(webgl_ctx *gl, unsigned target, int level, int internal_format, int w, int h, int border,
                        unsigned format, unsigned type, const void *data);
+void webgl_tex_image2d_canvas(webgl_ctx *gl, unsigned target, int level, int internal_format,
+                              int w, int h, int border, unsigned format, unsigned type,
+                              const unsigned char *rgba);
+void webgl_tex_sub_image2d(webgl_ctx *gl, unsigned target, int level, int x, int y, int w, int h,
+                           unsigned format, unsigned type, const void *data);
+void webgl_tex_sub_image2d_canvas(webgl_ctx *gl, unsigned target, int level, int x, int y,
+                                  int src_w, int src_h, unsigned format, unsigned type,
+                                  const unsigned char *rgba);
 void webgl_tex_parameteri(webgl_ctx *gl, unsigned target, unsigned pname, int value);
 void webgl_generate_mipmap(webgl_ctx *gl, unsigned target);
 

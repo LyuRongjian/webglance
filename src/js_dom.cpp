@@ -6030,7 +6030,15 @@ static JSValue js_webgl_get_shader_parameter(JSContext* ctx, JSValueConst this_v
     unsigned s = js_webgl_arg_id(ctx, argc, argv, 0);
     int pname = js_webgl_arg_int(ctx, argc, argv, 1);
     if(pname == 0x8B4F) return JS_NewInt32(ctx, (int32_t) webgl_shader_type(gl, s));
+    if(pname == 0x8B80) return JS_FALSE; /* DELETE_STATUS：对象还在，未删除 */
+    if(pname == 0x8B84) return JS_NewInt32(ctx, (int32_t) std::strlen(webgl_shader_info(gl, s)) + 1);
     return webgl_shader_compiled(gl, s) ? JS_TRUE : JS_FALSE;
+}
+
+static JSValue js_webgl_get_shader_source(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    webgl_ctx* gl = this_webgl(ctx, this_val);
+    return JS_NewString(ctx, gl ? webgl_shader_source_text(gl, js_webgl_arg_id(ctx, argc, argv, 0)) : "");
 }
 
 static JSValue js_webgl_get_shader_info(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
@@ -6075,7 +6083,58 @@ static JSValue js_webgl_get_program_parameter(JSContext* ctx, JSValueConst this_
     if(pname == 0x8B31 || pname == 0x8B30) return JS_FALSE;
     if(pname == 0x8B89) return JS_NewInt32(ctx, webgl_program_active_attribs(gl, p));
     if(pname == 0x8B86) return JS_NewInt32(ctx, webgl_program_active_uniforms(gl, p));
+    if(pname == 0x8B85) return JS_NewInt32(ctx, (webgl_program_shader(gl, p, 0) ? 1 : 0) +
+                                                  (webgl_program_shader(gl, p, 1) ? 1 : 0));
+    if(pname == 0x8B80) return JS_FALSE; /* DELETE_STATUS */
+    if(pname == 0x8B83) return JS_TRUE;  /* VALIDATE_STATUS：shim 不做真实校验 */
+    if(pname == 0x8B84) return JS_NewInt32(ctx, (int32_t) std::strlen(webgl_program_info(gl, p)) + 1);
     return webgl_program_linked(gl, p) ? JS_TRUE : JS_FALSE;
+}
+
+static JSValue js_webgl_get_attached_shaders(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    webgl_ctx* gl = this_webgl(ctx, this_val);
+    JSValue    a  = JS_NewArray(ctx);
+    if(!gl) return a;
+    unsigned p  = js_webgl_arg_id(ctx, argc, argv, 0);
+    unsigned vs = (unsigned) webgl_program_shader(gl, p, 0);
+    unsigned fs = (unsigned) webgl_program_shader(gl, p, 1);
+    int      n  = 0;
+    if(vs) JS_SetPropertyUint32(ctx, a, (uint32_t) n++, js_webgl_id(ctx, vs));
+    if(fs) JS_SetPropertyUint32(ctx, a, (uint32_t) n++, js_webgl_id(ctx, fs));
+    return a;
+}
+
+static JSValue js_webgl_get_active_attrib(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    webgl_ctx* gl = this_webgl(ctx, this_val);
+    if(!gl) return JS_NULL;
+    unsigned    p = js_webgl_arg_id(ctx, argc, argv, 0);
+    int         i = js_webgl_arg_int(ctx, argc, argv, 1);
+    const char* name = nullptr;
+    unsigned    type = 0;
+    if(!webgl_get_active_attrib(gl, p, i, &name, &type)) return JS_NULL;
+    JSValue o = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, o, "name", JS_NewString(ctx, name ? name : ""));
+    JS_SetPropertyStr(ctx, o, "size", JS_NewInt32(ctx, 1));
+    JS_SetPropertyStr(ctx, o, "type", JS_NewInt32(ctx, (int32_t) type));
+    return o;
+}
+
+static JSValue js_webgl_get_active_uniform(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    webgl_ctx* gl = this_webgl(ctx, this_val);
+    if(!gl) return JS_NULL;
+    unsigned    p = js_webgl_arg_id(ctx, argc, argv, 0);
+    int         i = js_webgl_arg_int(ctx, argc, argv, 1);
+    const char* name = nullptr;
+    unsigned    type = 0;
+    if(!webgl_get_active_uniform(gl, p, i, &name, &type)) return JS_NULL;
+    JSValue o = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, o, "name", JS_NewString(ctx, name ? name : ""));
+    JS_SetPropertyStr(ctx, o, "size", JS_NewInt32(ctx, 1));
+    JS_SetPropertyStr(ctx, o, "type", JS_NewInt32(ctx, (int32_t) type));
+    return o;
 }
 
 static JSValue js_webgl_get_program_info(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
@@ -6336,6 +6395,36 @@ static JSValue js_webgl_blend_func_separate(JSContext* ctx, JSValueConst this_va
     return JS_UNDEFINED;
 }
 
+static JSValue js_webgl_blend_equation(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    webgl_ctx* gl = this_webgl(ctx, this_val);
+    if(gl) webgl_blend_equation(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0));
+    return JS_UNDEFINED;
+}
+
+static JSValue js_webgl_blend_equation_separate(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    webgl_ctx* gl = this_webgl(ctx, this_val);
+    if(gl) webgl_blend_equation_separate(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0),
+                                         (unsigned) js_webgl_arg_int(ctx, argc, argv, 1));
+    return JS_UNDEFINED;
+}
+
+static JSValue js_webgl_clear_depth(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    webgl_ctx* gl = this_webgl(ctx, this_val);
+    if(gl) webgl_clear_depth(gl, (float) js_webgl_arg_num(ctx, argc, argv, 0));
+    return JS_UNDEFINED;
+}
+
+static JSValue js_webgl_depth_range(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    webgl_ctx* gl = this_webgl(ctx, this_val);
+    if(gl) webgl_depth_range(gl, (float) js_webgl_arg_num(ctx, argc, argv, 0),
+                             (float) js_webgl_arg_num(ctx, argc, argv, 1));
+    return JS_UNDEFINED;
+}
+
 static JSValue js_webgl_cull_face(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
@@ -6400,11 +6489,13 @@ static JSValue js_webgl_get_parameter(JSContext* ctx, JSValueConst this_val, int
     int pname = js_webgl_arg_int(ctx, argc, argv, 0);
     if(pname == 0x1F00 || pname == 0x1F01 || pname == 0x1F02 || pname == 0x1F03)
         return JS_NewString(ctx, webgl_get_string(gl, (unsigned) pname));
-    if(pname == 0x0D3A) /* MAX_VIEWPORT_DIMS */
+
+    float vals[8] = {0};
+    int   n      = webgl_get_parameter_array(gl, (unsigned) pname, vals, 8);
+    if(n > 0)
     {
         JSValue a = JS_NewArray(ctx);
-        JS_SetPropertyUint32(ctx, a, 0, JS_NewInt32(ctx, webgl_width(gl)));
-        JS_SetPropertyUint32(ctx, a, 1, JS_NewInt32(ctx, webgl_height(gl)));
+        for(int i = 0; i < n; ++i) JS_SetPropertyUint32(ctx, a, (uint32_t) i, JS_NewFloat64(ctx, vals[i]));
         return a;
     }
     return JS_NewInt32(ctx, webgl_get_parameter_int(gl, (unsigned) pname, 0));
@@ -6468,7 +6559,26 @@ static JSValue js_webgl_active_texture(JSContext* ctx, JSValueConst this_val, in
 static JSValue js_webgl_tex_image2d(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
-    if(!gl || argc < 9) return JS_UNDEFINED;
+    if(!gl) return JS_UNDEFINED;
+
+    /* 6 参数重载：texImage2D(target, level, internalformat, format, type, source)
+     * 本工程没有 Image 对象，source 只接受 canvas 元素（含离屏 WebGL canvas）。 */
+    if(argc == 6)
+    {
+        lxb_dom_node_t* src_node = this_element(ctx, argv[5]);
+        canvas_entry*   src      = canvas_for(src_node);
+        if(!src) return JS_UNDEFINED;
+        int                  sw = 0, sh = 0;
+        const unsigned char* sp = canvas_pixels(src, &sw, &sh);
+        if(!sp || sw <= 0 || sh <= 0) return JS_UNDEFINED;
+        webgl_tex_image2d_canvas(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0),
+                                 js_webgl_arg_int(ctx, argc, argv, 1), js_webgl_arg_int(ctx, argc, argv, 2),
+                                 sw, sh, 0, (unsigned) js_webgl_arg_int(ctx, argc, argv, 3),
+                                 (unsigned) js_webgl_arg_int(ctx, argc, argv, 4), sp);
+        return JS_UNDEFINED;
+    }
+
+    if(argc < 9) return JS_UNDEFINED;
     std::vector<unsigned char> bytes;
     js_webgl_bytes(ctx, argv[8], &bytes);
     webgl_tex_image2d(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0), js_webgl_arg_int(ctx, argc, argv, 1),
@@ -6476,6 +6586,41 @@ static JSValue js_webgl_tex_image2d(JSContext* ctx, JSValueConst this_val, int a
                       js_webgl_arg_int(ctx, argc, argv, 4), js_webgl_arg_int(ctx, argc, argv, 5),
                       (unsigned) js_webgl_arg_int(ctx, argc, argv, 6), (unsigned) js_webgl_arg_int(ctx, argc, argv, 7),
                       bytes.empty() ? nullptr : bytes.data());
+    return JS_UNDEFINED;
+}
+
+static JSValue js_webgl_tex_sub_image2d(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    webgl_ctx* gl = this_webgl(ctx, this_val);
+    if(!gl) return JS_UNDEFINED;
+
+    /* 7 参数重载：texSubImage2D(target, level, xoffset, yoffset, format, type, source) */
+    if(argc == 7)
+    {
+        lxb_dom_node_t* src_node = this_element(ctx, argv[6]);
+        canvas_entry*   src      = canvas_for(src_node);
+        if(!src) return JS_UNDEFINED;
+        int                  sw = 0, sh = 0;
+        const unsigned char* sp = canvas_pixels(src, &sw, &sh);
+        if(!sp || sw <= 0 || sh <= 0) return JS_UNDEFINED;
+        webgl_tex_sub_image2d_canvas(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0),
+                                     js_webgl_arg_int(ctx, argc, argv, 1), js_webgl_arg_int(ctx, argc, argv, 2),
+                                     js_webgl_arg_int(ctx, argc, argv, 3), sw, sh,
+                                     (unsigned) js_webgl_arg_int(ctx, argc, argv, 4),
+                                     (unsigned) js_webgl_arg_int(ctx, argc, argv, 5), sp);
+        return JS_UNDEFINED;
+    }
+
+    /* 9 参数重载：texSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels) */
+    if(argc < 9) return JS_UNDEFINED;
+    std::vector<unsigned char> bytes;
+    js_webgl_bytes(ctx, argv[8], &bytes);
+    webgl_tex_sub_image2d(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0),
+                          js_webgl_arg_int(ctx, argc, argv, 1), js_webgl_arg_int(ctx, argc, argv, 2),
+                          js_webgl_arg_int(ctx, argc, argv, 3), js_webgl_arg_int(ctx, argc, argv, 4),
+                          js_webgl_arg_int(ctx, argc, argv, 5), (unsigned) js_webgl_arg_int(ctx, argc, argv, 6),
+                          (unsigned) js_webgl_arg_int(ctx, argc, argv, 7),
+                          bytes.empty() ? nullptr : bytes.data());
     return JS_UNDEFINED;
 }
 
@@ -6715,12 +6860,16 @@ void define_webgl_class(JSContext* ctx)
         {"compileShader", js_webgl_compile_shader, 1},
         {"getShaderParameter", js_webgl_get_shader_parameter, 2},
         {"getShaderInfoLog", js_webgl_get_shader_info, 1},
+        {"getShaderSource", js_webgl_get_shader_source, 1},
         {"deleteShader", js_webgl_delete_shader, 1},
         {"createProgram", js_webgl_create_program, 0},
         {"attachShader", js_webgl_attach_shader, 2},
         {"linkProgram", js_webgl_link_program, 1},
         {"getProgramParameter", js_webgl_get_program_parameter, 2},
         {"getProgramInfoLog", js_webgl_get_program_info, 1},
+        {"getAttachedShaders", js_webgl_get_attached_shaders, 1},
+        {"getActiveAttrib", js_webgl_get_active_attrib, 2},
+        {"getActiveUniform", js_webgl_get_active_uniform, 2},
         {"useProgram", js_webgl_use_program, 1},
         {"deleteProgram", js_webgl_delete_program, 1},
         {"bindAttribLocation", js_webgl_bind_attrib_location, 3},
@@ -6747,12 +6896,15 @@ void define_webgl_class(JSContext* ctx)
         {"viewport", js_webgl_viewport, 4},
         {"clearColor", js_webgl_clear_color, 4},
         {"clear", js_webgl_clear, 1},
-        {"clearDepth", js_webgl_noop, 1},
+        {"clearDepth", js_webgl_clear_depth, 1},
         {"enable", js_webgl_enable, 1},
         {"disable", js_webgl_disable, 1},
         {"depthFunc", js_webgl_depth_func, 1},
+        {"depthRange", js_webgl_depth_range, 2},
         {"blendFunc", js_webgl_blend_func, 2},
         {"blendFuncSeparate", js_webgl_blend_func_separate, 4},
+        {"blendEquation", js_webgl_blend_equation, 1},
+        {"blendEquationSeparate", js_webgl_blend_equation_separate, 2},
         {"cullFace", js_webgl_cull_face, 1},
         {"frontFace", js_webgl_front_face, 1},
         {"colorMask", js_webgl_color_mask, 4},
@@ -6771,6 +6923,7 @@ void define_webgl_class(JSContext* ctx)
         {"bindTexture", js_webgl_bind_texture, 2},
         {"activeTexture", js_webgl_active_texture, 1},
         {"texImage2D", js_webgl_tex_image2d, 9},
+        {"texSubImage2D", js_webgl_tex_sub_image2d, 9},
         {"texParameteri", js_webgl_tex_parameteri, 3},
         {"generateMipmap", js_webgl_generate_mipmap, 1},
         {"deleteTexture", js_webgl_delete_texture, 1},
@@ -6831,6 +6984,8 @@ void define_webgl_class(JSContext* ctx)
         {"ARRAY_BUFFER", 0x8892}, {"ELEMENT_ARRAY_BUFFER", 0x8893},
         {"STREAM_DRAW", 0x88E0}, {"STATIC_DRAW", 0x88E4}, {"DYNAMIC_DRAW", 0x88E8},
         {"BUFFER_SIZE", 0x8764}, {"BUFFER_USAGE", 0x8765}, {"CURRENT_VERTEX_ATTRIB", 0x8626},
+        {"ARRAY_BUFFER_BINDING", 0x8894}, {"ELEMENT_ARRAY_BUFFER_BINDING", 0x8895},
+        {"TEXTURE_BINDING_2D", 0x8069}, {"FRAMEBUFFER_BINDING", 0x8CA6},
         {"CULL_FACE", 0x0B44}, {"BLEND", 0x0BE2}, {"DITHER", 0x0BD0}, {"STENCIL_TEST", 0x0B90},
         {"DEPTH_TEST", 0x0B71}, {"SCISSOR_TEST", 0x0C11}, {"POLYGON_OFFSET_FILL", 0x8037},
         {"SAMPLE_ALPHA_TO_COVERAGE", 0x809E}, {"SAMPLE_COVERAGE", 0x80A0},

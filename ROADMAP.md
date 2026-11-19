@@ -303,6 +303,7 @@
 - GLSL shim：不解析通用 GLSL，只识别常见教学/演示形状——`attribute vec3/vec4 position`、`attribute vec4 color`、`attribute vec2 texcoord`、1–2 个 `uniform mat4`、`varying vec4 color` / `varying vec2 texcoord`，fragment 写常量色、varying 或 `texture2D`；无法识别时 link 失败并写 info log。
 - 验收：`tests/webgl_triangle.html` 在 320×240 canvas 上建 shader/program、两个 buffer、矩阵 uniform、`clear` + `drawArrays(TRIANGLES)`，`readPixels` 中心 `128,63,63,255`、角落清屏色 `25,51,76,255`、`error=0`，页面输出 `PASS`；截图 `build/_webgl.png` 显示红绿蓝插值三角形。
 - 回归：`--selftest-ui` / `--selftest-tabs` / `--selftest-js` / `--selftest-frame` / `--selftest-frame-dynamic` / `--selftest-input` 六条 lane 退出码全 0；Web API 冒烟 `tests/web_api_smoke.html` 仍 `PASS`。
+- 阶段 62 补齐（简单实现）：`texImage2D` 支持 6 参数 canvas 纹理源，`texSubImage2D` 支持 7 参数 canvas 与 9 参数字节；`pixelStorei` 记录 `UNPACK_FLIP_Y_WEBGL` / `UNPACK_PREMULTIPLY_ALPHA_WEBGL` 并应用到上传行序/alpha；shader shim 识别 `vColor * texture2D(...)` 颜色×纹理固定模板；`getParameter` 返回 viewport/scissor/clear 值/颜色掩码/depth range 等数组与常用绑定值，补 `getShaderSource` / `getAttachedShaders` / `getActiveAttrib` / `getActiveUniform` / `blendEquation(Separate)` / `clearDepth` / `depthRange`。关键修复：绑定纹理时分别保存 PortableGL 纹理 id 与 JS 对象 key，避免采样用错 id 导致全黑。验收 `tests/webgl_texture.html` 输出 `PASS tl=255,0,0,255 tr=0,255,0,255 bl=0,0,255,255 br=255,255,0,255 bl2=0,0,0,255 viewport=0,0,320,240 attached=2 attr=aPos uni=uMVP error=0`，截图 `build/_webgl_texture.png` 显示四色块与黑块。
 
-边界：无 FBO、多纹理、复杂 GLSL、图片/Canvas 纹理源；纹理仅 RGBA/UNSIGNED_BYTE 原始字节；shader 超出上述形状会在 link 失败；Android 侧当前仓库没有平台壳/EGL 构建分支，按“GLES 不可用则 PortableGL+shim”的口径走软件后端，原生 GLES 直通路径未启用。
+边界：无 FBO、多纹理、复杂 GLSL；纹理源支持 Canvas 与 RGBA/UNSIGNED_BYTE 原始字节，不支持 `HTMLImageElement` / `ImageData`；shader 超出上述形状会在 link 失败；Android 侧当前仓库没有平台壳/EGL 构建分支，按“GLES 不可用则 PortableGL+shim”的口径走软件后端，原生 GLES 直通路径未启用。
 

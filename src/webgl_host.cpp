@@ -397,12 +397,32 @@ struct webgl_ctx
 
     unsigned current_program = 0;
     unsigned bound_array_buffer = 0;
+    unsigned bound_element_buffer = 0;
     unsigned bound_textures[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    unsigned bound_texture_keys[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     int      active_unit = 0;
+    bool     depth_test = false;
+    bool     blend = false;
+    bool     cull_face = false;
+    bool     scissor_test = false;
 
     GLint    max_texture_size = 2048;
     GLint    max_vertex_attribs = 8;
     GLint    max_texture_units = 8;
+
+    /* 阶段63：状态查询与像素打包状态 */
+    int      viewport[4] = {0, 0, 0, 0};
+    int      scissor[4] = {0, 0, 0, 0};
+    float    clear_color[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float    clear_depth = 1.0f;
+    float    depth_range[2] = {0.0f, 1.0f};
+    int      color_mask[4] = {1, 1, 1, 1};
+    unsigned blend_eq_rgb = 0x8006u;
+    unsigned blend_eq_alpha = 0x8006u;
+    int      pack_alignment = 4;
+    int      unpack_alignment = 4;
+    bool     unpack_flip_y = false;
+    bool     unpack_premultiply = false;
 };
 
 namespace
@@ -533,6 +553,19 @@ static GLenum pgl_blend(unsigned v)
         case 0x0306: return GL_DST_COLOR;
         case 0x0307: return GL_ONE_MINUS_DST_COLOR;
         case 0x0308: return GL_SRC_ALPHA_SATURATE;
+        default: return (GLenum) v;
+    }
+}
+
+static GLenum pgl_blend_eq(unsigned v)
+{
+    switch(v)
+    {
+        case 0x8006: return GL_FUNC_ADD;
+        case 0x8007: return GL_MIN;
+        case 0x8008: return GL_MAX;
+        case 0x800A: return GL_FUNC_SUBTRACT;
+        case 0x800B: return GL_FUNC_REVERSE_SUBTRACT;
         default: return (GLenum) v;
     }
 }
@@ -675,6 +708,14 @@ webgl_ctx *webgl_create(canvas_entry *owner, int width, int height)
     gl->max_texture_size = 2048;
     gl->max_vertex_attribs = 8;
     gl->max_texture_units = 8;
+    gl->viewport[2] = width;
+    gl->viewport[3] = height;
+    gl->scissor[2] = width;
+    gl->scissor[3] = height;
+    gl->clear_color[0] = 0.0f;
+    gl->clear_color[1] = 0.0f;
+    gl->clear_color[2] = 0.0f;
+    gl->clear_color[3] = 0.0f;
 
     std::fprintf(stderr, "[webgl] PortableGL %dx%d 软件后端就绪\n", width, height);
     return gl;
@@ -744,6 +785,13 @@ int webgl_shader_source(webgl_ctx *gl, unsigned shader, const char *source)
     if(it == gl->shaders.end()) return 0;
     it->second.source = source ? source : "";
     return 1;
+}
+
+const char *webgl_shader_source_text(webgl_ctx *gl, unsigned shader)
+{
+    if(!gl) return "";
+    auto it = gl->shaders.find(shader);
+    return it == gl->shaders.end() ? "" : it->second.source.c_str();
 }
 
 const char *webgl_shader_info(webgl_ctx *gl, unsigned shader)
@@ -991,6 +1039,100 @@ int webgl_program_active_uniforms(webgl_ctx *gl, unsigned program)
     return p ? (int) p->uniforms.size() : 0;
 }
 
+int webgl_program_shader(webgl_ctx *gl, unsigned program, int fragment)
+{
+    program_obj *p = uniform_program(gl, program);
+    if(!p) return 0;
+    return (int) (fragment ? p->fs : p->vs);
+}
+
+/* 把 shim 记录的 GLSL 类型字符串翻成 WebGL 的 type 枚举。 */
+static unsigned webgl_type_enum(const std::string &t)
+{
+    if(t == "float") return 0x1406;
+    if(t == "vec2") return 0x8B50;
+    if(t == "vec3") return 0x8B51;
+    if(t == "vec4") return 0x8B52;
+    if(t == "mat2") return 0x8B5A;
+    if(t == "mat3") return 0x8B5B;
+    if(t == "mat4") return 0x8B5C;
+    if(t == "int") return 0x1404;
+    if(t == "bool") return 0x8B56;
+    return 0x1406;
+}
+
+int webgl_get_active_attrib(webgl_ctx *gl, unsigned program, int index,
+                            const char **name, unsigned *type)
+{
+    program_obj *p = uniform_program(gl, program);
+    if(!p || index < 0 || index >= (int) p->attribs.size()) return 0;
+    const attrib_info &a = p->attribs[(size_t) index];
+    if(name) *name = a.name.c_str();
+    if(type) *type = webgl_type_enum(a.type);
+    return 1;
+}
+
+int webgl_get_active_uniform(webgl_ctx *gl, unsigned program, int index,
+                             const char **name, unsigned *type)
+{
+    program_obj *p = uniform_program(gl, program);
+    if(!p || index < 0 || index >= (int) p->uniforms.size()) return 0;
+    const uniform_info &u = p->uniforms[(size_t) index];
+    if(name) *name = u.name.c_str();
+    if(type) *type = webgl_type_enum(u.type);
+    return 1;
+}
+
+int webgl_get_parameter_array(webgl_ctx *gl, unsigned pname, float *out, int max)
+{
+    if(!gl || !out || max <= 0) return 0;
+    switch(pname)
+    {
+        case 0x0BA2: /* VIEWPORT */
+            if(max < 4) return 0;
+            out[0] = (float) gl->viewport[0];
+            out[1] = (float) gl->viewport[1];
+            out[2] = (float) gl->viewport[2];
+            out[3] = (float) gl->viewport[3];
+            return 4;
+        case 0x0C10: /* SCISSOR_BOX */
+            if(max < 4) return 0;
+            out[0] = (float) gl->scissor[0];
+            out[1] = (float) gl->scissor[1];
+            out[2] = (float) gl->scissor[2];
+            out[3] = (float) gl->scissor[3];
+            return 4;
+        case 0x0D3A: /* MAX_VIEWPORT_DIMS */
+            if(max < 2) return 0;
+            out[0] = (float) gl->max_texture_size;
+            out[1] = (float) gl->max_texture_size;
+            return 2;
+        case 0x0C22: /* COLOR_CLEAR_VALUE */
+            if(max < 4) return 0;
+            for(int i = 0; i < 4; ++i) out[i] = gl->clear_color[i];
+            return 4;
+        case 0x0C23: /* COLOR_WRITEMASK */
+            if(max < 4) return 0;
+            for(int i = 0; i < 4; ++i) out[i] = (float) gl->color_mask[i];
+            return 4;
+        case 0x0B73: /* DEPTH_CLEAR_VALUE */
+            out[0] = gl->clear_depth;
+            return 1;
+        case 0x0B70: /* DEPTH_RANGE */
+            if(max < 2) return 0;
+            out[0] = gl->depth_range[0];
+            out[1] = gl->depth_range[1];
+            return 2;
+        case 0x846D: /* ALIASED_POINT_SIZE_RANGE */
+        case 0x846E: /* ALIASED_LINE_WIDTH_RANGE */
+            if(max < 2) return 0;
+            out[0] = 1.0f;
+            out[1] = 1.0f;
+            return 2;
+        default: return 0;
+    }
+}
+
 int webgl_use_program(webgl_ctx *gl, unsigned program)
 {
     if(!gl) return 0;
@@ -1048,6 +1190,7 @@ void webgl_delete_buffer(webgl_ctx *gl, unsigned buffer)
     make_current(gl);
     glDeleteBuffers(1, &it->second.gl_id);
     if(gl->bound_array_buffer == buffer) gl->bound_array_buffer = 0;
+    if(gl->bound_element_buffer == buffer) gl->bound_element_buffer = 0;
     gl->buffers.erase(it);
 }
 
@@ -1060,6 +1203,7 @@ void webgl_bind_buffer(webgl_ctx *gl, unsigned target, unsigned buffer)
     if(it != gl->buffers.end()) id = it->second.gl_id;
     GLenum t = pgl_target(target);
     if(t == GL_ARRAY_BUFFER) gl->bound_array_buffer = buffer;
+    if(t == GL_ELEMENT_ARRAY_BUFFER) gl->bound_element_buffer = buffer;
     glBindBuffer(t, id);
 }
 
@@ -1097,7 +1241,11 @@ void webgl_delete_texture(webgl_ctx *gl, unsigned texture)
     make_current(gl);
     glDeleteTextures(1, &it->second.gl_id);
     for(int i = 0; i < 8; ++i)
-        if(gl->bound_textures[i] == texture) gl->bound_textures[i] = 0;
+        if(gl->bound_texture_keys[i] == texture)
+        {
+            gl->bound_texture_keys[i] = 0;
+            gl->bound_textures[i] = 0;
+        }
     gl->textures.erase(it);
 }
 
@@ -1110,7 +1258,11 @@ void webgl_bind_texture(webgl_ctx *gl, unsigned target, unsigned texture)
     if(it != gl->textures.end()) id = it->second.gl_id;
     GLenum t = pgl_target(target);
     glBindTexture(t, id);
-    if(t == GL_TEXTURE_2D) gl->bound_textures[gl->active_unit] = texture;
+    if(t == GL_TEXTURE_2D)
+    {
+        gl->bound_textures[gl->active_unit] = id;      /* PortableGL 的纹理下标 */
+        gl->bound_texture_keys[gl->active_unit] = texture; /* JS 侧对象 key */
+    }
 }
 
 void webgl_active_texture(webgl_ctx *gl, unsigned unit)
@@ -1234,11 +1386,19 @@ void webgl_draw_elements(webgl_ctx *gl, unsigned mode, int count, unsigned type,
 void webgl_viewport(webgl_ctx *gl, int x, int y, int w, int h)
 {
     if(!gl) return;
+    gl->viewport[0] = x;
+    gl->viewport[1] = y;
+    gl->viewport[2] = w;
+    gl->viewport[3] = h;
     make_current(gl); glViewport(x, y, w, h);
 }
 void webgl_clear_color(webgl_ctx *gl, float r, float g, float b, float a)
 {
     if(!gl) return;
+    gl->clear_color[0] = r;
+    gl->clear_color[1] = g;
+    gl->clear_color[2] = b;
+    gl->clear_color[3] = a;
     make_current(gl); glClearColor(r, g, b, a);
 }
 void webgl_clear(webgl_ctx *gl, unsigned mask)
@@ -1249,6 +1409,10 @@ void webgl_clear(webgl_ctx *gl, unsigned mask)
 void webgl_enable(webgl_ctx *gl, unsigned cap, int enabled)
 {
     if(!gl) return;
+    if(cap == 0x0B71) gl->depth_test = enabled != 0;       /* DEPTH_TEST */
+    if(cap == 0x0BE2) gl->blend = enabled != 0;            /* BLEND */
+    if(cap == 0x0B44) gl->cull_face = enabled != 0;        /* CULL_FACE */
+    if(cap == 0x0C11) gl->scissor_test = enabled != 0;     /* SCISSOR_TEST */
     make_current(gl);
     GLenum c = pgl_cap(cap);
     if(enabled) glEnable(c); else glDisable(c);
@@ -1268,6 +1432,33 @@ void webgl_blend_func_separate(webgl_ctx *gl, unsigned src_rgb, unsigned dst_rgb
     if(!gl) return;
     make_current(gl); glBlendFuncSeparate(pgl_blend(src_rgb), pgl_blend(dst_rgb), pgl_blend(src_a), pgl_blend(dst_a));
 }
+void webgl_blend_equation(webgl_ctx *gl, unsigned mode)
+{
+    if(!gl) return;
+    gl->blend_eq_rgb = mode;
+    gl->blend_eq_alpha = mode;
+    make_current(gl); glBlendEquation(pgl_blend_eq(mode));
+}
+void webgl_blend_equation_separate(webgl_ctx *gl, unsigned mode_rgb, unsigned mode_alpha)
+{
+    if(!gl) return;
+    gl->blend_eq_rgb = mode_rgb;
+    gl->blend_eq_alpha = mode_alpha;
+    make_current(gl); glBlendEquationSeparate(pgl_blend_eq(mode_rgb), pgl_blend_eq(mode_alpha));
+}
+void webgl_clear_depth(webgl_ctx *gl, float depth)
+{
+    if(!gl) return;
+    gl->clear_depth = depth;
+    make_current(gl); glClearDepth((GLdouble) depth);
+}
+void webgl_depth_range(webgl_ctx *gl, float near_val, float far_val)
+{
+    if(!gl) return;
+    gl->depth_range[0] = near_val;
+    gl->depth_range[1] = far_val;
+    make_current(gl); glDepthRange((GLdouble) near_val, (GLdouble) far_val);
+}
 void webgl_cull_face(webgl_ctx *gl, unsigned mode)
 {
     if(!gl) return;
@@ -1281,6 +1472,10 @@ void webgl_front_face(webgl_ctx *gl, unsigned mode)
 void webgl_color_mask(webgl_ctx *gl, int r, int g, int b, int a)
 {
     if(!gl) return;
+    gl->color_mask[0] = r ? 1 : 0;
+    gl->color_mask[1] = g ? 1 : 0;
+    gl->color_mask[2] = b ? 1 : 0;
+    gl->color_mask[3] = a ? 1 : 0;
     make_current(gl); glColorMask(r, g, b, a);
 }
 void webgl_depth_mask(webgl_ctx *gl, int flag)
@@ -1296,11 +1491,20 @@ void webgl_line_width(webgl_ctx *gl, float width)
 void webgl_scissor(webgl_ctx *gl, int x, int y, int w, int h)
 {
     if(!gl) return;
+    gl->scissor[0] = x;
+    gl->scissor[1] = y;
+    gl->scissor[2] = w;
+    gl->scissor[3] = h;
     make_current(gl); glScissor(x, y, w, h);
 }
 void webgl_pixel_storei(webgl_ctx *gl, unsigned pname, int value)
 {
     if(!gl) return;
+    /* WebGL 私有打包状态：PortableGL 没有这两个枚举，自己存，上传 canvas 时执行 */
+    if(pname == 0x9240) { gl->unpack_flip_y = value != 0; return; }
+    if(pname == 0x9241) { gl->unpack_premultiply = value != 0; return; }
+    if(pname == 0x0D05) gl->pack_alignment = value;
+    if(pname == 0x0CF5) gl->unpack_alignment = value;
     make_current(gl); glPixelStorei(pgl_pixel_pname(pname), value);
 }
 unsigned webgl_get_error(webgl_ctx *gl)
@@ -1335,6 +1539,20 @@ int webgl_get_parameter_int(webgl_ctx *gl, unsigned pname, int fallback)
         case 0x8DFD: return 64;
         case 0x851C: return gl->max_texture_size;      /* MAX_CUBE_MAP_TEXTURE_SIZE */
         case 0x84E8: return gl->max_texture_size;      /* MAX_RENDERBUFFER_SIZE */
+        case 0x8B8D: return (int) gl->current_program;  /* CURRENT_PROGRAM */
+        case 0x8894: return (int) gl->bound_array_buffer; /* ARRAY_BUFFER_BINDING */
+        case 0x8895: return (int) gl->bound_element_buffer; /* ELEMENT_ARRAY_BUFFER_BINDING */
+        case 0x8069: return (int) gl->bound_texture_keys[gl->active_unit]; /* TEXTURE_BINDING_2D */
+        case 0x84E0: return gl->active_unit + 0x84C0;  /* ACTIVE_TEXTURE */
+        case 0x8CA6: return 0;                         /* FRAMEBUFFER_BINDING */
+        case 0x0D05: return gl->pack_alignment;        /* PACK_ALIGNMENT */
+        case 0x0CF5: return gl->unpack_alignment;      /* UNPACK_ALIGNMENT */
+        case 0x9240: return gl->unpack_flip_y ? 1 : 0; /* UNPACK_FLIP_Y_WEBGL */
+        case 0x9241: return gl->unpack_premultiply ? 1 : 0;
+        case 0x0B71: return gl->depth_test ? 1 : 0;    /* DEPTH_TEST */
+        case 0x0BE2: return gl->blend ? 1 : 0;         /* BLEND */
+        case 0x0B44: return gl->cull_face ? 1 : 0;     /* CULL_FACE */
+        case 0x0C11: return gl->scissor_test ? 1 : 0;  /* SCISSOR_TEST */
         default: return fallback;
     }
 }
@@ -1367,6 +1585,84 @@ void webgl_tex_image2d(webgl_ctx *gl, unsigned target, int level, int internal_f
     make_current(gl);
     glTexImage2D(pgl_target(target), level, (GLint) pgl_format((unsigned) internal_format), w, h, border,
                  pgl_format(format), pgl_type(type), data);
+}
+
+/* 阶段63：canvas -> texture 源。canvas_pixels() 给的是自上而下的 RGBA8，
+ * WebGL 的 UNPACK_FLIP_Y_WEBGL / UNPACK_PREMULTIPLY_ALPHA_WEBGL 在这里执行。 */
+void webgl_tex_image2d_canvas(webgl_ctx *gl, unsigned target, int level, int internal_format,
+                              int w, int h, int border, unsigned format, unsigned type,
+                              const unsigned char *rgba)
+{
+    if(!gl || !rgba || w <= 0 || h <= 0) return;
+    if(!gl->unpack_flip_y && !gl->unpack_premultiply)
+    {
+        webgl_tex_image2d(gl, target, level, internal_format, w, h, border, format, type, rgba);
+        return;
+    }
+
+    size_t row = (size_t) w * 4;
+    std::vector<unsigned char> tmp((size_t) h * row);
+    for(int y = 0; y < h; ++y)
+    {
+        int src_y = gl->unpack_flip_y ? (h - 1 - y) : y;
+        const unsigned char *src = rgba + (size_t) src_y * row;
+        unsigned char       *dst = tmp.data() + (size_t) y * row;
+        if(gl->unpack_premultiply)
+        {
+            for(int x = 0; x < w; ++x)
+            {
+                unsigned a = src[x * 4 + 3];
+                dst[x * 4 + 0] = (unsigned char) ((src[x * 4 + 0] * a + 127) / 255);
+                dst[x * 4 + 1] = (unsigned char) ((src[x * 4 + 1] * a + 127) / 255);
+                dst[x * 4 + 2] = (unsigned char) ((src[x * 4 + 2] * a + 127) / 255);
+                dst[x * 4 + 3] = (unsigned char) a;
+            }
+        }
+        else
+        {
+            std::memcpy(dst, src, row);
+        }
+    }
+    webgl_tex_image2d(gl, target, level, internal_format, w, h, border, format, type, tmp.data());
+}
+
+void webgl_tex_sub_image2d(webgl_ctx *gl, unsigned target, int level, int x, int y, int w, int h,
+                           unsigned format, unsigned type, const void *data)
+{
+    if(!gl || !data || w <= 0 || h <= 0) return;
+    make_current(gl);
+    glTexSubImage2D(pgl_target(target), level, x, y, w, h, pgl_format(format), pgl_type(type), data);
+}
+
+void webgl_tex_sub_image2d_canvas(webgl_ctx *gl, unsigned target, int level, int x, int y,
+                                  int src_w, int src_h, unsigned format, unsigned type,
+                                  const unsigned char *rgba)
+{
+    if(!gl || !rgba || src_w <= 0 || src_h <= 0 || x < 0 || y < 0) return;
+    size_t row = (size_t) src_w * 4;
+    std::vector<unsigned char> tmp((size_t) src_h * row);
+    for(int row_i = 0; row_i < src_h; ++row_i)
+    {
+        int src_y = gl->unpack_flip_y ? (src_h - 1 - row_i) : row_i;
+        const unsigned char *src = rgba + (size_t) src_y * row;
+        unsigned char       *dst = tmp.data() + (size_t) row_i * row;
+        if(gl->unpack_premultiply)
+        {
+            for(int col = 0; col < src_w; ++col)
+            {
+                unsigned a = src[col * 4 + 3];
+                dst[col * 4 + 0] = (unsigned char) ((src[col * 4 + 0] * a + 127) / 255);
+                dst[col * 4 + 1] = (unsigned char) ((src[col * 4 + 1] * a + 127) / 255);
+                dst[col * 4 + 2] = (unsigned char) ((src[col * 4 + 2] * a + 127) / 255);
+                dst[col * 4 + 3] = (unsigned char) a;
+            }
+        }
+        else
+        {
+            std::memcpy(dst, src, row);
+        }
+    }
+    webgl_tex_sub_image2d(gl, target, level, x, y, src_w, src_h, format, type, tmp.data());
 }
 
 void webgl_tex_parameteri(webgl_ctx *gl, unsigned target, unsigned pname, int value)
