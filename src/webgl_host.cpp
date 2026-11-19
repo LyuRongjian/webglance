@@ -19,6 +19,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -457,6 +458,16 @@ static void set_mat_identity(pgl_mat4 *m)
 
 } /* namespace */
 
+struct zcat_attrib_binding
+{
+    unsigned buffer = 0;
+    int      size = 4;
+    unsigned type = 0x1406; /* GL_FLOAT */
+    int      stride = 0;
+    size_t   offset = 0;
+    bool     normalized = false;
+};
+
 struct webgl_ctx
 {
     canvas_entry *owner = nullptr;
@@ -467,6 +478,9 @@ struct webgl_ctx
     int           version = 0;
     std::vector<unsigned char> rgba;
     std::vector<unsigned char> flip;
+    bool          zcat = false; /* 阶段68：C 侧 ZCat 画家后端，近似接管 WebGL */
+    std::unordered_map<unsigned, zcat_attrib_binding> zcat_attribs;
+    std::unordered_map<unsigned, bool> zcat_attrib_enabled;
 
     unsigned next_id = 1;
     std::unordered_map<unsigned, shader_obj>  shaders;
@@ -912,6 +926,10 @@ webgl_ctx *webgl_create(canvas_entry *owner, int width, int height)
     gl->clear_color[2] = 0.0f;
     gl->clear_color[3] = 0.0f;
 
+    const char *zcat_env = std::getenv("WEBGLANCE_ZCAT");
+    gl->zcat = zcat_env && zcat_env[0] && std::strcmp(zcat_env, "0") != 0;
+    if(gl->zcat) std::fprintf(stderr, "[zcat] C 软件画家后端接管 WebGL（近似渲染）\n");
+
     std::fprintf(stderr, "[webgl] PortableGL %dx%d 软件后端就绪\n", width, height);
     return gl;
 }
@@ -931,6 +949,8 @@ void webgl_set_webgl2(webgl_ctx *gl, int enabled)
     if(gl) gl->webgl2 = enabled != 0;
 }
 int webgl_is_webgl2(const webgl_ctx *gl) { return (gl && gl->webgl2) ? 1 : 0; }
+void webgl_set_zcat(webgl_ctx *gl, int enabled) { if(gl) gl->zcat = enabled != 0; }
+int webgl_is_zcat(const webgl_ctx *gl) { return (gl && gl->zcat) ? 1 : 0; }
 int webgl_resize(webgl_ctx *gl, int width, int height)
 {
     if(!gl || width < 1 || height < 1) return 0;
@@ -1909,6 +1929,7 @@ unsigned webgl_check_framebuffer_status(webgl_ctx *gl, unsigned target)
 void webgl_enable_vertex_attrib(webgl_ctx *gl, unsigned index, int enabled)
 {
     if(!gl) return;
+    gl->zcat_attrib_enabled[index] = enabled != 0;
     make_current(gl);
     if(enabled) glEnableVertexAttribArray(index);
     else glDisableVertexAttribArray(index);
@@ -1918,6 +1939,15 @@ void webgl_vertex_attrib_pointer(webgl_ctx *gl, unsigned index, int size, unsign
                                  int stride, size_t offset)
 {
     if(!gl) return;
+    zcat_attrib_binding b;
+    b.buffer = gl->bound_array_buffer;
+    b.size = size;
+    b.type = type;
+    b.stride = stride;
+    b.offset = offset;
+    b.normalized = normalized != 0;
+    gl->zcat_attribs[index] = b;
+
     make_current(gl);
     glVertexAttribPointer(index, size, pgl_type(type), normalized ? GL_TRUE : GL_FALSE, stride,
                           (const void *) (uintptr_t) offset);
@@ -2010,9 +2040,453 @@ static void bind_sampler_textures(webgl_ctx *gl, program_obj *p)
     if(p->uni.sampler_count > 0) p->uni.tex_name = p->uni.sampler_tex[0];
 }
 
+/* ---------------------------------------------------------------- ZCat
+ * 阶段68：用 C 实现一个“Zdog 思路”的近似画家后端。
+ * 不假装完整 WebGL：只接三角形/条带/扇，MVP 用 CPU 算，按 z 排序后平涂。
+ * 目的：让简单 WebGL 页面/低模 demo 在没有真实 GPU 语义时也能“像那么回事”。
+ * 明确不做：任意 GLSL、纹理采样、FBO/MRT、阴影贴图、蒙皮、真实深度缓冲。
+ */
+struct zcat_tri
+{
+    float x[3];
+    float y[3];
+    float z;
+    float r, g, b, a;
+};
+
+struct zcat_line
+{
+    float x0, y0, x1, y1;
+    float r, g, b, a;
+};
+
+static std::string zcat_lower(const std::string& s)
+{
+    std::string r = s;
+    for(char& c : r) c = (char) std::tolower((unsigned char) c);
+    return r;
+}
+
+static bool zcat_name_is(const std::string& name, const char *wanted)
+{
+    return zcat_lower(name) == wanted;
+}
+
+static bool zcat_name_has(const std::string& name, const char *part)
+{
+    return zcat_lower(name).find(part) != std::string::npos;
+}
+
+static int zcat_find_pos_attr(const program_obj *p)
+{
+    int fallback = -1;
+    for(const attrib_info& a : p->attribs)
+    {
+        if(a.type != "vec3" && a.type != "vec4") continue;
+        if(fallback < 0) fallback = a.location;
+        if(zcat_name_is(a.name, "apos") || zcat_name_is(a.name, "position") ||
+           zcat_name_is(a.name, "vertexposition") || zcat_name_is(a.name, "pos") ||
+           zcat_name_is(a.name, "a_position") || zcat_name_has(a.name, "position"))
+            return a.location;
+    }
+    return fallback;
+}
+
+static int zcat_find_named_attr(const program_obj *p, const char *name, const char *type)
+{
+    for(const attrib_info& a : p->attribs)
+    {
+        if(a.type != type) continue;
+        if(zcat_name_is(a.name, name)) return a.location;
+    }
+    return -1;
+}
+
+static int zcat_find_normal_attr(const program_obj *p)
+{
+    for(const attrib_info& a : p->attribs)
+    {
+        if(a.type != "vec3") continue;
+        if(zcat_name_is(a.name, "anormal") || zcat_name_is(a.name, "normal") ||
+           zcat_name_is(a.name, "a_normal") || zcat_name_is(a.name, "vertexnormal"))
+            return a.location;
+    }
+    return -1;
+}
+
+static const uniform_info *zcat_find_uniform(const program_obj *p, const char *type,
+                                             const char *const *names, int count)
+{
+    for(const uniform_info& u : p->uniforms)
+    {
+        if(u.type != type) continue;
+        for(int i = 0; i < count; ++i)
+            if(zcat_name_is(u.name, names[i])) return &u;
+    }
+    return nullptr;
+}
+
+static bool zcat_read_attrib(webgl_ctx *gl, int index, int vertex, float out[4])
+{
+    auto bit = gl->zcat_attribs.find((unsigned) index);
+    if(bit == gl->zcat_attribs.end()) return false;
+    const zcat_attrib_binding& b = bit->second;
+    auto buf = gl->buffers.find(b.buffer);
+    if(buf == gl->buffers.end() || b.size <= 0) return false;
+
+    int comp_size = 4;
+    switch(b.type)
+    {
+        case 0x1400: case 0x1401: comp_size = 1; break; /* BYTE / UNSIGNED_BYTE */
+        case 0x1402: case 0x1403: comp_size = 2; break; /* SHORT / UNSIGNED_SHORT */
+        case 0x1406: comp_size = 4; break;            /* FLOAT */
+        default: return false;
+    }
+    int stride = b.stride > 0 ? b.stride : b.size * comp_size;
+    size_t off = b.offset + (size_t) vertex * (size_t) stride;
+    if(off + (size_t) b.size * (size_t) comp_size > buf->second.data.size()) return false;
+
+    const unsigned char *base = buf->second.data.data() + off;
+    for(int i = 0; i < 4; ++i)
+    {
+        if(i >= b.size) { out[i] = (i == 3) ? 1.0f : 0.0f; continue; }
+        float v = 0.0f;
+        switch(b.type)
+        {
+            case 0x1406: v = ((const float *) base)[i]; break;
+            case 0x1400:
+            {
+                signed char c = ((const signed char *) base)[i];
+                v = b.normalized ? std::max(-1.0f, (float) c / 127.0f) : (float) c;
+                break;
+            }
+            case 0x1401:
+            {
+                unsigned char c = ((const unsigned char *) base)[i];
+                v = b.normalized ? (float) c / 255.0f : (float) c;
+                break;
+            }
+            case 0x1402:
+            {
+                short c = ((const short *) base)[i];
+                v = b.normalized ? std::max(-1.0f, (float) c / 32767.0f) : (float) c;
+                break;
+            }
+            case 0x1403:
+            {
+                unsigned short c = ((const unsigned short *) base)[i];
+                v = b.normalized ? (float) c / 65535.0f : (float) c;
+                break;
+            }
+        }
+        out[i] = v;
+    }
+    return true;
+}
+
+static void zcat_mat_mul(const float *a, const float *b, float *out)
+{
+    for(int c = 0; c < 4; ++c)
+        for(int r = 0; r < 4; ++r)
+        {
+            float v = 0.0f;
+            for(int k = 0; k < 4; ++k) v += a[k * 4 + r] * b[c * 4 + k];
+            out[c * 4 + r] = v;
+        }
+}
+
+static void zcat_mat_vec(const float *m, const float v[4], float out[4])
+{
+    for(int r = 0; r < 4; ++r)
+        out[r] = m[0 * 4 + r] * v[0] + m[1 * 4 + r] * v[1] +
+                 m[2 * 4 + r] * v[2] + m[3 * 4 + r] * v[3];
+}
+
+static void zcat_build_mvp(const program_obj *p, float out[16])
+{
+    for(int i = 0; i < 16; ++i) out[i] = (i % 5 == 0) ? 1.0f : 0.0f;
+
+    std::vector<const uniform_info *> mats;
+    const uniform_info *best = nullptr;
+    for(const uniform_info& u : p->uniforms)
+    {
+        if(u.type != "mat4" || u.offset < 0) continue;
+        mats.push_back(&u);
+        if(zcat_name_is(u.name, "umvp") || zcat_name_is(u.name, "mvp") ||
+           zcat_name_has(u.name, "modelviewprojection") || zcat_name_has(u.name, "mvp"))
+            best = &u;
+    }
+    if(best)
+    {
+        std::memcpy(out, p->uni.data + best->offset, 16 * sizeof(float));
+        return;
+    }
+    if(mats.size() == 1)
+    {
+        std::memcpy(out, p->uni.data + mats[0]->offset, 16 * sizeof(float));
+        return;
+    }
+    if(mats.size() >= 2)
+    {
+        float tmp[16];
+        zcat_mat_mul(p->uni.data + mats[0]->offset, p->uni.data + mats[1]->offset, tmp);
+        std::memcpy(out, tmp, sizeof(tmp));
+    }
+}
+
+static void zcat_uniform_color(const program_obj *p, float out[4])
+{
+    out[0] = 0.93f; out[1] = 0.52f; out[2] = 0.34f; out[3] = 1.0f;
+    static const char *const names[] = {"ucolor", "color", "fragcolor", "u_fragcolor", "basecolor", "tint"};
+    const uniform_info *u = zcat_find_uniform(p, "vec4", names, 6);
+    bool vec3 = false;
+    if(!u)
+    {
+        u = zcat_find_uniform(p, "vec3", names, 6);
+        vec3 = u != nullptr;
+    }
+    if(!u || u->offset < 0) return;
+    out[0] = p->uni.data[u->offset + 0];
+    out[1] = p->uni.data[u->offset + 1];
+    out[2] = p->uni.data[u->offset + 2];
+    out[3] = vec3 ? 1.0f : p->uni.data[u->offset + 3];
+}
+
+static void zcat_put(webgl_ctx *gl, int x, int y, float r, float g, float b, float a)
+{
+    if(!gl->backbuf || x < 0 || y < 0 || x >= gl->w || y >= gl->h) return;
+    float cr = std::min(1.0f, std::max(0.0f, r));
+    float cg = std::min(1.0f, std::max(0.0f, g));
+    float cb = std::min(1.0f, std::max(0.0f, b));
+    float ca = std::min(1.0f, std::max(0.0f, a));
+    unsigned char rr = (unsigned char) (cr * 255.0f + 0.5f);
+    unsigned char gg = (unsigned char) (cg * 255.0f + 0.5f);
+    unsigned char bb = (unsigned char) (cb * 255.0f + 0.5f);
+    unsigned char aa = (unsigned char) (ca * 255.0f + 0.5f);
+    size_t idx = (size_t) y * (size_t) gl->w + (size_t) x;
+    pix_t old = gl->backbuf[idx];
+    if(aa >= 255)
+    {
+        gl->backbuf[idx] = RGBA_TO_PIXEL(rr, gg, bb, aa);
+        return;
+    }
+    unsigned char orr = (unsigned char) (old & 0xFF);
+    unsigned char ogg = (unsigned char) ((old >> 8) & 0xFF);
+    unsigned char obb = (unsigned char) ((old >> 16) & 0xFF);
+    unsigned char oaa = (unsigned char) ((old >> 24) & 0xFF);
+    float alpha = ca;
+    unsigned char nr = (unsigned char) (rr * alpha + orr * (1.0f - alpha));
+    unsigned char ng = (unsigned char) (gg * alpha + ogg * (1.0f - alpha));
+    unsigned char nb = (unsigned char) (bb * alpha + obb * (1.0f - alpha));
+    unsigned char na = (unsigned char) (aa + oaa * (1.0f - alpha));
+    gl->backbuf[idx] = RGBA_TO_PIXEL(nr, ng, nb, na);
+}
+
+static void zcat_fill(webgl_ctx *gl, const float c[4])
+{
+    if(!gl->backbuf) return;
+    unsigned char r = (unsigned char) (std::min(1.0f, std::max(0.0f, c[0])) * 255.0f + 0.5f);
+    unsigned char g = (unsigned char) (std::min(1.0f, std::max(0.0f, c[1])) * 255.0f + 0.5f);
+    unsigned char b = (unsigned char) (std::min(1.0f, std::max(0.0f, c[2])) * 255.0f + 0.5f);
+    unsigned char a = (unsigned char) (std::min(1.0f, std::max(0.0f, c[3])) * 255.0f + 0.5f);
+    pix_t p = RGBA_TO_PIXEL(r, g, b, a);
+    for(size_t i = 0, n = (size_t) gl->w * (size_t) gl->h; i < n; ++i) gl->backbuf[i] = p;
+}
+
+static void zcat_line_px(webgl_ctx *gl, const zcat_line& l)
+{
+    float dx = l.x1 - l.x0;
+    float dy = l.y1 - l.y0;
+    int steps = (int) std::max(std::fabs(dx), std::fabs(dy));
+    if(steps <= 0)
+    {
+        zcat_put(gl, (int) std::lround(l.x0), (int) std::lround(l.y0), l.r, l.g, l.b, l.a);
+        return;
+    }
+    for(int i = 0; i <= steps; ++i)
+    {
+        float t = (float) i / (float) steps;
+        int x = (int) std::lround(l.x0 + dx * t);
+        int y = (int) std::lround(l.y0 + dy * t);
+        /* 先画线、后填面：线只会在轮廓外露，内部对角线会被平涂盖住。 */
+        zcat_put(gl, x, y, l.r, l.g, l.b, l.a);
+        zcat_put(gl, x + 1, y, l.r, l.g, l.b, l.a);
+        zcat_put(gl, x, y + 1, l.r, l.g, l.b, l.a);
+        zcat_put(gl, x - 1, y, l.r, l.g, l.b, l.a);
+        zcat_put(gl, x, y - 1, l.r, l.g, l.b, l.a);
+    }
+}
+
+static void zcat_fill_tri(webgl_ctx *gl, const zcat_tri& t)
+{
+    int minx = (int) std::floor(std::min(t.x[0], std::min(t.x[1], t.x[2])));
+    int maxx = (int) std::ceil(std::max(t.x[0], std::max(t.x[1], t.x[2])));
+    int miny = (int) std::floor(std::min(t.y[0], std::min(t.y[1], t.y[2])));
+    int maxy = (int) std::ceil(std::max(t.y[0], std::max(t.y[1], t.y[2])));
+    minx = std::max(0, minx); miny = std::max(0, miny);
+    maxx = std::min(gl->w - 1, maxx); maxy = std::min(gl->h - 1, maxy);
+    if(minx > maxx || miny > maxy) return;
+
+    float d = (t.y[1] - t.y[2]) * (t.x[0] - t.x[2]) + (t.x[2] - t.x[1]) * (t.y[0] - t.y[2]);
+    if(std::fabs(d) < 1e-6f) return;
+    for(int y = miny; y <= maxy; ++y)
+        for(int x = minx; x <= maxx; ++x)
+        {
+            float px = (float) x + 0.5f;
+            float py = (float) y + 0.5f;
+            float w0 = ((t.y[1] - t.y[2]) * (px - t.x[2]) + (t.x[2] - t.x[1]) * (py - t.y[2])) / d;
+            float w1 = ((t.y[2] - t.y[0]) * (px - t.x[2]) + (t.x[0] - t.x[2]) * (py - t.y[2])) / d;
+            float w2 = 1.0f - w0 - w1;
+            if(w0 >= -0.001f && w1 >= -0.001f && w2 >= -0.001f)
+                zcat_put(gl, x, y, t.r, t.g, t.b, t.a);
+        }
+}
+
+static bool zcat_get_vertex(webgl_ctx *gl, const program_obj *p, int vertex, int pos_loc,
+                            int normal_loc, const float mvp[16], float model[3],
+                            float clip[4], float normal[3])
+{
+    float v[4];
+    if(!zcat_read_attrib(gl, pos_loc, vertex, v)) return false;
+    model[0] = v[0]; model[1] = v[1]; model[2] = v[2];
+    float in[4] = {v[0], v[1], v[2], v[3]};
+    auto bit = gl->zcat_attribs.find((unsigned) pos_loc);
+    if(bit != gl->zcat_attribs.end() && bit->second.size < 4) in[3] = 1.0f;
+    zcat_mat_vec(mvp, in, clip);
+
+    normal[0] = normal[1] = normal[2] = 0.0f;
+    if(normal_loc >= 0)
+    {
+        float n[4];
+        if(zcat_read_attrib(gl, normal_loc, vertex, n))
+        {
+            normal[0] = n[0]; normal[1] = n[1]; normal[2] = n[2];
+        }
+    }
+    return true;
+}
+
+static void zcat_emit_tri(webgl_ctx *gl, const float model[3][3], const float clip[3][4],
+                          const float color[4], std::vector<zcat_tri>& tris, std::vector<zcat_line>& lines)
+{
+    float sx[3], sy[3], sz = 0.0f;
+    int vx = gl->viewport[0], vy = gl->viewport[1], vw = gl->viewport[2], vh = gl->viewport[3];
+    if(vw <= 0) { vw = gl->w; vx = 0; }
+    if(vh <= 0) { vh = gl->h; vy = 0; }
+    for(int i = 0; i < 3; ++i)
+    {
+        if(clip[i][3] <= 1e-6f) return;
+        float nx = clip[i][0] / clip[i][3];
+        float ny = clip[i][1] / clip[i][3];
+        float nz = clip[i][2] / clip[i][3];
+        if(nz < -1.5f || nz > 1.5f) return;
+        sx[i] = (float) vx + (nx * 0.5f + 0.5f) * (float) vw;
+        sy[i] = (float) gl->h - ((float) vy + (ny * 0.5f + 0.5f) * (float) vh);
+        sz += nz;
+    }
+    sz /= 3.0f;
+
+    float n[3] = {
+        (model[1][1] - model[0][1]) * (model[2][2] - model[0][2]) - (model[1][2] - model[0][2]) * (model[2][1] - model[0][1]),
+        (model[1][2] - model[0][2]) * (model[2][0] - model[0][0]) - (model[1][0] - model[0][0]) * (model[2][2] - model[0][2]),
+        (model[1][0] - model[0][0]) * (model[2][1] - model[0][1]) - (model[1][1] - model[0][1]) * (model[2][0] - model[0][0])
+    };
+    float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    float shade = 1.0f;
+    if(len > 1e-6f)
+    {
+        n[0] /= len; n[1] /= len; n[2] /= len;
+        float d = std::fabs(n[0] * 0.35f + n[1] * 0.55f + n[2] * 0.75f);
+        shade = 0.48f + 0.52f * d;
+    }
+
+    zcat_tri t;
+    for(int i = 0; i < 3; ++i) { t.x[i] = sx[i]; t.y[i] = sy[i]; }
+    t.z = sz;
+    t.r = std::min(1.0f, std::max(0.0f, color[0] * shade));
+    t.g = std::min(1.0f, std::max(0.0f, color[1] * shade));
+    t.b = std::min(1.0f, std::max(0.0f, color[2] * shade));
+    t.a = color[3];
+    tris.push_back(t);
+
+    const float line_color[4] = {0.96f, 0.84f, 0.62f, 1.0f};
+    for(int i = 0; i < 3; ++i)
+    {
+        int j = (i + 1) % 3;
+        zcat_line l = {sx[i], sy[i], sx[j], sy[j], line_color[0], line_color[1], line_color[2], line_color[3]};
+        lines.push_back(l);
+    }
+}
+
+static void zcat_render(webgl_ctx *gl, unsigned mode, const std::vector<int>& verts, int instances)
+{
+    if(!gl || !gl->backbuf) return;
+    auto pit = gl->programs.find(gl->current_program);
+    if(pit == gl->programs.end() || !pit->second.linked) return;
+    const program_obj *p = &pit->second;
+
+    int pos_loc = zcat_find_pos_attr(p);
+    if(pos_loc < 0) return;
+    int normal_loc = zcat_find_normal_attr(p);
+    float mvp[16];
+    zcat_build_mvp(p, mvp);
+    float color[4];
+    zcat_uniform_color(p, color);
+
+    std::vector<zcat_tri> tris;
+    std::vector<zcat_line> lines;
+    tris.reserve(verts.size() / 3 + 1);
+
+    int step = 3;
+    if(mode == 0x0005) step = 1; /* TRIANGLE_STRIP */
+    if(mode == 0x0006) step = 1; /* TRIANGLE_FAN */
+    if(mode != 0x0004 && mode != 0x0005 && mode != 0x0006) return;
+    if(instances < 1) instances = 1;
+
+    for(int inst = 0; inst < instances; ++inst)
+    {
+        for(size_t i = 0; i + 2 < verts.size(); i += (size_t) step)
+        {
+            int i0, i1, i2;
+            if(mode == 0x0004)
+            {
+                i0 = verts[i]; i1 = verts[i + 1]; i2 = verts[i + 2];
+            }
+            else if(mode == 0x0005)
+            {
+                i0 = verts[i]; i1 = verts[i + 1]; i2 = verts[i + 2];
+                if((i / (size_t) step) & 1) std::swap(i1, i2);
+            }
+            else
+            {
+                i0 = verts[0]; i1 = verts[i + 1]; i2 = verts[i + 2];
+            }
+            float m[3][3], c[3][4], n[3][3];
+            if(!zcat_get_vertex(gl, p, i0, pos_loc, normal_loc, mvp, m[0], c[0], n[0]) ||
+               !zcat_get_vertex(gl, p, i1, pos_loc, normal_loc, mvp, m[1], c[1], n[1]) ||
+               !zcat_get_vertex(gl, p, i2, pos_loc, normal_loc, mvp, m[2], c[2], n[2]))
+                continue;
+            zcat_emit_tri(gl, m, c, color, tris, lines);
+        }
+    }
+
+    for(const zcat_line& l : lines) zcat_line_px(gl, l);
+    std::sort(tris.begin(), tris.end(), [](const zcat_tri& a, const zcat_tri& b) { return a.z < b.z; });
+    for(const zcat_tri& t : tris) zcat_fill_tri(gl, t);
+}
+
 void webgl_draw_arrays(webgl_ctx *gl, unsigned mode, int first, int count)
 {
     if(!gl || !count) return;
+    if(gl->zcat)
+    {
+        std::vector<int> verts;
+        verts.reserve((size_t) count);
+        for(int i = 0; i < count; ++i) verts.push_back(first + i);
+        zcat_render(gl, mode, verts, 1);
+        webgl_touch(gl);
+        return;
+    }
     make_current(gl);
     program_obj *p = find_program(gl, gl->current_program);
     bind_sampler_textures(gl, p);
@@ -2023,6 +2497,29 @@ void webgl_draw_arrays(webgl_ctx *gl, unsigned mode, int first, int count)
 void webgl_draw_elements(webgl_ctx *gl, unsigned mode, int count, unsigned type, size_t offset)
 {
     if(!gl || !count) return;
+    if(gl->zcat)
+    {
+        auto it = gl->buffers.find(gl->bound_element_buffer);
+        if(it == gl->buffers.end()) return;
+        size_t esize = type == 0x1401 ? 1 : (type == 0x1403 ? 2 : 4);
+        std::vector<int> verts;
+        verts.reserve((size_t) count);
+        const unsigned char *base = it->second.data.data();
+        size_t total = it->second.data.size();
+        for(int i = 0; i < count; ++i)
+        {
+            size_t at = offset + (size_t) i * esize;
+            if(at + esize > total) break;
+            unsigned idx = 0;
+            if(type == 0x1401) idx = base[at];
+            else if(type == 0x1403) idx = *(const unsigned short *) (base + at);
+            else idx = *(const unsigned int *) (base + at);
+            verts.push_back((int) idx);
+        }
+        zcat_render(gl, mode, verts, 1);
+        webgl_touch(gl);
+        return;
+    }
     make_current(gl);
     program_obj *p = find_program(gl, gl->current_program);
     bind_sampler_textures(gl, p);
@@ -2080,6 +2577,15 @@ void webgl_vertex_attrib_divisor(webgl_ctx *gl, unsigned index, unsigned divisor
 void webgl_draw_arrays_instanced(webgl_ctx *gl, unsigned mode, int first, int count, int instances)
 {
     if(!gl || count <= 0 || instances <= 0) return;
+    if(gl->zcat)
+    {
+        std::vector<int> verts;
+        verts.reserve((size_t) count);
+        for(int i = 0; i < count; ++i) verts.push_back(first + i);
+        zcat_render(gl, mode, verts, instances);
+        webgl_touch(gl);
+        return;
+    }
     make_current(gl);
     program_obj *p = find_program(gl, gl->current_program);
     bind_sampler_textures(gl, p);
@@ -2091,6 +2597,29 @@ void webgl_draw_elements_instanced(webgl_ctx *gl, unsigned mode, int count, unsi
                                    size_t offset, int instances)
 {
     if(!gl || count <= 0 || instances <= 0) return;
+    if(gl->zcat)
+    {
+        auto it = gl->buffers.find(gl->bound_element_buffer);
+        if(it == gl->buffers.end()) return;
+        size_t esize = type == 0x1401 ? 1 : (type == 0x1403 ? 2 : 4);
+        std::vector<int> verts;
+        verts.reserve((size_t) count);
+        const unsigned char *base = it->second.data.data();
+        size_t total = it->second.data.size();
+        for(int i = 0; i < count; ++i)
+        {
+            size_t at = offset + (size_t) i * esize;
+            if(at + esize > total) break;
+            unsigned idx = 0;
+            if(type == 0x1401) idx = base[at];
+            else if(type == 0x1403) idx = *(const unsigned short *) (base + at);
+            else idx = *(const unsigned int *) (base + at);
+            verts.push_back((int) idx);
+        }
+        zcat_render(gl, mode, verts, instances);
+        webgl_touch(gl);
+        return;
+    }
     make_current(gl);
     program_obj *p = find_program(gl, gl->current_program);
     bind_sampler_textures(gl, p);
@@ -2233,6 +2762,12 @@ void webgl_clear_color(webgl_ctx *gl, float r, float g, float b, float a)
 void webgl_clear(webgl_ctx *gl, unsigned mask)
 {
     if(!gl) return;
+    if(gl->zcat)
+    {
+        if(mask & 0x4000u) zcat_fill(gl, gl->clear_color); /* COLOR_BUFFER_BIT */
+        webgl_touch(gl);
+        return;
+    }
     make_current(gl); glClear(pgl_clear_mask(mask)); webgl_touch(gl);
 }
 void webgl_enable(webgl_ctx *gl, unsigned cap, int enabled)

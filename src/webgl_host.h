@@ -26,6 +26,8 @@ webgl_ctx *webgl_create(canvas_entry *owner, int width, int height);
 void       webgl_destroy(webgl_ctx *gl);
 void       webgl_set_webgl2(webgl_ctx *gl, int enabled);
 int        webgl_is_webgl2(const webgl_ctx *gl);
+void       webgl_set_zcat(webgl_ctx *gl, int enabled);
+int        webgl_is_zcat(const webgl_ctx *gl);
 int        webgl_width(const webgl_ctx *gl);
 int        webgl_height(const webgl_ctx *gl);
 int        webgl_resize(webgl_ctx *gl, int width, int height);
