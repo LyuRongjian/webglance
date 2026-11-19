@@ -2,7 +2,7 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>ZCat low-poly island</title>
+<title>WebGL low-poly island</title>
 <style>
   html,body { margin:0; padding:0; background:#0b0d12; color:#e7e2d8; font:13px/1.5 monospace; }
   canvas { display:block; width:720px; height:520px; margin:14px; background:#0b0d12; cursor:grab; }
@@ -12,12 +12,12 @@
 </head>
 <body>
 <canvas id="c" width="720" height="520"></canvas>
-<div id="out">ZCat island pending</div>
+<div id="out">WebGL island pending</div>
 <div id="hint">左键拖 = 环绕观察 · 滚轮 = 拉近/拉远 · 自动旋转中</div>
 <script>
 var out = document.getElementById('out');
 function report(s) { out.textContent = s; console.log(s); }
-window.onerror = function(m) { report('ZCAT error=' + m); };
+window.onerror = function(m) { report('WEBGL error=' + m); };
 
 function ident() { return [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; }
 function mul(a, b) {
@@ -301,7 +301,7 @@ try {
   canvas.addEventListener('mousedown', function(e) {
     dragging = true;
     lastX = e.clientX; lastY = e.clientY;
-    report('ZCAT island dragging ...');
+    report('WEBGL island dragging ...');
     if (e.preventDefault) e.preventDefault();
   });
 
@@ -320,7 +320,7 @@ try {
     if (!dragging) return;
     dragging = false;
     draw();
-    finish('ZCAT island drag ok');
+    finish('WEBGL island drag ok');
   });
 
   canvas.addEventListener('wheel', function(e) {
@@ -329,7 +329,7 @@ try {
     if (dist > 11) dist = 11;
     if (dist < 4.2) dist = 4.2;
     draw();
-    finish('ZCAT island wheel ok');
+    finish('WEBGL island wheel ok');
     if (e.preventDefault) e.preventDefault();
   });
 
@@ -354,10 +354,10 @@ try {
   }
 
   draw();
-  finish('ZCAT island ready');
+  finish('WEBGL island ready');
   requestAnimationFrame(tick);
 } catch (e) {
-  report('ZCAT exception=' + e);
+  report('WEBGL exception=' + e);
 }
 </script>
 </body>
