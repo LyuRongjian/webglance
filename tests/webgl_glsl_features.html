@@ -1,0 +1,115 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>WebGL restricted GLSL loop/function/FragCoord smoke</title>
+<style>
+  body { margin: 0; background: #20242c; color: #e8eefc; font: 14px/1.6 Consolas, monospace; }
+  #wrap { padding: 16px; }
+  canvas { display: block; border: 1px solid #5a6478; background: #000; }
+  #c { width: 320px; height: 240px; }
+  #out { margin-top: 10px; white-space: pre; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c" width="320" height="240"></canvas>
+  <div id="out">running…</div>
+</div>
+<script>
+var out = document.getElementById('out');
+var canvas = document.getElementById('c');
+
+var gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+if(!gl) { out.textContent = 'FAIL no-context'; throw new Error('no webgl'); }
+
+var vsSrc =
+  'attribute vec4 aPos;\n' +
+  'void main(void) {\n' +
+  '  gl_Position = aPos;\n' +
+  '}\n';
+
+var fsSrc =
+  'precision mediump float;\n' +
+  'float calc(float base) {\n' +
+  '  float a = base;\n' +
+  '  for(int i = 0; i < 3; i++) { a += 0.1; }\n' +
+  '  int k = 0;\n' +
+  '  while(k < 2) { a += 0.05; k++; }\n' +
+  '  do { a += 0.01; k--; } while(k > 0);\n' +
+  '  return a;\n' +
+  '}\n' +
+  'void main(void) {\n' +
+  '  float a = calc(0.0);\n' +
+  '  vec3 c = vec3(a, a, a);\n' +
+  '  if(gl_FragCoord.x > 160.0) { c.g = 0.8; } else { c.b = 0.8; }\n' +
+  '  if(gl_FrontFacing) { c.r = 0.9; } else { c.r = 0.1; }\n' +
+  '  float e = sign(2.0) + trunc(2.9) + round(2.4) + exp2(1.0) + log2(8.0)\n' +
+  '          + inversesqrt(4.0) + mod(5.0, 2.0)\n' +
+  '          + distance(vec2(0.0), vec2(3.0, 4.0))\n' +
+  '          + cross(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0)).z\n' +
+  '          + reflect(vec3(1.0, -1.0, 0.0), vec3(0.0, 1.0, 0.0)).x\n' +
+  '          + faceforward(vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, 1.0)).x\n' +
+  '          + atan(1.0, 1.0);\n' +
+  '  if(e > 17.0) { c.b += 0.1; }\n' +
+  '  gl_FragColor = vec4(c, 1.0);\n' +
+  '}\n';
+
+function shader(type, src) {
+  var s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if(!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('shader: ' + gl.getShaderInfoLog(s));
+  return s;
+}
+
+var vs = shader(gl.VERTEX_SHADER, vsSrc);
+var fs = shader(gl.FRAGMENT_SHADER, fsSrc);
+var prog = gl.createProgram();
+gl.attachShader(prog, vs);
+gl.attachShader(prog, fs);
+gl.linkProgram(prog);
+if(!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('link: ' + gl.getProgramInfoLog(prog));
+gl.useProgram(prog);
+
+var posLoc = gl.getAttribLocation(prog, 'aPos');
+var pos = new Float32Array([-1,-1,0,1,  1,-1,0,1,  1,1,0,1,  -1,1,0,1]);
+var idx = new Uint16Array([0,2,1, 0,3,2]);
+
+var b = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, b);
+gl.bufferData(gl.ARRAY_BUFFER, pos, gl.STATIC_DRAW);
+gl.enableVertexAttribArray(posLoc);
+gl.vertexAttribPointer(posLoc, 4, gl.FLOAT, false, 0, 0);
+
+var ib = gl.createBuffer();
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+
+gl.clearColor(0.0, 0.0, 0.0, 1.0);
+gl.clear(gl.COLOR_BUFFER_BIT);
+gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
+
+function px(x, y) {
+  var p = new Uint8Array(4);
+  gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, p);
+  return p;
+}
+function near(a, b, tol) { return Math.abs(a - b) <= (tol || 2); }
+
+var left = px(80, 120);
+var right = px(240, 120);
+var info = gl.getProgramInfoLog(prog) || '';
+var err = gl.getError();
+var pass = near(left[0], 25) && near(left[1], 107) && near(left[2], 229) && left[3] === 255 &&
+           near(right[0], 25) && near(right[1], 204) && near(right[2], 132) && right[3] === 255 &&
+           err === 0 && info.indexOf('GLSL 解释器') >= 0;
+
+out.textContent = (pass ? 'PASS' : 'FAIL') +
+  ' left=' + Array.prototype.join.call(left, ',') +
+  ' right=' + Array.prototype.join.call(right, ',') +
+  ' error=' + err +
+  ' info=' + info;
+</script>
+</body>
+</html>

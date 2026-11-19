@@ -5,9 +5,10 @@
  *   attribute/uniform/varying/const + void main()
  *   float/vec2/vec3/vec4/mat2/mat3/mat4/sampler2D
  *   四则、swizzle、构造器、texture2D、mix/clamp/step 等简单内置
- *   简单 if/else、局部变量、赋值
+ *   if/else、for/while/do、简单自定义函数、局部变量、赋值
+ *   fragment 侧 gl_FragCoord / gl_FrontFacing
  *
- * 不接：循环、自定义函数、数组、结构体、纹理数组、discard 之外的复杂控制流。
+ * 不接：数组、结构体、纹理数组、递归、out/inout 参数、复杂控制流。
  * 这个模块不依赖 PortableGL，宿主负责把 attribute/uniform/varying 的布局喂进来。
  */
 #ifndef MINI_ELE_GLSL_EVAL_H
@@ -72,6 +73,7 @@ int glsl_run_vertex(GlslProgram *p, const float *attribs, const float *uniform_d
                     float *varyings_out, float out_position[4]);
 
 int glsl_run_fragment(GlslProgram *p, const float *varyings_in, const float *uniform_data,
+                      const float frag_coord[4], int front_facing,
                       GlslSampleFn sample, void *sample_user, int *out_discarded,
                       float out_color[4]);
 

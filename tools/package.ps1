@@ -128,8 +128,9 @@ webglance $version（Windows x64 便携版 / 未签名）
 再以 http:// 地址启动。
 
 WebGL 走 PortableGL 软件后端：固定 shim 之外增加受限 GLSL 解释器，支持表达式、
-swizzle、texture2D、mix/clamp/step 等简单内置与 if/else；不支持循环、自定义函数、
-数组/结构体，解释器不接的形状回退到固定 shim。
+swizzle、texture2D、mix/clamp/step 等简单内置、if/else、for/while/do 循环、++/--、
+按值传参的简单自定义函数与 gl_FragCoord/gl_FrontFacing；不支持数组/结构体、纹理数组、
+out/inout、递归，解释器不接的形状回退到固定 shim。
 
 宿主嵌入（阶段 1）：
   embed\webglance.dll        嵌入运行时
@@ -180,7 +181,7 @@ webglance.exe --html page.html --dump out.png --dump-log
 （打印 [console:级别] 文本）。离屏直开面板：加 --devtools。日志只在内存，进程退出即丢。
 
 明确不支持：真正的 HTTP 服务器、CORS/SameSite/PSL 等完整安全模型、单进程多窗口与 WindowProxy、
-完整 WebGL 的复杂 GLSL 与任意纹理组合、音视频、PDF、扩展。细节见 README/ARCHITECTURE。
+完整 WebGL 的复杂 GLSL（数组/结构体、纹理数组、out/inout、递归）与任意纹理组合、音视频、PDF、扩展。细节见 README/ARCHITECTURE。
 "@
 $readme | Set-Content -LiteralPath (Join-Path $stage "README.txt") -Encoding $utf8BomEnc
 

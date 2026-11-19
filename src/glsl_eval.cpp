@@ -170,15 +170,31 @@ using StmtPtr = std::shared_ptr<Stmt>;
 
 struct Stmt
 {
-    enum Kind { Empty, Block, Decl, ExprStmt, Assign, If, Discard, Return } kind = Empty;
+    enum Kind { Empty, Block, Decl, ExprStmt, Assign, If, For, While, DoWhile, Discard, Return } kind = Empty;
     std::vector<StmtPtr> stmts; /* Block */
     std::string type;           /* Decl */
     std::vector<std::pair<std::string, ExprPtr>> vars;
-    ExprPtr expr;               /* If condition / ExprStmt / Return value */
+    ExprPtr expr;               /* If/For/While/DoWhile condition / ExprStmt / Return value */
     ExprPtr lhs;                /* Assign lhs */
     std::string op;             /* Assign op */
-    StmtPtr then_stmt;
+    StmtPtr init;               /* For 初始化语句，可为空 */
+    ExprPtr incr;               /* For 自增表达式，可为空 */
+    StmtPtr then_stmt;          /* If/For/While/DoWhile 主体 */
     StmtPtr else_stmt;
+    int line = 1;
+};
+
+struct Param
+{
+    std::string type;
+    std::string name;
+};
+
+struct FunctionDef
+{
+    std::string ret_type;
+    std::vector<Param> params;
+    StmtPtr body;
     int line = 1;
 };
 
@@ -225,6 +241,7 @@ struct Parser
     size_t             i = 0;
     std::string        error;
     std::vector<GlobalDecl> globals;
+    std::unordered_map<std::string, FunctionDef> functions;
     StmtPtr            main_body;
     bool               has_main = false;
 
@@ -358,52 +375,99 @@ struct Parser
 
     bool parse_function(const std::string &type, const std::string &name, int line)
     {
-        /* 跳过参数表；main 只允许空参数或 main(void)。 */
-        int depth = 0;
-        std::vector<std::string> param_tokens;
-        if(accept("("))
+        std::vector<Param> params;
+        if(!expect("(", " (函数参数表)")) return false;
+        if(!accept(")"))
         {
-            depth = 1;
-            while(depth > 0 && !at_end())
+            while(true)
             {
-                if(cur().text == "(") ++depth;
-                else if(cur().text == ")") --depth;
-                else param_tokens.push_back(cur().text);
+                bool by_ref = false;
+                while(cur().text == "in" || cur().text == "out" || cur().text == "inout" ||
+                      cur().text == "const")
+                {
+                    if(cur().text == "out" || cur().text == "inout") by_ref = true;
+                    advance();
+                }
+                while(is_precision(cur().text)) advance();
+                if(cur().text == "void")
+                {
+                    advance();
+                    if(!accept(")"))
+                    {
+                        error = "void 只能作为空参数表";
+                        return false;
+                    }
+                    break;
+                }
+                if(!is_type_name(cur().text))
+                {
+                    error = "函数参数缺少类型";
+                    return false;
+                }
+                Param p;
+                p.type = cur().text;
                 advance();
+                if(cur().kind != TokKind::Ident)
+                {
+                    error = "函数参数 " + p.type + " 后缺少名字";
+                    return false;
+                }
+                p.name = cur().text;
+                advance();
+                if(cur().text == "[")
+                {
+                    error = "受限 GLSL 暂不支持数组参数";
+                    return false;
+                }
+                if(by_ref)
+                {
+                    error = "受限 GLSL 暂不支持 out/inout 参数";
+                    return false;
+                }
+                params.push_back(p);
+                if(accept(")")) break;
+                if(!expect(",", " (函数参数分隔)")) return false;
             }
-            if(depth != 0)
+        }
+
+        if(name == "main")
+        {
+            if(type != "void")
             {
-                error = "函数参数表没有闭合";
+                error = "main() 必须返回 void";
                 return false;
             }
+            if(!params.empty())
+            {
+                error = "main() 暂不支持参数";
+                return false;
+            }
+            StmtPtr body = parse_block();
+            if(!body) return false;
+            main_body = body;
+            has_main = true;
+            return true;
         }
-        if(name != "main")
+
+        if(name == "texture2D" || name == "mix" || name == "clamp" || name == "min" ||
+           name == "max" || name == "step" || name == "smoothstep" || name == "length" ||
+           name == "normalize" || name == "dot")
         {
-            error = "受限 GLSL 暂不支持自定义函数 " + name;
+            error = "自定义函数不能覆盖内置函数 " + name;
             return false;
         }
-        if(type != "void")
+        if(functions.count(name))
         {
-            error = "main() 必须返回 void";
+            error = "函数重复定义 " + name;
             return false;
         }
-        if(!param_tokens.empty() &&
-           !(param_tokens.size() == 1 && param_tokens[0] == "void"))
-        {
-            error = "main() 暂不支持参数";
-            return false;
-        }
-        if(!expect("{", " (main)") ) return false;
-        StmtPtr body = make_stmt(Stmt::Block, line);
-        while(!at_end() && cur().text != "}")
-        {
-            StmtPtr s = parse_statement();
-            if(!s) return false;
-            body->stmts.push_back(s);
-        }
-        if(!expect("}", " (main 结束)")) return false;
-        main_body = body;
-        has_main = true;
+        FunctionDef f;
+        f.ret_type = type;
+        f.params = params;
+        f.line = line;
+        f.body = parse_block();
+        if(!f.body) return false;
+        functions[name] = f;
         return true;
     }
 
@@ -448,10 +512,78 @@ struct Parser
             if(!expect(";", " (return)")) return nullptr;
             return s;
         }
-        if(cur().text == "for" || cur().text == "while" || cur().text == "do")
+        if(cur().text == "for")
         {
-            error = "受限 GLSL 暂不支持循环（" + cur().text + "）";
-            return nullptr;
+            advance();
+            if(!expect("(", " (for)")) return nullptr;
+            StmtPtr init;
+            if(cur().text != ";")
+            {
+                if(is_type_name(cur().text) || cur().text == "const")
+                    init = parse_decl_stmt();
+                else
+                {
+                    ExprPtr e = parse_expression();
+                    if(!e || !expect(";", " (for 初始化)")) return nullptr;
+                    init = make_stmt(Stmt::ExprStmt, line);
+                    init->expr = e;
+                }
+                if(!init) return nullptr;
+            }
+            else
+            {
+                if(!expect(";", " (for 初始化)")) return nullptr;
+            }
+            ExprPtr cond;
+            if(cur().text != ";")
+            {
+                cond = parse_expression();
+                if(!cond) return nullptr;
+            }
+            if(!expect(";", " (for 条件)")) return nullptr;
+            ExprPtr incr;
+            if(cur().text != ")")
+            {
+                incr = parse_expression();
+                if(!incr) return nullptr;
+            }
+            if(!expect(")", " (for)")) return nullptr;
+            StmtPtr body = parse_statement();
+            if(!body) return nullptr;
+            StmtPtr s = make_stmt(Stmt::For, line);
+            s->init = init;
+            s->expr = cond;
+            s->incr = incr;
+            s->then_stmt = body;
+            return s;
+        }
+        if(cur().text == "while")
+        {
+            advance();
+            if(!expect("(", " (while)")) return nullptr;
+            ExprPtr cond = parse_expression();
+            if(!cond || !expect(")", " (while)")) return nullptr;
+            StmtPtr body = parse_statement();
+            if(!body) return nullptr;
+            StmtPtr s = make_stmt(Stmt::While, line);
+            s->expr = cond;
+            s->then_stmt = body;
+            return s;
+        }
+        if(cur().text == "do")
+        {
+            advance();
+            StmtPtr body = parse_statement();
+            if(!body) return nullptr;
+            if(!expect("while", " (do-while)")) return nullptr;
+            if(!expect("(", " (do-while)")) return nullptr;
+            ExprPtr cond = parse_expression();
+            if(!cond || !expect(")", " (do-while)")) return nullptr;
+            if(!expect(";", " (do-while)")) return nullptr;
+            StmtPtr s = make_stmt(Stmt::DoWhile, line);
+            s->expr = cond;
+            s->then_stmt = body;
+            return s;
         }
         if(is_type_name(cur().text) || cur().text == "const")
             return parse_decl_stmt();
@@ -475,8 +607,7 @@ struct Parser
             error = "受限 GLSL 暂不支持 ++/--";
             return nullptr;
         }
-        if(!expect(";", " (表达式语句)")) return nullptr;
-        StmtPtr s = make_stmt(Stmt::ExprStmt, line);
+        if(!expect(";", " (表达式语句)")) return nullptr;        StmtPtr s = make_stmt(Stmt::ExprStmt, line);
         s->expr = lhs;
         return s;
     }
@@ -606,6 +737,18 @@ struct Parser
             e->args = {a};
             return e;
         }
+        if(cur().text == "++" || cur().text == "--")
+        {
+            std::string op = cur().text;
+            int line = cur().line;
+            advance();
+            ExprPtr a = parse_unary();
+            if(!a) return nullptr;
+            ExprPtr e = make_expr(Expr::Unary, line);
+            e->text = "pre" + op;
+            e->args = {a};
+            return e;
+        }
         return parse_postfix();
     }
 
@@ -636,6 +779,17 @@ struct Parser
                 ExprPtr n = make_expr(Expr::Index, e->line);
                 n->args = {e, idx};
                 e = n;
+                continue;
+            }
+            if(cur().text == "++" || cur().text == "--")
+            {
+                std::string op = cur().text;
+                int line = cur().line;
+                advance();
+                ExprPtr u = make_expr(Expr::Unary, line);
+                u->text = "post" + op;
+                u->args = {e};
+                e = u;
                 continue;
             }
             break;
@@ -901,6 +1055,8 @@ struct GlslProgram
     std::string runtime_error;
     StmtPtr     vs_body;
     StmtPtr     fs_body;
+    std::unordered_map<std::string, FunctionDef> vs_functions;
+    std::unordered_map<std::string, FunctionDef> fs_functions;
     StageInfo   vs_stage;
     StageInfo   fs_stage;
     std::vector<GlslVaryingDesc> varyings;
@@ -936,7 +1092,8 @@ static int varying_count(const std::string &type)
     return 0;
 }
 
-static bool validate_call_name(const std::string &name)
+static bool validate_call_name(const std::string &name,
+                               const std::unordered_map<std::string, FunctionDef> *funcs)
 {
     static const std::set<std::string> names = {
         "vec2", "vec3", "vec4",
@@ -944,14 +1101,19 @@ static bool validate_call_name(const std::string &name)
         "float", "int", "bool",
         "texture2D",
         "mix", "clamp", "min", "max", "step", "smoothstep",
-        "abs", "floor", "ceil", "fract", "dot", "length", "normalize",
+        "abs", "sign", "floor", "ceil", "trunc", "round", "fract",
+        "dot", "cross", "length", "distance", "normalize", "faceforward",
+        "reflect", "refract",
         "pow", "sin", "cos", "tan", "asin", "acos", "atan",
-        "sqrt", "exp", "log", "mod", "radians", "degrees"
+        "sqrt", "inversesqrt", "exp", "exp2", "log", "log2", "mod",
+        "radians", "degrees"
     };
-    return names.count(name) != 0;
+    return names.count(name) != 0 || (funcs && funcs->count(name) != 0);
 }
 
-static bool validate_expr(const ExprPtr &e, std::string *error)
+static bool validate_expr(const ExprPtr &e,
+                          const std::unordered_map<std::string, FunctionDef> *funcs,
+                          std::string *error)
 {
     if(!e) return true;
     switch(e->kind)
@@ -974,29 +1136,31 @@ static bool validate_expr(const ExprPtr &e, std::string *error)
                     *error = "非法 swizzle ." + f;
                     return false;
                 }
-            return validate_expr(e->args[0], error);
+            return validate_expr(e->args[0], funcs, error);
         }
         case Expr::Unary:
         case Expr::Binary:
         case Expr::Ternary:
         case Expr::Index:
             for(const ExprPtr &a : e->args)
-                if(!validate_expr(a, error)) return false;
+                if(!validate_expr(a, funcs, error)) return false;
             return true;
         case Expr::Call:
-            if(!validate_call_name(e->text))
+            if(!validate_call_name(e->text, funcs))
             {
                 *error = "受限 GLSL 暂不支持函数 " + e->text;
                 return false;
             }
             for(const ExprPtr &a : e->args)
-                if(!validate_expr(a, error)) return false;
+                if(!validate_expr(a, funcs, error)) return false;
             return true;
     }
     return true;
 }
 
-static bool validate_stmt(const StmtPtr &s, std::string *error)
+static bool validate_stmt(const StmtPtr &s,
+                          const std::unordered_map<std::string, FunctionDef> *funcs,
+                          std::string *error)
 {
     if(!s) return true;
     switch(s->kind)
@@ -1006,22 +1170,31 @@ static bool validate_stmt(const StmtPtr &s, std::string *error)
             return true;
         case Stmt::Block:
             for(const StmtPtr &c : s->stmts)
-                if(!validate_stmt(c, error)) return false;
+                if(!validate_stmt(c, funcs, error)) return false;
             return true;
         case Stmt::Decl:
             for(const auto &v : s->vars)
-                if(v.second && !validate_expr(v.second, error)) return false;
+                if(v.second && !validate_expr(v.second, funcs, error)) return false;
             return true;
         case Stmt::ExprStmt:
-            return validate_expr(s->expr, error);
+            return validate_expr(s->expr, funcs, error);
         case Stmt::Assign:
-            return validate_expr(s->lhs, error) && validate_expr(s->expr, error);
+            return validate_expr(s->lhs, funcs, error) && validate_expr(s->expr, funcs, error);
         case Stmt::If:
-            return validate_expr(s->expr, error) &&
-                   validate_stmt(s->then_stmt, error) &&
-                   validate_stmt(s->else_stmt, error);
+            return validate_expr(s->expr, funcs, error) &&
+                   validate_stmt(s->then_stmt, funcs, error) &&
+                   validate_stmt(s->else_stmt, funcs, error);
+        case Stmt::For:
+            return validate_stmt(s->init, funcs, error) &&
+                   (!s->expr || validate_expr(s->expr, funcs, error)) &&
+                   (!s->incr || validate_expr(s->incr, funcs, error)) &&
+                   validate_stmt(s->then_stmt, funcs, error);
+        case Stmt::While:
+        case Stmt::DoWhile:
+            return validate_expr(s->expr, funcs, error) &&
+                   validate_stmt(s->then_stmt, funcs, error);
         case Stmt::Return:
-            return !s->expr || validate_expr(s->expr, error);
+            return !s->expr || validate_expr(s->expr, funcs, error);
     }
     return true;
 }
@@ -1037,6 +1210,8 @@ static bool stmt_uses_discard(const StmtPtr &s)
     }
     if(s->kind == Stmt::If)
         return stmt_uses_discard(s->then_stmt) || stmt_uses_discard(s->else_stmt);
+    if(s->kind == Stmt::For || s->kind == Stmt::While || s->kind == Stmt::DoWhile)
+        return stmt_uses_discard(s->then_stmt);
     return false;
 }
 
@@ -1125,9 +1300,15 @@ struct RunCtx
 {
     GlslProgram *p = nullptr;
     std::unordered_map<std::string, Value> vars;
+    std::vector<std::unordered_map<std::string, Value>> scopes;
+    const std::unordered_map<std::string, FunctionDef> *functions = nullptr;
+    Value return_value;
+    int call_depth = 0;
     const float *uniform_data = nullptr;
     const float *attribs = nullptr;
     const float *varyings_in = nullptr;
+    const float *frag_coord = nullptr;
+    bool front_facing = true;
     GlslSampleFn sample = nullptr;
     void *sample_user = nullptr;
     bool failed = false;
@@ -1143,6 +1324,23 @@ static void fail(RunCtx &c, const std::string &msg, int line)
     std::ostringstream oss;
     oss << "GLSL 运行时：第 " << line << " 行：" << msg;
     c.error = oss.str();
+}
+
+static Value *find_var(RunCtx &c, const std::string &name)
+{
+    for(auto it = c.scopes.rbegin(); it != c.scopes.rend(); ++it)
+    {
+        auto f = it->find(name);
+        if(f != it->end()) return &f->second;
+    }
+    auto f = c.vars.find(name);
+    return f == c.vars.end() ? nullptr : &f->second;
+}
+
+static void declare_var(RunCtx &c, const std::string &name, const Value &v)
+{
+    if(!c.scopes.empty()) c.scopes.back()[name] = v;
+    else c.vars[name] = v;
 }
 
 static Value uniform_value(const Binding &b, const float *data)
@@ -1203,6 +1401,12 @@ static void init_globals(RunCtx &c, const StageInfo &stage, bool is_vertex)
     }
     else
     {
+        Value frag = make_vec(4);
+        if(c.frag_coord)
+            for(int i = 0; i < 4; ++i) frag.f[i] = c.frag_coord[i];
+        c.vars["gl_FragCoord"] = frag;
+        c.vars["gl_FrontFacing"] = make_bool(c.front_facing);
+
         Value col = make_vec(4);
         col.f[0] = 0; col.f[1] = 0; col.f[2] = 0; col.f[3] = 1;
         c.vars["gl_FragColor"] = col;
@@ -1214,6 +1418,8 @@ static Value eval_expr(const ExprPtr &e, RunCtx &c);
 static bool set_lvalue(const ExprPtr &lhs, const Value &rhs, RunCtx &c);
 
 static bool exec_stmt(const StmtPtr &s, RunCtx &c);
+
+static Value call_user_function(const FunctionDef &fn, const ExprPtr &call, RunCtx &c);
 
 static bool init_consts(RunCtx &c, const StageInfo &stage)
 {
@@ -1236,13 +1442,13 @@ static Value eval_ident(const ExprPtr &e, RunCtx &c)
 {
     if(e->text == "true") return make_bool(true);
     if(e->text == "false") return make_bool(false);
-    auto it = c.vars.find(e->text);
-    if(it == c.vars.end())
+    Value *v = find_var(c, e->text);
+    if(!v)
     {
         fail(c, "未声明的变量/函数 " + e->text, e->line);
         return make_float(0);
     }
-    return it->second;
+    return *v;
 }
 
 static Value vec_from_components(const std::vector<float> &comp, int n)
@@ -1449,8 +1655,55 @@ static Value eval_binary(const std::string &op, const Value &a, const Value &b, 
     return make_float(0);
 }
 
+static Value call_user_function(const FunctionDef &fn, const ExprPtr &call, RunCtx &c)
+{
+    if(c.call_depth >= 32)
+    {
+        fail(c, "自定义函数递归超过 32 层", call->line);
+        return make_default(type_from_name(fn.ret_type));
+    }
+    if(call->args.size() != fn.params.size())
+    {
+        fail(c, "函数 " + call->text + " 参数个数不匹配", call->line);
+        return make_default(type_from_name(fn.ret_type));
+    }
+
+    std::vector<Value> args;
+    for(const ExprPtr &a : call->args)
+    {
+        args.push_back(eval_expr(a, c));
+        if(c.failed) return make_default(type_from_name(fn.ret_type));
+    }
+
+    ++c.call_depth;
+    c.scopes.push_back({});
+    for(size_t i = 0; i < fn.params.size(); ++i)
+    {
+        VType pt = type_from_name(fn.params[i].type);
+        declare_var(c, fn.params[i].name, coerce(args[i], pt));
+    }
+
+    bool saved_returned = c.returned;
+    c.returned = false;
+    c.return_value = make_default(type_from_name(fn.ret_type));
+    bool ok = exec_stmt(fn.body, c);
+    Value result = c.return_value;
+    c.returned = saved_returned;
+    c.scopes.pop_back();
+    --c.call_depth;
+
+    if(!ok || c.failed) return make_default(type_from_name(fn.ret_type));
+    if(fn.ret_type == "void") return make_default(VType::Float);
+    return coerce(result, type_from_name(fn.ret_type));
+}
+
 static Value eval_call(const ExprPtr &e, RunCtx &c)
 {
+    if(c.functions)
+    {
+        auto fit = c.functions->find(e->text);
+        if(fit != c.functions->end()) return call_user_function(fit->second, e, c);
+    }
     if(e->text == "vec2" || e->text == "vec3" || e->text == "vec4" ||
        e->text == "mat2" || e->text == "mat3" || e->text == "mat4" ||
        e->text == "float" || e->text == "int" || e->text == "bool")
@@ -1484,44 +1737,87 @@ static Value eval_call(const ExprPtr &e, RunCtx &c)
     std::vector<Value> args;
     for(const ExprPtr &a : e->args) args.push_back(eval_expr(a, c));
 
-    auto unary_scalar = [&](float (*fn)(float)) -> Value {
-        float x = 0;
-        if(args.empty() || !to_float(args[0], &x))
+    auto unary_any = [&](float (*fn)(float)) -> Value {
+        if(args.empty())
         {
-            fail(c, e->text + " 需要标量参数", e->line);
+            fail(c, e->text + " 需要一个参数", e->line);
+            return make_float(0);
+        }
+        if(type_is_matrix(args[0].type))
+        {
+            fail(c, e->text + " 不支持矩阵", e->line);
+            return make_float(0);
+        }
+        if(type_is_vector(args[0].type))
+        {
+            Value out = args[0];
+            int n = type_components(out.type);
+            for(int i = 0; i < n; ++i) out.f[i] = fn(out.f[i]);
+            return out;
+        }
+        float x = 0;
+        if(!to_float(args[0], &x))
+        {
+            fail(c, e->text + " 需要数值参数", e->line);
             return make_float(0);
         }
         return make_float(fn(x));
     };
 
-    if(e->text == "abs") return unary_scalar([](float x) { return std::fabs(x); });
-    if(e->text == "floor") return unary_scalar([](float x) { return std::floor(x); });
-    if(e->text == "ceil") return unary_scalar([](float x) { return std::ceil(x); });
-    if(e->text == "fract") return unary_scalar([](float x) { return x - std::floor(x); });
-    if(e->text == "sin") return unary_scalar([](float x) { return std::sin(x); });
-    if(e->text == "cos") return unary_scalar([](float x) { return std::cos(x); });
-    if(e->text == "tan") return unary_scalar([](float x) { return std::tan(x); });
-    if(e->text == "asin") return unary_scalar([](float x) { return std::asin(x); });
-    if(e->text == "acos") return unary_scalar([](float x) { return std::acos(x); });
-    if(e->text == "atan") return unary_scalar([](float x) { return std::atan(x); });
-    if(e->text == "sqrt") return unary_scalar([](float x) { return std::sqrt(x); });
-    if(e->text == "exp") return unary_scalar([](float x) { return std::exp(x); });
-    if(e->text == "log") return unary_scalar([](float x) { return std::log(x); });
-    if(e->text == "radians") return unary_scalar([](float x) { return x * 0.017453292519943295f; });
-    if(e->text == "degrees") return unary_scalar([](float x) { return x * 57.29577951308232f; });
-
-    auto binary_scalar = [&](float (*fn)(float, float)) -> Value {
-        float x = 0, y = 0;
-        if(args.size() < 2 || !to_float(args[0], &x) || !to_float(args[1], &y))
+    auto binary_any = [&](float (*fn)(float, float)) -> Value {
+        if(args.size() < 2)
         {
-            fail(c, e->text + " 需要两个标量参数", e->line);
+            fail(c, e->text + " 需要两个参数", e->line);
             return make_float(0);
         }
-        return make_float(fn(x, y));
+        if(type_is_matrix(args[0].type) || type_is_matrix(args[1].type))
+        {
+            fail(c, e->text + " 不支持矩阵", e->line);
+            return make_float(0);
+        }
+        if(type_is_vector(args[0].type) || type_is_vector(args[1].type))
+        {
+            int n = std::max(type_components(args[0].type), type_components(args[1].type));
+            Value out = make_vec(n);
+            for(int i = 0; i < n; ++i)
+            {
+                float x = type_components(args[0].type) == 1 ? args[0].f[0] : args[0].f[i];
+                float y = type_components(args[1].type) == 1 ? args[1].f[0] : args[1].f[i];
+                out.f[i] = fn(x, y);
+            }
+            return out;
+        }
+        return make_float(fn(args[0].f[0], args[1].f[0]));
     };
 
-    if(e->text == "mod") return binary_scalar([](float x, float y) { return std::fmod(x, y); });
-    if(e->text == "pow") return binary_scalar([](float x, float y) { return std::pow(x, y); });
+    if(e->text == "abs") return unary_any([](float x) { return std::fabs(x); });
+    if(e->text == "sign") return unary_any([](float x) { return (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f); });
+    if(e->text == "floor") return unary_any([](float x) { return std::floor(x); });
+    if(e->text == "ceil") return unary_any([](float x) { return std::ceil(x); });
+    if(e->text == "trunc") return unary_any([](float x) { return std::trunc(x); });
+    if(e->text == "round") return unary_any([](float x) { return std::round(x); });
+    if(e->text == "fract") return unary_any([](float x) { return x - std::floor(x); });
+    if(e->text == "sin") return unary_any([](float x) { return std::sin(x); });
+    if(e->text == "cos") return unary_any([](float x) { return std::cos(x); });
+    if(e->text == "tan") return unary_any([](float x) { return std::tan(x); });
+    if(e->text == "asin") return unary_any([](float x) { return std::asin(x); });
+    if(e->text == "acos") return unary_any([](float x) { return std::acos(x); });
+    if(e->text == "atan")
+    {
+        if(args.size() >= 2) return binary_any([](float y, float x) { return std::atan2(y, x); });
+        return unary_any([](float x) { return std::atan(x); });
+    }
+    if(e->text == "sqrt") return unary_any([](float x) { return std::sqrt(x); });
+    if(e->text == "inversesqrt") return unary_any([](float x) { return 1.0f / std::sqrt(x); });
+    if(e->text == "exp") return unary_any([](float x) { return std::exp(x); });
+    if(e->text == "exp2") return unary_any([](float x) { return std::exp2(x); });
+    if(e->text == "log") return unary_any([](float x) { return std::log(x); });
+    if(e->text == "log2") return unary_any([](float x) { return std::log2(x); });
+    if(e->text == "radians") return unary_any([](float x) { return x * 0.017453292519943295f; });
+    if(e->text == "degrees") return unary_any([](float x) { return x * 57.29577951308232f; });
+
+    if(e->text == "mod") return binary_any([](float x, float y) { return std::fmod(x, y); });
+    if(e->text == "pow") return binary_any([](float x, float y) { return std::pow(x, y); });
 
     if(e->text == "min" || e->text == "max")
     {
@@ -1683,6 +1979,96 @@ static Value eval_call(const ExprPtr &e, RunCtx &c)
         return out;
     }
 
+    if(e->text == "distance")
+    {
+        if(args.size() < 2)
+        {
+            fail(c, "distance 需要两个参数", e->line);
+            return make_float(0);
+        }
+        if(type_is_vector(args[0].type) || type_is_vector(args[1].type))
+        {
+            int n = std::max(type_components(args[0].type), type_components(args[1].type));
+            float s = 0;
+            for(int i = 0; i < n; ++i)
+            {
+                float x = type_components(args[0].type) == 1 ? args[0].f[0] : args[0].f[i];
+                float y = type_components(args[1].type) == 1 ? args[1].f[0] : args[1].f[i];
+                s += (x - y) * (x - y);
+            }
+            return make_float(std::sqrt(s));
+        }
+        return make_float(std::fabs(args[0].f[0] - args[1].f[0]));
+    }
+
+    if(e->text == "cross")
+    {
+        if(args.size() < 2 || args[0].type != VType::Vec3 || args[1].type != VType::Vec3)
+        {
+            fail(c, "cross 需要两个 vec3", e->line);
+            return make_vec(3);
+        }
+        Value out = make_vec(3);
+        out.f[0] = args[0].f[1] * args[1].f[2] - args[0].f[2] * args[1].f[1];
+        out.f[1] = args[0].f[2] * args[1].f[0] - args[0].f[0] * args[1].f[2];
+        out.f[2] = args[0].f[0] * args[1].f[1] - args[0].f[1] * args[1].f[0];
+        return out;
+    }
+
+    if(e->text == "reflect")
+    {
+        if(args.size() < 2 || !type_is_vector(args[0].type) || !type_is_vector(args[1].type))
+        {
+            fail(c, "reflect 需要两个向量", e->line);
+            return make_vec(4);
+        }
+        int n = std::min(type_components(args[0].type), type_components(args[1].type));
+        float d = 0;
+        for(int i = 0; i < n; ++i) d += args[0].f[i] * args[1].f[i];
+        Value out = make_vec(n);
+        for(int i = 0; i < n; ++i) out.f[i] = args[0].f[i] - 2.0f * d * args[1].f[i];
+        return out;
+    }
+
+    if(e->text == "refract")
+    {
+        if(args.size() < 3 || !type_is_vector(args[0].type) || !type_is_vector(args[1].type))
+        {
+            fail(c, "refract 需要 I、N、eta", e->line);
+            return make_vec(4);
+        }
+        int n = std::min(type_components(args[0].type), type_components(args[1].type));
+        float d = 0;
+        for(int i = 0; i < n; ++i) d += args[0].f[i] * args[1].f[i];
+        float eta = args[2].f[0];
+        float k = 1.0f - eta * eta * (1.0f - d * d);
+        Value out = make_vec(n);
+        if(k >= 0.0f)
+        {
+            float t = eta * d + std::sqrt(k);
+            for(int i = 0; i < n; ++i) out.f[i] = eta * args[0].f[i] - t * args[1].f[i];
+        }
+        return out;
+    }
+
+    if(e->text == "faceforward")
+    {
+        if(args.size() < 3 || !type_is_vector(args[0].type) ||
+           !type_is_vector(args[1].type) || !type_is_vector(args[2].type))
+        {
+            fail(c, "faceforward 需要三个向量", e->line);
+            return make_vec(4);
+        }
+        int n = std::min(type_components(args[0].type), type_components(args[1].type));
+        n = std::min(n, type_components(args[2].type));
+        float d = 0;
+        for(int i = 0; i < n; ++i) d += args[2].f[i] * args[1].f[i];
+        Value out = make_vec(n);
+        for(int i = 0; i < n; ++i)
+            out.f[i] = (d < 0.0f) ? args[0].f[i] : -args[0].f[i];
+        return out;
+    }
+
     fail(c, "不支持的内置函数 " + e->text, e->line);
     return make_float(0);
 }
@@ -1732,26 +2118,26 @@ static bool set_lvalue(const ExprPtr &lhs, const Value &rhs, RunCtx &c)
 {
     if(lhs->kind == Expr::Ident)
     {
-        auto it = c.vars.find(lhs->text);
-        if(it == c.vars.end())
+        Value *slot = find_var(c, lhs->text);
+        if(!slot)
         {
             fail(c, "赋值目标未声明 " + lhs->text, lhs->line);
             return false;
         }
-        it->second = coerce(rhs, it->second.type);
+        *slot = coerce(rhs, slot->type);
         return true;
     }
     if(lhs->kind == Expr::Field && lhs->args[0]->kind == Expr::Ident)
     {
         const std::string &name = lhs->args[0]->text;
-        auto it = c.vars.find(name);
-        if(it == c.vars.end() || !type_is_vector(it->second.type))
+        Value *slot = find_var(c, name);
+        if(!slot || !type_is_vector(slot->type))
         {
             fail(c, "swizzle 赋值目标非法 " + name, lhs->line);
             return false;
         }
         std::string field = lhs->text;
-        int base_n = type_components(it->second.type);
+        int base_n = type_components(slot->type);
         int n = (int) field.size();
         if(n > 4)
         {
@@ -1785,8 +2171,43 @@ static bool set_lvalue(const ExprPtr &lhs, const Value &rhs, RunCtx &c)
             return false;
         }
         for(int k = 0; k < n; ++k)
-            it->second.f[idx[k]] = (n == 1 && !type_is_vector(rhs.type)) ? rhs.f[0] : rhs.f[k];
+            slot->f[idx[k]] = (n == 1 && !type_is_vector(rhs.type)) ? rhs.f[0] : rhs.f[k];
         return true;
+    }
+    if(lhs->kind == Expr::Index && lhs->args[0]->kind == Expr::Ident)
+    {
+        Value *slot = find_var(c, lhs->args[0]->text);
+        if(!slot)
+        {
+            fail(c, "下标赋值目标未声明", lhs->line);
+            return false;
+        }
+        Value idxv = eval_expr(lhs->args[1], c);
+        int idx = 0;
+        if(!to_int(idxv, &idx))
+        {
+            fail(c, "下标必须是整数", lhs->line);
+            return false;
+        }
+        if(type_is_vector(slot->type))
+        {
+            int n = type_components(slot->type);
+            if(idx < 0 || idx >= n)
+            {
+                fail(c, "向量下标越界", lhs->line);
+                return false;
+            }
+            float x = 0;
+            if(!to_float(rhs, &x))
+            {
+                fail(c, "向量分量赋值需要标量", lhs->line);
+                return false;
+            }
+            slot->f[idx] = x;
+            return true;
+        }
+        fail(c, "不支持这种下标赋值", lhs->line);
+        return false;
     }
     fail(c, "暂不支持这种赋值目标", lhs->line);
     return false;
@@ -1801,6 +2222,22 @@ static Value eval_expr(const ExprPtr &e, RunCtx &c)
         case Expr::Ident: return eval_ident(e, c);
         case Expr::Unary:
         {
+            if(e->text == "pre++" || e->text == "pre--" ||
+               e->text == "post++" || e->text == "post--")
+            {
+                Value old = eval_expr(e->args[0], c);
+                if(c.failed) return make_float(0);
+                float x = 0;
+                if(!to_float(old, &x))
+                {
+                    fail(c, "++/-- 需要标量", e->line);
+                    return make_float(0);
+                }
+                Value next = old;
+                next.f[0] = x + ((e->text.find("++") != std::string::npos) ? 1.0f : -1.0f);
+                if(!set_lvalue(e->args[0], next, c)) return make_float(0);
+                return e->text.rfind("pre", 0) == 0 ? next : old;
+            }
             Value a = eval_expr(e->args[0], c);
             if(e->text == "!") return make_bool(!truthy(a));
             if(e->text == "+") return a;
@@ -1886,19 +2323,23 @@ static bool exec_stmt(const StmtPtr &s, RunCtx &c)
         case Stmt::Empty:
             return true;
         case Stmt::Block:
+        {
+            c.scopes.push_back({});
             for(const StmtPtr &child : s->stmts)
             {
-                if(!exec_stmt(child, c)) return false;
+                if(!exec_stmt(child, c)) { c.scopes.pop_back(); return false; }
                 if(c.discarded || c.returned) break;
             }
+            c.scopes.pop_back();
             return true;
+        }
         case Stmt::Decl:
         {
             VType t = type_from_name(s->type);
             for(const auto &v : s->vars)
             {
                 Value val = v.second ? coerce(eval_expr(v.second, c), t) : make_default(t);
-                c.vars[v.first] = val;
+                declare_var(c, v.first, val);
             }
             return !c.failed;
         }
@@ -1925,11 +2366,79 @@ static bool exec_stmt(const StmtPtr &s, RunCtx &c)
             if(truthy(cond)) return exec_stmt(s->then_stmt, c);
             return exec_stmt(s->else_stmt, c);
         }
+        case Stmt::For:
+        {
+            c.scopes.push_back({});
+            bool ok = true;
+            int guard = 0;
+            if(s->init) ok = exec_stmt(s->init, c);
+            while(ok && !c.failed && !c.discarded && !c.returned)
+            {
+                if(s->expr)
+                {
+                    Value cond = eval_expr(s->expr, c);
+                    if(c.failed) { ok = false; break; }
+                    if(!truthy(cond)) break;
+                }
+                ok = exec_stmt(s->then_stmt, c);
+                if(!ok || c.discarded || c.returned) break;
+                if(s->incr) eval_expr(s->incr, c);
+                if(c.failed) { ok = false; break; }
+                if(++guard > 1000000)
+                {
+                    fail(c, "for 循环超过 1000000 次，疑似死循环", s->line);
+                    ok = false;
+                    break;
+                }
+            }
+            c.scopes.pop_back();
+            return ok && !c.failed;
+        }
+        case Stmt::While:
+        {
+            bool ok = true;
+            int guard = 0;
+            while(ok && !c.failed && !c.discarded && !c.returned)
+            {
+                Value cond = eval_expr(s->expr, c);
+                if(c.failed) { ok = false; break; }
+                if(!truthy(cond)) break;
+                ok = exec_stmt(s->then_stmt, c);
+                if(!ok || c.discarded || c.returned) break;
+                if(++guard > 1000000)
+                {
+                    fail(c, "while 循环超过 1000000 次，疑似死循环", s->line);
+                    ok = false;
+                    break;
+                }
+            }
+            return ok && !c.failed;
+        }
+        case Stmt::DoWhile:
+        {
+            bool ok = true;
+            int guard = 0;
+            while(ok && !c.failed && !c.discarded && !c.returned)
+            {
+                ok = exec_stmt(s->then_stmt, c);
+                if(!ok || c.discarded || c.returned) break;
+                Value cond = eval_expr(s->expr, c);
+                if(c.failed) { ok = false; break; }
+                if(!truthy(cond)) break;
+                if(++guard > 1000000)
+                {
+                    fail(c, "do-while 循环超过 1000000 次，疑似死循环", s->line);
+                    ok = false;
+                    break;
+                }
+            }
+            return ok && !c.failed;
+        }
         case Stmt::Discard:
             c.discarded = true;
             return true;
         case Stmt::Return:
-            if(s->expr) eval_expr(s->expr, c);
+            c.return_value = s->expr ? eval_expr(s->expr, c) : make_default(VType::Float);
             c.returned = true;
             return !c.failed;
     }
@@ -1979,7 +2488,11 @@ GlslProgram *glsl_compile(const std::string &vertex_src,
     std::unique_ptr<GlslProgram> p(new GlslProgram());
     p->vs_body = vs.main_body;
     p->fs_body = fs.main_body;
+    p->vs_functions = vs.functions;
+    p->fs_functions = fs.functions;
     p->uses_discard = stmt_uses_discard(fs.main_body);
+    for(const auto &kv : fs.functions)
+        if(stmt_uses_discard(kv.second.body)) p->uses_discard = true;
 
     /* varying 布局：按 vertex 声明顺序分配 float 槽位。 */
     std::vector<GlslVaryingDesc> layout;
@@ -2035,27 +2548,39 @@ GlslProgram *glsl_compile(const std::string &vertex_src,
     }
 
     for(const GlobalDecl &g : vs.globals)
-        if(g.qualifier == "const" && g.init && !validate_expr(g.init, &err))
+        if(g.qualifier == "const" && g.init && !validate_expr(g.init, &vs.functions, &err))
         {
             if(info) *info = "vertex GLSL：" + err;
             return nullptr;
         }
     for(const GlobalDecl &g : fs.globals)
-        if(g.qualifier == "const" && g.init && !validate_expr(g.init, &err))
+        if(g.qualifier == "const" && g.init && !validate_expr(g.init, &fs.functions, &err))
         {
             if(info) *info = "fragment GLSL：" + err;
             return nullptr;
         }
-    if(!validate_stmt(vs.main_body, &err))
+    if(!validate_stmt(vs.main_body, &vs.functions, &err))
     {
         if(info) *info = "vertex GLSL：" + err;
         return nullptr;
     }
-    if(!validate_stmt(fs.main_body, &err))
+    if(!validate_stmt(fs.main_body, &fs.functions, &err))
     {
         if(info) *info = "fragment GLSL：" + err;
         return nullptr;
     }
+    for(const auto &kv : vs.functions)
+        if(!validate_stmt(kv.second.body, &vs.functions, &err))
+        {
+            if(info) *info = "vertex GLSL 函数 " + kv.first + "：" + err;
+            return nullptr;
+        }
+    for(const auto &kv : fs.functions)
+        if(!validate_stmt(kv.second.body, &fs.functions, &err))
+        {
+            if(info) *info = "fragment GLSL 函数 " + kv.first + "：" + err;
+            return nullptr;
+        }
 
     if(out_varyings) *out_varyings = layout;
     return p.release();
@@ -2092,6 +2617,7 @@ int glsl_run_vertex(GlslProgram *p, const float *attribs, const float *uniform_d
     c.p = p;
     c.attribs = attribs;
     c.uniform_data = uniform_data;
+    c.functions = &p->vs_functions;
     init_globals(c, p->vs_stage, true);
     if(!init_consts(c, p->vs_stage)) return 0;
     if(!exec_stmt(p->vs_body, c)) return 0;
@@ -2116,6 +2642,7 @@ int glsl_run_vertex(GlslProgram *p, const float *attribs, const float *uniform_d
 }
 
 int glsl_run_fragment(GlslProgram *p, const float *varyings_in, const float *uniform_data,
+                      const float frag_coord[4], int front_facing,
                       GlslSampleFn sample, void *sample_user, int *out_discarded,
                       float out_color[4])
 {
@@ -2126,6 +2653,9 @@ int glsl_run_fragment(GlslProgram *p, const float *varyings_in, const float *uni
     c.p = p;
     c.varyings_in = varyings_in;
     c.uniform_data = uniform_data;
+    c.frag_coord = frag_coord;
+    c.front_facing = front_facing != 0;
+    c.functions = &p->fs_functions;
     c.sample = sample;
     c.sample_user = sample_user;
     init_globals(c, p->fs_stage, false);

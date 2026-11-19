@@ -193,7 +193,12 @@ static void webgl_fragment_shader(float *fs_input, Shader_Builtins *builtins, vo
     {
         int discarded = 0;
         float color[4] = {0, 0, 0, 1};
+        float frag_coord[4] = {
+            builtins->gl_FragCoord.x, builtins->gl_FragCoord.y,
+            builtins->gl_FragCoord.z, builtins->gl_FragCoord.w
+        };
         if(!glsl_run_fragment(static_cast<GlslProgram *>(u->glsl), fs_input, u->data,
+                              frag_coord, builtins->gl_FrontFacing ? 1 : 0,
                               glsl_sample_texture, u, &discarded, color))
         {
             builtins->gl_FragColor = make_v4(1.0f, 0.0f, 1.0f, 1.0f);

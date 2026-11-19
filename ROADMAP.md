@@ -315,3 +315,14 @@
 - 运行时：attribute 按 location 从 `pgl_vec4` 取，uniform 按现有 `data[]` 偏移取，varying 按 vertex 声明顺序分配 float 槽位；`texture2D` 通过 C helper 调 PortableGL，沿用现有纹理单元绑定。
 - 验收 `tests/webgl_glsl.html`：`PASS center=0,0,255,255 corner=0,0,255,255 error=0 info=GLSL 解释器 link ok`，覆盖 `mix`、`if`、局部变量与 `main(void)`；原贴图/三角形/FBO/多纹理/ImageData/图片源/Web API 与六条 lane 全部通过。
 - 边界：不是通用 GLSL；无循环、自定义函数、数组/结构体、任意 uniform/纹理组合；解释器每像素走 AST，性能优化后续再把 IR 降到 SLJIT。
+
+## 阶段 66：受限 GLSL 循环、函数与 fragment 内置
+
+- `src/glsl_eval.{h,cpp}`：语法补 `for/while/do`、前缀/后缀 `++/--`、按值传参的简单自定义函数（参数支持 `in` / `const`，明确拒绝 `out` / `inout` 和数组参数）、块级局部作用域；函数调用最多 32 层，循环超过 1000000 次按运行时错误处理，防死循环。
+- 运行时补 `gl_FragCoord`（从 PortableGL `Shader_Builtins` 传 xyzw）与 `gl_FrontFacing`；`glsl_run_fragment` 增加 `frag_coord[4]` 和 `front_facing` 两个参数，宿主 `webgl_fragment_shader` 同步传入。
+- 内置补 `sign/trunc/round/exp2/log2/inversesqrt/distance/cross/faceforward/reflect/refract/atan(y,x)`，并把 `abs/floor/ceil/fract/sin/cos/...` 改为向量逐分量；`pow` / `mod` 支持向量。
+- 静态校验扩到用户函数体：未调用的坏函数也会在 link 阶段报错；`glsl_uses_discard` 同时扫描函数体，函数里 `discard` 也能把 PGL program 的 discard 标志置真。
+- 验收页 `tests/webgl_glsl_features.html`：全屏四边形，fragment 用 `calc()` 里的 `for/while/do` 与 `k++` 得到 0.42，用 `gl_FragCoord.x` 分左右、用 `gl_FrontFacing` 分支，并把新向量内置汇总到 `e`；输出 `PASS left=25,107,229,255 right=25,204,132,255 error=0 info=GLSL 解释器 link ok`。当前全屏四边形的绕序被 PortableGL 判为背面，页内按 false 分支断言；`gl_FrontFacing` 仍是从 PGL builtins 透传。
+- 回归：`webgl_texture` / `webgl_triangle` / `webgl_fbo` / `webgl_multitex` / `webgl_imagedata` / `webgl_image_source` / `webgl_glsl` / `webgl_glsl_features` 全部 PASS；`web_api_smoke` 加 `--settle 1500` 后 `PASS ... worker-close-after=ok|ms=427`。
+- 六条 selftest 从 `build` 目录启动，真实退出码全 0：`--selftest-ui`、`--selftest-tabs`、`--selftest-js`（`webglance.exe`），`--selftest-frame`、`--selftest-frame-dynamic`、`--selftest-input`（`webglance_embed_host.exe`）。
+- 边界：仍不是完整 GLSL；不接数组/结构体、纹理数组、`out/inout`、递归、`gl_PointCoord`、`gl_FragDepth`、任意 uniform/纹理组合；函数参数按值传递，没有引用/指针语义；解释器仍逐像素走 AST，未接 SLJIT。
