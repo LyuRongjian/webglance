@@ -155,13 +155,13 @@ for (var i = 0; i < segs; i++) {
   var a = i * Math.PI * 2 / segs;
   rim.push([Math.cos(a) * r, 0, Math.sin(a) * r]);
 }
-/* 岛顶小水潭：顶面留洞，水潭单独填洞，避免大三角形把水面盖住 */
-var pr = 0.55, pc = [0,0.025,0];
+/* 岛顶小水潭：顶面留洞，水潭单独填洞；水面与岛顶同为 y=0，避免看起来凸起 */
+var pr = 0.55, pc = [0,0,0];
 var pond = [], inner = [];
 for (var i = 0; i < segs; i++) {
   var a = i * Math.PI * 2 / segs;
   var px = Math.cos(a) * pr, pz = Math.sin(a) * pr;
-  pond.push([px, 0.025, pz]);
+  pond.push([px, 0, pz]);
   inner.push([px, 0, pz]);
 }
 for (var i = 0; i < segs; i++) {
