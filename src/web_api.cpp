@@ -197,6 +197,9 @@ static IdbDatabase* idb_db(WebApiImpl* st, const std::string& name, bool create)
             "CREATE TABLE IF NOT EXISTS stores("
             " name TEXT PRIMARY KEY, key_path TEXT NOT NULL DEFAULT '', auto_increment INTEGER NOT NULL DEFAULT 0,"
             " next_id INTEGER NOT NULL DEFAULT 1);"
+            "CREATE TABLE IF NOT EXISTS indexes("
+            " store TEXT NOT NULL, name TEXT NOT NULL, key_path TEXT NOT NULL, uniqueness INTEGER NOT NULL DEFAULT 0,"
+            " PRIMARY KEY(store,name));"
             "CREATE TABLE IF NOT EXISTS records("
             " store TEXT NOT NULL, key TEXT NOT NULL, sort TEXT NOT NULL, value TEXT NOT NULL,"
             " PRIMARY KEY(store,key));"
@@ -337,6 +340,32 @@ static JSValue idb_create_store_c(JSContext* ctx, JSValueConst, int argc, JSValu
     return rc == SQLITE_DONE ? JS_TRUE : JS_FALSE;
 }
 
+static JSValue idb_delete_store_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    WebApiImpl* st = state_of(ctx);
+    if(!st || argc < 2) return JS_FALSE;
+    std::string name  = js_to_string(ctx, argv[0]);
+    std::string store = js_to_string(ctx, argv[1]);
+    IdbDatabase* d = idb_db(st, name, true);
+    if(!d || !idb_store_exists(d->db, store)) return JS_FALSE;
+
+    const char* sqls[] = {
+        "DELETE FROM records WHERE store=?1",
+        "DELETE FROM indexes WHERE store=?1",
+        "DELETE FROM stores WHERE name=?1",
+    };
+    for(const char* sql : sqls)
+    {
+        sqlite3_stmt* stmt = nullptr;
+        if(sqlite3_prepare_v2(d->db, sql, -1, &stmt, nullptr) != SQLITE_OK) return JS_FALSE;
+        sqlite3_bind_text(stmt, 1, store.c_str(), -1, SQLITE_TRANSIENT);
+        int rc = sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+        if(rc != SQLITE_DONE) return JS_FALSE;
+    }
+    return JS_TRUE;
+}
+
 static JSValue idb_store_names_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     WebApiImpl* st = state_of(ctx);
@@ -394,6 +423,87 @@ static JSValue idb_store_meta_c(JSContext* ctx, JSValueConst, int argc, JSValueC
     std::string out = "{\"keyPath\":" + json_quote(key_path) + ",\"autoIncrement\":" +
                       (auto_inc ? "true" : "false") + "}";
     return JS_NewString(ctx, out.c_str());
+}
+
+static JSValue idb_create_index_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    WebApiImpl* st = state_of(ctx);
+    if(!st || argc < 4) return JS_FALSE;
+    std::string name  = js_to_string(ctx, argv[0]);
+    std::string store = js_to_string(ctx, argv[1]);
+    std::string index = js_to_string(ctx, argv[2]);
+    std::string key_path = js_to_string(ctx, argv[3]);
+    int         unique   = argc > 4 ? js_to_int(ctx, argv[4], 0) : 0;
+
+    IdbDatabase* d = idb_db(st, name, true);
+    if(!d || !idb_store_exists(d->db, store)) return JS_FALSE;
+
+    sqlite3_stmt* stmt = nullptr;
+    if(sqlite3_prepare_v2(d->db,
+                          "INSERT INTO indexes(store,name,key_path,uniqueness) VALUES(?1,?2,?3,?4)", -1, &stmt,
+                          nullptr) != SQLITE_OK)
+        return JS_FALSE;
+    sqlite3_bind_text(stmt, 1, store.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, index.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, key_path.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 4, unique ? 1 : 0);
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE ? JS_TRUE : JS_FALSE;
+}
+
+static JSValue idb_index_names_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    WebApiImpl* st = state_of(ctx);
+    if(!st || argc < 2) return JS_NewString(ctx, "[]");
+    std::string name  = js_to_string(ctx, argv[0]);
+    std::string store = js_to_string(ctx, argv[1]);
+    IdbDatabase* d = idb_db(st, name, true);
+    if(!d) return JS_NewString(ctx, "[]");
+
+    std::vector<std::string> out;
+    sqlite3_stmt* stmt = nullptr;
+    if(sqlite3_prepare_v2(d->db, "SELECT name FROM indexes WHERE store=?1 ORDER BY name", -1, &stmt, nullptr) ==
+        SQLITE_OK)
+    {
+        sqlite3_bind_text(stmt, 1, store.c_str(), -1, SQLITE_TRANSIENT);
+        while(sqlite3_step(stmt) == SQLITE_ROW)
+        {
+            const char* s = (const char*) sqlite3_column_text(stmt, 0);
+            out.push_back(json_quote(s ? s : ""));
+        }
+        sqlite3_finalize(stmt);
+    }
+    return JS_NewString(ctx, json_array_of(out).c_str());
+}
+
+static JSValue idb_index_meta_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    WebApiImpl* st = state_of(ctx);
+    if(!st || argc < 3) return JS_NULL;
+    std::string name  = js_to_string(ctx, argv[0]);
+    std::string store = js_to_string(ctx, argv[1]);
+    std::string index = js_to_string(ctx, argv[2]);
+    IdbDatabase* d = idb_db(st, name, true);
+    if(!d) return JS_NULL;
+
+    sqlite3_stmt* stmt = nullptr;
+    if(sqlite3_prepare_v2(d->db, "SELECT key_path,uniqueness FROM indexes WHERE store=?1 AND name=?2", -1, &stmt,
+                          nullptr) != SQLITE_OK)
+        return JS_NULL;
+    sqlite3_bind_text(stmt, 1, store.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, index.c_str(), -1, SQLITE_TRANSIENT);
+    JSValue out = JS_NULL;
+    if(sqlite3_step(stmt) == SQLITE_ROW)
+    {
+        const char* k = (const char*) sqlite3_column_text(stmt, 0);
+        bool        u = sqlite3_column_int(stmt, 1) != 0;
+        std::string s = "{\"keyPath\":" + json_quote(k ? k : "") + ",\"unique\":" + (u ? "true" : "false") +
+                        ",\"multiEntry\":false}";
+        out = JS_NewString(ctx, s.c_str());
+    }
+    sqlite3_finalize(stmt);
+    return out;
 }
 
 static JSValue idb_put_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
@@ -970,6 +1080,201 @@ static const char* kWebApiJs = R"WEBGLANCE(
     }
   }
 
+  function keyType(key) {
+    if (typeof key === 'number') return 0;
+    if (typeof key === 'string') return 1;
+    if (key instanceof Date) return 2;
+    return 3;
+  }
+
+  function compareKeys(a, b) {
+    if (a === b) return 0;
+    const ta = keyType(a), tb = keyType(b);
+    if (ta !== tb) return ta < tb ? -1 : 1;
+    if (ta === 0) return a < b ? -1 : (a > b ? 1 : 0);
+    if (ta === 2) return compareKeys(a.getTime(), b.getTime());
+    const sa = String(a), sb = String(b);
+    return sa < sb ? -1 : (sa > sb ? 1 : 0);
+  }
+
+  class IDBKeyRange {
+    constructor(lower, upper, lowerOpen, upperOpen) {
+      this.lower = lower;
+      this.upper = upper;
+      this.lowerOpen = !!lowerOpen;
+      this.upperOpen = !!upperOpen;
+      this._hasLower = lower !== undefined && lower !== null;
+      this._hasUpper = upper !== undefined && upper !== null;
+    }
+    static only(value) { return new IDBKeyRange(value, value, false, false); }
+    static lowerBound(lower, open) { return new IDBKeyRange(lower, undefined, !!open, true); }
+    static upperBound(upper, open) { return new IDBKeyRange(undefined, upper, true, !!open); }
+    static bound(lower, upper, lowerOpen, upperOpen) { return new IDBKeyRange(lower, upper, !!lowerOpen, !!upperOpen); }
+    includes(key) {
+      if (this._hasLower) {
+        const c = compareKeys(key, this.lower);
+        if (c < 0 || (c === 0 && this.lowerOpen)) return false;
+      }
+      if (this._hasUpper) {
+        const c = compareKeys(key, this.upper);
+        if (c > 0 || (c === 0 && this.upperOpen)) return false;
+      }
+      return true;
+    }
+  }
+
+  function matchQuery(query) {
+    return function (key) {
+      if (query === undefined || query === null) return true;
+      if (query instanceof IDBKeyRange) return query.includes(key);
+      return compareKeys(key, query) === 0;
+    };
+  }
+
+  function queryLimit(query, count) {
+    return typeof count === 'number' ? count : -1;
+  }
+
+  class IDBCursor {
+    constructor(source, entries, direction, request) {
+      this.source = source;
+      this._entries = entries;
+      this._dir = direction || 'next';
+      this._pos = 0;
+      this._done = false;
+      this.request = request;
+      this.key = undefined;
+      this.primaryKey = undefined;
+      this.value = undefined;
+    }
+    _step() {
+      while (this._pos >= 0 && this._pos < this._entries.length) {
+        const e = this._entries[this._pos];
+        return e;
+      }
+      return null;
+    }
+    _skipUnique(fromPos) {
+      if (this._dir !== 'nextunique' && this._dir !== 'prevunique') return;
+      const d = this._dir === 'prevunique' ? -1 : 1;
+      const key = this._entries[fromPos].key;
+      let i = fromPos + d;
+      while (i >= 0 && i < this._entries.length && compareKeys(this._entries[i].key, key) === 0) i += d;
+      this._pos = i;
+    }
+    _emit() {
+      if (this._done) return;
+      const e = this._step();
+      if (!e) {
+        this._done = true;
+        this.request._success(null);
+        return;
+      }
+      this.key = e.key;
+      this.primaryKey = e.primaryKey === undefined ? e.key : e.primaryKey;
+      this.value = e.value;
+      this.request._success(this);
+    }
+    _advance(n) {
+      const d = this._dir === 'prev' || this._dir === 'prevunique' ? -1 : 1;
+      this._pos += d * (n || 1);
+      if (this._pos < 0 || this._pos >= this._entries.length) {
+        this._done = true;
+        this.request._success(null);
+        return;
+      }
+      this._skipUnique(this._pos);
+      this._emit();
+    }
+    continue(key) {
+      if (this._done) return;
+      const cur = this._entries[this._pos];
+      if (key !== undefined) {
+        const d = this._dir === 'prev' || this._dir === 'prevunique' ? -1 : 1;
+        let i = this._pos + d;
+        while (i >= 0 && i < this._entries.length) {
+          const c = compareKeys(this._entries[i].key, key);
+          if ((d > 0 && c > 0) || (d < 0 && c < 0)) break;
+          i += d;
+        }
+        this._pos = i;
+      } else {
+        const prev = this._pos;
+        this._pos += (this._dir === 'prev' || this._dir === 'prevunique') ? -1 : 1;
+        if (this._dir === 'nextunique' || this._dir === 'prevunique') this._skipUnique(prev);
+      }
+      later(() => this._emit());
+    }
+    advance(n) {
+      if (this._done) return;
+      later(() => this._advance(n));
+    }
+    update(value) {
+      const s = this.source && this.source.objectStore ? this.source.objectStore : this.source;
+      return s.put(value, this.primaryKey);
+    }
+    delete() {
+      const s = this.source && this.source.objectStore ? this.source.objectStore : this.source;
+      return s.delete(this.primaryKey);
+    }
+  }
+
+  class IDBIndex {
+    constructor(store, name, keyPath, unique) {
+      this.objectStore = store;
+      this.name = name;
+      this.keyPath = keyPath;
+      this.unique = !!unique;
+      this.multiEntry = false;
+    }
+    _raw() {
+      const out = [];
+      for (const e of this.objectStore._entries()) {
+        const k = e.value && e.value[this.keyPath];
+        if (k !== undefined) out.push({ key: k, primaryKey: e.key, value: e.value });
+      }
+      return out;
+    }
+    _match(query) {
+      let out = this._raw().filter((e) => matchQuery(query)(e.key));
+      out.sort((a, b) => compareKeys(a.key, b.key) || compareKeys(a.primaryKey, b.primaryKey));
+      if (this._uniqueRet && out.length > 1) {
+        const seen = [];
+        out = out.filter((e) => {
+          if (seen.some((k) => compareKeys(k, e.key) === 0)) return false;
+          seen.push(e.key);
+          return true;
+        });
+      }
+      return out;
+    }
+    get(key) {
+      return this.objectStore._request(() => {
+        const e = this._raw().filter((x) => compareKeys(x.key, key) === 0)[0];
+        return e ? e.value : undefined;
+      });
+    }
+    getAll(query, count) {
+      return this.objectStore._request(() => {
+        const limit = queryLimit(query, count);
+        const out = this._match(query).map((e) => e.value);
+        return limit >= 0 ? out.slice(0, limit) : out;
+      });
+    }
+    getAllKeys(query, count) {
+      return this.objectStore._request(() => {
+        const limit = queryLimit(query, count);
+        const out = this._match(query).map((e) => e.primaryKey);
+        return limit >= 0 ? out.slice(0, limit) : out;
+      });
+    }
+    count(query) { return this.objectStore._request(() => this._match(query).length); }
+    openCursor(query, direction) {
+      const store = this.objectStore;
+      return store._cursorRequest(this._match(query), direction, this);
+    }
+  }
+
   class IDBObjectStore {
     constructor(db, name, transaction, keyPath, autoIncrement) {
       this.db = db;
@@ -977,7 +1282,15 @@ static const char* kWebApiJs = R"WEBGLANCE(
       this.transaction = transaction || null;
       this.keyPath = keyPath || '';
       this.autoIncrement = !!autoIncrement;
-      this.indexNames = { contains: () => false };
+      let names = [];
+      try { names = JSON.parse(__miniIdbIndexNames(db.name, name)); } catch (e) {}
+      this._indexNames = names.slice();
+      const self = this;
+      this.indexNames = {
+        get length() { return self._indexNames.length; },
+        contains: (n) => self._indexNames.indexOf(n) >= 0,
+        item: (i) => self._indexNames[i] || null
+      };
     }
     _begin() { if (this.transaction) this.transaction._begin(); }
     _end() { if (this.transaction) this.transaction._end(); }
@@ -990,6 +1303,31 @@ static const char* kWebApiJs = R"WEBGLANCE(
         finally { this._end(); }
       });
       return req;
+    }
+    _cursorRequest(entries, direction, source) {
+      const req = new IDBRequest();
+      this._begin();
+      later(() => {
+        try {
+          if (!entries.length) { req._success(null); return; }
+          const c = new IDBCursor(source || this, entries, direction || 'next', req);
+          if (c._dir === 'prev' || c._dir === 'prevunique') c._pos = entries.length - 1;
+          c._emit();
+        } catch (e) { req._error(e); }
+        finally { this._end(); }
+      });
+      return req;
+    }
+    _entries() {
+      const keys = JSON.parse(__miniIdbKeys(this.db.name, this.name, -1)).map(decodeKey);
+      const vals = JSON.parse(__miniIdbGetAll(this.db.name, this.name, -1));
+      return keys.map((key, i) => ({ key: key, value: vals[i] }));
+    }
+    _match(query, direction) {
+      let out = this._entries().filter((e) => matchQuery(query)(e.key));
+      out.sort((a, b) => compareKeys(a.key, b.key));
+      if (direction === 'prev' || direction === 'prevunique') out.reverse();
+      return out;
     }
     _write(value, key, add) {
       let k = key;
@@ -1020,29 +1358,39 @@ static const char* kWebApiJs = R"WEBGLANCE(
       });
     }
     getAll(query, count) {
-      let limit = -1;
-      if (typeof query === 'number') limit = query;
-      else if (typeof count === 'number') limit = count;
-      return this._request(() => JSON.parse(__miniIdbGetAll(this.db.name, this.name, limit)));
+      const limit = queryLimit(query, count);
+      return this._request(() => {
+        const out = this._match(query).map((e) => e.value);
+        return limit >= 0 ? out.slice(0, limit) : out;
+      });
     }
     getAllKeys(query, count) {
-      let limit = -1;
-      if (typeof query === 'number') limit = query;
-      else if (typeof count === 'number') limit = count;
-      return this._request(() => JSON.parse(__miniIdbKeys(this.db.name, this.name, limit)).map(decodeKey));
+      const limit = queryLimit(query, count);
+      return this._request(() => {
+        const out = this._match(query).map((e) => e.key);
+        return limit >= 0 ? out.slice(0, limit) : out;
+      });
     }
     delete(key) {
       const enc = encodeKey(key);
       return this._request(() => { __miniIdbDelete(this.db.name, this.name, enc); return undefined; });
     }
     clear() { return this._request(() => { __miniIdbClear(this.db.name, this.name); return undefined; }); }
-    count() { return this._request(() => __miniIdbCount(this.db.name, this.name)); }
-    createIndex(name) {
-      this.indexNames.contains = (n) => n === name;
-      return { name: name, objectStore: this, get: (k) => this.get(k), getAll: (q, c) => this.getAll(q, c) };
+    count(query) { return this._request(() => this._match(query).length); }
+    openCursor(query, direction) { return this._cursorRequest(this._match(query, direction), direction, this); }
+    openKeyCursor(query, direction) { return this.openCursor(query, direction); }
+    createIndex(name, keyPath, options) {
+      const opts = options || {};
+      const ok = __miniIdbCreateIndex(this.db.name, this.name, String(name), String(keyPath), opts.unique ? 1 : 0);
+      if (!ok) throw new Error('index 已存在或创建失败: ' + name);
+      if (this._indexNames.indexOf(String(name)) < 0) this._indexNames.push(String(name));
+      return new IDBIndex(this, String(name), String(keyPath), !!opts.unique);
     }
     index(name) {
-      return { name: name, objectStore: this, get: (k) => this.get(k), getAll: (q, c) => this.getAll(q, c) };
+      const s = __miniIdbIndexMeta(this.db.name, this.name, String(name));
+      if (!s) throw new Error('index 不存在: ' + name);
+      const meta = JSON.parse(s);
+      return new IDBIndex(this, String(name), meta.keyPath, meta.unique);
     }
   }
 
@@ -1110,7 +1458,9 @@ static const char* kWebApiJs = R"WEBGLANCE(
       return new IDBObjectStore(this, name, null, opts.keyPath || '', !!opts.autoIncrement);
     }
     deleteObjectStore(name) {
-      throw new Error('deleteObjectStore 暂未实现');
+      if (!__miniIdbDeleteStore(this.name, String(name))) throw new Error('object store 不存在: ' + name);
+      const i = this._storeNames.indexOf(String(name));
+      if (i >= 0) this._storeNames.splice(i, 1);
     }
     transaction(storeNames, mode) {
       const names = Array.isArray(storeNames) ? storeNames.map(String) : [String(storeNames)];
@@ -1159,6 +1509,9 @@ static const char* kWebApiJs = R"WEBGLANCE(
   G.IDBDatabase = IDBDatabase;
   G.IDBTransaction = IDBTransaction;
   G.IDBObjectStore = IDBObjectStore;
+  G.IDBIndex = IDBIndex;
+  G.IDBCursor = IDBCursor;
+  G.IDBKeyRange = IDBKeyRange;
 
   class AudioParam {
     constructor(value, onSet) { this._value = value; this._onSet = onSet; }
@@ -1300,10 +1653,18 @@ int web_api_install(JSContext* ctx, const mini_ele::js_host* host)
     JS_SetPropertyStr(ctx, global, "__miniIdbDeleteDb", JS_NewCFunction(ctx, idb_delete_db_c, "__miniIdbDeleteDb", 1));
     JS_SetPropertyStr(ctx, global, "__miniIdbCreateStore",
                       JS_NewCFunction(ctx, idb_create_store_c, "__miniIdbCreateStore", 4));
+    JS_SetPropertyStr(ctx, global, "__miniIdbDeleteStore",
+                      JS_NewCFunction(ctx, idb_delete_store_c, "__miniIdbDeleteStore", 2));
     JS_SetPropertyStr(ctx, global, "__miniIdbStoreNames",
                       JS_NewCFunction(ctx, idb_store_names_c, "__miniIdbStoreNames", 1));
     JS_SetPropertyStr(ctx, global, "__miniIdbStoreMeta",
                       JS_NewCFunction(ctx, idb_store_meta_c, "__miniIdbStoreMeta", 2));
+    JS_SetPropertyStr(ctx, global, "__miniIdbCreateIndex",
+                      JS_NewCFunction(ctx, idb_create_index_c, "__miniIdbCreateIndex", 5));
+    JS_SetPropertyStr(ctx, global, "__miniIdbIndexNames",
+                      JS_NewCFunction(ctx, idb_index_names_c, "__miniIdbIndexNames", 2));
+    JS_SetPropertyStr(ctx, global, "__miniIdbIndexMeta",
+                      JS_NewCFunction(ctx, idb_index_meta_c, "__miniIdbIndexMeta", 3));
     JS_SetPropertyStr(ctx, global, "__miniIdbPut", JS_NewCFunction(ctx, idb_put_c, "__miniIdbPut", 5));
     JS_SetPropertyStr(ctx, global, "__miniIdbAdd", JS_NewCFunction(ctx, idb_put_c, "__miniIdbAdd", 5));
     JS_SetPropertyStr(ctx, global, "__miniIdbGet", JS_NewCFunction(ctx, idb_get_c, "__miniIdbGet", 3));

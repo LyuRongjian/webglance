@@ -240,3 +240,13 @@
 验收：`--selftest-js` 输出 `regex=27/25/2 selector=23/96/0 js=6/350/43`，全部通过；`tests/web_api_smoke.html` 离屏跑出 `PASS ... idb-stores/put/get/count/tx/auto-key/auto-all/delete、worker、audio-start/stop`，退出码 0；`--selftest-ui` / `--selftest-tabs` / `--selftest-frame` / `--selftest-frame-dynamic` / `--selftest-input` 全部退出码 0。
 
 边界：WebGL / WebGPU / WebRTC / Service Worker / 视频音频解码本轮不做；IndexedDB 不做真正回滚与 Blob/Date；WebAudio 不接解码与 `AudioWorklet`；Worker 不接模块脚本与 `importScripts`。
+
+## 阶段 17：IndexedDB 游标与索引（阶段 58）
+
+- 表结构增加 `indexes(store,name,key_path,uniqueness)`，旧库用 `CREATE TABLE IF NOT EXISTS` 自动补表；`deleteObjectStore` 同时清 `records` / `indexes` / `stores`。
+- JS 层新增 `IDBKeyRange`（`only` / `lowerBound` / `upperBound` / `bound` / `includes`），键比较按 number < string < Date < 其他，数字按大小、字符串按字典序；`getAll` / `getAllKeys` / `count` 改为标准语义：首参数是 key 或 range，第二参数才是 count。
+- 游标：`openCursor` / `openKeyCursor`，方向 `next` / `prev` / `nextunique` / `prevunique`，方法 `continue(key)` / `advance(n)` / `update` / `delete`；store 侧按 JS 键比较重新排序，修正 SQL `sort` 对负数顺序的反向问题。
+- 索引：`createIndex(name,keyPath,{unique})` / `index(name)` / `indexNames`，索引查询通过扫描 store 记录并按 `keyPath` 取值，支持 `get` / `getAll` / `getAllKeys` / `count` / `openCursor`。
+- 冒烟页扩充：`idb-keyrange-class` / `idb-keyrange-only` / `idb-range-getall` / `idb-range-keys` / `idb-range-count` / `idb-cursor` / `idb-index-meta` / `idb-index-getall` / `idb-index-keys` / `idb-index-count` / `idb-index-unique-cursor`，离屏结果 `PASS` 且退出码 0。
+
+边界：索引不是 SQL 真索引，`unique` 只展示不强制，`multiEntry` 恒 false；`openCursor` 每次把 store 记录拉进内存再过滤；游标 `update/delete` 走 store 的 put/delete，事务只在首次请求结束时触发 `oncomplete`，继续 `continue` 不延长事务。
