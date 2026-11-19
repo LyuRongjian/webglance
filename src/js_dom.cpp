@@ -4649,7 +4649,7 @@ JSValue js_ws_close_host(JSContext* ctx, JSValueConst, int argc, JSValueConst* a
 /* 阶段17 第四十九片：window.open。子窗口是独立进程；不返回可操作的
  * WindowProxy（没有跨进程句柄），成功返回 null，调用方靠页面自身状态判断。 */
 /* 用页面里的 shim 造 WindowProxy；shim 缺失时退回 null（不会影响主流程）。 */
-static JSValue make_popup_proxy(JSContext* ctx, const std::string& url)
+static JSValue make_popup_proxy(JSContext* ctx, const std::string& url, int popup_id = 0)
 {
     JSValue global = JS_GetGlobalObject(ctx);
     JSValue fn     = JS_GetPropertyStr(ctx, global, "__wgMakePopupWindow");
@@ -4659,12 +4659,34 @@ static JSValue make_popup_proxy(JSContext* ctx, const std::string& url)
         JS_FreeValue(ctx, global);
         return JS_NULL;
     }
-    JSValue arg = JS_NewString(ctx, url.c_str());
-    JSValue ret = JS_Call(ctx, fn, global, 1, &arg);
-    JS_FreeValue(ctx, arg);
+    JSValue args[2] = {JS_NewString(ctx, url.c_str()), JS_NewInt32(ctx, popup_id)};
+    JSValue ret     = JS_Call(ctx, fn, global, 2, args);
+    JS_FreeValue(ctx, args[0]);
+    JS_FreeValue(ctx, args[1]);
     JS_FreeValue(ctx, fn);
     JS_FreeValue(ctx, global);
     return ret;
+}
+
+static JSValue popup_alive_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    int32_t id = 0;
+    if(argc < 1 || JS_ToInt32(ctx, &id, argv[0]) < 0) return JS_FALSE;
+    return mini_ele_popup_alive((int) id) ? JS_TRUE : JS_FALSE;
+}
+
+static JSValue popup_close_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    int32_t id = 0;
+    if(argc > 0 && JS_ToInt32(ctx, &id, argv[0]) == 0) mini_ele_popup_close((int) id);
+    return JS_UNDEFINED;
+}
+
+static JSValue popup_focus_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    int32_t id = 0;
+    if(argc > 0 && JS_ToInt32(ctx, &id, argv[0]) == 0) mini_ele_popup_focus((int) id);
+    return JS_UNDEFINED;
 }
 
 JSValue window_open(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
@@ -4703,8 +4725,8 @@ JSValue window_open(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
             if(ph) h = atoi(ph + 7);
         }
     }
-    mini_ele_spawn_window(url.c_str(), w, h);
-    return make_popup_proxy(ctx, url);
+    int popup_id = mini_ele_spawn_window_tracked(url.c_str(), w, h);
+    return make_popup_proxy(ctx, url, popup_id);
 }
 
 /* scrollTo / scrollBy：两种调用形态都收
@@ -11272,14 +11294,20 @@ static void install_web_api_shim(JSContext* ctx)
    * 拿不到 closed 信号；这里保证脚本层面 window.open(...) 永远不是 null，
    * 常见用法（判空、window.open(...).focus()/close()/location=）不会抛错。 */
   var __wgPopupSeq = 0;
-  function __wgMakePopupWindow(url) {
+  function __wgMakePopupWindow(url, popupId) {
     var id = ++__wgPopupSeq;
+    popupId = popupId | 0;
     var loc = { href: String(url || 'about:blank'), origin: 'null' };
     var p = {
       __popupId: id,
       closed: false,
-      close: function () { this.closed = true; },
-      focus: function () {},
+      close: function () {
+        if (popupId && typeof __miniPopupClose === 'function') __miniPopupClose(popupId);
+        this.closed = true;
+      },
+      focus: function () {
+        if (popupId && typeof __miniPopupFocus === 'function') __miniPopupFocus(popupId);
+      },
       blur: function () {},
       postMessage: function () {},
       get location() { return loc; },
@@ -11291,6 +11319,12 @@ static void install_web_api_shim(JSContext* ctx)
       get frames() { return []; },
       get length() { return 0; }
     };
+    if (popupId && typeof __miniPopupAlive === 'function') {
+      Object.defineProperty(p, 'closed', {
+        get: function () { return !__miniPopupAlive(popupId); },
+        configurable: true
+      });
+    }
     return p;
   }
   g.__wgMakeFrameWindow = __wgMakeFrameWindow;
@@ -11694,10 +11728,17 @@ static void install_url_shim(JSContext* ctx)
   MiniURL.prototype.toString = function () { return this.href; };
   MiniURL.prototype.toJSON = function () { return this.href; };
   MiniURL.createObjectURL = function (obj) {
+    if (obj && obj._isBlob && typeof __miniBlobCreateURL === 'function') {
+      return __miniBlobCreateURL(obj._text(), obj.type || '');
+    }
     if (obj && obj.path) return 'mini-file:///' + String(obj.path).replace(/\\/g, '/');
     return 'mini-file:///';
   };
-  MiniURL.revokeObjectURL = function () {};
+  MiniURL.revokeObjectURL = function (url) {
+    if (typeof __miniBlobRevokeURL === 'function' && String(url).indexOf('blob:') === 0) {
+      __miniBlobRevokeURL(String(url));
+    }
+  };
   g.URL = MiniURL;
 })(globalThis);
 )JS";
@@ -12695,6 +12736,12 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
                                                JS_CFUNC_generic_magic, 1));
         JS_SetPropertyStr(ctx, global, "open",
                           JS_NewCFunction(ctx, window_open, "open", 3));
+        JS_SetPropertyStr(ctx, global, "__miniPopupAlive",
+                          JS_NewCFunction(ctx, popup_alive_c, "__miniPopupAlive", 1));
+        JS_SetPropertyStr(ctx, global, "__miniPopupClose",
+                          JS_NewCFunction(ctx, popup_close_c, "__miniPopupClose", 1));
+        JS_SetPropertyStr(ctx, global, "__miniPopupFocus",
+                          JS_NewCFunction(ctx, popup_focus_c, "__miniPopupFocus", 1));
         /* 阶段36：新标签总是按 noopener 处理——跨 QuickJS 上下文没有可用的
          * WindowProxy，这里显式给 null，页面里 `if (window.opener)` 的判断
          * 与浏览器 noopener 一致，不会因为属性缺失而摸到 undefined。 */

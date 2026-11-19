@@ -453,6 +453,25 @@ static JSValue idb_create_index_c(JSContext* ctx, JSValueConst, int argc, JSValu
     return rc == SQLITE_DONE ? JS_TRUE : JS_FALSE;
 }
 
+static JSValue idb_delete_index_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    WebApiImpl* st = state_of(ctx);
+    if(!st || argc < 3) return JS_FALSE;
+    std::string name  = js_to_string(ctx, argv[0]);
+    std::string store = js_to_string(ctx, argv[1]);
+    std::string index = js_to_string(ctx, argv[2]);
+    IdbDatabase* d = idb_db(st, name, true);
+    if(!d) return JS_FALSE;
+    sqlite3_stmt* stmt = nullptr;
+    if(sqlite3_prepare_v2(d->db, "DELETE FROM indexes WHERE store=?1 AND name=?2", -1, &stmt, nullptr) != SQLITE_OK)
+        return JS_FALSE;
+    sqlite3_bind_text(stmt, 1, store.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, index.c_str(), -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE ? JS_TRUE : JS_FALSE;
+}
+
 static JSValue idb_index_names_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     WebApiImpl* st = state_of(ctx);
@@ -701,6 +720,37 @@ static JSValue idb_count_c(JSContext* ctx, JSValueConst, int argc, JSValueConst*
 
 /* ---------------------------------------------------------------- Worker */
 
+/* Blob URL：Blob 内容存在主 JS 上下文，Worker 线程通过这张进程内表读取。
+   键是 blob:webglance/<序号>，revoke 时删除。 */
+static std::mutex g_blob_mutex;
+static std::unordered_map<std::string, std::pair<std::string, std::string>> g_blobs;
+static std::atomic<unsigned long long> g_blob_seq{1};
+
+static JSValue blob_create_url_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 1) return JS_NULL;
+    std::string text = js_to_string(ctx, argv[0]);
+    std::string type = argc > 1 ? js_to_string(ctx, argv[1]) : "";
+    unsigned long long id = g_blob_seq.fetch_add(1);
+    std::string url = "blob:webglance/" + std::to_string(id);
+    {
+        std::lock_guard<std::mutex> lock(g_blob_mutex);
+        g_blobs[url] = std::make_pair(text, type);
+    }
+    return JS_NewString(ctx, url.c_str());
+}
+
+static JSValue blob_revoke_url_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc > 0)
+    {
+        std::string url = js_to_string(ctx, argv[0]);
+        std::lock_guard<std::mutex> lock(g_blob_mutex);
+        g_blobs.erase(url);
+    }
+    return JS_UNDEFINED;
+}
+
 static bool worker_has_scheme(const std::string& s)
 {
     return s.compare(0, 7, "http://") == 0 || s.compare(0, 8, "https://") == 0 ||
@@ -825,6 +875,18 @@ static std::string worker_base64_decode(const std::string& in)
 
 static bool worker_read_url(const std::string& url, std::string* out, std::string* err)
 {
+    if(url.compare(0, 5, "blob:") == 0)
+    {
+        std::lock_guard<std::mutex> lock(g_blob_mutex);
+        auto it = g_blobs.find(url);
+        if(it == g_blobs.end())
+        {
+            if(err) *err = "Blob URL 不存在或已 revoke";
+            return false;
+        }
+        *out = it->second.first;
+        return true;
+    }
     if(url.compare(0, 5, "data:") == 0)
     {
         size_t comma = url.find(',');
@@ -908,12 +970,37 @@ static JSValue worker_post_c(JSContext* ctx, JSValueConst, int argc, JSValueCons
     return JS_UNDEFINED;
 }
 
+static void worker_dispatch(Worker* w, const char* type, const char* message)
+{
+    if(!w || !w->ctx) return;
+    JSContext* ctx    = w->ctx;
+    JSValue    global = JS_GetGlobalObject(ctx);
+    JSValue    fn     = JS_GetPropertyStr(ctx, global, "__miniWorkerDispatch");
+    JSValue    self   = JS_GetPropertyStr(ctx, global, "self");
+    if(JS_IsFunction(ctx, fn))
+    {
+        JSValue event = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, event, "type", JS_NewString(ctx, type));
+        JS_SetPropertyStr(ctx, event, "message", JS_NewString(ctx, message ? message : ""));
+        JSValue args[2] = {JS_NewString(ctx, type), event};
+        JSValue r = JS_Call(ctx, fn, self, 2, args);
+        JS_FreeValue(ctx, args[0]);
+        JS_FreeValue(ctx, event);
+        if(JS_IsException(r)) JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, r);
+    }
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, self);
+    JS_FreeValue(ctx, global);
+}
+
 static void worker_error(Worker* w, const char* message)
 {
     std::string msg = "{\"__workerError\":";
     msg += json_quote(message ? message : "worker error");
     msg += "}";
     worker_enqueue(w, msg);
+    worker_dispatch(w, "error", message ? message : "worker error");
 }
 
 static char* worker_module_normalize(JSContext* ctx, const char* base_name, const char* module_name, void* opaque)
@@ -925,6 +1012,17 @@ static char* worker_module_normalize(JSContext* ctx, const char* base_name, cons
     if(!out) return nullptr;
     std::memcpy(out, abs.c_str(), abs.size() + 1);
     return out;
+}
+
+static void worker_dynamic_import(JSContext* ctx, const char* base_name, const char* module_name,
+                                  JSValue token, JSValueConst attributes, void* opaque)
+{
+    (void) opaque;
+    JSValue promise = JS_LoadModule(ctx, base_name && *base_name ? base_name : "<worker>",
+                                    module_name ? module_name : "", attributes);
+    JSValue exception = JS_UNDEFINED;
+    if(JS_IsException(promise)) exception = JS_GetException(ctx);
+    JS_FinishDynamicImport(ctx, token, promise, exception);
 }
 
 static JSModuleDef* worker_module_load(JSContext* ctx, const char* module_name, void* opaque)
@@ -959,6 +1057,23 @@ static JSModuleDef* worker_module_load(JSContext* ctx, const char* module_name, 
     JS_FreeValue(ctx, val);
     if(w) w->modules[name] = m;
     return m;
+}
+
+static void worker_drain_jobs(Worker* w)
+{
+    if(!w || !w->rt) return;
+    int guard = 0;
+    while(guard++ < 1000)
+    {
+        JSContext* ctx = nullptr;
+        int        r   = JS_ExecutePendingJob(w->rt, &ctx);
+        if(r == 0) break;
+        if(r < 0)
+        {
+            if(ctx) JS_FreeValue(ctx, JS_GetException(ctx));
+            break;
+        }
+    }
 }
 
 static JSValue worker_import_scripts_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
@@ -1008,6 +1123,7 @@ static void worker_main(Worker* w, std::string code)
     }
     JS_SetContextOpaque(w->ctx, w);
     JS_SetModuleLoaderFunc(w->rt, worker_module_normalize, worker_module_load, w);
+    JS_SetDynamicImportFunc(w->rt, worker_dynamic_import, w);
 
     JSValue global = JS_GetGlobalObject(w->ctx);
     JSValue post   = JS_NewCFunction(w->ctx, worker_post_c, "postMessage", 1);
@@ -1033,10 +1149,10 @@ static void worker_main(Worker* w, std::string code)
     JS_SetPropertyStr(w->ctx, global, "console", console);
 
     static const char* kBootstrap =
-        "var __miniWorkerListeners = [];\n"
-        "function addEventListener(type, fn) { if (type === 'message' && typeof fn === 'function') __miniWorkerListeners.push(fn); }\n"
-        "function removeEventListener(type, fn) { if (type !== 'message') return; var i = __miniWorkerListeners.indexOf(fn); if (i >= 0) __miniWorkerListeners.splice(i, 1); }\n"
-        "function __miniWorkerDispatch(ev) { var list = __miniWorkerListeners.slice(); for (var i = 0; i < list.length; i++) list[i].call(self, ev); }\n"
+        "var __miniWorkerListeners = { message: [], error: [], messageerror: [] };\n"
+        "function addEventListener(type, fn) { var l = __miniWorkerListeners[type]; if (l && typeof fn === 'function' && l.indexOf(fn) < 0) l.push(fn); }\n"
+        "function removeEventListener(type, fn) { var l = __miniWorkerListeners[type]; if (!l) return; var i = l.indexOf(fn); if (i >= 0) l.splice(i, 1); }\n"
+        "function __miniWorkerDispatch(type, ev) { var l = (__miniWorkerListeners[type] || []).slice(); for (var i = 0; i < l.length; i++) l[i].call(self, ev); }\n"
         "self.addEventListener = addEventListener; self.removeEventListener = removeEventListener;\n";
     JSValue boot = JS_Eval(w->ctx, kBootstrap, std::strlen(kBootstrap), "<worker-bootstrap>", JS_EVAL_TYPE_GLOBAL);
     if(JS_IsException(boot))
@@ -1059,6 +1175,7 @@ static void worker_main(Worker* w, std::string code)
         w->failed = true;
     }
     JS_FreeValue(w->ctx, r);
+    worker_drain_jobs(w);
 
     {
         std::lock_guard<std::mutex> lock(w->mutex);
@@ -1113,7 +1230,9 @@ static void worker_main(Worker* w, std::string code)
         JSValue dispatch = JS_GetPropertyStr(ctx, global, "__miniWorkerDispatch");
         if(JS_IsFunction(ctx, dispatch))
         {
-            JSValue r = JS_Call(ctx, dispatch, self, 1, &event);
+            JSValue args[2] = {JS_NewString(ctx, "message"), event};
+            JSValue r = JS_Call(ctx, dispatch, self, 2, args);
+            JS_FreeValue(ctx, args[0]);
             if(JS_IsException(r))
             {
                 JSValue e = JS_GetException(ctx);
@@ -1128,6 +1247,7 @@ static void worker_main(Worker* w, std::string code)
         JS_FreeValue(ctx, self);
         JS_FreeValue(ctx, global);
         JS_FreeValue(ctx, event);
+        worker_drain_jobs(w);
     }
 
     if(w->ctx)
@@ -1324,14 +1444,33 @@ static const char* kWebApiJs = R"WEBGLANCE(
       const sign = key < 0 ? '-' : '+';
       return 'n:' + sign + String(Math.abs(key)).padStart(20, '0');
     }
+    if (key instanceof Date) return 'd:' + String(key.getTime());
     return 's:' + String(key);
   }
 
   function decodeKey(key) {
     if (typeof key !== 'string') return key;
     if (key.startsWith('n:')) return Number(key.slice(2));
+    if (key.startsWith('d:')) return new Date(Number(key.slice(2)));
     if (key.startsWith('s:')) return key.slice(2);
     return key;
+  }
+
+  function keyValue(obj, path) {
+    if (path === undefined || path === null || path === '') return undefined;
+    const parts = String(path).split('.');
+    let v = obj;
+    for (const p of parts) {
+      if (v === undefined || v === null) return undefined;
+      v = v[p];
+    }
+    return v;
+  }
+
+  function idbError(name, message) {
+    const e = new Error(message);
+    e.name = name;
+    return e;
   }
 
   class IDBRequest {
@@ -1516,7 +1655,7 @@ static const char* kWebApiJs = R"WEBGLANCE(
     _raw() {
       const out = [];
       for (const e of this.objectStore._entries()) {
-        const k = e.value && e.value[this.keyPath];
+        const k = keyValue(e.value, this.keyPath);
         if (k !== undefined) out.push({ key: k, primaryKey: e.key, value: e.value });
       }
       return out;
@@ -1584,7 +1723,10 @@ static const char* kWebApiJs = R"WEBGLANCE(
       const req = new IDBRequest();
       this._begin();
       later(() => {
-        try { req._success(fn()); }
+        try {
+          if (this.transaction && this.transaction._aborted) throw idbError('AbortError', '事务已中止');
+          req._success(fn());
+        }
         catch (e) { req._error(e); }
         finally { this._end(); }
       });
@@ -1609,6 +1751,30 @@ static const char* kWebApiJs = R"WEBGLANCE(
       const vals = JSON.parse(__miniIdbGetAll(this.db.name, this.name, -1));
       return keys.map((key, i) => ({ key: key, value: vals[i] }));
     }
+    _indexes() {
+      const out = [];
+      for (const n of this._indexNames) {
+        try {
+          const s = __miniIdbIndexMeta(this.db.name, this.name, n);
+          if (s) out.push(JSON.parse(s));
+        } catch (e) {}
+      }
+      return out;
+    }
+    _checkUnique(key, value) {
+      const entries = this._entries();
+      for (const meta of this._indexes()) {
+        if (!meta.unique) continue;
+        const ik = keyValue(value, meta.keyPath);
+        if (ik === undefined) continue;
+        for (const e of entries) {
+          if (compareKeys(e.key, key) === 0) continue;
+          const other = keyValue(e.value, meta.keyPath);
+          if (other !== undefined && compareKeys(other, ik) === 0)
+            throw idbError('ConstraintError', '唯一索引冲突: ' + meta.keyPath);
+        }
+      }
+    }
     _match(query, direction) {
       let out = this._entries().filter((e) => matchQuery(query)(e.key));
       out.sort((a, b) => compareKeys(a.key, b.key));
@@ -1617,13 +1783,15 @@ static const char* kWebApiJs = R"WEBGLANCE(
     }
     _write(value, key, add) {
       let k = key;
-      if (k === undefined && this.keyPath) k = value && value[this.keyPath];
+      if (k === undefined && this.keyPath) k = keyValue(value, this.keyPath);
       const enc = encodeKey(k);
       const json = value === undefined ? 'null' : JSON.stringify(value);
       const req = new IDBRequest();
       this._begin();
       later(() => {
         try {
+          if (this.transaction && this.transaction._aborted) throw idbError('AbortError', '事务已中止');
+          this._checkUnique(k, value);
           const out = add
             ? __miniIdbAdd(this.db.name, this.name, enc, json)
             : __miniIdbPut(this.db.name, this.name, enc, json);
@@ -1667,10 +1835,25 @@ static const char* kWebApiJs = R"WEBGLANCE(
     openKeyCursor(query, direction) { return this.openCursor(query, direction); }
     createIndex(name, keyPath, options) {
       const opts = options || {};
+      if (opts.unique) {
+        const seen = [];
+        for (const e of this._entries()) {
+          const k = keyValue(e.value, String(keyPath));
+          if (k === undefined) continue;
+          if (seen.some((x) => compareKeys(x, k) === 0))
+            throw idbError('ConstraintError', '现有数据违反唯一索引: ' + name);
+          seen.push(k);
+        }
+      }
       const ok = __miniIdbCreateIndex(this.db.name, this.name, String(name), String(keyPath), opts.unique ? 1 : 0);
       if (!ok) throw new Error('index 已存在或创建失败: ' + name);
       if (this._indexNames.indexOf(String(name)) < 0) this._indexNames.push(String(name));
       return new IDBIndex(this, String(name), String(keyPath), !!opts.unique);
+    }
+    deleteIndex(name) {
+      if (!__miniIdbDeleteIndex(this.db.name, this.name, String(name))) throw new Error('index 不存在: ' + name);
+      const i = this._indexNames.indexOf(String(name));
+      if (i >= 0) this._indexNames.splice(i, 1);
     }
     index(name) {
       const s = __miniIdbIndexMeta(this.db.name, this.name, String(name));
@@ -1691,22 +1874,27 @@ static const char* kWebApiJs = R"WEBGLANCE(
       this._names = names;
       this._pending = 0;
       this._done = false;
+      this._aborted = false;
       this._listeners = {};
     }
     addEventListener(t, f) { addEventListener.call(this, t, f); }
     removeEventListener(t, f) { removeEventListener.call(this, t, f); }
-    _begin() { this._pending++; }
+    _begin() {
+      if (this._aborted) throw idbError('AbortError', '事务已中止');
+      this._pending++;
+    }
     _end() {
       this._pending--;
       if (this._pending <= 0) {
         this._pending = 0;
-        if (!this._done) {
+        if (!this._done && !this._aborted) {
           this._done = true;
           later(() => fire(this, this.oncomplete, { type: 'complete', target: this }));
         }
       }
     }
     objectStore(name) {
+      if (this._aborted) throw idbError('TransactionInactiveError', '事务已中止');
       if (this._names.indexOf(name) < 0) throw new Error('store 不在事务范围内: ' + name);
       let meta = null;
       try {
@@ -1717,7 +1905,13 @@ static const char* kWebApiJs = R"WEBGLANCE(
                                 meta ? meta.keyPath : '',
                                 meta ? !!meta.autoIncrement : false);
     }
-    abort() { this._done = true; fire(this, this.onabort, { type: 'abort', target: this }); }
+    abort() {
+      if (this._done) return;
+      this._aborted = true;
+      this._done = true;
+      this._pending = 0;
+      fire(this, this.onabort, { type: 'abort', target: this });
+    }
   }
 
   class IDBDatabase {
@@ -1784,8 +1978,7 @@ static const char* kWebApiJs = R"WEBGLANCE(
       return req;
     },
     cmp(a, b) {
-      if (a === b) return 0;
-      return a < b ? -1 : 1;
+      return compareKeys(a, b);
     }
   };
 
@@ -1866,6 +2059,21 @@ static const char* kWebApiJs = R"WEBGLANCE(
   G.webkitAudioContext = AudioContext;
 
   const workerSlots = [];
+  function dispatchWorker(w, type, event) {
+    event.type = type;
+    const h = w['on' + type];
+    if (typeof h === 'function') {
+      try { h.call(w, event); } catch (e) { if (typeof console !== 'undefined' && console.error) console.error('Worker ' + type + ' 回调异常:', e); }
+    }
+    const list = w._listeners[type];
+    if (list) {
+      for (const fn of list.slice()) {
+        try { fn.call(w, event); }
+        catch (e) { if (typeof console !== 'undefined' && console.error) console.error('Worker ' + type + ' 监听器异常:', e); }
+      }
+    }
+  }
+
   class Worker {
     constructor(url, options) {
       let abs = String(url);
@@ -1880,11 +2088,26 @@ static const char* kWebApiJs = R"WEBGLANCE(
       if (this._id < 0) throw new Error('Worker 创建失败');
       this.onmessage = null;
       this.onerror = null;
+      this.onmessageerror = null;
+      this._listeners = { message: [], error: [], messageerror: [] };
       workerSlots.push(this);
+    }
+    addEventListener(type, fn) {
+      const list = this._listeners[type];
+      if (list && typeof fn === 'function' && list.indexOf(fn) < 0) list.push(fn);
+    }
+    removeEventListener(type, fn) {
+      const list = this._listeners[type];
+      if (!list) return;
+      const i = list.indexOf(fn);
+      if (i >= 0) list.splice(i, 1);
     }
     postMessage(data) {
       if (this._id < 0) return;
-      __miniWorkerPost(this._id, JSON.stringify(data === undefined ? null : data));
+      let text;
+      try { text = JSON.stringify(data === undefined ? null : data); }
+      catch (e) { dispatchWorker(this, 'messageerror', { message: String(e), error: e }); return; }
+      __miniWorkerPost(this._id, text);
     }
     terminate() {
       if (this._id < 0) return;
@@ -1901,11 +2124,14 @@ static const char* kWebApiJs = R"WEBGLANCE(
       while ((msg = __miniWorkerPoll(w._id)) !== null) {
         let data;
         try { data = JSON.parse(msg); }
-        catch (e) { if (typeof w.onerror === 'function') w.onerror({ message: String(e) }); continue; }
+        catch (e) {
+          dispatchWorker(w, 'messageerror', { message: String(e), error: e });
+          continue;
+        }
         if (data && data.__workerError) {
-          if (typeof w.onerror === 'function') w.onerror({ message: data.__workerError });
-        } else if (typeof w.onmessage === 'function') {
-          w.onmessage({ data: data });
+          dispatchWorker(w, 'error', { message: data.__workerError, error: new Error(data.__workerError) });
+        } else {
+          dispatchWorker(w, 'message', { data: data });
         }
       }
     }
@@ -1940,6 +2166,8 @@ int web_api_install(JSContext* ctx, const mini_ele::js_host* host)
                       JS_NewCFunction(ctx, idb_store_meta_c, "__miniIdbStoreMeta", 2));
     JS_SetPropertyStr(ctx, global, "__miniIdbCreateIndex",
                       JS_NewCFunction(ctx, idb_create_index_c, "__miniIdbCreateIndex", 5));
+    JS_SetPropertyStr(ctx, global, "__miniIdbDeleteIndex",
+                      JS_NewCFunction(ctx, idb_delete_index_c, "__miniIdbDeleteIndex", 3));
     JS_SetPropertyStr(ctx, global, "__miniIdbIndexNames",
                       JS_NewCFunction(ctx, idb_index_names_c, "__miniIdbIndexNames", 2));
     JS_SetPropertyStr(ctx, global, "__miniIdbIndexMeta",
@@ -1955,6 +2183,10 @@ int web_api_install(JSContext* ctx, const mini_ele::js_host* host)
 
     JS_SetPropertyStr(ctx, global, "__miniWorkerCreate",
                       JS_NewCFunction(ctx, worker_create_c, "__miniWorkerCreate", 2));
+    JS_SetPropertyStr(ctx, global, "__miniBlobCreateURL",
+                      JS_NewCFunction(ctx, blob_create_url_c, "__miniBlobCreateURL", 2));
+    JS_SetPropertyStr(ctx, global, "__miniBlobRevokeURL",
+                      JS_NewCFunction(ctx, blob_revoke_url_c, "__miniBlobRevokeURL", 1));
     JS_SetPropertyStr(ctx, global, "__miniWorkerPost",
                       JS_NewCFunction(ctx, worker_post_message_c, "__miniWorkerPost", 2));
     JS_SetPropertyStr(ctx, global, "__miniWorkerPoll",

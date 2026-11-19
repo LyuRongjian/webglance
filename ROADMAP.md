@@ -259,4 +259,29 @@
 - 事件：注入轻量 `addEventListener`/`removeEventListener`/`__miniWorkerDispatch`，C 侧在 `onmessage` 之后派发监听器；`event` 带 `data` 与 `type:'message'`，`this` 指向 `self`。另补 `self.close()` / 全局 `close()` 置停止位。
 - 冒烟页新增 `worker-importscripts`（外部脚本 + `importScripts` + `addEventListener`）与 `worker-module`（模块静态 import），离屏结果 `PASS` 且退出码 0；`--selftest-js` 仍全通过。
 
-边界：仍未支持 Blob URL、嵌套 Worker、SharedWorker、`postMessage` 的 transferable/结构化克隆（只走 JSON）；`importScripts` 与模块 loader 是同步读取，HTTP 会阻塞 Worker 线程；动态 `import()` 未单独验证。
+边界：仍未支持嵌套 Worker、SharedWorker、`postMessage` 的 transferable/结构化克隆（只走 JSON）；`importScripts` 与模块 loader 是同步读取，HTTP 会阻塞 Worker 线程。
+
+## 阶段 19：Worker 收口（阶段 60）
+
+- `blob:` Worker：`URL.createObjectURL(blob)` 在 C 侧登记文本内容，`Worker` 读取时按 URL 取回；`revokeObjectURL` 删除登记。
+- 动态 `import()`：给 Worker runtime 装 `JS_SetDynamicImportFunc`，走 `JS_LoadModule` + `JS_FinishDynamicImport`；Worker 消息循环与启动阶段增加 `JS_ExecutePendingJob` 泵，异步 import 的 promise 能落地。
+- 主线程 `Worker` 增加 `addEventListener`/`removeEventListener`、`onerror`/`onmessageerror`；worker 内 `addEventListener('error')` 也能收到脚本异常。
+- 冒烟新增 `worker-blob`、`worker-dynamic-import`、`worker-error-event`、`worker-close`/`worker-close-after`；HTTP Worker 与 HTTP 模块用 `tests/worker_http.html` + `tests/worker_http_server.py` 单独验证。
+
+边界：仍不做 Blob 二进制分片、nested Worker、SharedWorker、transferable；`blob:` 只适合文本脚本。
+
+## 阶段 20：IndexedDB 约束与事务收口（阶段 60）
+
+- `createIndex(..., {unique:true})` 创建前扫描现有记录，冲突直接抛 `ConstraintError`；`put`/`add` 写入前按唯一索引校验，更新同一主键不误判。
+- `deleteIndex(name)` 落地并同步 `indexNames`；索引 keyPath 支持点号路径。
+- 显式 `Date` 键使用 `d:<ms>` 编码，`getAll(IDBKeyRange.only(date))` 可命中；`indexedDB.cmp` 改用与游标一致的键比较。
+- `transaction.abort()` 置中止位，后续排队请求以 `AbortError` 失败，不再写库；`onabort` 触发，`oncomplete` 不再触发。
+
+边界：仍没有 SQLite 事务级回滚，已写记录不会撤回；索引仍是扫描模拟，不是 SQL 真索引；`multiEntry` 恒 false。
+
+## 阶段 21：弹窗 WindowProxy 收口（阶段 60）
+
+- `window.open` 改用 `mini_ele_spawn_window_tracked`，保留子进程句柄；WindowProxy 的 `closed` 改为查进程状态，`close()` 真正结束子进程，`focus()` 按 PID 找窗口并置前。
+- `about:blank` 仍只返回内存代理，不额外拉进程。
+
+边界：跨进程 `opener`、父子 `postMessage` 仍未接；`position: sticky` 与 sandbox 的 `allow-forms`/`allow-top-navigation`/`allow-modals` 行为仍缺原生表单/弹窗/跨文档导航支撑。

@@ -1,0 +1,13 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>popup tracked</title></head>
+<body><div id="out">pending</div>
+<script>
+var out = document.getElementById('out');
+var w = window.open('data:text/html,<title>popup</title><p>popup</p>', '_blank', 'width=320,height=240');
+var a = !!w && w.closed === false;
+if (w) w.close();
+setTimeout(function () {
+  var b = !!w && w.closed === true;
+  out.textContent = (a && b ? 'PASS ' : 'FAIL ') + 'open=' + a + '|closed=' + b;
+}, 400);
+</script></body></html>

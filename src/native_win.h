@@ -35,6 +35,10 @@ int  mini_ele_window_op(const char *op, int a, int b, const char *text);
 
 /* 多窗口：每个子窗口是独立进程（见 ARCHITECTURE §8.73）。返回 1 表示进程已拉起。 */
 int mini_ele_spawn_window(const char *url, int width, int height);
+int mini_ele_spawn_window_tracked(const char *url, int width, int height);
+int mini_ele_popup_alive(int id);
+int mini_ele_popup_close(int id);
+int mini_ele_popup_focus(int id);
 int mini_ele_spawn_command_preview(const char *url, int width, int height, char *out, int cap);
 
 #ifdef __cplusplus

@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>worker http smoke</title></head>
+<body>
+<div id="out">pending</div>
+<script>
+var results = [];
+var expected = 2;
+function check(name, ok, detail) {
+  results.push(name + '=' + (ok ? 'ok' : 'FAIL:' + detail));
+  document.getElementById('out').textContent = (results.length === expected && results.every(function (x) { return x.indexOf('=ok') > 0; }) ? 'PASS ' : 'WAIT ') + results.join('|');
+}
+function fail(name, detail) { check(name, false, detail); }
+try {
+  var w = new Worker('http://127.0.0.1:8124/worker_http.js');
+  w.onerror = function (e) { fail('worker-http', e.message || 'error'); };
+  w.onmessage = function (e) { check('worker-http', e.data.http === 16, JSON.stringify(e.data)); };
+  w.postMessage({ n: 5 });
+} catch (e) { fail('worker-http', e.message); }
+try {
+  var m = new Worker('http://127.0.0.1:8124/worker_mod.js', { type: 'module' });
+  m.onerror = function (e) { fail('worker-http-module', e.message || 'error'); };
+  m.onmessage = function (e) { check('worker-http-module', e.data.mod === 14, JSON.stringify(e.data)); };
+  m.postMessage({ n: 7 });
+} catch (e) { fail('worker-http-module', e.message); }
+setTimeout(function () {
+  if (results.length < expected) {
+    results.push('timeout');
+    document.getElementById('out').textContent = 'FAIL ' + results.join('|');
+  }
+}, 1200);
+</script>
+</body>
+</html>

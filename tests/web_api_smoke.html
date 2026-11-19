@@ -114,6 +114,57 @@ try {
   };
 } catch (e) { check('idb-idx-throw', false, e.message); }
 
+/* ---- IndexedDB：唯一索引 / Date 键 / deleteIndex / abort ---- */
+try {
+  const metaName = 'webapi_smoke_meta_' + Date.now();
+  const req = indexedDB.open(metaName, 1);
+  req.onupgradeneeded = () => {
+    const s = req.result.createObjectStore('uniq', { keyPath: 'id' });
+    s.createIndex('code', 'code', { unique: true });
+    req.result.createObjectStore('dates');
+  };
+  req.onerror = () => check('idb-meta-open', false);
+  req.onsuccess = () => {
+    const db = req.result;
+    const tx = db.transaction('uniq', 'readwrite');
+    tx.objectStore('uniq').put({ id: 1, code: 'x' });
+    tx.oncomplete = () => {
+      const tx2 = db.transaction('uniq', 'readwrite');
+      const bad = tx2.objectStore('uniq').add({ id: 2, code: 'x' });
+      bad.onsuccess = () => check('idb-unique', false, 'accepted duplicate');
+      bad.onerror = () => check('idb-unique', bad.error && bad.error.name === 'ConstraintError', bad.error && bad.error.name);
+      tx2.oncomplete = () => {
+        const tx3 = db.transaction('uniq', 'readwrite');
+        tx3.objectStore('uniq').put({ id: 1, code: 'x' }).onsuccess =
+          () => check('idb-unique-update', true);
+        tx3.objectStore('uniq').deleteIndex('code');
+        check('idb-index-delete', tx3.objectStore('uniq').indexNames.length === 0);
+        tx3.oncomplete = () => {
+          const tx4 = db.transaction('dates', 'readwrite');
+          const d = new Date(1700000000000);
+          tx4.objectStore('dates').put({ tag: 'd' }, d).onsuccess =
+            () => check('idb-date-put', true);
+          tx4.oncomplete = () => {
+            const ro = db.transaction('dates').objectStore('dates');
+            ro.getAll(IDBKeyRange.only(new Date(1700000000000))).onsuccess = (e) =>
+              check('idb-date-range', e.target.result.length === 1 && e.target.result[0].tag === 'd',
+                    JSON.stringify(e.target.result));
+            const ta = db.transaction('dates', 'readwrite');
+            let aborted = false;
+            ta.onabort = () => { aborted = true; };
+            ta.objectStore('dates').put({ tag: 'aborted' }, new Date(1800000000000));
+            ta.abort();
+            setTimeout(() => {
+              const raw = __miniIdbGet(metaName, 'dates', 'd:1800000000000');
+              check('idb-abort', aborted && raw === null, 'aborted=' + aborted + ' raw=' + raw);
+            }, 150);
+          };
+        };
+      };
+    };
+  };
+} catch (e) { check('idb-meta-throw', false, e.message); }
+
 /* ---- Worker：data: URL + postMessage/onmessage ---- */
 try {
   const code = 'onmessage = function(e) { self.postMessage({ pong: e.data.n + 1 }); };';
@@ -136,6 +187,38 @@ try {
   w.onmessage = (e) => check('worker-module', e.data.result === 21, JSON.stringify(e.data));
   w.postMessage({ n: 7 });
 } catch (e) { check('worker-module', false, e.message); }
+try {
+  const b = new Blob(['self.onmessage = function (e) { postMessage({ blob: e.data.n * 2 }); };'],
+                     { type: 'text/javascript' });
+  const url = URL.createObjectURL(b);
+  const w = new Worker(url);
+  w.onerror = (e) => check('worker-blob', false, 'error:' + e.message);
+  w.onmessage = (e) => { check('worker-blob', e.data.blob === 24, JSON.stringify(e.data)); URL.revokeObjectURL(url); };
+  w.postMessage({ n: 12 });
+} catch (e) { check('worker-blob', false, e.message); }
+try {
+  const w = new Worker('worker_dynamic.js');
+  w.onerror = (e) => check('worker-dynamic-import', false, 'error:' + e.message);
+  w.onmessage = (e) => check('worker-dynamic-import', e.data.result === 15 && e.data.dynamic === true, JSON.stringify(e.data));
+  w.postMessage({ n: 5 });
+} catch (e) { check('worker-dynamic-import', false, e.message); }
+try {
+  const w = new Worker('worker_throw.js');
+  let got = false;
+  w.addEventListener('error', (e) => { got = true; check('worker-error-event', /worker boom/.test(e.message || ''), e.message); });
+  setTimeout(() => { if (!got) check('worker-error-event', false, 'no error event'); }, 300);
+} catch (e) { check('worker-error-event', false, e.message); }
+try {
+  const w = new Worker('worker_close.js');
+  let n = 0;
+  w.onmessage = (e) => {
+    n++;
+    check('worker-close', e.data.closed === 3 && n === 1, JSON.stringify(e.data));
+    w.postMessage({ n: 99 });
+    setTimeout(() => check('worker-close-after', n === 1, 'n=' + n), 250);
+  };
+  w.postMessage({ n: 3 });
+} catch (e) { check('worker-close', false, e.message); }
 
 /* ---- WebAudio：AudioContext / OscillatorNode / GainNode 常用路径 ---- */
 try {

@@ -500,3 +500,91 @@ int mini_ele_spawn_window(const char *url, int width, int height)
     spawned++;
     return 1;
 }
+
+/* 阶段60：window.open 的 WindowProxy 需要知道子进程是否还活着。
+ * 保留 8 个句柄，id 从 1 开始；closed/close/focus 都按这个表查。 */
+#define WG_POPUP_MAX 8
+static HANDLE g_popup_proc[WG_POPUP_MAX];
+static DWORD  g_popup_pid[WG_POPUP_MAX];
+static int    g_popup_count = 0;
+
+int mini_ele_spawn_window_tracked(const char *url, int width, int height)
+{
+    if(g_popup_count >= WG_POPUP_MAX) return 0;
+    wchar_t cmd[8192];
+    if(!build_spawn_command(url, width, height, cmd, 8192)) return 0;
+
+    STARTUPINFOW        si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof si);
+    si.cb = sizeof si;
+    ZeroMemory(&pi, sizeof pi);
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, FALSE,
+                             CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT,
+                             NULL, NULL, &si, &pi);
+    if(!ok) return 0;
+    CloseHandle(pi.hThread);
+    g_popup_proc[g_popup_count] = pi.hProcess;
+    g_popup_pid[g_popup_count]  = pi.dwProcessId;
+    g_popup_count++;
+    return g_popup_count; /* 1-based */
+}
+
+int mini_ele_popup_alive(int id)
+{
+    if(id < 1 || id > g_popup_count) return 0;
+    HANDLE h = g_popup_proc[id - 1];
+    if(!h) return 0;
+    DWORD code = 0;
+    if(!GetExitCodeProcess(h, &code)) return 0;
+    if(code != STILL_ACTIVE)
+    {
+        CloseHandle(h);
+        g_popup_proc[id - 1] = NULL;
+        return 0;
+    }
+    return 1;
+}
+
+int mini_ele_popup_close(int id)
+{
+    if(id < 1 || id > g_popup_count) return 0;
+    HANDLE h = g_popup_proc[id - 1];
+    if(!h) return 0;
+    if(mini_ele_popup_alive(id))
+    {
+        TerminateProcess(h, 0);
+        WaitForSingleObject(h, 500);
+        CloseHandle(h);
+        g_popup_proc[id - 1] = NULL;
+    }
+    return 1;
+}
+
+static DWORD g_focus_pid = 0;
+static HWND  g_focus_hwnd = NULL;
+
+static BOOL CALLBACK focus_enum_proc(HWND hwnd, LPARAM lparam)
+{
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if(pid == g_focus_pid && IsWindowVisible(hwnd))
+    {
+        g_focus_hwnd = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+int mini_ele_popup_focus(int id)
+{
+    if(id < 1 || id > g_popup_count) return 0;
+    if(!mini_ele_popup_alive(id)) return 0;
+    g_focus_pid  = g_popup_pid[id - 1];
+    g_focus_hwnd = NULL;
+    EnumWindows(focus_enum_proc, 0);
+    if(!g_focus_hwnd) return 0;
+    ShowWindow(g_focus_hwnd, SW_RESTORE);
+    SetForegroundWindow(g_focus_hwnd);
+    return 1;
+}
