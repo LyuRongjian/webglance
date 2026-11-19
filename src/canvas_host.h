@@ -58,6 +58,7 @@ void          canvas_attach_webgl(canvas_entry *e, webgl_ctx *gl);
 
 int  canvas_width(const canvas_entry *e);
 int  canvas_height(const canvas_entry *e);
+int  canvas_resize(canvas_entry *e, int width, int height);
 void canvas_touch(canvas_entry *e); /* 内容变了：渲染侧下一次取像素会重新拷 */
 
 /* 取像素（RGBA8）。第一次调用会分配缓冲、从 canvas_ity 拷出来；version 没变就复用。

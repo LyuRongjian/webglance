@@ -24,8 +24,11 @@ struct webgl_ctx;
 
 webgl_ctx *webgl_create(canvas_entry *owner, int width, int height);
 void       webgl_destroy(webgl_ctx *gl);
+void       webgl_set_webgl2(webgl_ctx *gl, int enabled);
+int        webgl_is_webgl2(const webgl_ctx *gl);
 int        webgl_width(const webgl_ctx *gl);
 int        webgl_height(const webgl_ctx *gl);
+int        webgl_resize(webgl_ctx *gl, int width, int height);
 void       webgl_touch(webgl_ctx *gl);
 int        webgl_version(const webgl_ctx *gl);
 
@@ -94,6 +97,32 @@ void webgl_uniform1i(webgl_ctx *gl, unsigned program, int location, int v);
 void webgl_draw_arrays(webgl_ctx *gl, unsigned mode, int first, int count);
 void webgl_draw_elements(webgl_ctx *gl, unsigned mode, int count, unsigned type, size_t offset);
 
+/* --- 阶段67：WebGL2 Lite --- */
+unsigned webgl_create_vertex_array(webgl_ctx *gl);
+void     webgl_bind_vertex_array(webgl_ctx *gl, unsigned array);
+void     webgl_delete_vertex_array(webgl_ctx *gl, unsigned array);
+int      webgl_is_vertex_array(webgl_ctx *gl, unsigned array);
+void     webgl_vertex_attrib_divisor(webgl_ctx *gl, unsigned index, unsigned divisor);
+void     webgl_draw_arrays_instanced(webgl_ctx *gl, unsigned mode, int first, int count, int instances);
+void     webgl_draw_elements_instanced(webgl_ctx *gl, unsigned mode, int count, unsigned type,
+                                       size_t offset, int instances);
+void     webgl_draw_buffers(webgl_ctx *gl, int count, const unsigned *bufs);
+void     webgl_read_buffer(webgl_ctx *gl, unsigned mode);
+
+unsigned webgl_create_renderbuffer(webgl_ctx *gl);
+void     webgl_bind_renderbuffer(webgl_ctx *gl, unsigned target, unsigned renderbuffer);
+void     webgl_delete_renderbuffer(webgl_ctx *gl, unsigned renderbuffer);
+void     webgl_renderbuffer_storage(webgl_ctx *gl, unsigned target, unsigned internal_format, int w, int h);
+void     webgl_framebuffer_renderbuffer(webgl_ctx *gl, unsigned target, unsigned attachment,
+                                        unsigned renderbuffer_target, unsigned renderbuffer);
+
+void     webgl_blit_framebuffer(webgl_ctx *gl, int sx0, int sy0, int sx1, int sy1,
+                                int dx0, int dy0, int dx1, int dy1, unsigned mask, unsigned filter);
+void     webgl_clear_buffer_fv(webgl_ctx *gl, unsigned buffer, int drawbuffer, const float *v);
+void     webgl_clear_buffer_iv(webgl_ctx *gl, unsigned buffer, int drawbuffer, const int *v);
+void     webgl_clear_buffer_uiv(webgl_ctx *gl, unsigned buffer, int drawbuffer, const unsigned *v);
+void     webgl_clear_buffer_fi(webgl_ctx *gl, unsigned buffer, int drawbuffer, float depth, int stencil);
+
 /* --- 状态 --- */
 void webgl_viewport(webgl_ctx *gl, int x, int y, int w, int h);
 void webgl_clear_color(webgl_ctx *gl, float r, float g, float b, float a);
@@ -105,12 +134,17 @@ void webgl_blend_func_separate(webgl_ctx *gl, unsigned src_rgb, unsigned dst_rgb
 void webgl_blend_equation(webgl_ctx *gl, unsigned mode);
 void webgl_blend_equation_separate(webgl_ctx *gl, unsigned mode_rgb, unsigned mode_alpha);
 void webgl_clear_depth(webgl_ctx *gl, float depth);
+void webgl_clear_stencil(webgl_ctx *gl, int value);
+void webgl_stencil_mask(webgl_ctx *gl, unsigned mask);
+void webgl_stencil_func(webgl_ctx *gl, unsigned func, int ref, unsigned mask);
+void webgl_stencil_op(webgl_ctx *gl, unsigned sfail, unsigned dpfail, unsigned dppass);
 void webgl_depth_range(webgl_ctx *gl, float near_val, float far_val);
 void webgl_cull_face(webgl_ctx *gl, unsigned mode);
 void webgl_front_face(webgl_ctx *gl, unsigned mode);
 void webgl_color_mask(webgl_ctx *gl, int r, int g, int b, int a);
 void webgl_depth_mask(webgl_ctx *gl, int flag);
 void webgl_line_width(webgl_ctx *gl, float width);
+void webgl_polygon_offset(webgl_ctx *gl, float factor, float units);
 void webgl_scissor(webgl_ctx *gl, int x, int y, int w, int h);
 void webgl_pixel_storei(webgl_ctx *gl, unsigned pname, int value);
 unsigned webgl_get_error(webgl_ctx *gl);
@@ -131,6 +165,16 @@ void webgl_tex_sub_image2d_canvas(webgl_ctx *gl, unsigned target, int level, int
                                   const unsigned char *rgba);
 void webgl_tex_parameteri(webgl_ctx *gl, unsigned target, unsigned pname, int value);
 void webgl_generate_mipmap(webgl_ctx *gl, unsigned target);
+
+/* --- 阶段67：WebGL2 纹理/缓冲 --- */
+void webgl_tex_storage2d(webgl_ctx *gl, unsigned target, int levels, unsigned internal_format, int w, int h);
+void webgl_tex_storage3d(webgl_ctx *gl, unsigned target, int levels, unsigned internal_format,
+                         int w, int h, int d);
+void webgl_tex_image3d(webgl_ctx *gl, unsigned target, int level, unsigned internal_format,
+                       int w, int h, int d, int border, unsigned format, unsigned type, const void *data);
+void webgl_tex_sub_image3d(webgl_ctx *gl, unsigned target, int level, int x, int y, int z,
+                           int w, int h, int d, unsigned format, unsigned type, const void *data);
+int  webgl_get_buffer_sub_data(webgl_ctx *gl, unsigned target, size_t offset, void *out, size_t bytes);
 
 } /* namespace mini_ele */
 

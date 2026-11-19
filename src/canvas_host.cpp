@@ -162,6 +162,37 @@ void canvas_attach_webgl(canvas_entry *e, webgl_ctx *gl)
     e->gl = gl;
 }
 
+int canvas_resize(canvas_entry *e, int width, int height)
+{
+    if(!e) return 0;
+    if(width < 1) width = 1;
+    if(height < 1) height = 1;
+    if(width > 32768 || height > 32768)
+    {
+        std::fprintf(stderr, "[canvas] 尺寸 %dx%d 超出上限（1..32768）\n", width, height);
+        return 0;
+    }
+    if(e->w == width && e->h == height) return 1;
+
+    if(e->gl)
+    {
+        if(!webgl_resize(e->gl, width, height)) return 0;
+    }
+    else
+    {
+        canvas_ity::canvas *cv = new canvas_ity::canvas(width, height);
+        if(!cv) return 0;
+        delete e->cv;
+        e->cv = cv;
+    }
+
+    e->w = width;
+    e->h = height;
+    e->read_version = -1;
+    ++e->version;
+    return 1;
+}
+
 void canvas_forget_document(lxb_html_document_t *doc)
 {
     if(!doc) return;

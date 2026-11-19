@@ -49,6 +49,7 @@ struct shader_obj
 struct buffer_obj
 {
     unsigned gl_id = 0;
+    std::vector<unsigned char> data; /* WebGL2 getBufferSubData 的 CPU 副本 */
 };
 
 struct texture_obj
@@ -479,6 +480,11 @@ struct webgl_ctx
     unsigned bound_element_buffer = 0;
     unsigned bound_framebuffer = 0;
     unsigned bound_framebuffer_id = 0;
+    unsigned bound_vertex_array = 0;
+    unsigned bound_renderbuffer = 0;
+    bool     webgl2 = false;
+    std::unordered_map<unsigned, GLuint> vertex_arrays;
+    std::unordered_map<unsigned, GLuint> renderbuffers;
     unsigned bound_textures[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     unsigned bound_texture_keys[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     int      active_unit = 0;
@@ -526,7 +532,28 @@ static GLenum pgl_target(unsigned v)
         case 0x8893: return GL_ELEMENT_ARRAY_BUFFER;
         case 0x0DE1: return GL_TEXTURE_2D;
         case 0x8513: return GL_TEXTURE_CUBE_MAP;
+        case 0x8515: return GL_TEXTURE_CUBE_MAP_POSITIVE_X;
+        case 0x8516: return GL_TEXTURE_CUBE_MAP_NEGATIVE_X;
+        case 0x8517: return GL_TEXTURE_CUBE_MAP_POSITIVE_Y;
+        case 0x8518: return GL_TEXTURE_CUBE_MAP_NEGATIVE_Y;
+        case 0x8519: return GL_TEXTURE_CUBE_MAP_POSITIVE_Z;
+        case 0x851A: return GL_TEXTURE_CUBE_MAP_NEGATIVE_Z;
+        case 0x806F: return GL_TEXTURE_3D;
+        case 0x8C1A: return GL_TEXTURE_2D_ARRAY;
         case 0x8D40: return GL_FRAMEBUFFER;
+        case 0x8CA8: return GL_READ_FRAMEBUFFER;
+        case 0x8CA9: return GL_DRAW_FRAMEBUFFER;
+        case 0x8D41: return GL_RENDERBUFFER;
+        default: return (GLenum) v;
+    }
+}
+
+static GLenum pgl_filter(unsigned v)
+{
+    switch(v)
+    {
+        case 0x2600: return GL_NEAREST;
+        case 0x2601: return GL_LINEAR;
         default: return (GLenum) v;
     }
 }
@@ -571,6 +598,66 @@ static GLenum pgl_format(unsigned v)
     }
 }
 
+/* WebGL2 的 sized internalformat -> PortableGL 的内部格式。
+ * 只映射 PGL 真正有存储路径的几种；其余原样交给 PGL，让它在 getError 里报出来。 */
+static GLenum pgl_internal_format(unsigned v)
+{
+    switch(v)
+    {
+        case 0x8051: return GL_RGB;       /* RGB8 */
+        case 0x8058: return GL_RGBA;      /* RGBA8 */
+        case 0x8814: return GL_RGBA32F;   /* RGBA32F */
+        case 0x881A: return GL_RGBA16F;   /* RGBA16F */
+        case 0x8C41: return GL_SRGB8;     /* SRGB8 */
+        case 0x8C43: return GL_SRGB8_ALPHA8;
+        default: return pgl_format(v);
+    }
+}
+
+static GLenum pgl_color_attachment(unsigned v)
+{
+    if(v == 0) return GL_NONE;
+    if(v >= 0x8CE0 && v <= 0x8CE3)
+        return (GLenum) (GL_COLOR_ATTACHMENT0 + (GLint) (v - 0x8CE0));
+    return (GLenum) v;
+}
+
+static GLenum pgl_framebuffer_attachment(unsigned v)
+{
+    switch(v)
+    {
+        case 0x8D00: return GL_DEPTH_ATTACHMENT;
+        case 0x8D20: return GL_STENCIL_ATTACHMENT;
+        case 0x821A: return GL_DEPTH_STENCIL_ATTACHMENT;
+        default: return pgl_color_attachment(v);
+    }
+}
+
+static GLenum pgl_renderbuffer_format(unsigned v)
+{
+    switch(v)
+    {
+        case 0x81A5: return GL_DEPTH_COMPONENT16;
+        case 0x81A6: return GL_DEPTH_COMPONENT24;
+        case 0x8CAC: return GL_DEPTH_COMPONENT32F;
+        case 0x88F0: return GL_DEPTH24_STENCIL8;
+        case 0x8D48: return GL_STENCIL_INDEX8;
+        default: return (GLenum) v;
+    }
+}
+
+static GLenum pgl_clear_buffer(unsigned v)
+{
+    switch(v)
+    {
+        case 0x1800: return GL_COLOR;
+        case 0x1801: return GL_DEPTH;
+        case 0x1802: return GL_STENCIL;
+        case 0x84F9: return GL_DEPTH_STENCIL;
+        default: return (GLenum) v;
+    }
+}
+
 static GLbitfield pgl_clear_mask(unsigned v)
 {
     GLbitfield mask = 0;
@@ -605,6 +692,11 @@ static GLenum pgl_cap(unsigned v)
         case 0x0B90: return GL_STENCIL_TEST;
         case 0x0C11: return GL_SCISSOR_TEST;
         case 0x8037: return GL_POLYGON_OFFSET_FILL;
+        /* PortableGL 没有采样覆盖率/光栅丢弃状态；不要把它当未知枚举丢给 PGL。 */
+        case 0x809E: /* SAMPLE_ALPHA_TO_COVERAGE */
+        case 0x80A0: /* SAMPLE_COVERAGE */
+        case 0x8C89: /* RASTERIZER_DISCARD */
+            return 0;
         default: return (GLenum) v;
     }
 }
@@ -621,6 +713,22 @@ static GLenum pgl_depth_func(unsigned v)
         case 0x0205: return GL_NOTEQUAL;
         case 0x0206: return GL_GEQUAL;
         case 0x0207: return GL_ALWAYS;
+        default: return (GLenum) v;
+    }
+}
+
+static GLenum pgl_stencil_op(unsigned v)
+{
+    switch(v)
+    {
+        case 0x0000: return GL_ZERO;
+        case 0x1E00: return GL_KEEP;
+        case 0x1E01: return GL_REPLACE;
+        case 0x1E02: return GL_INCR;
+        case 0x1E03: return GL_DECR;
+        case 0x150A: return GL_INVERT;
+        case 0x8507: return GL_INCR_WRAP;
+        case 0x8508: return GL_DECR_WRAP;
         default: return (GLenum) v;
     }
 }
@@ -818,6 +926,45 @@ void webgl_destroy(webgl_ctx *gl)
 
 int webgl_width(const webgl_ctx *gl) { return gl ? gl->w : 0; }
 int webgl_height(const webgl_ctx *gl) { return gl ? gl->h : 0; }
+void webgl_set_webgl2(webgl_ctx *gl, int enabled)
+{
+    if(gl) gl->webgl2 = enabled != 0;
+}
+int webgl_is_webgl2(const webgl_ctx *gl) { return (gl && gl->webgl2) ? 1 : 0; }
+int webgl_resize(webgl_ctx *gl, int width, int height)
+{
+    if(!gl || width < 1 || height < 1) return 0;
+    if(width > 4096 || height > 4096)
+    {
+        std::fprintf(stderr, "[webgl] 画布 %dx%d 超出软件后端上限 4096\n", width, height);
+        return 0;
+    }
+    if(gl->w == width && gl->h == height) return 1;
+
+    make_current(gl);
+    if(!pglResizeFramebuffer(width, height)) return 0;
+
+    gl->w = width;
+    gl->h = height;
+    gl->backbuf = (pix_t *) pglGetBackBuffer();
+    gl->rgba.clear();
+    gl->flip.clear();
+
+    gl->viewport[0] = 0;
+    gl->viewport[1] = 0;
+    gl->viewport[2] = width;
+    gl->viewport[3] = height;
+    glViewport(0, 0, width, height);
+
+    gl->scissor[0] = 0;
+    gl->scissor[1] = 0;
+    gl->scissor[2] = width;
+    gl->scissor[3] = height;
+    glScissor(0, 0, width, height);
+
+    webgl_touch(gl);
+    return 1;
+}
 int webgl_version(const webgl_ctx *gl) { return gl ? gl->version : 0; }
 
 void webgl_touch(webgl_ctx *gl)
@@ -1109,6 +1256,193 @@ static int compile_link_shim(webgl_ctx *gl, program_obj *p)
     return 1;
 }
 
+/* --- 阶段67：GLSL ES 3.00 -> 现有受限解释器能吃的 GLSL ES 1.00 形状 --- */
+static bool ident_char(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+static bool word_at(const std::string& s, size_t pos, const char* w)
+{
+    size_t n = std::strlen(w);
+    if(pos + n > s.size()) return false;
+    if(s.compare(pos, n, w) != 0) return false;
+    if(pos > 0 && ident_char(s[pos - 1])) return false;
+    if(pos + n < s.size() && ident_char(s[pos + n])) return false;
+    return true;
+}
+
+static std::string ltrim_copy(const std::string& s)
+{
+    size_t i = 0;
+    while(i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r')) ++i;
+    return s.substr(i);
+}
+
+static std::string first_word(const std::string& s)
+{
+    std::string t = ltrim_copy(s);
+    size_t i = 0;
+    while(i < t.size() && ident_char(t[i])) ++i;
+    return t.substr(0, i);
+}
+
+static void replace_word(std::string& s, const char* from, const char* to)
+{
+    size_t n = std::strlen(from);
+    for(size_t i = 0; i + n <= s.size();)
+    {
+        if(word_at(s, i, from))
+        {
+            s.replace(i, n, to);
+            i += std::strlen(to);
+        }
+        else ++i;
+    }
+}
+
+static void replace_call(std::string& s, const char* from, const char* to)
+{
+    size_t n = std::strlen(from);
+    for(size_t i = 0; i + n < s.size();)
+    {
+        if(word_at(s, i, from))
+        {
+            size_t j = i + n;
+            while(j < s.size() && (s[j] == ' ' || s[j] == '\t')) ++j;
+            if(j < s.size() && s[j] == '(')
+            {
+                s.replace(i, n, to);
+                i += std::strlen(to);
+                continue;
+            }
+        }
+        ++i;
+    }
+}
+
+static std::string remove_layout_qualifiers(const std::string& s)
+{
+    std::string out;
+    for(size_t i = 0; i < s.size();)
+    {
+        if(word_at(s, i, "layout"))
+        {
+            size_t j = i + 6;
+            while(j < s.size() && (s[j] == ' ' || s[j] == '\t')) ++j;
+            if(j < s.size() && s[j] == '(')
+            {
+                int depth = 0;
+                for(; j < s.size(); ++j)
+                {
+                    if(s[j] == '(') ++depth;
+                    else if(s[j] == ')')
+                    {
+                        --depth;
+                        if(depth == 0) { ++j; break; }
+                    }
+                }
+                while(j < s.size() && (s[j] == ' ' || s[j] == '\t')) ++j;
+                i = j;
+                continue;
+            }
+        }
+        out.push_back(s[i++]);
+    }
+    return out;
+}
+
+static std::string strip_prefix_qualifiers(const std::string& s)
+{
+    std::string t = s;
+    for(;;)
+    {
+        size_t i = 0;
+        while(i < t.size() && (t[i] == ' ' || t[i] == '\t' || t[i] == '\r')) ++i;
+        bool found = false;
+        for(const char* q : {"flat", "smooth", "centroid", "noperspective", "invariant"})
+        {
+            if(word_at(t, i, q))
+            {
+                size_t j = i + std::strlen(q);
+                if(j < t.size() && (t[j] == ' ' || t[j] == '\t'))
+                {
+                    while(j < t.size() && (t[j] == ' ' || t[j] == '\t')) ++j;
+                    t = t.substr(0, i) + t.substr(j);
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if(!found) break;
+    }
+    return t;
+}
+
+static std::string last_word_before_semicolon(const std::string& s)
+{
+    size_t semi = s.find(';');
+    if(semi == std::string::npos) semi = s.size();
+    size_t end = semi;
+    while(end > 0 && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r')) --end;
+    size_t begin = end;
+    while(begin > 0 && ident_char(s[begin - 1])) --begin;
+    return s.substr(begin, end - begin);
+}
+
+static std::string normalize_glsl3(const std::string& src, bool vertex)
+{
+    std::vector<std::string> frag_out;
+    std::string out;
+    size_t pos = 0;
+    while(pos <= src.size())
+    {
+        size_t nl = src.find('\n', pos);
+        std::string line = src.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        pos = (nl == std::string::npos) ? src.size() + 1 : nl + 1;
+
+        std::string t = strip_prefix_qualifiers(remove_layout_qualifiers(line));
+        std::string trimmed = ltrim_copy(t);
+        if(trimmed.rfind("#", 0) == 0) continue;
+        std::string w = first_word(trimmed);
+        if(w == "precision") continue;
+        if(w == "invariant" && trimmed.find(';') != std::string::npos) continue;
+
+        if(w == "out")
+        {
+            if(vertex)
+            {
+                replace_word(t, "out", "varying");
+                out += t;
+            }
+            else
+            {
+                std::string name = last_word_before_semicolon(trimmed);
+                if(!name.empty()) frag_out.push_back(name);
+            }
+            out += "\n";
+            continue;
+        }
+        if(w == "in")
+        {
+            replace_word(t, "in", vertex ? "attribute" : "varying");
+            out += t;
+        }
+        else
+        {
+            out += t;
+        }
+        if(nl != std::string::npos) out += "\n";
+    }
+
+    for(const std::string& name : frag_out)
+        replace_word(out, name.c_str(), "gl_FragColor");
+    replace_call(out, "textureLod", "texture2D");
+    replace_call(out, "textureGrad", "texture2D");
+    replace_call(out, "texture", "texture2D");
+    return out;
+}
+
 static int compile_link_glsl(webgl_ctx *gl, program_obj *p)
 {
     if(!p->vs || !p->fs)
@@ -1125,8 +1459,15 @@ static int compile_link_glsl(webgl_ctx *gl, program_obj *p)
         return 0;
     }
 
-    std::string vsrc = strip_preprocessor(strip_comments(vs_it->second.source));
-    std::string fsrc = strip_preprocessor(strip_comments(fs_it->second.source));
+    std::string vsrc = strip_comments(vs_it->second.source);
+    std::string fsrc = strip_comments(fs_it->second.source);
+    if(gl->webgl2)
+    {
+        vsrc = normalize_glsl3(vsrc, true);
+        fsrc = normalize_glsl3(fsrc, false);
+    }
+    vsrc = strip_preprocessor(vsrc);
+    fsrc = strip_preprocessor(fsrc);
 
     std::vector<attrib_info> attrs = parse_decls(vsrc, "attribute");
     std::vector<uniform_info> unis = parse_uniform_decls(vsrc + "\n" + fsrc);
@@ -1410,6 +1751,13 @@ void webgl_buffer_data(webgl_ctx *gl, unsigned target, const void *data, size_t 
     if(!gl) return;
     make_current(gl);
     glBufferData(pgl_target(target), (GLsizeiptr) bytes, data, pgl_usage(usage));
+    unsigned key = (pgl_target(target) == GL_ELEMENT_ARRAY_BUFFER) ? gl->bound_element_buffer : gl->bound_array_buffer;
+    auto it = gl->buffers.find(key);
+    if(it != gl->buffers.end())
+    {
+        it->second.data.resize(bytes);
+        if(data && bytes) std::memcpy(it->second.data.data(), data, bytes);
+    }
 }
 
 void webgl_buffer_sub_data(webgl_ctx *gl, unsigned target, size_t offset, const void *data, size_t bytes)
@@ -1417,6 +1765,13 @@ void webgl_buffer_sub_data(webgl_ctx *gl, unsigned target, size_t offset, const 
     if(!gl) return;
     make_current(gl);
     glBufferSubData(pgl_target(target), (GLintptr) offset, (GLsizeiptr) bytes, data);
+    unsigned key = (pgl_target(target) == GL_ELEMENT_ARRAY_BUFFER) ? gl->bound_element_buffer : gl->bound_array_buffer;
+    auto it = gl->buffers.find(key);
+    if(it != gl->buffers.end() && data && bytes)
+    {
+        if(it->second.data.size() < offset + bytes) it->second.data.resize(offset + bytes);
+        std::memcpy(it->second.data.data() + offset, data, bytes);
+    }
 }
 
 unsigned webgl_create_texture(webgl_ctx *gl)
@@ -1675,6 +2030,187 @@ void webgl_draw_elements(webgl_ctx *gl, unsigned mode, int count, unsigned type,
     webgl_touch(gl);
 }
 
+/* ---------------------------------------------------------------- WebGL2 Lite */
+unsigned webgl_create_vertex_array(webgl_ctx *gl)
+{
+    if(!gl) return 0;
+    make_current(gl);
+    GLuint id = 0;
+    glGenVertexArrays(1, &id);
+    if(!id) return 0;
+    unsigned key = gl->next_id++;
+    gl->vertex_arrays.emplace(key, id);
+    return key;
+}
+
+void webgl_bind_vertex_array(webgl_ctx *gl, unsigned array)
+{
+    if(!gl) return;
+    make_current(gl);
+    GLuint id = 0;
+    auto it = gl->vertex_arrays.find(array);
+    if(it != gl->vertex_arrays.end()) id = it->second;
+    glBindVertexArray(id);
+    gl->bound_vertex_array = array;
+}
+
+void webgl_delete_vertex_array(webgl_ctx *gl, unsigned array)
+{
+    if(!gl) return;
+    auto it = gl->vertex_arrays.find(array);
+    if(it == gl->vertex_arrays.end()) return;
+    make_current(gl);
+    glDeleteVertexArrays(1, &it->second);
+    if(gl->bound_vertex_array == array) gl->bound_vertex_array = 0;
+    gl->vertex_arrays.erase(it);
+}
+
+int webgl_is_vertex_array(webgl_ctx *gl, unsigned array)
+{
+    return (gl && gl->vertex_arrays.find(array) != gl->vertex_arrays.end()) ? 1 : 0;
+}
+
+void webgl_vertex_attrib_divisor(webgl_ctx *gl, unsigned index, unsigned divisor)
+{
+    if(!gl) return;
+    make_current(gl);
+    glVertexAttribDivisor(index, divisor);
+}
+
+void webgl_draw_arrays_instanced(webgl_ctx *gl, unsigned mode, int first, int count, int instances)
+{
+    if(!gl || count <= 0 || instances <= 0) return;
+    make_current(gl);
+    program_obj *p = find_program(gl, gl->current_program);
+    bind_sampler_textures(gl, p);
+    glDrawArraysInstanced(pgl_draw_mode(mode), first, count, instances);
+    webgl_touch(gl);
+}
+
+void webgl_draw_elements_instanced(webgl_ctx *gl, unsigned mode, int count, unsigned type,
+                                   size_t offset, int instances)
+{
+    if(!gl || count <= 0 || instances <= 0) return;
+    make_current(gl);
+    program_obj *p = find_program(gl, gl->current_program);
+    bind_sampler_textures(gl, p);
+    glDrawElementsInstanced(pgl_draw_mode(mode), count, pgl_type(type),
+                            (const void *) (uintptr_t) offset, instances);
+    webgl_touch(gl);
+}
+
+void webgl_draw_buffers(webgl_ctx *gl, int count, const unsigned *bufs)
+{
+    if(!gl || count <= 0 || !bufs) return;
+    make_current(gl);
+    std::vector<GLenum> mapped((size_t) count);
+    for(int i = 0; i < count; ++i) mapped[(size_t) i] = pgl_color_attachment(bufs[i]);
+    glDrawBuffers(count, mapped.data());
+}
+
+void webgl_read_buffer(webgl_ctx *gl, unsigned)
+{
+    if(!gl) return;
+    make_current(gl);
+}
+
+unsigned webgl_create_renderbuffer(webgl_ctx *gl)
+{
+    if(!gl) return 0;
+    make_current(gl);
+    GLuint id = 0;
+    glGenRenderbuffers(1, &id);
+    if(!id) return 0;
+    unsigned key = gl->next_id++;
+    gl->renderbuffers.emplace(key, id);
+    return key;
+}
+
+void webgl_bind_renderbuffer(webgl_ctx *gl, unsigned target, unsigned renderbuffer)
+{
+    if(!gl) return;
+    make_current(gl);
+    GLuint id = 0;
+    auto it = gl->renderbuffers.find(renderbuffer);
+    if(it != gl->renderbuffers.end()) id = it->second;
+    glBindRenderbuffer(pgl_target(target), id);
+    gl->bound_renderbuffer = renderbuffer;
+}
+
+void webgl_delete_renderbuffer(webgl_ctx *gl, unsigned renderbuffer)
+{
+    if(!gl) return;
+    auto it = gl->renderbuffers.find(renderbuffer);
+    if(it == gl->renderbuffers.end()) return;
+    make_current(gl);
+    glDeleteRenderbuffers(1, &it->second);
+    if(gl->bound_renderbuffer == renderbuffer) gl->bound_renderbuffer = 0;
+    gl->renderbuffers.erase(it);
+}
+
+void webgl_renderbuffer_storage(webgl_ctx *gl, unsigned target, unsigned internal_format, int w, int h)
+{
+    if(!gl) return;
+    make_current(gl);
+    glRenderbufferStorage(pgl_target(target), pgl_renderbuffer_format(internal_format), w, h);
+}
+
+void webgl_framebuffer_renderbuffer(webgl_ctx *gl, unsigned target, unsigned attachment,
+                                    unsigned renderbuffer_target, unsigned renderbuffer)
+{
+    if(!gl) return;
+    make_current(gl);
+    GLuint id = 0;
+    auto it = gl->renderbuffers.find(renderbuffer);
+    if(it != gl->renderbuffers.end()) id = it->second;
+    glFramebufferRenderbuffer(pgl_target(target), pgl_framebuffer_attachment(attachment),
+                              pgl_target(renderbuffer_target), id);
+}
+
+void webgl_blit_framebuffer(webgl_ctx *gl, int sx0, int sy0, int sx1, int sy1,
+                            int dx0, int dy0, int dx1, int dy1, unsigned mask, unsigned filter)
+{
+    if(!gl) return;
+    make_current(gl);
+    glBlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1,
+                      pgl_clear_mask(mask), pgl_filter(filter));
+    webgl_touch(gl);
+}
+
+void webgl_clear_buffer_fv(webgl_ctx *gl, unsigned buffer, int drawbuffer, const float *v)
+{
+    if(!gl || !v) return;
+    make_current(gl);
+    glClearBufferfv(pgl_clear_buffer(buffer), drawbuffer, v);
+    webgl_touch(gl);
+}
+
+void webgl_clear_buffer_iv(webgl_ctx *gl, unsigned buffer, int drawbuffer, const int *v)
+{
+    if(!gl || !v) return;
+    make_current(gl);
+    glClearBufferiv(pgl_clear_buffer(buffer), drawbuffer, v);
+    webgl_touch(gl);
+}
+
+void webgl_clear_buffer_uiv(webgl_ctx *gl, unsigned buffer, int drawbuffer, const unsigned *v)
+{
+    if(!gl || !v) return;
+    make_current(gl);
+    std::vector<GLuint> tmp(4);
+    for(int i = 0; i < 4; ++i) tmp[(size_t) i] = v[i];
+    glClearBufferuiv(pgl_clear_buffer(buffer), drawbuffer, tmp.data());
+    webgl_touch(gl);
+}
+
+void webgl_clear_buffer_fi(webgl_ctx *gl, unsigned buffer, int drawbuffer, float depth, int stencil)
+{
+    if(!gl) return;
+    make_current(gl);
+    glClearBufferfi(pgl_clear_buffer(buffer), drawbuffer, depth, stencil);
+    webgl_touch(gl);
+}
+
 /* ---------------------------------------------------------------- state */
 void webgl_viewport(webgl_ctx *gl, int x, int y, int w, int h)
 {
@@ -1708,6 +2244,7 @@ void webgl_enable(webgl_ctx *gl, unsigned cap, int enabled)
     if(cap == 0x0C11) gl->scissor_test = enabled != 0;     /* SCISSOR_TEST */
     make_current(gl);
     GLenum c = pgl_cap(cap);
+    if(!c) return;
     if(enabled) glEnable(c); else glDisable(c);
 }
 void webgl_depth_func(webgl_ctx *gl, unsigned func)
@@ -1745,6 +2282,27 @@ void webgl_clear_depth(webgl_ctx *gl, float depth)
     gl->clear_depth = depth;
     make_current(gl); glClearDepth((GLdouble) depth);
 }
+void webgl_clear_stencil(webgl_ctx *gl, int value)
+{
+    if(!gl) return;
+    make_current(gl); glClearStencil(value);
+}
+void webgl_stencil_mask(webgl_ctx *gl, unsigned mask)
+{
+    if(!gl) return;
+    make_current(gl); glStencilMask(mask);
+}
+void webgl_stencil_func(webgl_ctx *gl, unsigned func, int ref, unsigned mask)
+{
+    if(!gl) return;
+    make_current(gl); glStencilFunc(pgl_depth_func(func), ref, mask);
+}
+void webgl_stencil_op(webgl_ctx *gl, unsigned sfail, unsigned dpfail, unsigned dppass)
+{
+    if(!gl) return;
+    make_current(gl);
+    glStencilOp(pgl_stencil_op(sfail), pgl_stencil_op(dpfail), pgl_stencil_op(dppass));
+}
 void webgl_depth_range(webgl_ctx *gl, float near_val, float far_val)
 {
     if(!gl) return;
@@ -1780,6 +2338,11 @@ void webgl_line_width(webgl_ctx *gl, float width)
 {
     if(!gl) return;
     make_current(gl); glLineWidth(width);
+}
+void webgl_polygon_offset(webgl_ctx *gl, float factor, float units)
+{
+    if(!gl) return;
+    make_current(gl); glPolygonOffset(factor, units);
 }
 void webgl_scissor(webgl_ctx *gl, int x, int y, int w, int h)
 {
@@ -1833,6 +2396,20 @@ int webgl_get_parameter_int(webgl_ctx *gl, unsigned pname, int fallback)
         case 0x851C: return gl->max_texture_size;      /* MAX_CUBE_MAP_TEXTURE_SIZE */
         case 0x84E8: return gl->max_texture_size;      /* MAX_RENDERBUFFER_SIZE */
         case 0x8CDF: return 1;                          /* MAX_COLOR_ATTACHMENTS */
+        case 0x8073: return gl->max_texture_size;       /* MAX_3D_TEXTURE_SIZE */
+        case 0x88FF: return 256;                       /* MAX_ARRAY_TEXTURE_LAYERS */
+        case 0x8824: return 1;                          /* MAX_DRAW_BUFFERS（Lite 先只保证单颜色附件） */
+        case 0x8A2F: return 0;                          /* MAX_UNIFORM_BUFFER_BINDINGS：UBO 未实现 */
+        case 0x8A30: return 0;                          /* MAX_UNIFORM_BLOCK_SIZE */
+        case 0x8A2B: return 0;                          /* MAX_VERTEX_UNIFORM_BLOCKS */
+        case 0x8A2D: return 0;                          /* MAX_FRAGMENT_UNIFORM_BLOCKS */
+        case 0x84FD: return 0;                          /* MAX_TEXTURE_LOD_BIAS */
+        case 0x8D57: return 0;                          /* MAX_SAMPLES */
+        case 0x8D6B: return -1;                         /* MAX_ELEMENT_INDEX 由 JS 侧给 2^32-1 */
+        case 0x85B5: return (GLint) gl->bound_vertex_array; /* VERTEX_ARRAY_BINDING */
+        case 0x8A28: return 0;                          /* UNIFORM_BUFFER_BINDING */
+        case 0x88ED: return 0;                          /* PIXEL_PACK_BUFFER_BINDING */
+        case 0x88EF: return 0;                          /* PIXEL_UNPACK_BUFFER_BINDING */
         case 0x8B8D: return (int) gl->current_program;  /* CURRENT_PROGRAM */
         case 0x8894: return (int) gl->bound_array_buffer; /* ARRAY_BUFFER_BINDING */
         case 0x8895: return (int) gl->bound_element_buffer; /* ELEMENT_ARRAY_BUFFER_BINDING */
@@ -1853,13 +2430,12 @@ int webgl_get_parameter_int(webgl_ctx *gl, unsigned pname, int fallback)
 
 const char *webgl_get_string(webgl_ctx *gl, unsigned pname)
 {
-    (void) gl;
     switch(pname)
     {
         case 0x1F00: return "webglance";                 /* VENDOR */
-        case 0x1F01: return "webglance PortableGL";      /* RENDERER */
-        case 0x1F02: return "WebGL 1.0 (webglance PortableGL)"; /* VERSION */
-        case 0x8B8C: return "WebGL GLSL ES 1.0 (shim)";  /* SHADING_LANGUAGE_VERSION */
+        case 0x1F01: return gl && gl->webgl2 ? "webglance PortableGL (WebGL2 Lite)" : "webglance PortableGL";
+        case 0x1F02: return gl && gl->webgl2 ? "WebGL 2.0 (webglance WebGL2 Lite)" : "WebGL 1.0 (webglance PortableGL)";
+        case 0x8B8C: return gl && gl->webgl2 ? "WebGL GLSL ES 3.00 (webglance 受限解释器)" : "WebGL GLSL ES 1.0 (shim)";
         case 0x1F03: return "";                          /* EXTENSIONS */
         default: return "";
     }
@@ -1979,6 +2555,57 @@ void webgl_generate_mipmap(webgl_ctx *gl, unsigned target)
 {
     if(!gl) return;
     make_current(gl); glGenerateMipmap(pgl_target(target));
+}
+
+void webgl_tex_storage2d(webgl_ctx *gl, unsigned target, int levels, unsigned internal_format, int w, int h)
+{
+    if(!gl) return;
+    make_current(gl);
+    unsigned type = (internal_format == 0x8814 || internal_format == 0x881A) ? GL_FLOAT : GL_UNSIGNED_BYTE;
+    glTexImage2D(pgl_target(target), 0, (GLint) pgl_internal_format(internal_format),
+                 w, h, 0, GL_RGBA, type, nullptr);
+    (void) levels;
+}
+
+void webgl_tex_storage3d(webgl_ctx *gl, unsigned target, int levels, unsigned internal_format,
+                         int w, int h, int d)
+{
+    if(!gl) return;
+    make_current(gl);
+    unsigned type = (internal_format == 0x8814 || internal_format == 0x881A) ? GL_FLOAT : GL_UNSIGNED_BYTE;
+    glTexImage3D(pgl_target(target), 0, (GLint) pgl_internal_format(internal_format),
+                 w, h, d, 0, GL_RGBA, type, nullptr);
+    (void) levels;
+}
+
+void webgl_tex_image3d(webgl_ctx *gl, unsigned target, int level, unsigned internal_format,
+                       int w, int h, int d, int border, unsigned format, unsigned type, const void *data)
+{
+    if(!gl) return;
+    make_current(gl);
+    glTexImage3D(pgl_target(target), level, (GLint) pgl_internal_format(internal_format),
+                 w, h, d, border, pgl_format(format), pgl_type(type), data);
+}
+
+void webgl_tex_sub_image3d(webgl_ctx *gl, unsigned target, int level, int x, int y, int z,
+                           int w, int h, int d, unsigned format, unsigned type, const void *data)
+{
+    if(!gl) return;
+    make_current(gl);
+    glTexSubImage3D(pgl_target(target), level, x, y, z, w, h, d,
+                    pgl_format(format), pgl_type(type), data);
+}
+
+int webgl_get_buffer_sub_data(webgl_ctx *gl, unsigned target, size_t offset, void *out, size_t bytes)
+{
+    if(!gl || !out || !bytes) return 0;
+    unsigned key = (pgl_target(target) == GL_ELEMENT_ARRAY_BUFFER) ? gl->bound_element_buffer : gl->bound_array_buffer;
+    auto it = gl->buffers.find(key);
+    if(it == gl->buffers.end() || offset >= it->second.data.size()) return 0;
+    size_t n = it->second.data.size() - offset;
+    if(n > bytes) n = bytes;
+    std::memcpy(out, it->second.data.data() + offset, n);
+    return (int) n;
 }
 
 } /* namespace mini_ele */

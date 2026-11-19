@@ -164,7 +164,9 @@ WebAssembly（WAMR 解释器，validate/compile/instantiate、
 导出函数/内存、函数导入、SIMD、GC）；Canvas 2D；WebGL 1 常用路径（getContext("webgl")、
 shader/program/buffer/attribute/uniform/draw/readPixels、Canvas/<img>/ImageData 纹理源、texSubImage2D、颜色×纹理
 shader、FBO/render-to-texture、最多 4 个 sampler2D 的同 UV 乘法组合、查询/状态 API，PortableGL 软件后端，受限 GLSL
-形状与常量映射见 docs/COMPATIBILITY.md）；原生桥 webglance（兼容 miniEle 别名；openFile/saveFile/readFile/
+形状与常量映射见 docs/COMPATIBILITY.md；WebGL2 Lite：getContext("webgl2") + WebGL2RenderingContext，VAO/
+instancing/drawBuffers/blitFramebuffer/depth renderbuffer/texStorage2D·3D/texImage3D/getBufferSubData，
+GLSL ES 3.00 的 layout/in/out/texture() 简单重写成受限解释器可吃的形状，不追求 conformance）；原生桥 webglance（兼容 miniEle 别名；openFile/saveFile/readFile/
 download/notify/openExternal/platform/version、窗口控制、window.open 一窗一进程）。
 JIT：共用 SLJIT，默认开启正则安全子集（阶段 54 扩到 ASCII \d/\w/\s、ASCII i；阶段 56 增加
 多分支字面量前缀、首字节掩码和 BMH 跳扫）、完整 CSS 选择器（阶段 55 组合子/属性/伪类/列表 +
