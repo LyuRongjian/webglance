@@ -1,0 +1,135 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>WebGL restricted GLSL interpreter smoke</title>
+<style>
+  body { margin: 0; background: #20242c; color: #e8eefc; font: 14px/1.6 Consolas, monospace; }
+  #wrap { padding: 16px; }
+  canvas { display: block; border: 1px solid #5a6478; background: #000; }
+  #c { width: 320px; height: 240px; }
+  #tex { position: absolute; left: -200px; top: 0; border: 0; }
+  #out { margin-top: 10px; white-space: pre; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c" width="320" height="240"></canvas>
+  <canvas id="tex" width="1" height="1"></canvas>
+  <div id="out">running…</div>
+</div>
+<script>
+var out = document.getElementById('out');
+var canvas = document.getElementById('c');
+var texCanvas = document.getElementById('tex');
+
+var tctx = texCanvas.getContext('2d');
+tctx.fillStyle = '#00ff00';
+tctx.fillRect(0, 0, 1, 1);
+
+var gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+if(!gl) { out.textContent = 'FAIL no-context'; throw new Error('no webgl'); }
+
+var vsSrc =
+  'attribute vec4 aPos;\n' +
+  'attribute vec2 aUV;\n' +
+  'uniform mat4 uMVP;\n' +
+  'varying vec2 vUV;\n' +
+  'void main(void) {\n' +
+  '  gl_Position = uMVP * aPos;\n' +
+  '  vUV = aUV;\n' +
+  '}\n';
+
+var fsSrc =
+  'precision mediump float;\n' +
+  'uniform sampler2D uTex;\n' +
+  'uniform float uMix;\n' +
+  'varying vec2 vUV;\n' +
+  'void main(void) {\n' +
+  '  vec4 tex = texture2D(uTex, vUV);\n' +
+  '  vec3 c = mix(tex.rgb, vec3(1.0, 0.0, 0.0), uMix);\n' +
+  '  if(c.g > 0.5) {\n' +
+  '    c = vec3(0.0, 0.0, 1.0);\n' +
+  '  }\n' +
+  '  gl_FragColor = vec4(c, 1.0);\n' +
+  '}\n';
+
+function shader(type, src) {
+  var s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if(!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('shader: ' + gl.getShaderInfoLog(s));
+  return s;
+}
+
+var vs = shader(gl.VERTEX_SHADER, vsSrc);
+var fs = shader(gl.FRAGMENT_SHADER, fsSrc);
+var prog = gl.createProgram();
+gl.attachShader(prog, vs);
+gl.attachShader(prog, fs);
+gl.linkProgram(prog);
+if(!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('link: ' + gl.getProgramInfoLog(prog));
+gl.useProgram(prog);
+
+var posLoc = gl.getAttribLocation(prog, 'aPos');
+var uvLoc = gl.getAttribLocation(prog, 'aUV');
+var mvpLoc = gl.getUniformLocation(prog, 'uMVP');
+var texLoc = gl.getUniformLocation(prog, 'uTex');
+var mixLoc = gl.getUniformLocation(prog, 'uMix');
+
+var ident = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+gl.uniformMatrix4fv(mvpLoc, false, ident);
+gl.uniform1i(texLoc, 0);
+gl.uniform1f(mixLoc, 0.0);
+
+var pos = new Float32Array([-1,-1,0,1,  1,-1,0,1,  1,1,0,1,  -1,1,0,1]);
+var uv  = new Float32Array([0,0, 1,0, 1,1, 0,1]);
+var idx = new Uint16Array([0,1,2, 0,2,3]);
+
+function buf(data) {
+  var b = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  return b;
+}
+buf(pos); gl.enableVertexAttribArray(posLoc); gl.vertexAttribPointer(posLoc, 4, gl.FLOAT, false, 0, 0);
+buf(uv);  gl.enableVertexAttribArray(uvLoc);  gl.vertexAttribPointer(uvLoc, 2, gl.FLOAT, false, 0, 0);
+
+var ib = gl.createBuffer();
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+
+gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+var tex = gl.createTexture();
+gl.activeTexture(gl.TEXTURE0);
+gl.bindTexture(gl.TEXTURE_2D, tex);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, texCanvas);
+
+gl.clearColor(0.0, 0.0, 0.0, 1.0);
+gl.clear(gl.COLOR_BUFFER_BIT);
+gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
+
+function px(x, y) {
+  var p = new Uint8Array(4);
+  gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, p);
+  return p;
+}
+var center = px(160, 120);
+var corner = px(40, 40);
+var info = gl.getProgramInfoLog(prog) || '';
+var err = gl.getError();
+var pass = center[0] === 0 && center[1] === 0 && center[2] === 255 && center[3] === 255 &&
+           corner[0] === 0 && corner[1] === 0 && corner[2] === 255 && err === 0;
+
+out.textContent = (pass ? 'PASS' : 'FAIL') +
+  ' center=' + Array.prototype.join.call(center, ',') +
+  ' corner=' + Array.prototype.join.call(corner, ',') +
+  ' error=' + err +
+  ' info=' + info;
+</script>
+</body>
+</html>

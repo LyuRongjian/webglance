@@ -308,3 +308,10 @@
 
 边界：不做通用/任意 GLSL，多采样器必须是同一组 UV 的乘法组合；FBO 颜色附件只支持 `COLOR_ATTACHMENT0`，深度附件仅透传，不做 renderbuffer / 多重采样 / MRT；`<img>` 纹理源走同步解码缓存，不追求浏览器异步加载与 CORS 语义；Android 侧当前仓库没有平台壳/EGL 构建分支，按“GLES 不可用则 PortableGL+shim”的口径走软件后端，原生 GLES 直通路径未启用。
 
+
+## 阶段 65：受限 GLSL 解释器（解释器优先，shim 回退）
+- 新增 `src/glsl_eval.{h,cpp}`：词法/语法 -> AST -> 逐像素求值，不依赖 PortableGL；`webgl_host.cpp` 的 link 改为先尝试解释器，失败再回退旧 shim。
+- 方言：`attribute/uniform/varying/const`、`void main()` / `void main(void)`、`float/vec2/vec3/vec4/mat2/mat3/mat4/sampler2D`、四则与 swizzle、构造器、`texture2D`、`mix/clamp/min/max/step/smoothstep/dot/length/normalize/pow/sin/cos` 等简单内置、局部变量、赋值、`if/else` 与 `discard`；不支持循环、自定义函数、数组/结构体。
+- 运行时：attribute 按 location 从 `pgl_vec4` 取，uniform 按现有 `data[]` 偏移取，varying 按 vertex 声明顺序分配 float 槽位；`texture2D` 通过 C helper 调 PortableGL，沿用现有纹理单元绑定。
+- 验收 `tests/webgl_glsl.html`：`PASS center=0,0,255,255 corner=0,0,255,255 error=0 info=GLSL 解释器 link ok`，覆盖 `mix`、`if`、局部变量与 `main(void)`；原贴图/三角形/FBO/多纹理/ImageData/图片源/Web API 与六条 lane 全部通过。
+- 边界：不是通用 GLSL；无循环、自定义函数、数组/结构体、任意 uniform/纹理组合；解释器每像素走 AST，性能优化后续再把 IR 降到 SLJIT。

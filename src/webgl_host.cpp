@@ -13,6 +13,7 @@
  */
 #include "webgl_host.h"
 #include "canvas_host.h"
+#include "glsl_eval.h"
 
 #include <algorithm>
 #include <cctype>
@@ -20,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -30,6 +32,8 @@
 
 namespace mini_ele
 {
+
+struct webgl_ctx;
 
 namespace
 {
@@ -100,6 +104,8 @@ struct webgl_uniforms
     int      sampler_count = 0;
     int      sampler_units[4] = {0, 0, 0, 0};
     unsigned sampler_tex[4]   = {0, 0, 0, 0};
+    void    *glsl        = nullptr; /* mini_ele::GlslProgram*，解释器路径 */
+    void    *glsl_ctx    = nullptr; /* webgl_ctx*，纹理采样用 */
     float    data[128];
 };
 
@@ -112,14 +118,39 @@ struct program_obj
     std::string info;
     std::vector<attrib_info>  attribs;
     std::vector<uniform_info> uniforms;
+    std::shared_ptr<mini_ele::GlslProgram> glsl_program;
     webgl_uniforms uni;
 };
+
+static unsigned glsl_bound_texture(webgl_ctx *gl, int unit);
+
+static void glsl_sample_texture(void *user, int unit, float u, float v, float out[4])
+{
+    webgl_uniforms *w = static_cast<webgl_uniforms *>(user);
+    webgl_ctx *gl = w ? static_cast<webgl_ctx *>(w->glsl_ctx) : nullptr;
+    unsigned tex = glsl_bound_texture(gl, unit);
+    pgl_vec4 c = texture2D(tex, u, v);
+    out[0] = c.x;
+    out[1] = c.y;
+    out[2] = c.z;
+    out[3] = c.w;
+}
 
 static void webgl_vertex_shader(float *vs_output, pgl_vec4 *vertex_attribs, Shader_Builtins *builtins,
                                 void *uniforms)
 {
     webgl_uniforms *u = static_cast<webgl_uniforms *>(uniforms);
     if(!u) return;
+
+    if(u->glsl)
+    {
+        float pos[4] = {0, 0, 0, 1};
+        glsl_run_vertex(static_cast<GlslProgram *>(u->glsl),
+                        vertex_attribs ? &vertex_attribs[0].x : nullptr,
+                        u->data, vs_output, pos);
+        builtins->gl_Position = make_v4(pos[0], pos[1], pos[2], pos[3]);
+        return;
+    }
 
     pgl_vec4 pos = vertex_attribs[u->pos_loc];
     if(u->pos_size == 3) pos.w = 1.0f;
@@ -157,6 +188,25 @@ static void webgl_fragment_shader(float *fs_input, Shader_Builtins *builtins, vo
 {
     webgl_uniforms *u = static_cast<webgl_uniforms *>(uniforms);
     if(!u) return;
+
+    if(u->glsl)
+    {
+        int discarded = 0;
+        float color[4] = {0, 0, 0, 1};
+        if(!glsl_run_fragment(static_cast<GlslProgram *>(u->glsl), fs_input, u->data,
+                              glsl_sample_texture, u, &discarded, color))
+        {
+            builtins->gl_FragColor = make_v4(1.0f, 0.0f, 1.0f, 1.0f);
+            return;
+        }
+        if(discarded)
+        {
+            builtins->discard = GL_TRUE;
+            return;
+        }
+        builtins->gl_FragColor = make_v4(color[0], color[1], color[2], color[3]);
+        return;
+    }
 
     pgl_vec4 color = u->color;
     switch(u->frag_mode)
@@ -453,6 +503,11 @@ struct webgl_ctx
 
 namespace
 {
+static unsigned glsl_bound_texture(webgl_ctx *gl, int unit)
+{
+    return (gl && unit >= 0 && unit < 8) ? gl->bound_textures[unit] : 0;
+}
+
 static webgl_ctx *g_current = nullptr;
 
 /* WebGL 的常量是 Khronos 标准值；PortableGL 的 GLenum 是它自己的枚举序号，
@@ -1049,12 +1104,106 @@ static int compile_link_shim(webgl_ctx *gl, program_obj *p)
     return 1;
 }
 
+static int compile_link_glsl(webgl_ctx *gl, program_obj *p)
+{
+    if(!p->vs || !p->fs)
+    {
+        p->info = "program 缺少 vertex 或 fragment shader";
+        return 0;
+    }
+    auto vs_it = gl->shaders.find(p->vs);
+    auto fs_it = gl->shaders.find(p->fs);
+    if(vs_it == gl->shaders.end() || fs_it == gl->shaders.end() ||
+       !vs_it->second.compiled || !fs_it->second.compiled)
+    {
+        p->info = "shader 未编译成功";
+        return 0;
+    }
+
+    std::string vsrc = strip_preprocessor(strip_comments(vs_it->second.source));
+    std::string fsrc = strip_preprocessor(strip_comments(fs_it->second.source));
+
+    std::vector<attrib_info> attrs = parse_decls(vsrc, "attribute");
+    std::vector<uniform_info> unis = parse_uniform_decls(vsrc + "\n" + fsrc);
+    p->attribs = attrs;
+    p->uniforms = unis;
+
+    int off = 0;
+    for(uniform_info &u : p->uniforms)
+    {
+        u.offset = off;
+        off += u.size;
+    }
+    if(off > 128)
+    {
+        p->info = "uniform 数量超出解释器的 128 个 float";
+        return 0;
+    }
+
+    std::vector<mini_ele::GlslAttrDesc> ad;
+    for(const attrib_info &a : p->attribs)
+    {
+        mini_ele::GlslAttrDesc d;
+        d.name = a.name;
+        d.type = a.type;
+        d.location = a.location;
+        ad.push_back(d);
+    }
+    std::vector<mini_ele::GlslUniformDesc> ud;
+    for(const uniform_info &u : p->uniforms)
+    {
+        mini_ele::GlslUniformDesc d;
+        d.name = u.name;
+        d.type = u.type;
+        d.offset = u.offset;
+        d.size = u.size;
+        ud.push_back(d);
+    }
+
+    std::vector<mini_ele::GlslVaryingDesc> varyings;
+    std::string info;
+    mini_ele::GlslProgram *g = mini_ele::glsl_compile(vsrc, fsrc, ad, ud, &varyings, &info);
+    if(!g)
+    {
+        p->info = info.empty() ? "GLSL 解释器 link 失败" : info;
+        return 0;
+    }
+
+    int nout = std::max(1, mini_ele::glsl_varying_floats(g));
+    std::vector<GLenum> interp((size_t) nout, PGL_SMOOTH);
+    GLuint id = pglCreateProgram(webgl_vertex_shader, webgl_fragment_shader, nout, interp.data(),
+                                 mini_ele::glsl_uses_discard(g) ? GL_TRUE : GL_FALSE);
+    if(!id)
+    {
+        mini_ele::glsl_free(g);
+        p->info = "PortableGL pglCreateProgram 失败";
+        return 0;
+    }
+
+    p->glsl_program = std::shared_ptr<mini_ele::GlslProgram>(g, mini_ele::glsl_free);
+    p->uni.glsl = g;
+    p->uni.glsl_ctx = gl;
+    p->gl_id = id;
+    pglSetProgramUniform(id, &p->uni);
+    p->linked = true;
+    p->info = "GLSL 解释器 link ok";
+    return 1;
+}
+
 int webgl_link_program(webgl_ctx *gl, unsigned program)
 {
     if(!gl) return 0;
     program_obj *p = uniform_program(gl, program);
     if(!p) return 0;
-    int ok = compile_link_shim(gl, p);
+    p->uni.glsl = nullptr;
+    p->uni.glsl_ctx = nullptr;
+    p->glsl_program.reset();
+    int ok = compile_link_glsl(gl, p);
+    if(!ok)
+    {
+        /* 解释器不接的形状回退到原来的固定 shim。 */
+        ok = compile_link_shim(gl, p);
+    }
     p->linked = ok != 0;
     return ok;
 }

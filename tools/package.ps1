@@ -127,6 +127,10 @@ webglance $version（Windows x64 便携版 / 未签名）
 演示页就是包内 index.html；需要看本地请求能力时，可先用任意静态服务器托管页面，
 再以 http:// 地址启动。
 
+WebGL 走 PortableGL 软件后端：固定 shim 之外增加受限 GLSL 解释器，支持表达式、
+swizzle、texture2D、mix/clamp/step 等简单内置与 if/else；不支持循环、自定义函数、
+数组/结构体，解释器不接的形状回退到固定 shim。
+
 宿主嵌入（阶段 1）：
   embed\webglance.dll        嵌入运行时
   embed\webglance.dll.a      MinGW 导入库
