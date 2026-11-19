@@ -14,6 +14,7 @@
 #include "webgl_host.h"
 #include "canvas_host.h"
 #include "glsl_eval.h"
+#include "zcat/zcat.h"
 
 #include <algorithm>
 #include <cctype>
@@ -35,7 +36,6 @@ namespace mini_ele
 {
 
 struct webgl_ctx;
-static void zcat_flush(webgl_ctx *gl);
 
 namespace
 {
@@ -469,21 +469,6 @@ struct zcat_attrib_binding
     bool     normalized = false;
 };
 
-struct zcat_tri
-{
-    float x[3];
-    float y[3];
-    float zv[3];
-    float z;
-    float r, g, b, a;
-};
-
-struct zcat_line
-{
-    float x0, y0, x1, y1;
-    float r, g, b, a;
-};
-
 struct webgl_ctx
 {
     canvas_entry *owner = nullptr;
@@ -495,13 +480,7 @@ struct webgl_ctx
     std::vector<unsigned char> rgba;
     std::vector<unsigned char> flip;
     bool          zcat = false; /* 阶段68：C 侧 ZCat 画家后端，近似接管 WebGL */
-    bool          zcat_outline = true;
-    bool          zcat_trace = false;
-    int           zcat_flush_count = 0;
-    std::vector<zcat_tri> zcat_frame_tris;
-    std::vector<zcat_line> zcat_frame_lines;
-    std::vector<unsigned short> zcat_zbuf;
-    bool          zcat_zbuf_enabled = true;
+    zcat::Painter zcat_painter;
     std::unordered_map<unsigned, zcat_attrib_binding> zcat_attribs;
     std::unordered_map<unsigned, bool> zcat_attrib_enabled;
 
@@ -557,6 +536,31 @@ static unsigned glsl_bound_texture(webgl_ctx *gl, int unit)
 }
 
 static webgl_ctx *g_current = nullptr;
+
+/* ZCat 只认 32 位打包像素；当前构建的 PortableGL 默认是 ABGR32。 */
+static zcat::Target zcat_target(webgl_ctx *gl)
+{
+    zcat::Target t;
+    if(!gl) return t;
+    t.width = gl->w;
+    t.height = gl->h;
+    t.pixels = (uint32_t *) gl->backbuf;
+    t.rshift = PGL_RSHIFT;
+    t.gshift = PGL_GSHIFT;
+    t.bshift = PGL_BSHIFT;
+    t.ashift = PGL_ASHIFT;
+    for(int i = 0; i < 4; ++i) t.viewport[i] = gl->viewport[i];
+    t.depth_test = gl->depth_test;
+    return t;
+}
+
+static bool zcat_flush(webgl_ctx *gl)
+{
+    if(!gl || !gl->zcat) return false;
+    bool touched = gl->zcat_painter.flush(zcat_target(gl));
+    if(touched) webgl_touch(gl);
+    return touched;
+}
 
 /* WebGL 的常量是 Khronos 标准值；PortableGL 的 GLenum 是它自己的枚举序号，
  * 两者大量不相等（例如 GL_ARRAY_BUFFER 在 PortableGL 里不是 0x8892）。
@@ -953,12 +957,13 @@ webgl_ctx *webgl_create(canvas_entry *owner, int width, int height)
     gl->zcat = zcat_env && zcat_env[0] && std::strcmp(zcat_env, "0") != 0;
     const char *zcat_edge = std::getenv("WEBGLANCE_ZCAT_EDGE");
     /* 默认不描边，视觉上更接近浏览器原生 WebGL；需要 Zdog 风格时显式设 1。 */
-    gl->zcat_outline = zcat_edge && zcat_edge[0] && std::strcmp(zcat_edge, "0") != 0;
+    bool zcat_outline = zcat_edge && zcat_edge[0] && std::strcmp(zcat_edge, "0") != 0;
     const char *zcat_trace = std::getenv("WEBGLANCE_ZCAT_TRACE");
-    gl->zcat_trace = zcat_trace && zcat_trace[0] && std::strcmp(zcat_trace, "0") != 0;
+    bool zcat_trace_on = zcat_trace && zcat_trace[0] && std::strcmp(zcat_trace, "0") != 0;
     const char *zcat_zbuf = std::getenv("WEBGLANCE_ZCAT_ZBUF");
-    gl->zcat_zbuf_enabled = !(zcat_zbuf && std::strcmp(zcat_zbuf, "0") == 0);
-    if(gl->zcat) std::fprintf(stderr, "[zcat] C 软件画家后端接管 WebGL（近似渲染，edge=%d zbuf=%d）\n", gl->zcat_outline ? 1 : 0, gl->zcat_zbuf_enabled ? 1 : 0);
+    bool zcat_zbuf_on = !(zcat_zbuf && std::strcmp(zcat_zbuf, "0") == 0);
+    gl->zcat_painter.configure(zcat_outline, zcat_trace_on, zcat_zbuf_on);
+    if(gl->zcat) std::fprintf(stderr, "[zcat] C 软件画家后端接管 WebGL（近似渲染，edge=%d zbuf=%d）\n", zcat_outline ? 1 : 0, zcat_zbuf_on ? 1 : 0);
 
     std::fprintf(stderr, "[webgl] PortableGL %dx%d 软件后端就绪\n", width, height);
     return gl;
@@ -983,12 +988,12 @@ void webgl_set_zcat(webgl_ctx *gl, int enabled) { if(gl) gl->zcat = enabled != 0
 int webgl_is_zcat(const webgl_ctx *gl) { return (gl && gl->zcat) ? 1 : 0; }
 int webgl_zcat_frame_empty(const webgl_ctx *gl)
 {
-    return (!gl || (gl->zcat_frame_tris.empty() && gl->zcat_frame_lines.empty())) ? 1 : 0;
+    return (!gl || gl->zcat_painter.empty()) ? 1 : 0;
 }
 void webgl_flush(webgl_ctx *gl)
 {
     if(!gl) return;
-    if(gl->zcat) zcat_flush(gl);
+    zcat_flush(gl);
 }
 int webgl_resize(webgl_ctx *gl, int width, int height)
 {
@@ -1007,7 +1012,7 @@ int webgl_resize(webgl_ctx *gl, int width, int height)
     gl->w = width;
     gl->h = height;
     gl->backbuf = (pix_t *) pglGetBackBuffer();
-    gl->zcat_zbuf.clear();
+    gl->zcat_painter.release_depth();
     gl->rgba.clear();
     gl->flip.clear();
 
@@ -2285,125 +2290,6 @@ static void zcat_uniform_color(const program_obj *p, float out[4])
     out[3] = vec3 ? 1.0f : p->uni.data[u->offset + 3];
 }
 
-static void zcat_put(webgl_ctx *gl, int x, int y, float r, float g, float b, float a)
-{
-    if(!gl->backbuf || x < 0 || y < 0 || x >= gl->w || y >= gl->h) return;
-    float cr = std::min(1.0f, std::max(0.0f, r));
-    float cg = std::min(1.0f, std::max(0.0f, g));
-    float cb = std::min(1.0f, std::max(0.0f, b));
-    float ca = std::min(1.0f, std::max(0.0f, a));
-    unsigned char rr = (unsigned char) (cr * 255.0f + 0.5f);
-    unsigned char gg = (unsigned char) (cg * 255.0f + 0.5f);
-    unsigned char bb = (unsigned char) (cb * 255.0f + 0.5f);
-    unsigned char aa = (unsigned char) (ca * 255.0f + 0.5f);
-    size_t idx = (size_t) y * (size_t) gl->w + (size_t) x;
-    pix_t old = gl->backbuf[idx];
-    if(aa >= 255)
-    {
-        gl->backbuf[idx] = RGBA_TO_PIXEL(rr, gg, bb, aa);
-        return;
-    }
-    unsigned char orr = (unsigned char) (old & 0xFF);
-    unsigned char ogg = (unsigned char) ((old >> 8) & 0xFF);
-    unsigned char obb = (unsigned char) ((old >> 16) & 0xFF);
-    unsigned char oaa = (unsigned char) ((old >> 24) & 0xFF);
-    float alpha = ca;
-    unsigned char nr = (unsigned char) (rr * alpha + orr * (1.0f - alpha));
-    unsigned char ng = (unsigned char) (gg * alpha + ogg * (1.0f - alpha));
-    unsigned char nb = (unsigned char) (bb * alpha + obb * (1.0f - alpha));
-    unsigned char na = (unsigned char) (aa + oaa * (1.0f - alpha));
-    gl->backbuf[idx] = RGBA_TO_PIXEL(nr, ng, nb, na);
-}
-
-static void zcat_fill(webgl_ctx *gl, const float c[4])
-{
-    if(!gl->backbuf) return;
-    unsigned char r = (unsigned char) (std::min(1.0f, std::max(0.0f, c[0])) * 255.0f + 0.5f);
-    unsigned char g = (unsigned char) (std::min(1.0f, std::max(0.0f, c[1])) * 255.0f + 0.5f);
-    unsigned char b = (unsigned char) (std::min(1.0f, std::max(0.0f, c[2])) * 255.0f + 0.5f);
-    unsigned char a = (unsigned char) (std::min(1.0f, std::max(0.0f, c[3])) * 255.0f + 0.5f);
-    pix_t p = RGBA_TO_PIXEL(r, g, b, a);
-    for(size_t i = 0, n = (size_t) gl->w * (size_t) gl->h; i < n; ++i) gl->backbuf[i] = p;
-}
-
-static void zcat_line_px(webgl_ctx *gl, const zcat_line& l)
-{
-    float dx = l.x1 - l.x0;
-    float dy = l.y1 - l.y0;
-    int steps = (int) std::max(std::fabs(dx), std::fabs(dy));
-    if(steps <= 0)
-    {
-        zcat_put(gl, (int) std::lround(l.x0), (int) std::lround(l.y0), l.r, l.g, l.b, l.a);
-        return;
-    }
-    for(int i = 0; i <= steps; ++i)
-    {
-        float t = (float) i / (float) steps;
-        int x = (int) std::lround(l.x0 + dx * t);
-        int y = (int) std::lround(l.y0 + dy * t);
-        /* 先画线、后填面：线只会在轮廓外露，内部对角线会被平涂盖住。 */
-        zcat_put(gl, x, y, l.r, l.g, l.b, l.a);
-        zcat_put(gl, x + 1, y, l.r, l.g, l.b, l.a);
-        zcat_put(gl, x, y + 1, l.r, l.g, l.b, l.a);
-        zcat_put(gl, x - 1, y, l.r, l.g, l.b, l.a);
-        zcat_put(gl, x, y - 1, l.r, l.g, l.b, l.a);
-    }
-}
-
-static void zcat_depth_reset(webgl_ctx *gl)
-{
-    if(!gl || !gl->zcat_zbuf_enabled)
-    {
-        if(gl) gl->zcat_zbuf.clear();
-        return;
-    }
-    size_t n = (size_t) gl->w * (size_t) gl->h;
-    if(gl->zcat_zbuf.size() != n) gl->zcat_zbuf.assign(n, 0xFFFFu);
-    else std::fill(gl->zcat_zbuf.begin(), gl->zcat_zbuf.end(), 0xFFFFu);
-}
-
-static inline unsigned short zcat_depth_u16(float z)
-{
-    float n = z * 0.5f + 0.5f;
-    n = std::min(1.0f, std::max(0.0f, n));
-    return (unsigned short) (n * 65535.0f + 0.5f);
-}
-
-static void zcat_fill_tri(webgl_ctx *gl, const zcat_tri& t)
-{
-    int minx = (int) std::floor(std::min(t.x[0], std::min(t.x[1], t.x[2])));
-    int maxx = (int) std::ceil(std::max(t.x[0], std::max(t.x[1], t.x[2])));
-    int miny = (int) std::floor(std::min(t.y[0], std::min(t.y[1], t.y[2])));
-    int maxy = (int) std::ceil(std::max(t.y[0], std::max(t.y[1], t.y[2])));
-    minx = std::max(0, minx); miny = std::max(0, miny);
-    maxx = std::min(gl->w - 1, maxx); maxy = std::min(gl->h - 1, maxy);
-    if(minx > maxx || miny > maxy) return;
-
-    float d = (t.y[1] - t.y[2]) * (t.x[0] - t.x[2]) + (t.x[2] - t.x[1]) * (t.y[0] - t.y[2]);
-    if(std::fabs(d) < 1e-6f) return;
-    bool depth = gl->zcat_zbuf_enabled && gl->depth_test;
-    if(depth && gl->zcat_zbuf.size() != (size_t) gl->w * (size_t) gl->h) zcat_depth_reset(gl);
-    for(int y = miny; y <= maxy; ++y)
-        for(int x = minx; x <= maxx; ++x)
-        {
-            float px = (float) x + 0.5f;
-            float py = (float) y + 0.5f;
-            float w0 = ((t.y[1] - t.y[2]) * (px - t.x[2]) + (t.x[2] - t.x[1]) * (py - t.y[2])) / d;
-            float w1 = ((t.y[2] - t.y[0]) * (px - t.x[2]) + (t.x[0] - t.x[2]) * (py - t.y[2])) / d;
-            float w2 = 1.0f - w0 - w1;
-            if(w0 < -0.001f || w1 < -0.001f || w2 < -0.001f) continue;
-
-            if(depth)
-            {
-                size_t at = (size_t) y * (size_t) gl->w + (size_t) x;
-                unsigned short dz = zcat_depth_u16(t.zv[0] * w0 + t.zv[1] * w1 + t.zv[2] * w2);
-                if(dz > gl->zcat_zbuf[at]) continue;
-                gl->zcat_zbuf[at] = dz;
-            }
-            zcat_put(gl, x, y, t.r, t.g, t.b, t.a);
-        }
-}
-
 static bool zcat_get_vertex(webgl_ctx *gl, const program_obj *p, int vertex, int pos_loc,
                             int normal_loc, const float mvp[16], float model[3],
                             float clip[4], float normal[3])
@@ -2428,119 +2314,6 @@ static bool zcat_get_vertex(webgl_ctx *gl, const program_obj *p, int vertex, int
     return true;
 }
 
-static void zcat_emit_tri(webgl_ctx *gl, const float model[3][3], const float clip[3][4],
-                          const float color[4], std::vector<zcat_tri>& tris, std::vector<zcat_line>& lines)
-{
-    int vx = gl->viewport[0], vy = gl->viewport[1], vw = gl->viewport[2], vh = gl->viewport[3];
-    if(vw <= 0) { vw = gl->w; vx = 0; }
-    if(vh <= 0) { vh = gl->h; vy = 0; }
-
-    struct zvert { float x, y, z; };
-    auto project = [&](const float c[4], zvert& v) -> bool
-    {
-        if(c[3] < 1e-5f) return false;
-        float nx = c[0] / c[3];
-        float ny = c[1] / c[3];
-        float nz = c[2] / c[3];
-        v.x = (float) vx + (nx * 0.5f + 0.5f) * (float) vw;
-        v.y = (float) gl->h - ((float) vy + (ny * 0.5f + 0.5f) * (float) vh);
-        v.z = nz;
-        return true;
-    };
-
-    /* 近平面裁剪：原实现只要有一个顶点 w<=0 就丢掉整个三角形，
-     * 镜头贴近/掠过物体时会让水塘、树冠整块消失。这里在齐次空间
-     * 对 w=eps 做 Sutherland-Hodgman，再把多边形扇形拆回三角形。 */
-    const float eps = 1e-5f;
-    bool inside[3];
-    for(int i = 0; i < 3; ++i) inside[i] = clip[i][3] > eps;
-    zvert poly[4];
-    int pn = 0;
-    for(int i = 0; i < 3; ++i)
-    {
-        int j = (i + 1) % 3;
-        if(inside[i])
-        {
-            zvert v;
-            if(project(clip[i], v) && pn < 4) poly[pn++] = v;
-        }
-        if(inside[i] != inside[j])
-        {
-            float t = (eps - clip[i][3]) / (clip[j][3] - clip[i][3]);
-            float h[4];
-            for(int k = 0; k < 4; ++k) h[k] = clip[i][k] + (clip[j][k] - clip[i][k]) * t;
-            zvert v;
-            if(project(h, v) && pn < 4) poly[pn++] = v;
-        }
-    }
-    if(pn < 3) return;
-
-    float n[3] = {
-        (model[1][1] - model[0][1]) * (model[2][2] - model[0][2]) - (model[1][2] - model[0][2]) * (model[2][1] - model[0][1]),
-        (model[1][2] - model[0][2]) * (model[2][0] - model[0][0]) - (model[1][0] - model[0][0]) * (model[2][2] - model[0][2]),
-        (model[1][0] - model[0][0]) * (model[2][1] - model[0][1]) - (model[1][1] - model[0][1]) * (model[2][0] - model[0][0])
-    };
-    float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-    float shade = 1.0f;
-    if(len > 1e-6f)
-    {
-        n[0] /= len; n[1] /= len; n[2] /= len;
-        float d = std::fabs(n[0] * 0.35f + n[1] * 0.55f + n[2] * 0.75f);
-        shade = 0.48f + 0.52f * d;
-    }
-
-    for(int i = 1; i + 1 < pn; ++i)
-    {
-        zcat_tri t;
-        const zvert* a = &poly[0];
-        const zvert* b = &poly[i];
-        const zvert* c = &poly[i + 1];
-        t.x[0] = a->x; t.y[0] = a->y; t.zv[0] = a->z;
-        t.x[1] = b->x; t.y[1] = b->y; t.zv[1] = b->z;
-        t.x[2] = c->x; t.y[2] = c->y; t.zv[2] = c->z;
-        t.z = (a->z + b->z + c->z) / 3.0f;
-        t.r = std::min(1.0f, std::max(0.0f, color[0] * shade));
-        t.g = std::min(1.0f, std::max(0.0f, color[1] * shade));
-        t.b = std::min(1.0f, std::max(0.0f, color[2] * shade));
-        t.a = color[3];
-        tris.push_back(t);
-    }
-
-    const float line_color[4] = {0.96f, 0.84f, 0.62f, 1.0f};
-    if(gl->zcat_outline)
-    {
-        for(int i = 0; i < pn; ++i)
-        {
-            int j = (i + 1) % pn;
-            zcat_line l = {poly[i].x, poly[i].y, poly[j].x, poly[j].y,
-                           line_color[0], line_color[1], line_color[2], line_color[3]};
-            lines.push_back(l);
-        }
-    }
-}
-
-static void zcat_flush(webgl_ctx *gl)
-{
-    if(!gl) return;
-    if(gl->zcat_frame_tris.empty() && gl->zcat_frame_lines.empty()) return;
-
-    /* 一帧只做一次全局远→近排序；所有 draw 的三角形混在一起，
-     * 不再受页面 draw 调用顺序影响。 */
-    size_t ntris = gl->zcat_frame_tris.size();
-    size_t nlines = gl->zcat_frame_lines.size();
-    for(const zcat_line& l : gl->zcat_frame_lines) zcat_line_px(gl, l);
-    std::sort(gl->zcat_frame_tris.begin(), gl->zcat_frame_tris.end(),
-              [](const zcat_tri& a, const zcat_tri& b) { return a.z > b.z; });
-    for(const zcat_tri& t : gl->zcat_frame_tris) zcat_fill_tri(gl, t);
-
-    gl->zcat_frame_tris.clear();
-    gl->zcat_frame_lines.clear();
-    webgl_touch(gl);
-    if(gl->zcat_trace && gl->zcat_flush_count < 5)
-        std::fprintf(stderr, "[zcat] flush #%d tris=%zu lines=%zu\n",
-                     ++gl->zcat_flush_count, ntris, nlines);
-}
-
 static void zcat_render(webgl_ctx *gl, unsigned mode, const std::vector<int>& verts, int instances)
 {
     if(!gl || !gl->backbuf) return;
@@ -2561,6 +2334,7 @@ static void zcat_render(webgl_ctx *gl, unsigned mode, const std::vector<int>& ve
     if(mode == 0x0006) step = 1; /* TRIANGLE_FAN */
     if(mode != 0x0004 && mode != 0x0005 && mode != 0x0006) return;
     if(instances < 1) instances = 1;
+    zcat::Target target = zcat_target(gl);
 
     for(int inst = 0; inst < instances; ++inst)
     {
@@ -2585,12 +2359,12 @@ static void zcat_render(webgl_ctx *gl, unsigned mode, const std::vector<int>& ve
                !zcat_get_vertex(gl, p, i1, pos_loc, normal_loc, mvp, m[1], c[1], n[1]) ||
                !zcat_get_vertex(gl, p, i2, pos_loc, normal_loc, mvp, m[2], c[2], n[2]))
                 continue;
-            zcat_emit_tri(gl, m, c, color, gl->zcat_frame_tris, gl->zcat_frame_lines);
+            gl->zcat_painter.add_triangle(target, m, c, color);
         }
     }
 
     /* 长帧/隐藏窗口兜底：避免命令缓冲无界增长。 */
-    if(gl->zcat_frame_tris.size() > 8192) zcat_flush(gl);
+    if(gl->zcat_painter.triangle_count() > 8192) zcat_flush(gl);
 }
 
 void webgl_draw_arrays(webgl_ctx *gl, unsigned mode, int first, int count)
@@ -2879,11 +2653,12 @@ void webgl_clear(webgl_ctx *gl, unsigned mask)
     if(gl->zcat)
     {
         /* clear 是常见的帧起点：先把上一批命令落盘，再清空 backbuf。 */
-        if(!gl->zcat_frame_tris.empty() || !gl->zcat_frame_lines.empty()) zcat_flush(gl);
-        if(mask & 0x4000u) zcat_fill(gl, gl->clear_color); /* COLOR_BUFFER_BIT */
+        zcat_flush(gl);
+        zcat::Target target = zcat_target(gl);
+        if(mask & 0x4000u) gl->zcat_painter.clear(target, gl->clear_color); /* COLOR_BUFFER_BIT */
         /* ZCat 没有独立 depth attachment；每帧 clear 都重置软件 z-buffer，
          * 避免页面只清 color 时上一帧深度把新帧整片挡掉。 */
-        zcat_depth_reset(gl);
+        gl->zcat_painter.reset_depth(target);
         webgl_touch(gl);
         return;
     }

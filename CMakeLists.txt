@@ -281,6 +281,7 @@ set(WEBGLANCE_ENGINE_SOURCES
     src/native_win.c
     src/canvas_host.cpp
     src/webgl_host.cpp
+    src/zcat/zcat.cpp
     src/glsl_eval.cpp
     src/image_win.c
     src/svg_host.cpp
