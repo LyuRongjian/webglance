@@ -2471,7 +2471,7 @@ static void zcat_render(webgl_ctx *gl, unsigned mode, const std::vector<int>& ve
     }
 
     for(const zcat_line& l : lines) zcat_line_px(gl, l);
-    std::sort(tris.begin(), tris.end(), [](const zcat_tri& a, const zcat_tri& b) { return a.z < b.z; });
+    std::sort(tris.begin(), tris.end(), [](const zcat_tri& a, const zcat_tri& b) { return a.z > b.z; });
     for(const zcat_tri& t : tris) zcat_fill_tri(gl, t);
 }
 
