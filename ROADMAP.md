@@ -250,3 +250,13 @@
 - 冒烟页扩充：`idb-keyrange-class` / `idb-keyrange-only` / `idb-range-getall` / `idb-range-keys` / `idb-range-count` / `idb-cursor` / `idb-index-meta` / `idb-index-getall` / `idb-index-keys` / `idb-index-count` / `idb-index-unique-cursor`，离屏结果 `PASS` 且退出码 0。
 
 边界：索引不是 SQL 真索引，`unique` 只展示不强制，`multiEntry` 恒 false；`openCursor` 每次把 store 记录拉进内存再过滤；游标 `update/delete` 走 store 的 put/delete，事务只在首次请求结束时触发 `oncomplete`，继续 `continue` 不延长事务。
+
+## 阶段 18：Worker 外部脚本与模块（阶段 59）
+
+- `Worker(url, {type})` 先按页面 URL 解析成绝对地址，再由 C 侧读取 `file:` / `http(s):` / `data:` 脚本；相对地址与 `..` 段做路径归一化，`file:` 保留盘符。
+- `importScripts(...)`：在 Worker 线程里按 Worker 脚本 URL 同步解析并 `JS_Eval` 每个脚本，异常直接抛回调用方；`self.importScripts` 与全局同名。
+- 模块 Worker：`{type:'module'}` 走 `JS_Eval` 的 `JS_EVAL_TYPE_MODULE`，并给 Worker JSRuntime 装 `JS_SetModuleLoaderFunc`；静态 `import` 由 loader 读文件/HTTP、编译成 `JSModuleDef` 并按绝对名缓存。
+- 事件：注入轻量 `addEventListener`/`removeEventListener`/`__miniWorkerDispatch`，C 侧在 `onmessage` 之后派发监听器；`event` 带 `data` 与 `type:'message'`，`this` 指向 `self`。另补 `self.close()` / 全局 `close()` 置停止位。
+- 冒烟页新增 `worker-importscripts`（外部脚本 + `importScripts` + `addEventListener`）与 `worker-module`（模块静态 import），离屏结果 `PASS` 且退出码 0；`--selftest-js` 仍全通过。
+
+边界：仍未支持 Blob URL、嵌套 Worker、SharedWorker、`postMessage` 的 transferable/结构化克隆（只走 JSON）；`importScripts` 与模块 loader 是同步读取，HTTP 会阻塞 Worker 线程；动态 `import()` 未单独验证。

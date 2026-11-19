@@ -123,6 +123,20 @@ try {
   w.postMessage({ n: 41 });
 } catch (e) { check('worker', false, e.message); }
 
+/* ---- Worker：外部脚本 / importScripts / addEventListener / module ---- */
+try {
+  const w = new Worker('worker_script.js');
+  w.onerror = (e) => check('worker-importscripts', false, 'error:' + e.message);
+  w.onmessage = (e) => check('worker-importscripts', e.data.imported === 7 && e.data.sum === 12, JSON.stringify(e.data));
+  w.postMessage({ a: 5 });
+} catch (e) { check('worker-importscripts', false, e.message); }
+try {
+  const w = new Worker('worker_module.js', { type: 'module' });
+  w.onerror = (e) => check('worker-module', false, 'error:' + e.message);
+  w.onmessage = (e) => check('worker-module', e.data.result === 21, JSON.stringify(e.data));
+  w.postMessage({ n: 7 });
+} catch (e) { check('worker-module', false, e.message); }
+
 /* ---- WebAudio：AudioContext / OscillatorNode / GainNode 常用路径 ---- */
 try {
   const ac = new AudioContext();

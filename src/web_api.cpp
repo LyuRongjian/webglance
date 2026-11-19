@@ -8,8 +8,8 @@
  *      不做真正回滚。
  *   2. WebAudio：miniaudio 的设备 + 8 个振荡器槽，支持 AudioContext / OscillatorNode /
  *      GainNode 的常用路径；不接 decodeAudioData，不做 AudioWorklet。
- *   3. Worker：每个 Worker 一个独立 JSRuntime + 线程 + 消息队列；支持 data: / 内联脚本，
- *      postMessage / onmessage 由主循环 tick 派发。
+ *   3. Worker：每个 Worker 一个独立 JSRuntime + 线程 + 消息队列；支持 file:/http(s):/data:
+ *      外部脚本、importScripts、addEventListener、模块脚本，postMessage / onmessage 由主循环 tick 派发。
  *
  * 规矩不变：不改第三方源码；平台细节只在 audio_miniaudio.c 和 storage 路径里。
  */
@@ -17,6 +17,7 @@
 #include "web_api.h"
 #include "js_dom.h"
 #include "audio_miniaudio.h"
+#include "net_win.h"
 
 extern "C"
 {
@@ -700,6 +701,166 @@ static JSValue idb_count_c(JSContext* ctx, JSValueConst, int argc, JSValueConst*
 
 /* ---------------------------------------------------------------- Worker */
 
+static bool worker_has_scheme(const std::string& s)
+{
+    return s.compare(0, 7, "http://") == 0 || s.compare(0, 8, "https://") == 0 ||
+           s.compare(0, 7, "file://") == 0 || s.compare(0, 5, "data:") == 0 ||
+           s.compare(0, 5, "blob:") == 0;
+}
+
+static std::string worker_origin_of(const std::string& url)
+{
+    size_t p = url.find("://");
+    if(p == std::string::npos) return "";
+    size_t end = url.find_first_of("/?#", p + 3);
+    if(end == std::string::npos) end = url.size();
+    return url.substr(0, end);
+}
+
+static std::string worker_normalize_path(const std::string& in)
+{
+    std::string        path = in;
+    for(char& c : path)
+        if(c == '\\') c = '/';
+    bool               absolute = !path.empty() && path[0] == '/';
+    std::vector<std::string> segs;
+    size_t             start = 0;
+    while(start <= path.size())
+    {
+        size_t end = path.find('/', start);
+        if(end == std::string::npos) end = path.size();
+        std::string seg = path.substr(start, end - start);
+        if(!seg.empty() && seg != ".")
+        {
+            if(seg == "..")
+            {
+                if(!segs.empty() && segs.back() != ".." && segs.back().find(':') == std::string::npos) segs.pop_back();
+                else if(!absolute) segs.push_back(seg);
+            }
+            else
+                segs.push_back(seg);
+        }
+        start = end + 1;
+    }
+    std::string out = absolute ? "/" : "";
+    for(size_t i = 0; i < segs.size(); ++i)
+    {
+        if(i) out += "/";
+        out += segs[i];
+    }
+    return out;
+}
+
+static std::string worker_resolve_url(const std::string& base, const std::string& spec)
+{
+    if(worker_has_scheme(spec)) return spec;
+    std::string b = base.empty() ? "file://webglance" : base;
+    if(b.find("://") != std::string::npos)
+    {
+        std::string origin = worker_origin_of(b);
+        std::string scheme = origin.substr(0, origin.find("://"));
+        if(spec.compare(0, 2, "//") == 0) return scheme + ":" + spec;
+        if(!spec.empty() && (spec[0] == '/' || spec[0] == '\\')) return origin + worker_normalize_path(spec);
+        size_t q = b.find_first_of("?#");
+        std::string path = b.substr(origin.size(), q == std::string::npos ? std::string::npos : q - origin.size());
+        size_t slash = path.find_last_of('/');
+        std::string dir = slash == std::string::npos ? "/" : path.substr(0, slash + 1);
+        return origin + worker_normalize_path(dir + spec);
+    }
+    std::filesystem::path bp(b);
+    std::filesystem::path sp(spec);
+    std::filesystem::path joined = sp.is_absolute() ? sp : (bp.parent_path() / sp);
+    return joined.lexically_normal().generic_string();
+}
+
+static std::string worker_percent_decode(const std::string& in)
+{
+    std::string out;
+    for(size_t i = 0; i < in.size(); ++i)
+    {
+        if(in[i] == '%' && i + 2 < in.size())
+        {
+            auto hex = [](char c) -> int {
+                if(c >= '0' && c <= '9') return c - '0';
+                if(c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if(c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+            };
+            int a = hex(in[i + 1]), b = hex(in[i + 2]);
+            if(a >= 0 && b >= 0)
+            {
+                out.push_back((char) ((a << 4) | b));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(in[i]);
+    }
+    return out;
+}
+
+static std::string worker_base64_decode(const std::string& in)
+{
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    int               vals[256];
+    for(int& v : vals) v = -1;
+    for(int i = 0; i < 64; ++i) vals[(unsigned char) tbl[i]] = i;
+    std::string out;
+    int         acc = 0, bits = 0;
+    for(char c : in)
+    {
+        if(c == '=') break;
+        int v = vals[(unsigned char) c];
+        if(v < 0) continue;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if(bits >= 8)
+        {
+            bits -= 8;
+            out.push_back((char) ((acc >> bits) & 0xFF));
+        }
+    }
+    return out;
+}
+
+static bool worker_read_url(const std::string& url, std::string* out, std::string* err)
+{
+    if(url.compare(0, 5, "data:") == 0)
+    {
+        size_t comma = url.find(',');
+        if(comma == std::string::npos)
+        {
+            if(err) *err = "非法 data: URL";
+            return false;
+        }
+        std::string meta = url.substr(5, comma - 5);
+        std::string body = url.substr(comma + 1);
+        *out = meta.find(";base64") != std::string::npos ? worker_base64_decode(body) : worker_percent_decode(body);
+        return true;
+    }
+    char* body     = nullptr;
+    int   len      = 0;
+    char  req_err[512] = {0};
+    int   status   = 0;
+    char* headers  = nullptr;
+    int   rc       = -1;
+    if(url.compare(0, 7, "http://") == 0 || url.compare(0, 8, "https://") == 0)
+        rc = mini_ele_http_request(url.c_str(), "GET", nullptr, nullptr, 0, 15000, &body, &len, &status, &headers,
+                                   nullptr, req_err, (int) sizeof req_err);
+    else
+        rc = mini_ele_file_request("", url.c_str(), &body, &len, &status, &headers, req_err, (int) sizeof req_err);
+    if(headers) mini_ele_bytes_free(headers);
+    if(rc != 0 || !body || (status < 200 || status >= 300))
+    {
+        if(body) mini_ele_bytes_free(body);
+        if(err) *err = req_err[0] ? req_err : "脚本读取失败";
+        return false;
+    }
+    out->assign(body, (size_t) len);
+    mini_ele_bytes_free(body);
+    return true;
+}
+
 struct Worker
 {
     int                       id = -1;
@@ -711,9 +872,12 @@ struct Worker
     bool                      stop = false;
     bool                      ready = false;
     bool                      failed = false;
+    bool                      module = false;
+    std::string               base_url;
 
     JSRuntime* rt = nullptr;
     JSContext* ctx = nullptr;
+    std::map<std::string, JSModuleDef*> modules;
 };
 
 static Worker* worker_of(JSContext* ctx)
@@ -752,6 +916,83 @@ static void worker_error(Worker* w, const char* message)
     worker_enqueue(w, msg);
 }
 
+static char* worker_module_normalize(JSContext* ctx, const char* base_name, const char* module_name, void* opaque)
+{
+    Worker*     w    = (Worker*) opaque;
+    std::string base = base_name && *base_name ? base_name : (w ? w->base_url : "");
+    std::string abs  = worker_resolve_url(base, module_name ? module_name : "");
+    char*       out  = (char*) js_malloc(ctx, abs.size() + 1);
+    if(!out) return nullptr;
+    std::memcpy(out, abs.c_str(), abs.size() + 1);
+    return out;
+}
+
+static JSModuleDef* worker_module_load(JSContext* ctx, const char* module_name, void* opaque)
+{
+    Worker*     w = (Worker*) opaque;
+    std::string name = module_name ? module_name : "";
+    if(w)
+    {
+        auto it = w->modules.find(name);
+        if(it != w->modules.end()) return it->second;
+    }
+    std::string code, err;
+    if(!worker_read_url(name, &code, &err))
+    {
+        JS_ThrowReferenceError(ctx, "Worker 模块读取失败（%s）：%s", name.c_str(), err.c_str());
+        return nullptr;
+    }
+    if(code.empty())
+    {
+        JS_ThrowReferenceError(ctx, "Worker 模块是空文件（%s）", name.c_str());
+        return nullptr;
+    }
+    JSValue val = JS_Eval(ctx, code.c_str(), code.size(), name.c_str(), JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    if(JS_IsException(val))
+    {
+        JSValue e = JS_GetException(ctx);
+        std::fprintf(stderr, "[worker] 模块编译失败（%s）：%s\n", name.c_str(), js_to_string(ctx, e).c_str());
+        JS_FreeValue(ctx, e);
+        return nullptr;
+    }
+    JSModuleDef* m = (JSModuleDef*) JS_VALUE_GET_PTR(val);
+    JS_FreeValue(ctx, val);
+    if(w) w->modules[name] = m;
+    return m;
+}
+
+static JSValue worker_import_scripts_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    Worker* w = worker_of(ctx);
+    if(!w) return JS_ThrowTypeError(ctx, "importScripts 只能在 Worker 内调用");
+    for(int i = 0; i < argc; ++i)
+    {
+        std::string spec = js_to_string(ctx, argv[i]);
+        std::string url  = worker_resolve_url(w->base_url, spec);
+        std::string code, err;
+        if(!worker_read_url(url, &code, &err))
+        {
+            return JS_ThrowReferenceError(ctx, "importScripts 读取失败（%s）：%s", url.c_str(), err.c_str());
+        }
+        JSValue r = JS_Eval(ctx, code.c_str(), code.size(), url.c_str(), JS_EVAL_TYPE_GLOBAL);
+        if(JS_IsException(r)) return JS_EXCEPTION;
+        JS_FreeValue(ctx, r);
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue worker_close_c(JSContext* ctx, JSValueConst, int, JSValueConst*)
+{
+    Worker* w = worker_of(ctx);
+    if(w)
+    {
+        std::lock_guard<std::mutex> lock(w->mutex);
+        w->stop = true;
+        w->cv.notify_all();
+    }
+    return JS_UNDEFINED;
+}
+
 static void worker_main(Worker* w, std::string code)
 {
     w->rt  = JS_NewRuntime();
@@ -766,13 +1007,20 @@ static void worker_main(Worker* w, std::string code)
         return;
     }
     JS_SetContextOpaque(w->ctx, w);
+    JS_SetModuleLoaderFunc(w->rt, worker_module_normalize, worker_module_load, w);
 
     JSValue global = JS_GetGlobalObject(w->ctx);
     JSValue post   = JS_NewCFunction(w->ctx, worker_post_c, "postMessage", 1);
     JS_SetPropertyStr(w->ctx, global, "postMessage", JS_DupValue(w->ctx, post));
+    JS_SetPropertyStr(w->ctx, global, "importScripts",
+                      JS_NewCFunction(w->ctx, worker_import_scripts_c, "importScripts", 1));
+    JS_SetPropertyStr(w->ctx, global, "close", JS_NewCFunction(w->ctx, worker_close_c, "close", 0));
 
     JSValue self = JS_NewObject(w->ctx);
     JS_SetPropertyStr(w->ctx, self, "postMessage", JS_DupValue(w->ctx, post));
+    JS_SetPropertyStr(w->ctx, self, "importScripts",
+                      JS_NewCFunction(w->ctx, worker_import_scripts_c, "importScripts", 1));
+    JS_SetPropertyStr(w->ctx, self, "close", JS_NewCFunction(w->ctx, worker_close_c, "close", 0));
     JS_SetPropertyStr(w->ctx, self, "onmessage", JS_NULL);
     JS_SetPropertyStr(w->ctx, global, "self", self);
     JS_SetPropertyStr(w->ctx, global, "onmessage", JS_NULL);
@@ -783,15 +1031,30 @@ static void worker_main(Worker* w, std::string code)
     JS_SetPropertyStr(w->ctx, console, "log", JS_NewCFunction(w->ctx, worker_post_c, "log", 1));
     JS_SetPropertyStr(w->ctx, console, "error", JS_NewCFunction(w->ctx, worker_post_c, "error", 1));
     JS_SetPropertyStr(w->ctx, global, "console", console);
+
+    static const char* kBootstrap =
+        "var __miniWorkerListeners = [];\n"
+        "function addEventListener(type, fn) { if (type === 'message' && typeof fn === 'function') __miniWorkerListeners.push(fn); }\n"
+        "function removeEventListener(type, fn) { if (type !== 'message') return; var i = __miniWorkerListeners.indexOf(fn); if (i >= 0) __miniWorkerListeners.splice(i, 1); }\n"
+        "function __miniWorkerDispatch(ev) { var list = __miniWorkerListeners.slice(); for (var i = 0; i < list.length; i++) list[i].call(self, ev); }\n"
+        "self.addEventListener = addEventListener; self.removeEventListener = removeEventListener;\n";
+    JSValue boot = JS_Eval(w->ctx, kBootstrap, std::strlen(kBootstrap), "<worker-bootstrap>", JS_EVAL_TYPE_GLOBAL);
+    if(JS_IsException(boot))
+    {
+        JSValue e = JS_GetException(w->ctx);
+        worker_error(w, js_to_string(w->ctx, e).c_str());
+        JS_FreeValue(w->ctx, e);
+    }
+    JS_FreeValue(w->ctx, boot);
     JS_FreeValue(w->ctx, global);
 
-    JSValue r = JS_Eval(w->ctx, code.c_str(), code.size(), "<worker>", JS_EVAL_TYPE_GLOBAL);
+    JSValue r = JS_Eval(w->ctx, code.c_str(), code.size(), w->base_url.c_str(),
+                        w->module ? JS_EVAL_TYPE_MODULE : JS_EVAL_TYPE_GLOBAL);
     if(JS_IsException(r))
     {
         JSValue e = JS_GetException(w->ctx);
-        const char* s = JS_ToCString(w->ctx, e);
-        worker_error(w, s ? s : "worker 脚本异常");
-        if(s) JS_FreeCString(w->ctx, s);
+        std::string msg = js_to_string(w->ctx, e);
+        worker_error(w, msg.c_str());
         JS_FreeValue(w->ctx, e);
         w->failed = true;
     }
@@ -825,30 +1088,44 @@ static void worker_main(Worker* w, std::string code)
 
         JSValue event = JS_NewObject(ctx);
         JS_SetPropertyStr(ctx, event, "data", parsed);
+        JS_SetPropertyStr(ctx, event, "type", JS_NewString(ctx, "message"));
 
         JSValue global = JS_GetGlobalObject(ctx);
+        JSValue self   = JS_GetPropertyStr(ctx, global, "self");
         JSValue fn     = JS_GetPropertyStr(ctx, global, "onmessage");
         if(!JS_IsFunction(ctx, fn))
         {
             JS_FreeValue(ctx, fn);
-            JSValue self = JS_GetPropertyStr(ctx, global, "self");
             fn = JS_GetPropertyStr(ctx, self, "onmessage");
-            JS_FreeValue(ctx, self);
         }
         if(JS_IsFunction(ctx, fn))
         {
-            JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &event);
+            JSValue r = JS_Call(ctx, fn, self, 1, &event);
             if(JS_IsException(r))
             {
                 JSValue e = JS_GetException(ctx);
-                const char* s = JS_ToCString(ctx, e);
-                worker_error(w, s ? s : "worker onmessage 异常");
-                if(s) JS_FreeCString(ctx, s);
+                std::string msg = js_to_string(ctx, e);
+                worker_error(w, msg.c_str());
                 JS_FreeValue(ctx, e);
             }
             JS_FreeValue(ctx, r);
         }
+        JSValue dispatch = JS_GetPropertyStr(ctx, global, "__miniWorkerDispatch");
+        if(JS_IsFunction(ctx, dispatch))
+        {
+            JSValue r = JS_Call(ctx, dispatch, self, 1, &event);
+            if(JS_IsException(r))
+            {
+                JSValue e = JS_GetException(ctx);
+                std::string msg = js_to_string(ctx, e);
+                worker_error(w, msg.c_str());
+                JS_FreeValue(ctx, e);
+            }
+            JS_FreeValue(ctx, r);
+        }
+        JS_FreeValue(ctx, dispatch);
         JS_FreeValue(ctx, fn);
+        JS_FreeValue(ctx, self);
         JS_FreeValue(ctx, global);
         JS_FreeValue(ctx, event);
     }
@@ -876,10 +1153,19 @@ static JSValue worker_create_c(JSContext* ctx, JSValueConst, int argc, JSValueCo
 {
     WebApiImpl* st = state_of(ctx);
     if(!st || argc < 1) return JS_NewInt32(ctx, -1);
-    std::string code = js_to_string(ctx, argv[0]);
+    std::string spec   = js_to_string(ctx, argv[0]);
+    bool        module = argc > 1 && js_to_int(ctx, argv[1], 0) != 0;
+    std::string base   = st->origin.empty() ? "file://webglance" : st->origin;
+    std::string url    = worker_resolve_url(base, spec);
+
+    std::string code, err;
+    if(!worker_read_url(url, &code, &err))
+        return JS_ThrowTypeError(ctx, "Worker 脚本读取失败（%s）：%s", url.c_str(), err.c_str());
 
     std::unique_ptr<Worker> w(new Worker());
-    w->id = (int) st->workers.size();
+    w->id       = (int) st->workers.size();
+    w->base_url = url;
+    w->module   = module;
     Worker* raw = w.get();
     st->workers.push_back(std::move(w));
     try
@@ -1581,23 +1867,16 @@ static const char* kWebApiJs = R"WEBGLANCE(
 
   const workerSlots = [];
   class Worker {
-    constructor(url) {
-      let code = String(url);
-      if (code.startsWith('data:')) {
-        const comma = code.indexOf(',');
-        if (comma < 0) throw new Error('非法 data: URL');
-        const meta = code.slice(5, comma);
-        const payload = code.slice(comma + 1);
-        if (/;base64/i.test(meta)) {
-          if (typeof atob !== 'function') throw new Error('当前运行时没有 atob，无法解析 base64 Worker');
-          code = decodeURIComponent(escape(atob(payload)));
-        } else {
-          code = decodeURIComponent(payload);
-        }
-      } else {
-        throw new Error('Worker 只支持 data: URL 或内联脚本');
+    constructor(url, options) {
+      let abs = String(url);
+      if (!abs.startsWith('data:')) {
+        try {
+          const base = (typeof location !== 'undefined' && location.href) ? location.href : '';
+          abs = new URL(abs, base).href;
+        } catch (e) {}
       }
-      this._id = __miniWorkerCreate(code);
+      const module = !!(options && options.type === 'module');
+      this._id = __miniWorkerCreate(abs, module ? 1 : 0);
       if (this._id < 0) throw new Error('Worker 创建失败');
       this.onmessage = null;
       this.onerror = null;
@@ -1675,7 +1954,7 @@ int web_api_install(JSContext* ctx, const mini_ele::js_host* host)
     JS_SetPropertyStr(ctx, global, "__miniIdbCount", JS_NewCFunction(ctx, idb_count_c, "__miniIdbCount", 2));
 
     JS_SetPropertyStr(ctx, global, "__miniWorkerCreate",
-                      JS_NewCFunction(ctx, worker_create_c, "__miniWorkerCreate", 1));
+                      JS_NewCFunction(ctx, worker_create_c, "__miniWorkerCreate", 2));
     JS_SetPropertyStr(ctx, global, "__miniWorkerPost",
                       JS_NewCFunction(ctx, worker_post_message_c, "__miniWorkerPost", 2));
     JS_SetPropertyStr(ctx, global, "__miniWorkerPoll",
