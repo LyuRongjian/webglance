@@ -155,15 +155,19 @@ for (var i = 0; i < segs; i++) {
   var a = i * Math.PI * 2 / segs;
   rim.push([Math.cos(a) * r, 0, Math.sin(a) * r]);
 }
-for (var i = 0; i < segs; i++) {
-  addFace(island, [0,0,0], rim[i], rim[(i+1)%segs], grass[i % grass.length], topCtr);
-}
-/* 岛顶小水潭 */
+/* 岛顶小水潭：顶面留洞，水潭单独填洞，避免大三角形把水面盖住 */
 var pr = 0.55, pc = [0,0.025,0];
-var pond = [];
+var pond = [], inner = [];
 for (var i = 0; i < segs; i++) {
   var a = i * Math.PI * 2 / segs;
-  pond.push([Math.cos(a) * pr, 0.025, Math.sin(a) * pr]);
+  var px = Math.cos(a) * pr, pz = Math.sin(a) * pr;
+  pond.push([px, 0.025, pz]);
+  inner.push([px, 0, pz]);
+}
+for (var i = 0; i < segs; i++) {
+  var j = (i + 1) % segs;
+  addFace(island, rim[i], rim[j], inner[j], grass[i % grass.length], topCtr);
+  addFace(island, rim[i], inner[j], inner[i], grass[(i + 1) % grass.length], topCtr);
 }
 for (var i = 0; i < segs; i++) {
   addFace(island, pc, pond[i], pond[(i+1)%segs], [0.20,0.48,0.56], [0,-0.2,0]);

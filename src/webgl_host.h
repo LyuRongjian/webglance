@@ -9,7 +9,8 @@
  *    的声明形状做一层 shim：attribute 位置、mat4 uniform、纯色/varying/纹理片段着色器。
  *    无法识别的 shader 会在 link 阶段失败并给出 info log，而不是假装成功。
  *  - `WEBGLANCE_ZCAT=1` 时改走 C 软件画家后端：帧级命令缓冲、跨 draw 全局深度排序、
- *    平涂 + 可选描边；它不复刻完整 GLES 语义，但保留同一套 JS/宿主 API 入口。
+ *    平涂 + 可选描边；阶段70 增加可选的 16 位软件 z-buffer 与近平面裁剪，
+ *    用来兜住相交几何和镜头贴近时的覆盖错误。它不复刻完整 GLES 语义，但保留同一套 JS/宿主 API 入口。
  *
  * 像素格式：RGBA8、非预乘、行优先、stride=w*4、原点在左上（与 canvas_ity 一致）。
  */
