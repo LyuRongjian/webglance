@@ -4380,6 +4380,10 @@ int page_mouse_move(page_t *p, int x, int y)
         need         = true;
     }
 
+    /* 阶段68：补上通用 mousemove。此前只派发 mouseover/out，页面里的拖拽
+     * （canvas 旋转、自定义滑块）收不到移动。冒泡由 js_dispatch 处理。 */
+    if(p->js && node) mini_ele::js_dispatch(p->js, node, "mousemove", x, y, 0);
+
     if(rebuild_if_dirty(p)) need = true;
     return need ? 1 : 0;
 }
@@ -5478,13 +5482,19 @@ int page_mouse_drag(page_t *p, int x, int y)
         return need;
     }
     (void) y;
-    if(!p->edit_node || p->edit_node != p->focus_node) return 0;
+    /* 阶段68：拖动中也派发 mousemove。优先投给按下时的节点，模拟浏览器的
+     * 隐式指针捕获——canvas 上按住拖出画布也能继续收到事件。 */
+    lxb_dom_node_t *node = p->down_node ? p->down_node : hit_node(p, x, y, p->doc->get_over_element().get());
+    bool moved = false;
+    if(p->js && node) moved = mini_ele::js_dispatch(p->js, node, "mousemove", x, y, 0);
+
+    if(!p->edit_node || p->edit_node != p->focus_node) return moved ? 1 : 0;
 
     int b = edit_byte_at_x(p, p->edit_node, x);
-    if(b < 0) return 0;
+    if(b < 0) return moved ? 1 : 0;
 
     if(p->edit_sel_anchor < 0) p->edit_sel_anchor = p->edit_caret;
-    if(b == p->edit_caret) return 0;
+    if(b == p->edit_caret) return moved ? 1 : 0;
 
     p->edit_caret = b;
     dirty_edit_box(p);
