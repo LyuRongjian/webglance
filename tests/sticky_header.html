@@ -1,0 +1,42 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>sticky header</title>
+<style>
+  body { margin: 0; font-family: sans-serif; }
+  .header {
+    position: sticky;
+    top: 0;
+    height: 56px;
+    background: #146c43;
+    color: #ffffff;
+    font-size: 24px;
+    line-height: 56px;
+    padding-left: 16px;
+  }
+  .row { height: 112px; border-bottom: 1px solid #d0d7de; padding: 8px 16px; }
+</style></head>
+<body>
+  <div class="header" id="h">STICKY HEADER</div>
+  <div class="row">row 1</div>
+  <div class="row">row 2</div>
+  <div class="row">row 3</div>
+  <div class="row">row 4</div>
+  <div class="row">row 5</div>
+  <div class="row">row 6</div>
+  <div class="row">row 7</div>
+  <div class="row">row 8</div>
+  <div class="row">row 9</div>
+  <div class="row">row 10</div>
+  <div class="row">row 11</div>
+  <div class="row">row 12</div>
+  <div class="row">row 13</div>
+  <div class="row">row 14</div>
+  <div class="row">row 15</div>
+  <div class="row">row 16</div>
+  <div class="row">row 17</div>
+  <div class="row">row 18</div>
+  <div class="row">row 19</div>
+  <div class="row">row 20</div>
+  <script>
+    setTimeout(function () { window.scrollTo(0, 520); }, 80);
+  </script>
+</body></html>

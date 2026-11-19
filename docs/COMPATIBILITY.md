@@ -47,7 +47,7 @@
 | JIT（正则 / 选择器 / JS 数值 tier） | 大量 `RegExp.test/exec`、`querySelector(All)`/`matches` 的后台页、纯数值长循环 | 共用 SLJIT；正则接 `capture_count==1` 的 8-bit ASCII 安全子集（多分支字面量前缀 / 首字节掩码 / 长前缀 BMH），复杂语义回退解释器；选择器接组合子、属性与属性值索引、`:nth-child()`/`:nth-of-type()`、纯 `#id` 快路径（结果缓存 + 增量失效，文档顺序恢复），不支持的状态伪类回退 Lexbor；JS 只接数值/局部变量/参数/循环子集，raw double 栈 + `FR0..FR2` 局部，默认开启（`WEBGLANCE_JIT_JS=0` 关闭），对象/属性/调用/异常整函数留解释器；`WEBGLANCE_JIT=0` 可关闭全部；不改 litehtml 样式匹配 |
 | IndexedDB / WebAudio / Worker（阶段57–60 子集） | 后台离线缓存、提示音/简单音效、后台计算 | IndexedDB：SQLite 落盘，按 origin 隔离；`open`/`createObjectStore`/`deleteObjectStore`/`put`/`add`/`get`/`getAll`/`getAllKeys`/`delete`/`clear`/`count`、`keyPath`/`autoIncrement`、事务 `oncomplete`；阶段58 增加 `createIndex`/`index`/`indexNames`、`IDBKeyRange`、`openCursor`/`openKeyCursor`、`continue`/`advance`/`update`/`delete` 与索引查询；阶段60 增加 `unique` 真约束、`deleteIndex`、点号 keyPath、`Date` 外键、`abort` 停止后续请求；值仍按 JSON 存，索引是扫描模拟，无 Blob 值/真正回滚。WebAudio：miniaudio 设备 + 8 个振荡器槽，`AudioContext`/`OscillatorNode`/`GainNode`/`AudioParam` 常用路径；无 `decodeAudioData`/`AudioWorklet`/完整节点图。Worker：独立 JSRuntime + 线程 + 消息队列；阶段59 支持 `file:`/`http(s):`/`data:` 外部脚本、`{type:'module'}` 静态 import、`importScripts`；阶段60 增加 `blob:` 脚本、动态 `import()`、`error`/`messageerror` 事件、`close`；无嵌套 Worker、SharedWorker、transferable |
 | WebGL / WebRTC / Service Worker / 媒体解码 | 3D、实时通信、离线拦截、音视频播放 | 本轮未实现；Canvas 仍只有 `2d`，`getContext("webgl")` 返回 `null` |
-| `position: sticky`、部分阴影/滤镜/动画 | 滚动吸顶、视觉细节偏差 | 未支持或仅部分支持 |
+| `position: sticky`、部分阴影/滤镜/动画 | 滚动吸顶、视觉细节偏差 | sticky 已支持顶部 header 子集（`top:0`/`top:Npx`，绘制期对 positioned 子树整体平移）；左右/底部吸顶、嵌套滚动容器、容器底部停止、独立 SVG/Canvas 叠加层仍未支持；阴影/滤镜/动画仅部分支持 |
 | 无完整 CDP | 远程调试、自动化测试、断点/堆快照不可用 | Eruda 只提供页内面板 |
 
 ## 3. 分层验收
@@ -72,7 +72,7 @@
 
 ### B 层：现代内容页 / 常见站点（尽快补齐）
 
-- `position: sticky`；滚动吸顶、阴影/滤镜、基础动画；
+- `position: sticky` 的左右/底部吸顶、嵌套滚动容器与容器边界停止；滚动吸顶、阴影/滤镜、基础动画；
 - `window.open` 的跨进程 `opener`/`closed` 信号、跨窗口 `postMessage`；
 - sandbox 的 `allow-forms`/`allow-top-navigation`/`allow-modals` 行为（依赖表单提交和原生弹窗本身落地）。
 

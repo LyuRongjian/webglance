@@ -38,6 +38,7 @@ namespace litehtml
         size     m_intrinsic_max_size;
         position m_bounds; // bounding box of the element
         bool     m_skip = false;
+        pixel_t  m_sticky_dy = 0_px;
 
         containing_block_context calculate_containing_block_context(const containing_block_context& cb_context) const;
         void                     calc_cb_length(const css_length& len, pixel_t percent_base,
@@ -131,6 +132,17 @@ namespace litehtml
         {
             m_transform_dx = dx;
             m_transform_dy = dy;
+        }
+
+        // CSS position:sticky 的绘制纵向偏移，由宿主在每次绘制前按滚动位置写入。
+        pixel_t sticky_dy() const
+        {
+            return m_sticky_dy;
+        }
+
+        void set_sticky_dy(pixel_t dy)
+        {
+            m_sticky_dy = dy;
         }
 
         // Calculates the position of the element in the document

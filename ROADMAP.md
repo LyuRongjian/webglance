@@ -285,3 +285,11 @@
 - `about:blank` 仍只返回内存代理，不额外拉进程。
 
 边界：跨进程 `opener`、父子 `postMessage` 仍未接；`position: sticky` 与 sandbox 的 `allow-forms`/`allow-top-navigation`/`allow-modals` 行为仍缺原生表单/弹窗/跨文档导航支撑。
+
+## 阶段 22：position:sticky 顶部子集（阶段 61）
+
+- litehtml 的 CSS 值表增加 `sticky`，布局仍把它留在文档流，`is_positioned()` 为真，绘制走 positioned 分支。
+- `render_item` 增加 `sticky_dy`；每次 `page_render` 前宿主遍历渲染树，用 `文档 y - scroll_y` 和 `top` 计算吸顶偏移，`draw_positioned` 把整棵子树统一平移。
+- 新增 `tests/sticky_header.html`：56px header + 20 行内容，`scrollTo(0,520)` 后 header 仍停在视口顶端，列表继续滚动；截图 `build/_sticky.png` 验收。
+
+边界：只支持顶部吸顶（`top:0` / `top:Npx`），不支持 `bottom`、左右吸顶、嵌套滚动容器、吸顶元素在容器底部停止；`getBoundingClientRect` 仍返回文档坐标，SVG/Canvas 等独立叠加层暂不跟随。

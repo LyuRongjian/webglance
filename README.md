@@ -30,7 +30,7 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 “现代 Web 的主流网页能跑”按三层解释，避免把目标误读成“和 Chromium 一样”：
 
 - **A 层，必须可用**：现代管理后台/SPA 的常见栈。ES2020、ESM、fetch/XHR、表单、history/hash 路由、CSS 变量/flex/grid、SVG、Canvas 2D、localStorage/sessionStorage、统一且可持久化的 cookie jar、SameSite/PSL、外部样式与脚本、gzip/deflate/br、HTTP 内存缓存（ETag/Last-Modified/304）、UTF-8/GBK/GB18030/Big5/Shift_JIS/windows-1252/UTF-16 页面、内联与外部 `@font-face`（ttf/otf/woff1/woff2）、WebSocket（ws/wss 文本/二进制/close、permessage-deflate）、SRI、`Intl.NumberFormat` / `DateTimeFormat` / `ListFormat` / `RelativeTimeFormat` 轻量实现、同源 iframe 子文档、`sandbox`（scripts/same-origin/popups）、动态增删 iframe / 动态改 `src`·`srcdoc`、子帧独立滚动条、跨帧 `postMessage`。
-- **B 层，尽快补齐**：`position: sticky`、阴影/滤镜/动画过渡、`window.open` 的跨进程 `opener`/`closed` 信号、sandbox 的 `allow-forms`/`allow-top-navigation` 行为（当前只解析位，表单提交与 top 导航本身尚未实现）。
+- **B 层，尽快补齐**：`position: sticky` 已支持顶部 header 子集（`top:0`/`top:Npx`，只吸顶不处理左右/底部/嵌套滚动容器），阴影/滤镜/动画过渡继续补；`window.open` 的 `closed`/`close`/`focus` 已接真实子进程，跨进程 `opener` 与父子 `postMessage` 仍缺；sandbox 的 `allow-forms`/`allow-top-navigation` 行为（当前只解析位，表单提交与 top 导航本身尚未实现）。
 - **C 层，明确后置**：WebGL、WebGPU、WebRTC、Service Worker、成熟音视频解码、完整 CDP 调试；WebAudio / IndexedDB / Workers 目前只到阶段 57 的轻量常用子集，不是完整语义。
 
 不在范围内：像素级复刻 Chromium、DRM/受保护媒体、依赖 Chromium 私有 API 的页面、完整 DevTools 协议。详细清单见 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)。
@@ -127,7 +127,7 @@ webglance/
 1. 嵌入 API 第二阶段已落地：HTTP/异步导航、协作式取消、`LOAD_PROGRESS`、宿主输入/焦点自检、MSVC `.lib`；
 2. cookie 已统一并落盘：网络请求、`document.cookie`、302 跳转共用一份 jar，HttpOnly 不暴露给脚本；`SameSite` 与 PSL 已接；
 3. WebSocket（IXWebSocket + permessage-deflate）、CORS、deflate/br、HTTP 缓存已落地（外部字体 URL 已接，内联与外部 woff2 均支持）；SRI 已覆盖外链脚本与样式表；
-4. `window.open` 的跨进程 `opener`/`closed` 消息桥；`position: sticky` 与阴影/滤镜；
+4. `window.open` 的跨进程 `opener` 与父子 `postMessage` 消息桥；阴影/滤镜；
 5. JIT 已落地第四版（阶段 56）：共用 SLJIT 后端，接住正则、完整 CSS 选择器与 QuickJS JS 非装箱数值 tier；选择器改为增量索引 + 属性索引 + `nth` + `#id` 快路径，正则加多前缀/首字节掩码/BMH，JS 数值 tier 加取模/幂/位运算/`not`/等式分支。数值 tier 与选择器 JIT 默认开启，页面级 A/B 中页面计时从 137 ms 降到 52 ms（本机 5 次中位数），选择器链从 90 ms 降到 20 ms（4.5x）；后续补 loop-header OSR 与对象 inline cache；
 6. 以真实站点和管理后台组成固定验收集。
 

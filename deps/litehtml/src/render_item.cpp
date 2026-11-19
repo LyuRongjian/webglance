@@ -1328,8 +1328,9 @@ void litehtml::render_item::draw_children(uint_ptr hdc, pixel_t x, pixel_t y, co
                         el->draw_stacking_context(hdc, 0_px, 0_px, clip, true);
                     } else
                     {
-                        el->src_el()->draw(hdc, pos.x, pos.y, clip, el);
-                        el->draw_stacking_context(hdc, pos.x, pos.y, clip, true);
+                        pixel_t sticky_dy = el->sticky_dy();
+                        el->src_el()->draw(hdc, pos.x, pos.y + sticky_dy, clip, el);
+                        el->draw_stacking_context(hdc, pos.x, pos.y + sticky_dy, clip, true);
                     }
                     process = false;
                 }

@@ -6501,6 +6501,36 @@ static void compat_apply_element_filters(page *p, uint32_t *pixels, int width, i
     }
 }
 
+/* 阶段61：position:sticky 的顶部子集。
+ * litehtml 现在能识别 sticky，但它只把元素留在文档流里，不知道页面滚动。
+ * 每次绘制前按“文档 y - scroll_y”算它是否已经顶到视口上沿，把差值写进
+ * render_item；litehtml 在 draw_positioned 分支给整棵子树统一加这个偏移。
+ * 只支持 top:0（或 top:Npx）；左右 / bottom / 嵌套滚动容器暂不处理。 */
+static void sticky_apply_offset(const std::shared_ptr<litehtml::render_item> &ri, page_t *p)
+{
+    if(!ri || !p) return;
+    if(ri->src_el()->css().get_position() == litehtml::element_position_sticky)
+    {
+        int top = 0;
+        litehtml::css_length off = ri->src_el()->css().get_offsets().top;
+        if(!off.is_predefined() && off.units() == litehtml::css_units_px && off.val() > 0.0f)
+            top = (int) off.val();
+
+        litehtml::position box = ri->get_placement();
+        int screen_top = (int) box.y - p->scroll_y;
+        ri->set_sticky_dy(screen_top < top ? (litehtml::pixel_t) (top - screen_top) : 0_px);
+    }
+    for(const auto &child : ri->children())
+        sticky_apply_offset(child, p);
+}
+
+static void sticky_apply(page_t *p)
+{
+    if(!p || !p->doc) return;
+    std::shared_ptr<litehtml::render_item> root = p->doc->root_render();
+    if(root) sticky_apply_offset(root, p);
+}
+
 int page_render(page_t *p, uint32_t *pixels, int width, int height, int stride_px)
 {
     if(!p || !p->doc || !pixels) return -1;
@@ -6518,6 +6548,7 @@ int page_render(page_t *p, uint32_t *pixels, int width, int height, int stride_p
     /* clip 是**文档坐标**：litehtml 用它剔除画不到的元素。滚动后可见窗口在文档里
      * 就是 [scroll_y, scroll_y+height)，传 (0,0) 会把下面整片内容剔掉。 */
     position clip((pixel_t) 0, (pixel_t) p->scroll_y, (pixel_t) width, (pixel_t) height);
+    sticky_apply(p);
     p->doc->draw((uint_ptr) ctx, 0, 0, &clip);
 
     compat_draw_menu_items(p, ctx, clip);
