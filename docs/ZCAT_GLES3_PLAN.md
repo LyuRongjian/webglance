@@ -551,3 +551,12 @@ geometry/tessellation/debug/labels/base instance/blend barrier。WebGL 不暴露
 **3.2 新增（1）**
 - `glGetGraphicsResetStatus`
 
+
+## P0-0.6 当前进度（阶段74）
+
+- **VAO 状态隔离**：`zcat_vao_state` 为每个 VAO 保存 attribute 指针（buffer/size/type/stride/offset/normalized）、enabled 集合和 element buffer；0 号 VAO 使用 `zcat_default_vao`。`bindVertexArray` 切换后同步 element buffer，`deleteVertexArray` 删除当前绑定会回落到默认 VAO；`zcat_read_attrib` / `zcat_get_vertex` 只读当前 VAO，没有指针或 disabled 时返回 attribute 常量值。
+- **FBO CPU 化**：`framebuffer_obj` 增加 `zcat::Framebuffer zfb`、`texture_key`、`depth_texture_key`、`renderbuffer_key`、`depth_renderbuffer_key`、`width/height`。颜色附件可来自 2D texture 或 renderbuffer；深度 renderbuffer 记录尺寸/格式并作为 depth-only 近似。绑定 FBO 时 `zcat_target` 返回 `zfb`，`clear` / `drawArrays` / `drawElements` / `readPixels` 都落到 FBO；解绑/删除前 `zcat_fbo_sync_texture` 把 `zfb` 回写颜色纹理。
+- **renderbuffer CPU 化**：`renderbuffer_obj` 保存 `gl_id/width/height/format/data`，ZCat 下 create/bind/delete/storage/framebufferRenderbuffer 均不调用 PortableGL。
+- **GLES 入口层**：新增 `src/zcat/gles_zcat.h`、`src/zcat/gles_zcat.cpp` 与生成文件 `src/zcat/gles_stubs.inc`。以 `src/zcat/GLES3/gl32.h` 的 `GL_APICALL` 为准，**358/358 个入口全部有定义**；核心路径包括 buffer、VAO、shader/program（近似编译/link/uniform）、2D texture、FBO/renderbuffer、drawArrays/drawElements、readPixels，其余 Transform Feedback / compute / SSBO / 图像 / 查询 / 调试入口为占位或近似。
+- **独立编译**：CMake 增加 `zcat_gles` 静态库（`src/zcat/gles_zcat.cpp` + `src/zcat/zcat.cpp`，include `deps/SDL3/src/video/khronos`，定义 `KHRONOS_STATIC=1`）。它与 PortableGL 都导出标准 `gl*`，因此暂不链接进 `webglance_engine`；主程序仍走 PortableGL，后续替换时再切换。
+- **验收**：`tests/zcat_vao_fbo.html` 输出 `PASS vao_fbo status=8cd5 left=27,78,222,255 right=27,222,67,255 fbo=222,200,27,255 default=27,78,222,255 fboBinding=9 rbBinding=10 error=0`；`tests/zcat_gles_smoke.cpp` 链接 `libzcat_gles.a` 输出 `PASS zcat_gles status=8cd5 ... fboBinding=9 rbBinding=10 error=0000`；ZCat cube / cube_gl2 / drag / island 与 P0-0.5 值一致；legacy PortableGL 八页 PNG 与 P0-0.5 基线哈希逐一相同。

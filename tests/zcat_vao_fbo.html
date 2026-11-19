@@ -1,0 +1,122 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ZCat VAO / FBO CPU 验收</title>
+<style>html,body{margin:0;background:#111;color:#ddd;font:14px/1.5 monospace}canvas{display:block;width:320px;height:240px;margin:8px}pre{margin:8px}</style>
+<canvas id="c" width="320" height="240"></canvas>
+<pre id="out">pending</pre>
+<script>
+const out = document.getElementById('out');
+const c = document.getElementById('c');
+const gl = c.getContext('webgl2', {antialias:false, preserveDrawingBuffer:true});
+if(!gl){ out.textContent = 'FAIL no webgl2'; throw new Error('no webgl2'); }
+
+function shader(type, src){
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if(!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const vs = shader(gl.VERTEX_SHADER, `
+attribute vec3 aPos;
+uniform mat4 uMVP;
+void main(){ gl_Position = uMVP * vec4(aPos, 1.0); }`);
+const fs = shader(gl.FRAGMENT_SHADER, `
+precision mediump float;
+uniform vec4 uColor;
+void main(){ gl_FragColor = uColor; }`);
+const prog = gl.createProgram();
+gl.attachShader(prog, vs); gl.attachShader(prog, fs);
+gl.linkProgram(prog);
+if(!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+gl.useProgram(prog);
+const aPos = gl.getAttribLocation(prog, 'aPos');
+const uColor = gl.getUniformLocation(prog, 'uColor');
+const uMVP = gl.getUniformLocation(prog, 'uMVP');
+gl.uniformMatrix4fv(uMVP, false, new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]));
+
+function vaoWith(x0, x1){
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  const data = new Float32Array([
+    x0, -0.65, 0,
+    x1, -0.65, 0,
+    (x0 + x1) * 0.5, 0.65, 0
+  ]);
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(aPos);
+  gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
+  return {vao, buf};
+}
+const left = vaoWith(-0.82, -0.18);
+const right = vaoWith(0.18, 0.82);
+
+gl.viewport(0, 0, 320, 240);
+gl.clearColor(0.06, 0.07, 0.10, 1);
+gl.clear(gl.COLOR_BUFFER_BIT);
+
+gl.bindVertexArray(left.vao);
+gl.uniform4f(uColor, 1, 0.12, 0.12, 1);
+gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+gl.bindVertexArray(right.vao);
+gl.uniform4f(uColor, 0.12, 1, 0.30, 1);
+gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+/* 再切回左 VAO，检验 attribute 指针随 VAO 恢复，而不是留在右 VAO。 */
+gl.bindVertexArray(left.vao);
+gl.uniform4f(uColor, 0.12, 0.35, 1, 1);
+gl.drawArrays(gl.TRIANGLES, 0, 3);
+gl.bindVertexArray(null);
+
+function readPixel(x, y){
+  const p = new Uint8Array(4);
+  gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, p);
+  return Array.from(p);
+}
+const leftPx = readPixel(70, 120);
+const rightPx = readPixel(250, 120);
+
+/* FBO: 64x64 颜色纹理 + 64x64 深度 renderbuffer。 */
+const tex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, tex);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 64, 64, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+const fbo = gl.createFramebuffer();
+gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+const rb = gl.createRenderbuffer();
+gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, 64, 64);
+gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rb);
+const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+const fboBinding = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+const rbBinding = gl.getParameter(gl.RENDERBUFFER_BINDING);
+
+gl.viewport(0, 0, 64, 64);
+gl.clearColor(0.08, 0.10, 0.45, 1);
+gl.clear(gl.COLOR_BUFFER_BIT);
+gl.bindVertexArray(left.vao);
+gl.uniform4f(uColor, 1, 0.90, 0.12, 1);
+gl.drawArrays(gl.TRIANGLES, 0, 3);
+gl.bindVertexArray(null);
+const fboPx = readPixel(16, 32);
+
+gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+gl.viewport(0, 0, 320, 240);
+const defaultPx = readPixel(70, 120);
+
+const pass = status === gl.FRAMEBUFFER_COMPLETE
+  && fboBinding !== null && rbBinding !== null
+  && leftPx[2] > 150 && leftPx[0] < 80
+  && rightPx[1] > 150 && rightPx[0] < 80
+  && fboPx[0] > 180 && fboPx[1] > 160 && fboPx[2] < 100
+  && defaultPx[2] > 150;
+
+const line = `${pass ? 'PASS' : 'FAIL'} vao_fbo status=${status.toString(16)} left=${leftPx} right=${rightPx} fbo=${fboPx} default=${defaultPx} fboBinding=${fboBinding} rbBinding=${rbBinding} error=${gl.getError()}`;
+out.textContent = line;
+console.log('[js] ' + line);
+</script>

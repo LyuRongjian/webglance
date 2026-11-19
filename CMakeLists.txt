@@ -303,6 +303,29 @@ set(WEBGLANCE_ENGINE_SOURCES
 
 add_library(webglance_engine OBJECT ${WEBGLANCE_ENGINE_SOURCES})
 
+# ZCat 为底的独立 GLES 2.0/3.x 软件实现。它与 PortableGL 都导出标准 gl*
+# 符号，因此不能和 webglance_engine 链接进同一个可执行文件；这里只作为
+# 独立静态库编译、验收，后续替换 PortableGL 时再切换。
+add_library(zcat_gles STATIC
+    src/zcat/gles_zcat.cpp
+    src/zcat/zcat.cpp
+)
+target_include_directories(zcat_gles PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/zcat
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/SDL3/src/video/khronos
+)
+target_compile_definitions(zcat_gles PRIVATE KHRONOS_STATIC=1)
+
+add_executable(zcat_gles_smoke tests/zcat_gles_smoke.cpp)
+target_link_libraries(zcat_gles_smoke PRIVATE zcat_gles)
+target_include_directories(zcat_gles_smoke PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/zcat
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/SDL3/src/video/khronos
+)
+target_compile_definitions(zcat_gles_smoke PRIVATE KHRONOS_STATIC=1)
+
 # deps/canvas_ity：阶段14 的单头文件 Canvas2D（ISC 许可，逐字节原样引入，规矩 R1）
 target_include_directories(webglance_engine PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
