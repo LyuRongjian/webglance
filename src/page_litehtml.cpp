@@ -6683,6 +6683,7 @@ int page_render_dirty(page_t *p, uint32_t *pixels, int width, int height, int st
         p->doc->draw((uint_ptr) ctx, 0, 0, &clip);
         compat_draw_menu_items(p, ctx, clip);
     compat_draw_svg_icons(p, ctx, clip);
+        draw_canvases(p, ctx);
         draw_frames(p, pixels, width, height, stride_px, 0, 0, width, height);
         draw_edit_caret(p, ctx);
         std::fprintf(stderr, "[page] 重绘 %dx%d（整屏，原因：%s）\n", width, height,
