@@ -23,6 +23,9 @@ struct canvas_entry;
 struct webgl_ctx;
 
 webgl_ctx *webgl_create(canvas_entry *owner, int width, int height);
+/* 阶段68：WebGL 绘制后需要把 owner 画布盒子标脏。webgl_ctx 对 JS 层不透明，
+ * 这里给一个只读访问器，js 包装层拿到 canvas_entry 后走 canvas_changed。 */
+canvas_entry *webgl_owner(webgl_ctx *gl);
 void       webgl_destroy(webgl_ctx *gl);
 void       webgl_set_webgl2(webgl_ctx *gl, int enabled);
 int        webgl_is_webgl2(const webgl_ctx *gl);

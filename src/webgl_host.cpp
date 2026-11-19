@@ -994,6 +994,11 @@ void webgl_touch(webgl_ctx *gl)
     if(gl->owner) canvas_touch(gl->owner);
 }
 
+canvas_entry *webgl_owner(webgl_ctx *gl)
+{
+    return gl ? gl->owner : nullptr;
+}
+
 const unsigned char *webgl_pixels(webgl_ctx *gl, int *width, int *height)
 {
     if(!gl) return nullptr;

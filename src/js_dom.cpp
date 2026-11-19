@@ -5174,6 +5174,15 @@ void canvas_changed(canvas_entry* e)
         g_engine->host->invalidate_node(g_engine->host->user, e->node);
 }
 
+/* 阶段68：WebGL 的 clear/draw 改了 backbuf，但 webgl_touch 只 bump 了 canvas 的
+ * 像素版本，没有把画布盒子标脏。窗口局部重绘会只重画底部文字，canvas 看起来
+ * 一直停在第一帧。这里在每次 GL 绘制后补一次 canvas_changed。 */
+static void webgl_mark_drawn(webgl_ctx* gl)
+{
+    canvas_entry* e = webgl_owner(gl);
+    if(e) canvas_changed(e);
+}
+
 /* 少参数按 0 处理（浏览器对 fillRect(x,y,undefined,undefined) 也是画不出东西，不报错） */
 static void arg_f64(JSContext* ctx, int argc, JSValueConst* argv, int i, double* out)
 {
@@ -6404,20 +6413,28 @@ static JSValue js_webgl_vertex_attrib_divisor(JSContext* ctx, JSValueConst this_
 static JSValue js_webgl_draw_arrays_instanced(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
-    if(gl) webgl_draw_arrays_instanced(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0),
-                                      js_webgl_arg_int(ctx, argc, argv, 1), js_webgl_arg_int(ctx, argc, argv, 2),
-                                      js_webgl_arg_int(ctx, argc, argv, 3));
+    if(gl)
+    {
+        webgl_draw_arrays_instanced(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0),
+                                    js_webgl_arg_int(ctx, argc, argv, 1), js_webgl_arg_int(ctx, argc, argv, 2),
+                                    js_webgl_arg_int(ctx, argc, argv, 3));
+        webgl_mark_drawn(gl);
+    }
     return JS_UNDEFINED;
 }
 
 static JSValue js_webgl_draw_elements_instanced(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
-    if(gl) webgl_draw_elements_instanced(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0),
-                                        js_webgl_arg_int(ctx, argc, argv, 1),
-                                        (unsigned) js_webgl_arg_int(ctx, argc, argv, 2),
-                                        (size_t) js_webgl_arg_int(ctx, argc, argv, 3),
-                                        js_webgl_arg_int(ctx, argc, argv, 4));
+    if(gl)
+    {
+        webgl_draw_elements_instanced(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0),
+                                      js_webgl_arg_int(ctx, argc, argv, 1),
+                                      (unsigned) js_webgl_arg_int(ctx, argc, argv, 2),
+                                      (size_t) js_webgl_arg_int(ctx, argc, argv, 3),
+                                      js_webgl_arg_int(ctx, argc, argv, 4));
+        webgl_mark_drawn(gl);
+    }
     return JS_UNDEFINED;
 }
 
@@ -6680,8 +6697,12 @@ static JSValue js_webgl_uniform1i(JSContext* ctx, JSValueConst this_val, int arg
 static JSValue js_webgl_draw_arrays(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
-    if(gl) webgl_draw_arrays(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0), js_webgl_arg_int(ctx, argc, argv, 1),
-                             js_webgl_arg_int(ctx, argc, argv, 2));
+    if(gl)
+    {
+        webgl_draw_arrays(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0), js_webgl_arg_int(ctx, argc, argv, 1),
+                          js_webgl_arg_int(ctx, argc, argv, 2));
+        webgl_mark_drawn(gl);
+    }
     return JS_UNDEFINED;
 }
 
@@ -6689,9 +6710,12 @@ static JSValue js_webgl_draw_elements(JSContext* ctx, JSValueConst this_val, int
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
     if(gl)
+    {
         webgl_draw_elements(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0), js_webgl_arg_int(ctx, argc, argv, 1),
                             (unsigned) js_webgl_arg_int(ctx, argc, argv, 2),
                             (size_t) js_webgl_arg_int(ctx, argc, argv, 3));
+        webgl_mark_drawn(gl);
+    }
     return JS_UNDEFINED;
 }
 
@@ -6714,7 +6738,11 @@ static JSValue js_webgl_clear_color(JSContext* ctx, JSValueConst this_val, int a
 static JSValue js_webgl_clear(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
-    if(gl) webgl_clear(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0));
+    if(gl)
+    {
+        webgl_clear(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0));
+        webgl_mark_drawn(gl);
+    }
     return JS_UNDEFINED;
 }
 
