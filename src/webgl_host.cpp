@@ -54,13 +54,29 @@ struct buffer_obj
     std::vector<unsigned char> data; /* WebGL2 getBufferSubData 的 CPU 副本 */
 };
 
+struct texture_level
+{
+    int      width  = 0;
+    int      height = 0;
+    unsigned format = 0x1908u; /* GL_RGBA */
+    unsigned type   = 0x1401u; /* GL_UNSIGNED_BYTE */
+    std::vector<unsigned char> data;
+};
+
 struct texture_obj
 {
     unsigned gl_id    = 0;
     int      width    = 0;
     int      height   = 0;
-    unsigned format   = GL_RGBA;
-    unsigned type     = GL_UNSIGNED_BYTE;
+    unsigned format   = 0x1908u;
+    unsigned type     = 0x1401u;
+    /* ZCat 自有纹理内容；非 ZCat 仍由 PortableGL 持有。 */
+    std::map<int, texture_level> levels;
+    int      min_filter = 0x2601; /* GL_LINEAR */
+    int      mag_filter = 0x2601;
+    int      wrap_s     = 0x2901; /* GL_REPEAT */
+    int      wrap_t     = 0x2901;
+    bool     mipmap     = false;
 };
 
 struct framebuffer_obj
@@ -1213,7 +1229,7 @@ void webgl_delete_program(webgl_ctx *gl, unsigned program)
     auto it = gl->programs.find(program);
     if(it != gl->programs.end())
     {
-        if(it->second.gl_id) glDeleteProgram(it->second.gl_id);
+        if(it->second.gl_id && !gl->zcat) glDeleteProgram(it->second.gl_id);
         if(gl->current_program == program) gl->current_program = 0;
         gl->programs.erase(it);
     }
@@ -1369,6 +1385,14 @@ static int compile_link_shim(webgl_ctx *gl, program_obj *p)
     }
 
     if(p->uni.out_color && color < 0) p->uni.color = make_v4(1.0f, 1.0f, 1.0f, 1.0f);
+
+    if(gl->zcat)
+    {
+        p->gl_id = 0;
+        p->linked = true;
+        p->info = "ZCat CPU shim link ok";
+        return 1;
+    }
 
     int nout = (p->uni.out_color ? 4 : 0) + (p->uni.out_tex ? 2 : 0);
     std::vector<GLenum> interp((size_t) std::max(1, nout), PGL_SMOOTH);
@@ -1644,6 +1668,17 @@ static int compile_link_glsl(webgl_ctx *gl, program_obj *p)
         return 0;
     }
 
+    p->glsl_program = std::shared_ptr<mini_ele::GlslProgram>(g, mini_ele::glsl_free);
+    p->uni.glsl = g;
+    p->uni.glsl_ctx = gl;
+    if(gl->zcat)
+    {
+        p->gl_id = 0;
+        p->linked = true;
+        p->info = "ZCat CPU GLSL link ok";
+        return 1;
+    }
+
     int nout = std::max(1, mini_ele::glsl_varying_floats(g));
     std::vector<GLenum> interp((size_t) nout, PGL_SMOOTH);
     GLuint id = pglCreateProgram(webgl_vertex_shader, webgl_fragment_shader, nout, interp.data(),
@@ -1655,7 +1690,6 @@ static int compile_link_glsl(webgl_ctx *gl, program_obj *p)
         return 0;
     }
 
-    p->glsl_program = std::shared_ptr<mini_ele::GlslProgram>(g, mini_ele::glsl_free);
     p->uni.glsl = g;
     p->uni.glsl_ctx = gl;
     p->gl_id = id;
@@ -1804,15 +1838,20 @@ int webgl_get_parameter_array(webgl_ctx *gl, unsigned pname, float *out, int max
 int webgl_use_program(webgl_ctx *gl, unsigned program)
 {
     if(!gl) return 0;
-    make_current(gl);
+    if(!gl->zcat) make_current(gl);
     if(!program)
     {
-        glUseProgram(0);
+        if(!gl->zcat) glUseProgram(0);
         gl->current_program = 0;
         return 1;
     }
     program_obj *p = uniform_program(gl, program);
     if(!p || !p->linked) return 0;
+    if(gl->zcat)
+    {
+        gl->current_program = program;
+        return 1;
+    }
     glUseProgram(p->gl_id);
     pglSetProgramUniform(p->gl_id, &p->uni);
     gl->current_program = program;
@@ -1841,6 +1880,12 @@ int webgl_get_uniform_location(webgl_ctx *gl, unsigned program, const char *name
 unsigned webgl_create_buffer(webgl_ctx *gl)
 {
     if(!gl) return 0;
+    if(gl->zcat)
+    {
+        unsigned key = gl->next_id++;
+        gl->buffers.emplace(key, buffer_obj{});
+        return key;
+    }
     make_current(gl);
     GLuint id = 0;
     glGenBuffers(1, &id);
@@ -1855,8 +1900,11 @@ void webgl_delete_buffer(webgl_ctx *gl, unsigned buffer)
     if(!gl) return;
     auto it = gl->buffers.find(buffer);
     if(it == gl->buffers.end()) return;
-    make_current(gl);
-    glDeleteBuffers(1, &it->second.gl_id);
+    if(!gl->zcat)
+    {
+        make_current(gl);
+        glDeleteBuffers(1, &it->second.gl_id);
+    }
     if(gl->bound_array_buffer == buffer) gl->bound_array_buffer = 0;
     if(gl->bound_element_buffer == buffer) gl->bound_element_buffer = 0;
     gl->buffers.erase(it);
@@ -1865,6 +1913,12 @@ void webgl_delete_buffer(webgl_ctx *gl, unsigned buffer)
 void webgl_bind_buffer(webgl_ctx *gl, unsigned target, unsigned buffer)
 {
     if(!gl) return;
+    if(gl->zcat)
+    {
+        if(target == 0x8892u) gl->bound_array_buffer = buffer;   /* ARRAY_BUFFER */
+        else if(target == 0x8893u) gl->bound_element_buffer = buffer; /* ELEMENT_ARRAY_BUFFER */
+        return;
+    }
     make_current(gl);
     GLuint id = 0;
     auto it = gl->buffers.find(buffer);
@@ -1878,9 +1932,12 @@ void webgl_bind_buffer(webgl_ctx *gl, unsigned target, unsigned buffer)
 void webgl_buffer_data(webgl_ctx *gl, unsigned target, const void *data, size_t bytes, unsigned usage)
 {
     if(!gl) return;
-    make_current(gl);
-    glBufferData(pgl_target(target), (GLsizeiptr) bytes, data, pgl_usage(usage));
-    unsigned key = (pgl_target(target) == GL_ELEMENT_ARRAY_BUFFER) ? gl->bound_element_buffer : gl->bound_array_buffer;
+    unsigned key = (target == 0x8893u) ? gl->bound_element_buffer : gl->bound_array_buffer;
+    if(!gl->zcat)
+    {
+        make_current(gl);
+        glBufferData(pgl_target(target), (GLsizeiptr) bytes, data, pgl_usage(usage));
+    }
     auto it = gl->buffers.find(key);
     if(it != gl->buffers.end())
     {
@@ -1892,9 +1949,12 @@ void webgl_buffer_data(webgl_ctx *gl, unsigned target, const void *data, size_t 
 void webgl_buffer_sub_data(webgl_ctx *gl, unsigned target, size_t offset, const void *data, size_t bytes)
 {
     if(!gl) return;
-    make_current(gl);
-    glBufferSubData(pgl_target(target), (GLintptr) offset, (GLsizeiptr) bytes, data);
-    unsigned key = (pgl_target(target) == GL_ELEMENT_ARRAY_BUFFER) ? gl->bound_element_buffer : gl->bound_array_buffer;
+    unsigned key = (target == 0x8893u) ? gl->bound_element_buffer : gl->bound_array_buffer;
+    if(!gl->zcat)
+    {
+        make_current(gl);
+        glBufferSubData(pgl_target(target), (GLintptr) offset, (GLsizeiptr) bytes, data);
+    }
     auto it = gl->buffers.find(key);
     if(it != gl->buffers.end() && data && bytes)
     {
@@ -1903,15 +1963,90 @@ void webgl_buffer_sub_data(webgl_ctx *gl, unsigned target, size_t offset, const 
     }
 }
 
+/* ---------------------------------------------------------------- texture CPU model */
+static size_t zcat_texture_bpp(unsigned format, unsigned type)
+{
+    size_t components = 0;
+    if(format == 0x1908u) components = 4;      /* RGBA */
+    else if(format == 0x1907u) components = 3; /* RGB */
+    else if(format == 0x190Au) components = 2; /* LUMINANCE_ALPHA */
+    else if(format == 0x1909u || format == 0x1906u) components = 1; /* LUMINANCE / ALPHA */
+    if(!components) return 0;
+    if(type == 0x1401u) return components;       /* UNSIGNED_BYTE */
+    if(type == 0x1403u) return components * 2;   /* UNSIGNED_SHORT */
+    if(type == 0x1405u) return components * 4;   /* UNSIGNED_INT */
+    if(type == 0x1406u) return components * 4;   /* FLOAT */
+    return 0;
+}
+
+static texture_obj *zcat_bound_texture(webgl_ctx *gl)
+{
+    if(!gl) return nullptr;
+    auto it = gl->textures.find(gl->bound_texture_keys[gl->active_unit]);
+    return it == gl->textures.end() ? nullptr : &it->second;
+}
+
+static void zcat_texture_store2d(webgl_ctx *gl, unsigned target, int level, int w, int h,
+                                 unsigned format, unsigned type, const void *data)
+{
+    if(!gl || target != 0x0DE1u || level < 0 || w <= 0 || h <= 0) return;
+    texture_obj *t = zcat_bound_texture(gl);
+    if(!t) return;
+    size_t bpp = zcat_texture_bpp(format, type);
+    if(!bpp) return;
+    texture_level lv;
+    lv.width = w;
+    lv.height = h;
+    lv.format = format;
+    lv.type = type;
+    lv.data.assign((size_t) w * (size_t) h * bpp, 0);
+    if(data) std::memcpy(lv.data.data(), data, lv.data.size());
+    t->levels[level] = std::move(lv);
+    if(level == 0)
+    {
+        t->width = w;
+        t->height = h;
+        t->format = format;
+        t->type = type;
+    }
+}
+
+static void zcat_texture_sub2d(webgl_ctx *gl, unsigned target, int level, int x, int y,
+                               int w, int h, unsigned format, unsigned type, const void *data)
+{
+    if(!gl || target != 0x0DE1u || !data || level < 0 || w <= 0 || h <= 0 || x < 0 || y < 0) return;
+    texture_obj *t = zcat_bound_texture(gl);
+    if(!t) return;
+    auto it = t->levels.find(level);
+    if(it == t->levels.end()) return;
+    texture_level &lv = it->second;
+    size_t bpp = zcat_texture_bpp(format, type);
+    if(!bpp || bpp != zcat_texture_bpp(lv.format, lv.type)) return;
+    if(x + w > lv.width || y + h > lv.height) return;
+    size_t src_row = (size_t) w * bpp;
+    for(int row = 0; row < h; ++row)
+    {
+        const unsigned char *src = (const unsigned char *) data + (size_t) row * src_row;
+        unsigned char *dst = lv.data.data() + ((size_t) (y + row) * lv.width + (size_t) x) * bpp;
+        std::memcpy(dst, src, src_row);
+    }
+}
+
 unsigned webgl_create_texture(webgl_ctx *gl)
 {
     if(!gl) return 0;
+    if(gl->zcat)
+    {
+        unsigned key = gl->next_id++;
+        gl->textures.emplace(key, texture_obj{});
+        return key;
+    }
     make_current(gl);
     GLuint id = 0;
     glGenTextures(1, &id);
     if(!id) return 0;
     unsigned key = gl->next_id++;
-    gl->textures.emplace(key, texture_obj{id, 0, 0, GL_RGBA, GL_UNSIGNED_BYTE});
+    gl->textures.emplace(key, texture_obj{id, 0, 0, 0x1908u, 0x1401u});
     return key;
 }
 
@@ -1920,8 +2055,11 @@ void webgl_delete_texture(webgl_ctx *gl, unsigned texture)
     if(!gl) return;
     auto it = gl->textures.find(texture);
     if(it == gl->textures.end()) return;
-    make_current(gl);
-    glDeleteTextures(1, &it->second.gl_id);
+    if(!gl->zcat)
+    {
+        make_current(gl);
+        glDeleteTextures(1, &it->second.gl_id);
+    }
     for(int i = 0; i < 8; ++i)
         if(gl->bound_texture_keys[i] == texture)
         {
@@ -1934,6 +2072,15 @@ void webgl_delete_texture(webgl_ctx *gl, unsigned texture)
 void webgl_bind_texture(webgl_ctx *gl, unsigned target, unsigned texture)
 {
     if(!gl) return;
+    if(gl->zcat)
+    {
+        if(target == 0x0DE1u) /* TEXTURE_2D */
+        {
+            gl->bound_textures[gl->active_unit] = texture;
+            gl->bound_texture_keys[gl->active_unit] = texture;
+        }
+        return;
+    }
     make_current(gl);
     GLuint id = 0;
     auto it = gl->textures.find(texture);
@@ -1950,10 +2097,11 @@ void webgl_bind_texture(webgl_ctx *gl, unsigned target, unsigned texture)
 void webgl_active_texture(webgl_ctx *gl, unsigned unit)
 {
     if(!gl) return;
-    make_current(gl);
     int idx = (int) unit - 0x84C0;
     if(idx < 0 || idx >= 8) idx = 0;
     gl->active_unit = idx;
+    if(gl->zcat) return;
+    make_current(gl);
     glActiveTexture(pgl_texture_unit(unit));
 }
 
@@ -2039,6 +2187,7 @@ void webgl_enable_vertex_attrib(webgl_ctx *gl, unsigned index, int enabled)
 {
     if(!gl) return;
     gl->zcat_attrib_enabled[index] = enabled != 0;
+    if(gl->zcat) return;
     make_current(gl);
     if(enabled) glEnableVertexAttribArray(index);
     else glDisableVertexAttribArray(index);
@@ -2057,6 +2206,7 @@ void webgl_vertex_attrib_pointer(webgl_ctx *gl, unsigned index, int size, unsign
     b.normalized = normalized != 0;
     gl->zcat_attribs[index] = b;
 
+    if(gl->zcat) return;
     make_current(gl);
     glVertexAttribPointer(index, size, pgl_type(type), normalized ? GL_TRUE : GL_FALSE, stride,
                           (const void *) (uintptr_t) offset);
@@ -2373,7 +2523,12 @@ static bool zcat_get_vertex(webgl_ctx *gl, const program_obj *p, int vertex, int
 
 static void zcat_render(webgl_ctx *gl, unsigned mode, const std::vector<int>& verts, int instances)
 {
-    if(!gl || !gl->backbuf) return;
+    if(!gl) return;
+    if(gl->zcat)
+    {
+        if(gl->zcat_fb.pixels.empty()) return;
+    }
+    else if(!gl->backbuf) return;
     auto pit = gl->programs.find(gl->current_program);
     if(pit == gl->programs.end() || !pit->second.linked) return;
     const program_obj *p = &pit->second;
@@ -2478,6 +2633,12 @@ void webgl_draw_elements(webgl_ctx *gl, unsigned mode, int count, unsigned type,
 unsigned webgl_create_vertex_array(webgl_ctx *gl)
 {
     if(!gl) return 0;
+    if(gl->zcat)
+    {
+        unsigned key = gl->next_id++;
+        gl->vertex_arrays.emplace(key, 0);
+        return key;
+    }
     make_current(gl);
     GLuint id = 0;
     glGenVertexArrays(1, &id);
@@ -2490,6 +2651,11 @@ unsigned webgl_create_vertex_array(webgl_ctx *gl)
 void webgl_bind_vertex_array(webgl_ctx *gl, unsigned array)
 {
     if(!gl) return;
+    if(gl->zcat)
+    {
+        gl->bound_vertex_array = array;
+        return;
+    }
     make_current(gl);
     GLuint id = 0;
     auto it = gl->vertex_arrays.find(array);
@@ -2503,8 +2669,11 @@ void webgl_delete_vertex_array(webgl_ctx *gl, unsigned array)
     if(!gl) return;
     auto it = gl->vertex_arrays.find(array);
     if(it == gl->vertex_arrays.end()) return;
-    make_current(gl);
-    glDeleteVertexArrays(1, &it->second);
+    if(!gl->zcat)
+    {
+        make_current(gl);
+        glDeleteVertexArrays(1, &it->second);
+    }
     if(gl->bound_vertex_array == array) gl->bound_vertex_array = 0;
     gl->vertex_arrays.erase(it);
 }
@@ -2517,6 +2686,7 @@ int webgl_is_vertex_array(webgl_ctx *gl, unsigned array)
 void webgl_vertex_attrib_divisor(webgl_ctx *gl, unsigned index, unsigned divisor)
 {
     if(!gl) return;
+    if(gl->zcat) return; /* ZCat 的 instanced 绘制用重复几何，不消费 divisor */
     make_current(gl);
     glVertexAttribDivisor(index, divisor);
 }
@@ -2972,6 +3142,12 @@ void webgl_tex_image2d(webgl_ctx *gl, unsigned target, int level, int internal_f
                        unsigned format, unsigned type, const void *data)
 {
     if(!gl) return;
+    if(gl->zcat)
+    {
+        (void) internal_format; (void) border;
+        zcat_texture_store2d(gl, target, level, w, h, format, type, data);
+        return;
+    }
     make_current(gl);
     glTexImage2D(pgl_target(target), level, (GLint) pgl_format((unsigned) internal_format), w, h, border,
                  pgl_format(format), pgl_type(type), data);
@@ -3031,6 +3207,11 @@ void webgl_tex_sub_image2d(webgl_ctx *gl, unsigned target, int level, int x, int
                            unsigned format, unsigned type, const void *data)
 {
     if(!gl || !data || w <= 0 || h <= 0) return;
+    if(gl->zcat)
+    {
+        zcat_texture_sub2d(gl, target, level, x, y, w, h, format, type, data);
+        return;
+    }
     make_current(gl);
     glTexSubImage2D(pgl_target(target), level, x, y, w, h, pgl_format(format), pgl_type(type), data);
 }
@@ -3069,21 +3250,48 @@ void webgl_tex_sub_image2d_canvas(webgl_ctx *gl, unsigned target, int level, int
 void webgl_tex_parameteri(webgl_ctx *gl, unsigned target, unsigned pname, int value)
 {
     if(!gl) return;
+    if(gl->zcat)
+    {
+        if(target != 0x0DE1u) return;
+        texture_obj *t = zcat_bound_texture(gl);
+        if(!t) return;
+        if(pname == 0x2800u) t->mag_filter = value;
+        else if(pname == 0x2801u) t->min_filter = value;
+        else if(pname == 0x2802u) t->wrap_s = value;
+        else if(pname == 0x2803u) t->wrap_t = value;
+        return;
+    }
     make_current(gl); glTexParameteri(pgl_target(target), pgl_tex_pname(pname), (GLint) pgl_tex_value((unsigned) value));
 }
 void webgl_generate_mipmap(webgl_ctx *gl, unsigned target)
 {
     if(!gl) return;
+    if(gl->zcat)
+    {
+        if(target == 0x0DE1u)
+        {
+            texture_obj *t = zcat_bound_texture(gl);
+            if(t) t->mipmap = true;
+        }
+        return;
+    }
     make_current(gl); glGenerateMipmap(pgl_target(target));
 }
 
 void webgl_tex_storage2d(webgl_ctx *gl, unsigned target, int levels, unsigned internal_format, int w, int h)
 {
     if(!gl) return;
+    unsigned type = (internal_format == 0x8814 || internal_format == 0x881A) ? 0x1406u : 0x1401u;
+    if(gl->zcat)
+    {
+        zcat_texture_store2d(gl, target, 0, w, h, 0x1908u, type, nullptr);
+        texture_obj *t = zcat_bound_texture(gl);
+        if(t) t->mipmap = levels > 1;
+        return;
+    }
     make_current(gl);
-    unsigned type = (internal_format == 0x8814 || internal_format == 0x881A) ? GL_FLOAT : GL_UNSIGNED_BYTE;
     glTexImage2D(pgl_target(target), 0, (GLint) pgl_internal_format(internal_format),
-                 w, h, 0, GL_RGBA, type, nullptr);
+                 w, h, 0, GL_RGBA, type == 0x1406u ? GL_FLOAT : GL_UNSIGNED_BYTE, nullptr);
     (void) levels;
 }
 
@@ -3091,6 +3299,7 @@ void webgl_tex_storage3d(webgl_ctx *gl, unsigned target, int levels, unsigned in
                          int w, int h, int d)
 {
     if(!gl) return;
+    if(gl->zcat) return; /* 3D 纹理留到 P0-B；这里不转 PortableGL */
     make_current(gl);
     unsigned type = (internal_format == 0x8814 || internal_format == 0x881A) ? GL_FLOAT : GL_UNSIGNED_BYTE;
     glTexImage3D(pgl_target(target), 0, (GLint) pgl_internal_format(internal_format),
@@ -3102,6 +3311,7 @@ void webgl_tex_image3d(webgl_ctx *gl, unsigned target, int level, unsigned inter
                        int w, int h, int d, int border, unsigned format, unsigned type, const void *data)
 {
     if(!gl) return;
+    if(gl->zcat) return; /* 3D 纹理留到 P0-B；这里不转 PortableGL */
     make_current(gl);
     glTexImage3D(pgl_target(target), level, (GLint) pgl_internal_format(internal_format),
                  w, h, d, border, pgl_format(format), pgl_type(type), data);
@@ -3111,6 +3321,7 @@ void webgl_tex_sub_image3d(webgl_ctx *gl, unsigned target, int level, int x, int
                            int w, int h, int d, unsigned format, unsigned type, const void *data)
 {
     if(!gl) return;
+    if(gl->zcat) return; /* 3D 纹理留到 P0-B；这里不转 PortableGL */
     make_current(gl);
     glTexSubImage3D(pgl_target(target), level, x, y, z, w, h, d,
                     pgl_format(format), pgl_type(type), data);
@@ -3119,7 +3330,7 @@ void webgl_tex_sub_image3d(webgl_ctx *gl, unsigned target, int level, int x, int
 int webgl_get_buffer_sub_data(webgl_ctx *gl, unsigned target, size_t offset, void *out, size_t bytes)
 {
     if(!gl || !out || !bytes) return 0;
-    unsigned key = (pgl_target(target) == GL_ELEMENT_ARRAY_BUFFER) ? gl->bound_element_buffer : gl->bound_array_buffer;
+    unsigned key = (target == 0x8893u) ? gl->bound_element_buffer : gl->bound_array_buffer;
     auto it = gl->buffers.find(key);
     if(it == gl->buffers.end() || offset >= it->second.data.size()) return 0;
     size_t n = it->second.data.size() - offset;

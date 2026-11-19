@@ -15,9 +15,9 @@
 
 | 能力域 | 3.0 | 3.1 新增 | 3.2 新增 | 合计 | ZCat 现状 | 优先级 |
 |---|---:|---:|---:|---:|---|---|
-| 缓冲 / VAO / 绘制 | 41 | 7 | 6 | 54 | 部分：VBO/VAO/attrib/draw/instanced；缺 indirect、baseInstance、映射 | P0 |
-| 着色器 / 程序 | 73 | 48 | 3 | 124 | 很浅：只识别固定 shader 形状，取 MVP/颜色；无真正 GLSL 执行、UBO、pipeline | P0 |
-| 纹理 / 采样器 | 35 | 2 | 9 | 46 | 无：无纹理单元、采样、mipmap、格式转换 | P0 |
+| 缓冲 / VAO / 绘制 | 41 | 7 | 6 | 54 | 部分：buffer CPU 数据、VAO 生命周期、attrib/draw/instanced；缺 indirect、baseInstance、映射 | P0 |
+| 着色器 / 程序 | 73 | 48 | 3 | 124 | 很浅：CPU 侧 shader/program 对象与 link/use/delete 已拆出 pgl；只识别固定 shader 形状，取 MVP/颜色；无真正 GLSL 执行、UBO、pipeline | P0 |
+| 纹理 / 采样器 | 35 | 2 | 9 | 46 | 部分：2D CPU level 存储/上传/子上传/参数；无采样、mipmap 生成、3D/array/cubemap、格式转换 | P0 |
 | 帧缓冲 / 像素 | 32 | 2 | 3 | 37 | 部分：clear/readPixels 走宿主；无 FBO/MRT/blit/stencil attachment | P0 |
 | 光栅 / 状态 | 23 | 2 | 10 | 35 | 部分：viewport/depth test/z-buffer；无 blend/stencil/cull/scissor/mask | P0 |
 | 查询 / 同步 | 15 | 0 | 0 | 15 | 几乎无：只有 flush/finish 包装 | P0 |
@@ -42,12 +42,13 @@
 但 **ZCat 还没有真正“脱离 PortableGL”**：
 
 - P0-0 已把**帧缓冲**收回 ZCat：`src/zcat` 新增 `Framebuffer`，`Target` 的像素来自 `zcat_fb.pixels`；ZCat 的 `clear`、`pixels`、`readPixels`、`resize` 分支不再调用 `pglGetBackBuffer` / `pglResizeFramebuffer`。
-- 仍保留的依赖：`webgl_create` 仍初始化 `glContext`，shader / buffer / texture / uniform 等宿主方法仍调用 `pgl*`，用于 legacy 资源对象和现有 WebGL1/2 页面。这些不是 ZCat 的绘制兜底，但仍是下一阶段要拆掉的部分。
-- 因此“ZCat 不依赖 PortableGL”目前在**帧缓冲和绘制算法层成立**，在**资源对象/上下文层尚未成立**。
+- P0-0.5 已把 **buffer / shader / program / uniform / texture** 的 CPU 资源对象建起来：ZCat 的 create/delete/bind/upload/sub-upload、shader 编译、program link/use/delete、uniform 写入都不再先走 `pgl*`；buffer 保存 CPU 字节，2D texture 保存 CPU level 像素，program 保存 attribute/uniform 描述与 uniform 数据。VAO 目前只做对象生命周期，attribute 状态仍是一套全局 `zcat_attribs`。
+- 仍保留的依赖：`webgl_create` 仍初始化 `glContext`；FBO / renderbuffer / 3D texture / 查询对象仍走 PortableGL 或明确 no-op。这些不是 ZCat 的绘制兜底，但仍是后续要拆掉的部分。
+- 因此“ZCat 不依赖 PortableGL”目前在**帧缓冲、绘制算法和 2D 资源对象层成立**，在**上下文、FBO/renderbuffer、3D 资源与查询层尚未成立**。
 
 ## 4. 缺口清单
 
-1. **独立上下文与帧缓冲**：ZCat 自己的 `Framebuffer`、resize、readback、clear、像素格式已落地（P0-0）；下一步是自有资源对象与真正的 GLES 上下文，彻底移除 `glContext`。
+1. **独立上下文与帧缓冲**：ZCat 自己的 `Framebuffer`、resize、readback、clear、像素格式已落地（P0-0）；buffer/shader/program/uniform/2D texture 的 CPU 资源对象已落地（P0-0.5）；下一步是真正的 GLES 上下文、FBO/renderbuffer 与 3D 资源，彻底移除 `glContext`。
 2. **API 分发与校验**：358 个入口的表驱动 dispatch；参数、枚举、对象名、错误码、状态机。
 3. **资源对象**：buffer / VAO / texture / sampler / renderbuffer / FBO / shader / program / query / sync / transform feedback 的命名、引用计数、删除语义。
 4. **GLSL ES 3.00**：词法/语法、内建函数、精度限定、uniform block、顶点/片元插值；不能继续只靠“shader 形状识别”。
@@ -68,6 +69,14 @@
 - ZCat 分支内不再出现 `pglGetBackBuffer` / `pglResizeFramebuffer`；`src/zcat` 无 PortableGL 符号。
 - 已落地：`zcat::Framebuffer` + `Target` 自有像素；`webgl_pixels` / `webgl_read_pixels` 直接解包自有缓冲；`webgl_resize` 的 ZCat 分支不碰 pgl。
 - 验收：`zcat_cube` / `zcat_island` / `zcat_drag` 效果不变；`readPixels` 上下方向与颜色正确；`canvas.width/height` resize 后仍可读回。
+
+### P0-0.5：资源对象 CPU 化（已完成）
+
+- `buffer_obj` 保留 CPU `data`；ZCat 的 `createBuffer` / `deleteBuffer` / `bindBuffer` / `bufferData` / `bufferSubData` / `getBufferSubData` 全部读写 CPU 副本，不再调用 `glGenBuffers` / `glDeleteBuffers` / `glBindBuffer` / `glBufferData` / `glBufferSubData`。
+- `texture_obj` 增加 `levels` CPU 像素、`min_filter` / `mag_filter` / `wrap_s` / `wrap_t` / `mipmap`；ZCat 的 `createTexture` / `deleteTexture` / `bindTexture` / `activeTexture` / `texImage2D` / `texSubImage2D` / `texParameteri` / `generateMipmap` / `texStorage2D` 不再调用 `pgl*`。当前只保存 2D 的 RGBA/RGB/LUMINANCE/ALPHA 与 UNSIGNED_BYTE/SHORT/INT/FLOAT 常见组合；3D 纹理在 ZCat 下明确 no-op，留到 P0-B。
+- `shader_obj` / `program_obj` 的创建、源码、编译、link、attribute/uniform 解析、uniform setter 本来已是 CPU 侧；`compile_link_shim` / `compile_link_glsl` 在 `p->glsl_program` 建好后遇到 ZCat 直接标记 `linked` 并返回，不再调用 `pglCreateProgram`；`useProgram` / `deleteProgram` 也不再调用 `pglSetProgramUniform` / `glDeleteProgram`。
+- VAO 只做对象生命周期（`create` / `bind` / `delete` 的 key 与绑定状态在 ZCat 下不碰 pgl）；attribute 状态仍是一套全局 `zcat_attribs`，按 VAO 隔离留到 P0-B。
+- 验收：`zcat_cube` / `zcat_cube_gl2` / `zcat_island` / `zcat_drag` 效果不变；新增资源生命周期页在 ZCat 下 `PASS resources ... error=0`；legacy PortableGL 八页回归截图与 P0-0 基线 PNG 哈希完全一致。
 
 ### P0-A：API 面全覆盖（可调用、不崩）
 
@@ -101,7 +110,7 @@ geometry/tessellation/debug/labels/base instance/blend barrier。WebGL 不暴露
 
 - **API 兼容**：每个入口有合法/非法参数用例；对象删除后行为符合 spec；`getError` 可预期。
 - **效果接近**：同一 HTML/相机/材质，在 Chrome 与 ZCat 各截一张；定义 `mean abs error`、差异像素比例、结构相似度阈值，超过即失败。
-- **回归**：`webgl_triangle`、`webgl_texture`、`webgl_fbo`、`webgl_multitex`、`webgl_imagedata`、`webgl_image_source`、`webgl_glsl`、`webgl2_smoke`、`zcat_cube`、`zcat_cube_gl2`、`zcat_drag`、`zcat_island`。
+- **回归**：`webgl_triangle`、`webgl_texture`、`webgl_fbo`、`webgl_multitex`、`webgl_imagedata`、`webgl_image_source`、`webgl_glsl`、`webgl2_smoke`、`zcat_cube`、`zcat_cube_gl2`、`zcat_drag`、`zcat_island`、`zcat_resource_model`。
 - **性能**：至少给出 720×480 / 900×720 下的帧时间、三角形吞吐、内存占用基线；不能只看截图像素。
 
 ## 7. 风险
