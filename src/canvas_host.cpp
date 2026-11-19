@@ -8,6 +8,7 @@
  *   3. 文字用哪个字体（canvas_ity 只吃单个 TTF 的字节）。
  */
 #include "canvas_host.h"
+#include "webgl_host.h"
 
 /* canvas_ity 是"单头文件 + 宏开启实现"的库：声明随处 include，**实现必须只有一处**
  * 打开这个宏，否则要么重复定义、要么全工程都找不到符号。这里就是那唯一一处。
@@ -149,8 +150,16 @@ void canvas_destroy(canvas_entry *e)
         }
     }
     delete e->cv;
+    if(e->gl) webgl_destroy(e->gl);
     std::free(e->rgba);
     delete e;
+}
+
+void canvas_attach_webgl(canvas_entry *e, webgl_ctx *gl)
+{
+    if(!e) return;
+    if(e->gl) webgl_destroy(e->gl);
+    e->gl = gl;
 }
 
 void canvas_forget_document(lxb_html_document_t *doc)
@@ -173,7 +182,9 @@ void canvas_touch(canvas_entry *e)
 
 const unsigned char *canvas_pixels(canvas_entry *e, int *width, int *height)
 {
-    if(!e || !e->cv) return nullptr;
+    if(!e) return nullptr;
+    if(e->gl) return webgl_pixels(e->gl, width, height);
+    if(!e->cv) return nullptr;
 
     size_t need = (size_t) e->w * (size_t) e->h * 4;
     if(!e->rgba || e->rgba_cap < need)

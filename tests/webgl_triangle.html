@@ -1,0 +1,95 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>WebGL triangle smoke</title>
+<style>
+  body { margin: 0; background: #20242c; color: #e8eefc; font: 14px/1.6 Consolas, monospace; }
+  #wrap { padding: 16px; }
+  canvas { width: 320px; height: 240px; display: block; border: 1px solid #5a6478; background: #000; }
+  #out { margin-top: 10px; white-space: pre; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c" width="320" height="240"></canvas>
+  <div id="out">running…</div>
+</div>
+<script>
+var out = document.getElementById('out');
+var canvas = document.getElementById('c');
+var gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+if(!gl) { out.textContent = 'FAIL no-context'; throw new Error('no webgl'); }
+
+var vsSrc =
+  'attribute vec3 aVertexPosition;\n' +
+  'attribute vec4 aVertexColor;\n' +
+  'uniform mat4 uPMatrix;\n' +
+  'uniform mat4 uMVMatrix;\n' +
+  'varying vec4 vColor;\n' +
+  'void main(void) {\n' +
+  '  gl_Position = uPMatrix * uMVMatrix * vec4(aVertexPosition, 1.0);\n' +
+  '  vColor = aVertexColor;\n' +
+  '}\n';
+
+var fsSrc =
+  'precision mediump float;\n' +
+  'varying vec4 vColor;\n' +
+  'void main(void) {\n' +
+  '  gl_FragColor = vColor;\n' +
+  '}\n';
+
+function shader(type, src) {
+  var s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  var log = gl.getShaderInfoLog(s);
+  if(!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('shader: ' + log);
+  return s;
+}
+
+var prog = gl.createProgram();
+gl.attachShader(prog, shader(gl.VERTEX_SHADER, vsSrc));
+gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, fsSrc));
+gl.linkProgram(prog);
+if(!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('link: ' + gl.getProgramInfoLog(prog));
+gl.useProgram(prog);
+
+var posLoc = gl.getAttribLocation(prog, 'aVertexPosition');
+var colLoc = gl.getAttribLocation(prog, 'aVertexColor');
+var pLoc = gl.getUniformLocation(prog, 'uPMatrix');
+var mvLoc = gl.getUniformLocation(prog, 'uMVMatrix');
+var p = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+gl.uniformMatrix4fv(pLoc, false, p);
+gl.uniformMatrix4fv(mvLoc, false, p);
+
+var pos = new Float32Array([0,1,0, -1,-1,0, 1,-1,0]);
+var col = new Float32Array([1,0,0,1, 0,1,0,1, 0,0,1,1]);
+var pb = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, pb);
+gl.bufferData(gl.ARRAY_BUFFER, pos, gl.STATIC_DRAW);
+gl.enableVertexAttribArray(posLoc);
+gl.vertexAttribPointer(posLoc, 3, gl.FLOAT, false, 0, 0);
+
+var cb = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, cb);
+gl.bufferData(gl.ARRAY_BUFFER, col, gl.STATIC_DRAW);
+gl.enableVertexAttribArray(colLoc);
+gl.vertexAttribPointer(colLoc, 4, gl.FLOAT, false, 0, 0);
+
+gl.clearColor(0.1, 0.2, 0.3, 1.0);
+gl.clear(gl.COLOR_BUFFER_BIT);
+gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+var px = new Uint8Array(4);
+gl.readPixels(160, 120, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+var corner = new Uint8Array(4);
+gl.readPixels(4, gl.drawingBufferHeight - 4, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, corner);
+var err = gl.getError();
+var pass = (px[0] > 40 || px[1] > 40 || px[2] > 40) && err === 0;
+out.textContent = (pass ? 'PASS' : 'FAIL') + ' center=' + Array.prototype.join.call(px, ',') +
+  ' corner=' + Array.prototype.join.call(corner, ',') + ' error=' + err +
+  ' size=' + gl.drawingBufferWidth + 'x' + gl.drawingBufferHeight;
+</script>
+</body>
+</html>

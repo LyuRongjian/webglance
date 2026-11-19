@@ -293,3 +293,16 @@
 - 新增 `tests/sticky_header.html`：56px header + 20 行内容，`scrollTo(0,520)` 后 header 仍停在视口顶端，列表继续滚动；截图 `build/_sticky.png` 验收。
 
 边界：只支持顶部吸顶（`top:0` / `top:Npx`），不支持 `bottom`、左右吸顶、嵌套滚动容器、吸顶元素在容器底部停止；`getBoundingClientRect` 仍返回文档坐标，SVG/Canvas 等独立叠加层暂不跟随。
+
+## 阶段 23：WebGL 1 子集（阶段 62）
+
+- `canvas.getContext("webgl")` / `"experimental-webgl"` 返回可用上下文，与 `"2d"` 互斥；`drawingBufferWidth/Height`、`canvas` 回指、上下文销毁与 canvas 生命周期绑定。
+- 后端：vendor PortableGL 0.101.0 单头文件（MIT，C99 软件光栅化），`src/webgl_host.{h,cpp}` 封装初始化、RGBA8 左上原点、像素读回（`glReadPixels` 后上下翻转）与资源表；`canvas_host` 增加 `webgl_ctx* gl`、`canvas_attach_webgl`，合成路径在 WebGL canvas 上取 WebGL 像素而不是 canvas_ity。
+- 绑定：约 60 个方法（shader/program/buffer/attribute/uniform/draw/state/texture/readPixels/getParameter/getString/getExtension/getPrecision/getContextAttributes/isContextLost）与约 100 个常量；`define_webgl_class` 在引擎创建时安装，引擎销毁时释放所有 WebGL 上下文对象。
+- 常量映射：PortableGL 的 `GLenum` 是自定义顺序枚举，不是 Khronos 数值；宿主层统一把 WebGL 的 target/usage/type/format/clear mask/draw mode/cap/depth/blend/cull/frontface/texture pname/value/active unit/pixel store 翻译成 PortableGL 枚举，`getError` 再翻译回 WebGL 错误码。
+- GLSL shim：不解析通用 GLSL，只识别常见教学/演示形状——`attribute vec3/vec4 position`、`attribute vec4 color`、`attribute vec2 texcoord`、1–2 个 `uniform mat4`、`varying vec4 color` / `varying vec2 texcoord`，fragment 写常量色、varying 或 `texture2D`；无法识别时 link 失败并写 info log。
+- 验收：`tests/webgl_triangle.html` 在 320×240 canvas 上建 shader/program、两个 buffer、矩阵 uniform、`clear` + `drawArrays(TRIANGLES)`，`readPixels` 中心 `128,63,63,255`、角落清屏色 `25,51,76,255`、`error=0`，页面输出 `PASS`；截图 `build/_webgl.png` 显示红绿蓝插值三角形。
+- 回归：`--selftest-ui` / `--selftest-tabs` / `--selftest-js` / `--selftest-frame` / `--selftest-frame-dynamic` / `--selftest-input` 六条 lane 退出码全 0；Web API 冒烟 `tests/web_api_smoke.html` 仍 `PASS`。
+
+边界：无 FBO、多纹理、复杂 GLSL、图片/Canvas 纹理源；纹理仅 RGBA/UNSIGNED_BYTE 原始字节；shader 超出上述形状会在 link 失败；Android 侧当前仓库没有平台壳/EGL 构建分支，按“GLES 不可用则 PortableGL+shim”的口径走软件后端，原生 GLES 直通路径未启用。
+

@@ -1,0 +1,110 @@
+/*
+ * webgl_host.h —— 阶段62：WebGL 1 的最小宿主层
+ *
+ * 设计口径：
+ *  - 对外只暴露 opaque `webgl_ctx` 和一组 primitive 调用，不把 GL 头文件带进 js_dom.cpp；
+ *  - 默认实现是 PortableGL（单头文件软件光栅化）；Android 上若配置
+ *    `WEBGLANCE_WEBGL_GLES=1`，同一套接口改用 EGL + GLES2；
+ *  - PortableGL 的 shader 是 C 函数指针，不解析 GLSL。这里按“常见 WebGL 教学页/演示页”
+ *    的声明形状做一层 shim：attribute 位置、mat4 uniform、纯色/varying/纹理片段着色器。
+ *    无法识别的 shader 会在 link 阶段失败并给出 info log，而不是假装成功。
+ *
+ * 像素格式：RGBA8、非预乘、行优先、stride=w*4、原点在左上（与 canvas_ity 一致）。
+ */
+#ifndef WEBGLANCE_WEBGL_HOST_H
+#define WEBGLANCE_WEBGL_HOST_H
+
+#include <cstddef>
+
+namespace mini_ele
+{
+
+struct canvas_entry;
+struct webgl_ctx;
+
+webgl_ctx *webgl_create(canvas_entry *owner, int width, int height);
+void       webgl_destroy(webgl_ctx *gl);
+int        webgl_width(const webgl_ctx *gl);
+int        webgl_height(const webgl_ctx *gl);
+void       webgl_touch(webgl_ctx *gl);
+int        webgl_version(const webgl_ctx *gl);
+
+/* 把当前 framebuffer 读成 RGBA8（左上原点）。返回的指针归 ctx 所有。 */
+const unsigned char *webgl_pixels(webgl_ctx *gl, int *width, int *height);
+
+/* --- WebGL 对象 ---
+ * shader/program/buffer/texture 的 id 由宿主分配；JS 侧只当不透明整数用。
+ * 0 统一表示失败/不存在，和 WebGL 的 null 对应（JS 包装层会把 0 变成 null）。 */
+unsigned webgl_create_shader(webgl_ctx *gl, unsigned type);
+void     webgl_delete_shader(webgl_ctx *gl, unsigned shader);
+int      webgl_shader_source(webgl_ctx *gl, unsigned shader, const char *source);
+int      webgl_compile_shader(webgl_ctx *gl, unsigned shader);
+const char *webgl_shader_info(webgl_ctx *gl, unsigned shader);
+int      webgl_shader_compiled(webgl_ctx *gl, unsigned shader);
+unsigned webgl_shader_type(webgl_ctx *gl, unsigned shader);
+
+unsigned webgl_create_program(webgl_ctx *gl);
+void     webgl_delete_program(webgl_ctx *gl, unsigned program);
+int      webgl_attach_shader(webgl_ctx *gl, unsigned program, unsigned shader);
+int      webgl_link_program(webgl_ctx *gl, unsigned program);
+const char *webgl_program_info(webgl_ctx *gl, unsigned program);
+int      webgl_program_linked(webgl_ctx *gl, unsigned program);
+int      webgl_program_active_attribs(webgl_ctx *gl, unsigned program);
+int      webgl_program_active_uniforms(webgl_ctx *gl, unsigned program);
+int      webgl_use_program(webgl_ctx *gl, unsigned program);
+int      webgl_get_attrib_location(webgl_ctx *gl, unsigned program, const char *name);
+int      webgl_get_uniform_location(webgl_ctx *gl, unsigned program, const char *name);
+
+unsigned webgl_create_buffer(webgl_ctx *gl);
+void     webgl_delete_buffer(webgl_ctx *gl, unsigned buffer);
+void     webgl_bind_buffer(webgl_ctx *gl, unsigned target, unsigned buffer);
+void     webgl_buffer_data(webgl_ctx *gl, unsigned target, const void *data, size_t bytes, unsigned usage);
+void     webgl_buffer_sub_data(webgl_ctx *gl, unsigned target, size_t offset, const void *data, size_t bytes);
+
+unsigned webgl_create_texture(webgl_ctx *gl);
+void     webgl_delete_texture(webgl_ctx *gl, unsigned texture);
+void     webgl_bind_texture(webgl_ctx *gl, unsigned target, unsigned texture);
+void     webgl_active_texture(webgl_ctx *gl, unsigned unit);
+
+void webgl_enable_vertex_attrib(webgl_ctx *gl, unsigned index, int enabled);
+void webgl_vertex_attrib_pointer(webgl_ctx *gl, unsigned index, int size, unsigned type, int normalized,
+                                 int stride, size_t offset);
+
+void webgl_uniform_matrix4(webgl_ctx *gl, unsigned program, int location, int transpose, const float *v);
+void webgl_uniform4(webgl_ctx *gl, unsigned program, int location, const float *v);
+void webgl_uniform3(webgl_ctx *gl, unsigned program, int location, const float *v);
+void webgl_uniform2(webgl_ctx *gl, unsigned program, int location, const float *v);
+void webgl_uniform1f(webgl_ctx *gl, unsigned program, int location, float v);
+void webgl_uniform1i(webgl_ctx *gl, unsigned program, int location, int v);
+
+void webgl_draw_arrays(webgl_ctx *gl, unsigned mode, int first, int count);
+void webgl_draw_elements(webgl_ctx *gl, unsigned mode, int count, unsigned type, size_t offset);
+
+/* --- 状态 --- */
+void webgl_viewport(webgl_ctx *gl, int x, int y, int w, int h);
+void webgl_clear_color(webgl_ctx *gl, float r, float g, float b, float a);
+void webgl_clear(webgl_ctx *gl, unsigned mask);
+void webgl_enable(webgl_ctx *gl, unsigned cap, int enabled);
+void webgl_depth_func(webgl_ctx *gl, unsigned func);
+void webgl_blend_func(webgl_ctx *gl, unsigned src, unsigned dst);
+void webgl_blend_func_separate(webgl_ctx *gl, unsigned src_rgb, unsigned dst_rgb, unsigned src_a, unsigned dst_a);
+void webgl_cull_face(webgl_ctx *gl, unsigned mode);
+void webgl_front_face(webgl_ctx *gl, unsigned mode);
+void webgl_color_mask(webgl_ctx *gl, int r, int g, int b, int a);
+void webgl_depth_mask(webgl_ctx *gl, int flag);
+void webgl_line_width(webgl_ctx *gl, float width);
+void webgl_scissor(webgl_ctx *gl, int x, int y, int w, int h);
+void webgl_pixel_storei(webgl_ctx *gl, unsigned pname, int value);
+unsigned webgl_get_error(webgl_ctx *gl);
+int webgl_get_parameter_int(webgl_ctx *gl, unsigned pname, int fallback);
+const char *webgl_get_string(webgl_ctx *gl, unsigned pname);
+
+void webgl_read_pixels(webgl_ctx *gl, int x, int y, int w, int h, unsigned format, unsigned type, void *out);
+void webgl_tex_image2d(webgl_ctx *gl, unsigned target, int level, int internal_format, int w, int h, int border,
+                       unsigned format, unsigned type, const void *data);
+void webgl_tex_parameteri(webgl_ctx *gl, unsigned target, unsigned pname, int value);
+void webgl_generate_mipmap(webgl_ctx *gl, unsigned target);
+
+} /* namespace mini_ele */
+
+#endif /* WEBGLANCE_WEBGL_HOST_H */

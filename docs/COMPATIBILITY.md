@@ -10,7 +10,7 @@
 - 不要求像素级还原，但不能出现布局塌陷、正文不可读、主要交互失效；
 - 首屏、路由、表单、列表、弹窗、请求这几条主路径能走通。
 
-“主流”指公开站点和常见后台框架的公共用法，不等于“所有网站”。需要 WebGL、DRM、WebRTC、复杂音视频编辑的页面不在当前目标内。
+“主流”指公开站点和常见后台框架的公共用法，不等于“所有网站”。需要重度 WebGL（FBO/多纹理/复杂 GLSL）、DRM、WebRTC、复杂音视频编辑的页面不在当前目标内。
 
 ## 2. 当前基线
 
@@ -21,6 +21,7 @@
 | HTML 解析 / DOM / CSS 布局绘制 | 可用，litehtml + Lexbor |
 | CSS 变量、flex、grid | 可用 |
 | SVG 基础、Canvas 2D | 可用 |
+| WebGL 1 子集 | 可用（`getContext("webgl")` 返回上下文，软件后端 PortableGL，见下方缺口表） |
 | ES2020、ESM、动态 import | 可用 |
 | fetch / XHR、302、charset（GBK/GB18030/Big5/Shift_JIS/windows-1252/UTF-16） | 可用 |
 | gzip / deflate / br 响应解压 | 可用 |
@@ -46,7 +47,7 @@
 | `window.open` WindowProxy | OAuth 弹窗、支付回跳、父子页面通信 | 返回统一 WindowProxy；阶段60 的 `closed` 查子进程句柄，`close()` 真正结束子进程，`focus()` 按 PID 置前；跨进程 `opener`、父子 `postMessage` 仍未接，`window.opener` 仍为 `null` |
 | JIT（正则 / 选择器 / JS 数值 tier） | 大量 `RegExp.test/exec`、`querySelector(All)`/`matches` 的后台页、纯数值长循环 | 共用 SLJIT；正则接 `capture_count==1` 的 8-bit ASCII 安全子集（多分支字面量前缀 / 首字节掩码 / 长前缀 BMH），复杂语义回退解释器；选择器接组合子、属性与属性值索引、`:nth-child()`/`:nth-of-type()`、纯 `#id` 快路径（结果缓存 + 增量失效，文档顺序恢复），不支持的状态伪类回退 Lexbor；JS 只接数值/局部变量/参数/循环子集，raw double 栈 + `FR0..FR2` 局部，默认开启（`WEBGLANCE_JIT_JS=0` 关闭），对象/属性/调用/异常整函数留解释器；`WEBGLANCE_JIT=0` 可关闭全部；不改 litehtml 样式匹配 |
 | IndexedDB / WebAudio / Worker（阶段57–60 子集） | 后台离线缓存、提示音/简单音效、后台计算 | IndexedDB：SQLite 落盘，按 origin 隔离；`open`/`createObjectStore`/`deleteObjectStore`/`put`/`add`/`get`/`getAll`/`getAllKeys`/`delete`/`clear`/`count`、`keyPath`/`autoIncrement`、事务 `oncomplete`；阶段58 增加 `createIndex`/`index`/`indexNames`、`IDBKeyRange`、`openCursor`/`openKeyCursor`、`continue`/`advance`/`update`/`delete` 与索引查询；阶段60 增加 `unique` 真约束、`deleteIndex`、点号 keyPath、`Date` 外键、`abort` 停止后续请求；值仍按 JSON 存，索引是扫描模拟，无 Blob 值/真正回滚。WebAudio：miniaudio 设备 + 8 个振荡器槽，`AudioContext`/`OscillatorNode`/`GainNode`/`AudioParam` 常用路径；无 `decodeAudioData`/`AudioWorklet`/完整节点图。Worker：独立 JSRuntime + 线程 + 消息队列；阶段59 支持 `file:`/`http(s):`/`data:` 外部脚本、`{type:'module'}` 静态 import、`importScripts`；阶段60 增加 `blob:` 脚本、动态 `import()`、`error`/`messageerror` 事件、`close`；无嵌套 Worker、SharedWorker、transferable |
-| WebGL / WebRTC / Service Worker / 媒体解码 | 3D、实时通信、离线拦截、音视频播放 | 本轮未实现；Canvas 仍只有 `2d`，`getContext("webgl")` 返回 `null` |
+| WebGL 1 子集 / WebRTC / Service Worker / 媒体解码 | 3D、实时通信、离线拦截、音视频播放 | WebGL：`canvas.getContext("webgl")` / `experimental-webgl` 已可用，默认走 PortableGL 软件后端（RGBA8、左上原点、`readPixels` 读回并上下翻转）；约 60 个 WebGL 方法与 100 个常量已绑定，常量在宿主层统一映射到 PortableGL 枚举。shim 只识别常见教学/演示 GLSL 形状：`attribute vec3/vec4 position`、`attribute vec4 color`、`attribute vec2 texcoord`、1–2 个 `uniform mat4`、`varying vec4 color` / `varying vec2 texcoord`，fragment 可写常量色、varying 或 `texture2D`；超出形状会在 link 失败并写 info log。无 FBO、多纹理、复杂 GLSL、`readPixels` 以外的回读、图片/Canvas 纹理源，纹理仅 RGBA/UNSIGNED_BYTE 原始字节。Android 侧当前仓库没有平台壳/EGL 构建分支，因此走 PortableGL 回退，GLES 直通路径未启用。WebRTC、Service Worker、媒体解码仍未实现 |
 | `position: sticky`、部分阴影/滤镜/动画 | 滚动吸顶、视觉细节偏差 | sticky 已支持顶部 header 子集（`top:0`/`top:Npx`，绘制期对 positioned 子树整体平移）；左右/底部吸顶、嵌套滚动容器、容器底部停止、独立 SVG/Canvas 叠加层仍未支持；阴影/滤镜/动画仅部分支持 |
 | 无完整 CDP | 远程调试、自动化测试、断点/堆快照不可用 | Eruda 只提供页内面板 |
 
@@ -56,7 +57,7 @@
 
 - Vue 3 / React 18 管理后台的登录、列表、表单、弹窗、路由；
 - ESM 构建产物、动态 import、fetch/XHR、302 跳转、cookie 登录态；
-- CSS 变量、flex/grid、常见表单控件、SVG 图标、Canvas 2D；
+- CSS 变量、flex/grid、常见表单控件、SVG 图标、Canvas 2D、WebGL 1 常用路径；
 - 同源 iframe 子文档、sandbox、动态增删 iframe、子帧滚动条、`contentWindow`/`contentDocument` 读取、跨帧 `postMessage`；
 - localStorage/sessionStorage 的读写和刷新后保持；
 - UTF-8、GBK、GB18030、Big5、Shift_JIS、windows-1252、UTF-16 页面与 gzip 响应；
@@ -78,7 +79,7 @@
 
 ### C 层：明确后置
 
-- WebGL、WebGPU、WebRTC；
+- WebGL 的 FBO、多纹理、复杂 GLSL 与图片纹理源；WebGPU、WebRTC；
 - WebAudio / IndexedDB / Workers 的完整语义（当前只有阶段57 的轻量常用子集）；
 - Service Worker、成熟视频播放/编解码；
 - 完整 CDP、断点、堆快照；

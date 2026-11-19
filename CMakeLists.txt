@@ -280,6 +280,7 @@ set(WEBGLANCE_ENGINE_SOURCES
     src/jit/jit_js.cpp
     src/native_win.c
     src/canvas_host.cpp
+    src/webgl_host.cpp
     src/image_win.c
     src/svg_host.cpp
     src/render_olive.c
@@ -311,6 +312,7 @@ target_include_directories(webglance_engine PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/clay
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/canvas_ity
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/nanosvg
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/portablegl
 )
 if(WEBGLANCE_WAMR_GC)
     target_compile_definitions(webglance_engine PRIVATE WASM_ENABLE_GC=1)
@@ -337,6 +339,7 @@ target_include_directories(webglance PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/clay
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/canvas_ity
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/nanosvg
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/portablegl
 )
 
 # 阶段43：宿主 DLL。对外只有 include/webglance.h 里的 C ABI；内部仍是同一套 page_t。
@@ -358,6 +361,7 @@ target_include_directories(webglance_embed PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/clay
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/canvas_ity
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/nanosvg
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/portablegl
 )
 target_compile_definitions(webglance_embed PRIVATE WEBGLANCE_EMBED_EXPORTS)
 

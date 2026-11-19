@@ -30,11 +30,14 @@ class canvas;
 namespace mini_ele
 {
 
+struct webgl_ctx;
+
 struct canvas_entry
 {
     lxb_dom_node_t      *node = nullptr;
     lxb_html_document_t *doc  = nullptr;
     canvas_ity::canvas  *cv   = nullptr;
+    webgl_ctx           *gl   = nullptr; /* 阶段62：同一个 canvas 只能选 2D 或 WebGL */
     int                  w    = 0;
     int                  h    = 0;
     /* 缓存一份 RGBA，渲染侧每帧来拿；version 没变就不用重新拷 */
@@ -50,6 +53,8 @@ canvas_entry *canvas_create(lxb_dom_node_t *node, lxb_html_document_t *doc, int 
 canvas_entry *canvas_for(lxb_dom_node_t *node);
 void          canvas_destroy(canvas_entry *e);
 void          canvas_forget_document(lxb_html_document_t *doc);
+/* 阶段62：把 WebGL 上下文挂到 canvas entry 上（entry 负责销毁它）。 */
+void          canvas_attach_webgl(canvas_entry *e, webgl_ctx *gl);
 
 int  canvas_width(const canvas_entry *e);
 int  canvas_height(const canvas_entry *e);

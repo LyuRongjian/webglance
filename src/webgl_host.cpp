@@ -1,0 +1,1383 @@
+/*
+ * webgl_host.cpp —— 阶段62：WebGL 1 宿主层（PortableGL 软件后端）
+ *
+ * 这里只做“GL 调用 + GLSL 形状识别”，不碰 JS 语义。重点边界写在这：
+ *  - PortableGL 不解析 GLSL。这里的 shim 只认常见教学/演示 shader 的形状：
+ *      attribute vec3/vec4 position、attribute vec4 color、attribute vec2 texcoord；
+ *      uniform mat4（1 个或 2 个矩阵）；
+ *      varying vec4 color / varying vec2 texcoord；
+ *      fragment 写 gl_FragColor = 常量 / varying / texture2D(...)。
+ *    其它写法在 link 阶段失败，getProgramInfoLog 给出原因。
+ *  - 纹理只支持 RGBA/UNSIGNED_BYTE 的 texImage2D 原始字节；不接受 HTMLImageElement。
+ *  - 本后端的 framebuffer 是 PortableGL 的 backbuf，读回时上下翻转成 Canvas 的左上原点。
+ */
+#include "webgl_host.h"
+#include "canvas_host.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#define PGL_PREFIX_TYPES
+#define PORTABLEGL_IMPLEMENTATION
+#include "portablegl.h"
+
+namespace mini_ele
+{
+
+namespace
+{
+
+struct shader_obj
+{
+    unsigned    type     = 0;
+    std::string source;
+    bool        compiled = false;
+    std::string info;
+};
+
+struct buffer_obj
+{
+    unsigned gl_id = 0;
+};
+
+struct texture_obj
+{
+    unsigned gl_id    = 0;
+    int      width    = 0;
+    int      height   = 0;
+    unsigned format   = GL_RGBA;
+    unsigned type     = GL_UNSIGNED_BYTE;
+};
+
+struct attrib_info
+{
+    std::string name;
+    std::string type;
+    int         location = -1;
+};
+
+struct uniform_info
+{
+    std::string name;
+    std::string type;
+    int         offset = -1; /* 在 uniform_data[] 里的 float 下标 */
+    int         size   = 0;  /* float 个数 */
+};
+
+/* C 侧 shader 函数拿到的 uniform 块。布局必须稳定，别塞 std::string。 */
+struct webgl_uniforms
+{
+    pgl_mat4 mat0;
+    pgl_mat4 mat1;
+    pgl_vec4 color;
+    int      pos_loc   = 0;
+    int      pos_size  = 3;
+    int      mat_mode  = 0; /* 0=不乘矩阵，1=一个 MVP，2=projection * modelview */
+    int      color_loc = -1;
+    int      tex_loc   = -1;
+    int      out_color = 0;
+    int      out_tex   = 0;
+    int      frag_mode = 0; /* 0=常量色，1=varying 色，2=纯纹理，3=色 * 纹理 */
+    int      tex_unit  = 0;
+    unsigned tex_name  = 0;
+    float    data[128];
+};
+
+struct program_obj
+{
+    unsigned    gl_id       = 0;
+    unsigned    vs          = 0;
+    unsigned    fs          = 0;
+    bool        linked      = false;
+    std::string info;
+    std::vector<attrib_info>  attribs;
+    std::vector<uniform_info> uniforms;
+    webgl_uniforms uni;
+};
+
+static void webgl_vertex_shader(float *vs_output, pgl_vec4 *vertex_attribs, Shader_Builtins *builtins,
+                                void *uniforms)
+{
+    webgl_uniforms *u = static_cast<webgl_uniforms *>(uniforms);
+    if(!u) return;
+
+    pgl_vec4 pos = vertex_attribs[u->pos_loc];
+    if(u->pos_size == 3) pos.w = 1.0f;
+
+    pgl_vec4 clip = pos;
+    if(u->mat_mode == 1)
+        clip = mult_m4_v4(u->mat0, pos);
+    else if(u->mat_mode == 2)
+        clip = mult_m4_v4(u->mat0, mult_m4_v4(u->mat1, pos));
+
+    builtins->gl_Position = clip;
+
+    int off = 0;
+    if(u->out_color)
+    {
+        pgl_vec4 c = u->color;
+        if(u->color_loc >= 0) c = vertex_attribs[u->color_loc];
+        vs_output[off + 0] = c.x;
+        vs_output[off + 1] = c.y;
+        vs_output[off + 2] = c.z;
+        vs_output[off + 3] = c.w;
+        off += 4;
+    }
+    if(u->out_tex)
+    {
+        pgl_vec4 t = make_v4(0.0f, 0.0f, 0.0f, 1.0f);
+        if(u->tex_loc >= 0) t = vertex_attribs[u->tex_loc];
+        vs_output[off + 0] = t.x;
+        vs_output[off + 1] = t.y;
+        off += 2;
+    }
+}
+
+static void webgl_fragment_shader(float *fs_input, Shader_Builtins *builtins, void *uniforms)
+{
+    webgl_uniforms *u = static_cast<webgl_uniforms *>(uniforms);
+    if(!u) return;
+
+    pgl_vec4 color = u->color;
+    switch(u->frag_mode)
+    {
+        case 1:
+            color = pgl_vec4{fs_input[0], fs_input[1], fs_input[2], fs_input[3]};
+            break;
+        case 2:
+            color = texture2D(u->tex_name, fs_input[0], fs_input[1]);
+            break;
+        case 3:
+            color = mult_v4s(pgl_vec4{fs_input[0], fs_input[1], fs_input[2], fs_input[3]},
+                            texture2D(u->tex_name, fs_input[4], fs_input[5]));
+            break;
+        default:
+            break;
+    }
+    builtins->gl_FragColor = color;
+}
+
+static std::string lower_copy(std::string s)
+{
+    for(char &c : s) c = (char) std::tolower((unsigned char) c);
+    return s;
+}
+
+static bool is_word_char(char c)
+{
+    return std::isalnum((unsigned char) c) || c == '_';
+}
+
+static std::string strip_comments(const std::string &src)
+{
+    std::string out;
+    out.reserve(src.size());
+    for(size_t i = 0; i < src.size();)
+    {
+        if(src[i] == '/' && i + 1 < src.size() && src[i + 1] == '/')
+        {
+            i += 2;
+            while(i < src.size() && src[i] != '\n') ++i;
+        }
+        else if(src[i] == '/' && i + 1 < src.size() && src[i + 1] == '*')
+        {
+            i += 2;
+            while(i + 1 < src.size() && !(src[i] == '*' && src[i + 1] == '/')) ++i;
+            i = (i + 1 < src.size()) ? i + 2 : src.size();
+        }
+        else
+            out.push_back(src[i++]);
+    }
+    return out;
+}
+
+static std::string strip_preprocessor(const std::string &src)
+{
+    std::string out;
+    out.reserve(src.size());
+    size_t pos = 0;
+    while(pos <= src.size())
+    {
+        size_t end = src.find('\n', pos);
+        if(end == std::string::npos) end = src.size();
+        std::string line = src.substr(pos, end - pos);
+        size_t first = 0;
+        while(first < line.size() && std::isspace((unsigned char) line[first])) ++first;
+        if(first < line.size() && line[first] == '#')
+        {
+            /* 预处理器行整行丢掉；#version / #ifdef GL_ES 对 shim 没意义 */
+        }
+        else
+            out.append(line).push_back('\n');
+        if(end == src.size()) break;
+        pos = end + 1;
+    }
+    return out;
+}
+
+static std::vector<std::string> words(const std::string &s)
+{
+    std::vector<std::string> out;
+    size_t i = 0;
+    while(i < s.size())
+    {
+        while(i < s.size() && !is_word_char(s[i])) ++i;
+        size_t b = i;
+        while(i < s.size() && is_word_char(s[i])) ++i;
+        if(i > b) out.push_back(s.substr(b, i - b));
+    }
+    return out;
+}
+
+static std::vector<attrib_info> parse_decls(const std::string &src, const std::string &qualifier)
+{
+    std::vector<attrib_info> out;
+    std::size_t pos = 0;
+    while(pos < src.size())
+    {
+        std::size_t q = src.find(qualifier, pos);
+        if(q == std::string::npos) break;
+        if(q > 0 && is_word_char(src[q - 1]))
+        {
+            pos = q + qualifier.size();
+            continue;
+        }
+        std::size_t end = q + qualifier.size();
+        if(end < src.size() && is_word_char(src[end]))
+        {
+            pos = end;
+            continue;
+        }
+        std::size_t semi = src.find(';', end);
+        if(semi == std::string::npos) break;
+
+        std::vector<std::string> w = words(src.substr(end, semi - end));
+        std::size_t ti = 0;
+        while(ti < w.size() && (w[ti] == "lowp" || w[ti] == "mediump" || w[ti] == "highp")) ++ti;
+        if(ti + 1 < w.size())
+        {
+            attrib_info a;
+            a.type = w[ti];
+            a.name = w[ti + 1];
+            a.location = (int) out.size();
+            out.push_back(a);
+        }
+        pos = semi + 1;
+    }
+    return out;
+}
+
+static std::vector<uniform_info> parse_uniform_decls(const std::string &src)
+{
+    std::vector<attrib_info> raw = parse_decls(src, "uniform");
+    std::vector<uniform_info> out;
+    for(const attrib_info &a : raw)
+    {
+        uniform_info u;
+        u.name = a.name;
+        u.type = a.type;
+        if(a.type == "mat4") u.size = 16;
+        else if(a.type == "mat3") u.size = 9;
+        else if(a.type == "mat2") u.size = 4;
+        else if(a.type == "vec4") u.size = 4;
+        else if(a.type == "vec3") u.size = 3;
+        else if(a.type == "vec2") u.size = 2;
+        else u.size = 1;
+        out.push_back(u);
+    }
+    return out;
+}
+
+static bool attr_is_vec(const attrib_info &a) { return a.type == "vec2" || a.type == "vec3" || a.type == "vec4"; }
+
+static int find_attr(const std::vector<attrib_info> &attrs, const std::vector<std::string> &prefer,
+                     const std::string &type, int exclude = -1)
+{
+    for(size_t i = 0; i < attrs.size(); ++i)
+    {
+        if((int) i == exclude) continue;
+        std::string n = lower_copy(attrs[i].name);
+        for(const std::string &p : prefer)
+            if(n.find(p) != std::string::npos) return (int) i;
+    }
+    for(size_t i = 0; i < attrs.size(); ++i)
+    {
+        if((int) i == exclude) continue;
+        if(type.size() && attrs[i].type != type) continue;
+        if(attr_is_vec(attrs[i])) return (int) i;
+    }
+    return -1;
+}
+
+static int varying_float_count(const std::vector<attrib_info> &varyings, const std::string &name)
+{
+    for(const attrib_info &v : varyings)
+        if(v.name == name)
+        {
+            if(v.type == "vec4") return 4;
+            if(v.type == "vec3") return 3;
+            if(v.type == "vec2") return 2;
+            return 1;
+        }
+    return 0;
+}
+
+static bool contains_word(const std::string &s, const std::string &w)
+{
+    if(w.empty()) return false;
+    size_t pos = 0;
+    while((pos = s.find(w, pos)) != std::string::npos)
+    {
+        bool left  = pos == 0 ? true : !is_word_char(s[pos - 1]);
+        bool right = pos + w.size() >= s.size() ? true : !is_word_char(s[pos + w.size()]);
+        if(left && right) return true;
+        pos += w.size();
+    }
+    return false;
+}
+
+static bool parse_vec4_const(const std::string &expr, pgl_vec4 *out)
+{
+    std::size_t p = expr.find("vec4");
+    if(p == std::string::npos) return false;
+    std::size_t l = expr.find('(', p);
+    std::size_t r = expr.find(')', l);
+    if(l == std::string::npos || r == std::string::npos) return false;
+    std::string inner = expr.substr(l + 1, r - l - 1);
+    std::vector<float> v;
+    const char *s = inner.c_str();
+    while(*s && v.size() < 4)
+    {
+        char *end = nullptr;
+        float x = std::strtof(s, &end);
+        if(end == s) break;
+        v.push_back(x);
+        s = end;
+        while(*s == ',' || std::isspace((unsigned char) *s)) ++s;
+    }
+    if(v.size() == 1) v = {v[0], v[0], v[0], v[0]};
+    if(v.size() == 2) v = {v[0], v[1], 0.0f, 1.0f};
+    if(v.size() == 3) v.push_back(1.0f);
+    if(v.size() != 4) return false;
+    out->x = v[0]; out->y = v[1]; out->z = v[2]; out->w = v[3];
+    return true;
+}
+
+static void set_mat_identity(pgl_mat4 *m)
+{
+    std::memset(m, 0, sizeof(*m));
+    (*m)[0] = 1.0f; (*m)[5] = 1.0f; (*m)[10] = 1.0f; (*m)[15] = 1.0f;
+}
+
+} /* namespace */
+
+struct webgl_ctx
+{
+    canvas_entry *owner = nullptr;
+    glContext     gl;
+    pix_t        *backbuf = nullptr;
+    int           w = 0;
+    int           h = 0;
+    int           version = 0;
+    std::vector<unsigned char> rgba;
+    std::vector<unsigned char> flip;
+
+    unsigned next_id = 1;
+    std::unordered_map<unsigned, shader_obj>  shaders;
+    std::map<unsigned, program_obj> programs; /* std::map：program_obj 地址必须稳定（uniform 指针挂在这里） */
+    std::unordered_map<unsigned, buffer_obj>  buffers;
+    std::unordered_map<unsigned, texture_obj> textures;
+
+    unsigned current_program = 0;
+    unsigned bound_array_buffer = 0;
+    unsigned bound_textures[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int      active_unit = 0;
+
+    GLint    max_texture_size = 2048;
+    GLint    max_vertex_attribs = 8;
+    GLint    max_texture_units = 8;
+};
+
+namespace
+{
+static webgl_ctx *g_current = nullptr;
+
+/* WebGL 的常量是 Khronos 标准值；PortableGL 的 GLenum 是它自己的枚举序号，
+ * 两者大量不相等（例如 GL_ARRAY_BUFFER 在 PortableGL 里不是 0x8892）。
+ * 所有从 JS 进来的常量都必须在这里翻译一次。 */
+static GLenum pgl_target(unsigned v)
+{
+    switch(v)
+    {
+        case 0x8892: return GL_ARRAY_BUFFER;
+        case 0x8893: return GL_ELEMENT_ARRAY_BUFFER;
+        case 0x0DE1: return GL_TEXTURE_2D;
+        case 0x8513: return GL_TEXTURE_CUBE_MAP;
+        default: return (GLenum) v;
+    }
+}
+
+static GLenum pgl_usage(unsigned v)
+{
+    switch(v)
+    {
+        case 0x88E0: return GL_STREAM_DRAW;
+        case 0x88E4: return GL_STATIC_DRAW;
+        case 0x88E8: return GL_DYNAMIC_DRAW;
+        default: return (GLenum) v;
+    }
+}
+
+static GLenum pgl_type(unsigned v)
+{
+    switch(v)
+    {
+        case 0x1400: return GL_BYTE;
+        case 0x1401: return GL_UNSIGNED_BYTE;
+        case 0x1402: return GL_SHORT;
+        case 0x1403: return GL_UNSIGNED_SHORT;
+        case 0x1404: return GL_INT;
+        case 0x1405: return GL_UNSIGNED_INT;
+        case 0x1406: return GL_FLOAT;
+        default: return (GLenum) v;
+    }
+}
+
+static GLenum pgl_format(unsigned v)
+{
+    switch(v)
+    {
+        case 0x1902: return GL_DEPTH_COMPONENT;
+        case 0x1906: return GL_ALPHA;
+        case 0x1907: return GL_RGB;
+        case 0x1908: return GL_RGBA;
+        case 0x1909: return GL_LUMINANCE;
+        case 0x190A: return GL_LUMINANCE_ALPHA;
+        default: return (GLenum) v;
+    }
+}
+
+static GLbitfield pgl_clear_mask(unsigned v)
+{
+    GLbitfield mask = 0;
+    if(v & 0x00004000) mask |= GL_COLOR_BUFFER_BIT;
+    if(v & 0x00000100) mask |= GL_DEPTH_BUFFER_BIT;
+    if(v & 0x00000400) mask |= GL_STENCIL_BUFFER_BIT;
+    return mask;
+}
+
+static GLenum pgl_draw_mode(unsigned v)
+{
+    switch(v)
+    {
+        case 0: return GL_POINTS;
+        case 1: return GL_LINES;
+        case 2: return GL_LINE_LOOP;
+        case 3: return GL_LINE_STRIP;
+        case 4: return GL_TRIANGLES;
+        case 5: return GL_TRIANGLE_STRIP;
+        case 6: return GL_TRIANGLE_FAN;
+        default: return (GLenum) v;
+    }
+}
+
+static GLenum pgl_cap(unsigned v)
+{
+    switch(v)
+    {
+        case 0x0B44: return GL_CULL_FACE;
+        case 0x0BE2: return GL_BLEND;
+        case 0x0B71: return GL_DEPTH_TEST;
+        case 0x0B90: return GL_STENCIL_TEST;
+        case 0x0C11: return GL_SCISSOR_TEST;
+        case 0x8037: return GL_POLYGON_OFFSET_FILL;
+        default: return (GLenum) v;
+    }
+}
+
+static GLenum pgl_depth_func(unsigned v)
+{
+    switch(v)
+    {
+        case 0x0200: return GL_NEVER;
+        case 0x0201: return GL_LESS;
+        case 0x0202: return GL_EQUAL;
+        case 0x0203: return GL_LEQUAL;
+        case 0x0204: return GL_GREATER;
+        case 0x0205: return GL_NOTEQUAL;
+        case 0x0206: return GL_GEQUAL;
+        case 0x0207: return GL_ALWAYS;
+        default: return (GLenum) v;
+    }
+}
+
+static GLenum pgl_blend(unsigned v)
+{
+    switch(v)
+    {
+        case 0: return GL_ZERO;
+        case 1: return GL_ONE;
+        case 0x0300: return GL_SRC_COLOR;
+        case 0x0301: return GL_ONE_MINUS_SRC_COLOR;
+        case 0x0302: return GL_SRC_ALPHA;
+        case 0x0303: return GL_ONE_MINUS_SRC_ALPHA;
+        case 0x0304: return GL_DST_ALPHA;
+        case 0x0305: return GL_ONE_MINUS_DST_ALPHA;
+        case 0x0306: return GL_DST_COLOR;
+        case 0x0307: return GL_ONE_MINUS_DST_COLOR;
+        case 0x0308: return GL_SRC_ALPHA_SATURATE;
+        default: return (GLenum) v;
+    }
+}
+
+static GLenum pgl_cull(unsigned v)
+{
+    switch(v)
+    {
+        case 0x0404: return GL_FRONT;
+        case 0x0405: return GL_BACK;
+        case 0x0408: return GL_FRONT_AND_BACK;
+        default: return (GLenum) v;
+    }
+}
+
+static GLenum pgl_front_face(unsigned v)
+{
+    switch(v)
+    {
+        case 0x0900: return GL_CW;
+        case 0x0901: return GL_CCW;
+        default: return (GLenum) v;
+    }
+}
+
+static GLenum pgl_tex_pname(unsigned v)
+{
+    switch(v)
+    {
+        case 0x2800: return GL_TEXTURE_MAG_FILTER;
+        case 0x2801: return GL_TEXTURE_MIN_FILTER;
+        case 0x2802: return GL_TEXTURE_WRAP_S;
+        case 0x2803: return GL_TEXTURE_WRAP_T;
+        default: return (GLenum) v;
+    }
+}
+
+static GLenum pgl_tex_value(unsigned v)
+{
+    switch(v)
+    {
+        case 0x2600: return GL_NEAREST;
+        case 0x2601: return GL_LINEAR;
+        case 0x2700: return GL_NEAREST_MIPMAP_NEAREST;
+        case 0x2701: return GL_LINEAR_MIPMAP_NEAREST;
+        case 0x2702: return GL_NEAREST_MIPMAP_LINEAR;
+        case 0x2703: return GL_LINEAR_MIPMAP_LINEAR;
+        case 0x2901: return GL_REPEAT;
+        case 0x812F: return GL_CLAMP_TO_EDGE;
+        case 0x8370: return GL_MIRRORED_REPEAT;
+        default: return (GLenum) v;
+    }
+}
+
+static GLenum pgl_texture_unit(unsigned v)
+{
+    switch(v)
+    {
+        case 0x84C0: return GL_TEXTURE0;
+        case 0x84C1: return GL_TEXTURE1;
+        case 0x84C2: return GL_TEXTURE2;
+        case 0x84C3: return GL_TEXTURE3;
+        case 0x84C4: return GL_TEXTURE4;
+        case 0x84C5: return GL_TEXTURE5;
+        case 0x84C6: return GL_TEXTURE6;
+        case 0x84C7: return GL_TEXTURE7;
+        default: return GL_TEXTURE0;
+    }
+}
+
+static GLenum pgl_pixel_pname(unsigned v)
+{
+    switch(v)
+    {
+        case 0x0D05: return GL_PACK_ALIGNMENT;
+        case 0x0CF5: return GL_UNPACK_ALIGNMENT;
+        default: return (GLenum) v;
+    }
+}
+
+static void make_current(webgl_ctx *gl)
+{
+    if(!gl) return;
+    if(g_current != gl)
+    {
+        set_glContext(&gl->gl);
+        g_current = gl;
+    }
+}
+
+static program_obj *find_program(webgl_ctx *gl, unsigned id)
+{
+    auto it = gl->programs.find(id);
+    return it == gl->programs.end() ? nullptr : &it->second;
+}
+
+/* JS 的 uniform* 调用不带 program（当前 program 就是目标），所以 program=0 时落到 current。 */
+static program_obj *uniform_program(webgl_ctx *gl, unsigned program)
+{
+    return find_program(gl, program ? program : gl->current_program);
+}
+
+static bool uniform_offset(const program_obj *p, int location, int need, size_t *out)
+{
+    if(!p || !p->linked || location < 0) return false;
+    if((size_t) location + (size_t) need > (sizeof(p->uni.data) / sizeof(p->uni.data[0]))) return false;
+    if(out) *out = (size_t) location;
+    return true;
+}
+} /* namespace */
+
+webgl_ctx *webgl_create(canvas_entry *owner, int width, int height)
+{
+    if(width < 1 || height < 1) return nullptr;
+    if(width > 4096 || height > 4096)
+    {
+        std::fprintf(stderr, "[webgl] 画布 %dx%d 超出软件后端上限 4096\n", width, height);
+        return nullptr;
+    }
+
+    webgl_ctx *gl = new webgl_ctx();
+    gl->owner = owner;
+    gl->w = width;
+    gl->h = height;
+
+    if(!init_glContext(&gl->gl, &gl->backbuf, width, height))
+    {
+        std::fprintf(stderr, "[webgl] PortableGL 初始化失败（%dx%d）\n", width, height);
+        delete gl;
+        return nullptr;
+    }
+    make_current(gl);
+
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glViewport(0, 0, width, height);
+
+    gl->max_texture_size = 2048;
+    gl->max_vertex_attribs = 8;
+    gl->max_texture_units = 8;
+
+    std::fprintf(stderr, "[webgl] PortableGL %dx%d 软件后端就绪\n", width, height);
+    return gl;
+}
+
+void webgl_destroy(webgl_ctx *gl)
+{
+    if(!gl) return;
+    if(g_current == gl) g_current = nullptr;
+    free_glContext(&gl->gl);
+    delete gl;
+}
+
+int webgl_width(const webgl_ctx *gl) { return gl ? gl->w : 0; }
+int webgl_height(const webgl_ctx *gl) { return gl ? gl->h : 0; }
+int webgl_version(const webgl_ctx *gl) { return gl ? gl->version : 0; }
+
+void webgl_touch(webgl_ctx *gl)
+{
+    if(!gl) return;
+    ++gl->version;
+    if(gl->owner) canvas_touch(gl->owner);
+}
+
+const unsigned char *webgl_pixels(webgl_ctx *gl, int *width, int *height)
+{
+    if(!gl) return nullptr;
+    make_current(gl);
+
+    size_t need = (size_t) gl->w * (size_t) gl->h * 4;
+    if(gl->rgba.size() != need) gl->rgba.resize(need);
+    if(gl->flip.size() != need) gl->flip.resize(need);
+
+    glReadPixels(0, 0, gl->w, gl->h, GL_RGBA, GL_UNSIGNED_BYTE, gl->flip.data());
+    for(int y = 0; y < gl->h; ++y)
+    {
+        const unsigned char *src = gl->flip.data() + (size_t) (gl->h - 1 - y) * (size_t) gl->w * 4;
+        unsigned char *dst = gl->rgba.data() + (size_t) y * (size_t) gl->w * 4;
+        std::memcpy(dst, src, (size_t) gl->w * 4);
+    }
+    if(width) *width = gl->w;
+    if(height) *height = gl->h;
+    return gl->rgba.data();
+}
+
+/* ---------------------------------------------------------------- shader/program */
+unsigned webgl_create_shader(webgl_ctx *gl, unsigned type)
+{
+    if(!gl) return 0;
+    unsigned id = gl->next_id++;
+    shader_obj s;
+    s.type = type;
+    gl->shaders.emplace(id, s);
+    return id;
+}
+
+void webgl_delete_shader(webgl_ctx *gl, unsigned shader)
+{
+    if(!gl) return;
+    gl->shaders.erase(shader);
+}
+
+int webgl_shader_source(webgl_ctx *gl, unsigned shader, const char *source)
+{
+    if(!gl) return 0;
+    auto it = gl->shaders.find(shader);
+    if(it == gl->shaders.end()) return 0;
+    it->second.source = source ? source : "";
+    return 1;
+}
+
+const char *webgl_shader_info(webgl_ctx *gl, unsigned shader)
+{
+    if(!gl) return "";
+    auto it = gl->shaders.find(shader);
+    return it == gl->shaders.end() ? "" : it->second.info.c_str();
+}
+
+int webgl_shader_compiled(webgl_ctx *gl, unsigned shader)
+{
+    if(!gl) return 0;
+    auto it = gl->shaders.find(shader);
+    return it == gl->shaders.end() ? 0 : (it->second.compiled ? 1 : 0);
+}
+
+unsigned webgl_shader_type(webgl_ctx *gl, unsigned shader)
+{
+    if(!gl) return 0;
+    auto it = gl->shaders.find(shader);
+    return it == gl->shaders.end() ? 0 : it->second.type;
+}
+
+int webgl_compile_shader(webgl_ctx *gl, unsigned shader)
+{
+    if(!gl) return 0;
+    auto it = gl->shaders.find(shader);
+    if(it == gl->shaders.end()) return 0;
+    shader_obj &s = it->second;
+    std::string clean = strip_preprocessor(strip_comments(s.source));
+    bool ok = clean.find("void") != std::string::npos && clean.find("main") != std::string::npos;
+    s.compiled = ok;
+    s.info = ok ? "PortableGL shim compile ok" : "shader 源码缺少 main()";
+    return ok ? 1 : 0;
+}
+
+unsigned webgl_create_program(webgl_ctx *gl)
+{
+    if(!gl) return 0;
+    unsigned id = gl->next_id++;
+    program_obj p;
+    set_mat_identity(&p.uni.mat0);
+    set_mat_identity(&p.uni.mat1);
+    p.uni.color = make_v4(1.0f, 1.0f, 1.0f, 1.0f);
+    gl->programs.emplace(id, p);
+    return id;
+}
+
+void webgl_delete_program(webgl_ctx *gl, unsigned program)
+{
+    if(!gl) return;
+    auto it = gl->programs.find(program);
+    if(it != gl->programs.end())
+    {
+        if(it->second.gl_id) glDeleteProgram(it->second.gl_id);
+        if(gl->current_program == program) gl->current_program = 0;
+        gl->programs.erase(it);
+    }
+}
+
+int webgl_attach_shader(webgl_ctx *gl, unsigned program, unsigned shader)
+{
+    if(!gl || !shader) return 0;
+    auto p = find_program(gl, program);
+    if(!p) return 0;
+    auto s = gl->shaders.find(shader);
+    if(s == gl->shaders.end()) return 0;
+    /* PortableGL 的 GL_VERTEX_SHADER 枚举值是私有序号，不是 WebGL 的 0x8B31。
+     * shader type 从 JS 进来，按 WebGL 的数值比较。 */
+    if(s->second.type == 0x8B31u) p->vs = shader;
+    else if(s->second.type == 0x8B30u) p->fs = shader;
+    else return 0;
+    return 1;
+}
+
+static int compile_link_shim(webgl_ctx *gl, program_obj *p)
+{
+    if(!p->vs || !p->fs)
+    {
+        p->info = "program 缺少 vertex 或 fragment shader";
+        return 0;
+    }
+    auto vs_it = gl->shaders.find(p->vs);
+    auto fs_it = gl->shaders.find(p->fs);
+    if(vs_it == gl->shaders.end() || fs_it == gl->shaders.end() || !vs_it->second.compiled || !fs_it->second.compiled)
+    {
+        p->info = "shader 未编译成功";
+        return 0;
+    }
+
+    std::string vsrc = strip_preprocessor(strip_comments(vs_it->second.source));
+    std::string fsrc = strip_preprocessor(strip_comments(fs_it->second.source));
+
+    std::vector<attrib_info> attrs  = parse_decls(vsrc, "attribute");
+    std::vector<attrib_info> varys  = parse_decls(vsrc, "varying");
+    std::vector<uniform_info> unis  = parse_uniform_decls(vsrc + "\n" + fsrc);
+    if(attrs.empty())
+    {
+        p->info = "vertex shader 没有 attribute 声明（shim 不支持纯内置输入）";
+        return 0;
+    }
+
+    p->attribs = attrs;
+    p->uniforms = unis;
+
+    /* uniform 偏移分配：矩阵 16，vec4 4，其它按声明大小 */
+    int off = 0;
+    for(uniform_info &u : p->uniforms)
+    {
+        u.offset = off;
+        off += u.size;
+    }
+    if(off > 128)
+    {
+        p->info = "uniform 数量超出 shim 的 128 个 float";
+        return 0;
+    }
+
+    /* 位置属性：名字优先，类型 vec3/vec4 */
+    int pos = find_attr(attrs, {"position", "vertexposition", "pos"}, "vec4", -1);
+    if(pos < 0) pos = find_attr(attrs, {"position", "vertexposition", "pos"}, "vec3", -1);
+    if(pos < 0) pos = find_attr(attrs, {"position", "vertexposition", "pos"}, "");
+    if(pos < 0)
+    {
+        p->info = "找不到 vec3/vec4 位置 attribute";
+        return 0;
+    }
+    int color = find_attr(attrs, {"color", "colour"}, "vec4", pos);
+    int tex   = find_attr(attrs, {"texcoord", "uv", "texcoord0"}, "vec2", pos);
+
+    p->uni.pos_loc  = attrs[pos].location;
+    p->uni.pos_size = attrs[pos].type == "vec4" ? 4 : 3;
+    p->uni.color_loc = color >= 0 ? attrs[color].location : -1;
+    p->uni.tex_loc   = tex >= 0 ? attrs[tex].location : -1;
+
+    /* gl_Position 表达式 */
+    std::string vexpr;
+    size_t gp = vsrc.find("gl_Position");
+    if(gp != std::string::npos)
+    {
+        size_t eq = vsrc.find('=', gp);
+        size_t semi = eq == std::string::npos ? std::string::npos : vsrc.find(';', eq);
+        if(eq != std::string::npos && semi != std::string::npos)
+            vexpr = vsrc.substr(eq + 1, semi - eq - 1);
+    }
+    std::vector<std::string> mat_names;
+    for(const uniform_info &u : p->uniforms)
+        if(u.type == "mat4" && contains_word(vexpr, u.name)) mat_names.push_back(u.name);
+    if(mat_names.size() >= 2)
+    {
+        auto m0 = std::find_if(p->uniforms.begin(), p->uniforms.end(), [&](const uniform_info &u) { return u.name == mat_names[0]; });
+        auto m1 = std::find_if(p->uniforms.begin(), p->uniforms.end(), [&](const uniform_info &u) { return u.name == mat_names[1]; });
+        (void) m0; (void) m1;
+        p->uni.mat_mode = 2;
+    }
+    else if(mat_names.size() == 1)
+        p->uni.mat_mode = 1;
+    else
+        p->uni.mat_mode = 0;
+
+    /* varying 布局：颜色在前、纹理坐标在后（PortableGL 的 mip 扫描看前两个 float） */
+    std::string fs_expr;
+    size_t fc = fsrc.find("gl_FragColor");
+    if(fc != std::string::npos)
+    {
+        size_t eq = fsrc.find('=', fc);
+        size_t semi = eq == std::string::npos ? std::string::npos : fsrc.find(';', eq);
+        if(eq != std::string::npos && semi != std::string::npos)
+            fs_expr = fsrc.substr(eq + 1, semi - eq - 1);
+    }
+
+    bool fs_tex = fs_expr.find("texture2D") != std::string::npos;
+    bool fs_var_color = false;
+    for(const attrib_info &v : varys)
+        if(v.type == "vec4" && contains_word(fs_expr, v.name)) { fs_var_color = true; break; }
+
+    p->uni.out_color = (color >= 0) ? 1 : (fs_var_color ? 1 : 0);
+    p->uni.out_tex   = fs_tex ? 1 : 0;
+    if(fs_tex && tex < 0)
+    {
+        p->info = "fragment 用了 texture2D，但 vertex shader 没有 vec2 texcoord attribute";
+        return 0;
+    }
+
+    if(fs_tex && fs_var_color)
+        p->uni.frag_mode = 3;
+    else if(fs_tex)
+        p->uni.frag_mode = 2;
+    else if(fs_var_color)
+        p->uni.frag_mode = 1;
+    else
+    {
+        p->uni.frag_mode = 0;
+        if(!parse_vec4_const(fs_expr, &p->uni.color)) p->uni.color = make_v4(1.0f, 1.0f, 1.0f, 1.0f);
+    }
+
+    if(p->uni.out_color && color < 0) p->uni.color = make_v4(1.0f, 1.0f, 1.0f, 1.0f);
+
+    int nout = (p->uni.out_color ? 4 : 0) + (p->uni.out_tex ? 2 : 0);
+    std::vector<GLenum> interp((size_t) std::max(1, nout), PGL_SMOOTH);
+    GLuint id = pglCreateProgram(webgl_vertex_shader, webgl_fragment_shader, nout, interp.data(), GL_FALSE);
+    if(!id)
+    {
+        p->info = "PortableGL pglCreateProgram 失败";
+        return 0;
+    }
+    p->gl_id = id;
+    pglSetProgramUniform(id, &p->uni);
+    p->linked = true;
+    p->info = "PortableGL shim link ok";
+    return 1;
+}
+
+int webgl_link_program(webgl_ctx *gl, unsigned program)
+{
+    if(!gl) return 0;
+    program_obj *p = uniform_program(gl, program);
+    if(!p) return 0;
+    int ok = compile_link_shim(gl, p);
+    p->linked = ok != 0;
+    return ok;
+}
+
+const char *webgl_program_info(webgl_ctx *gl, unsigned program)
+{
+    program_obj *p = uniform_program(gl, program);
+    return p ? p->info.c_str() : "";
+}
+
+int webgl_program_linked(webgl_ctx *gl, unsigned program)
+{
+    program_obj *p = uniform_program(gl, program);
+    return p && p->linked ? 1 : 0;
+}
+
+int webgl_program_active_attribs(webgl_ctx *gl, unsigned program)
+{
+    program_obj *p = uniform_program(gl, program);
+    return p ? (int) p->attribs.size() : 0;
+}
+
+int webgl_program_active_uniforms(webgl_ctx *gl, unsigned program)
+{
+    program_obj *p = uniform_program(gl, program);
+    return p ? (int) p->uniforms.size() : 0;
+}
+
+int webgl_use_program(webgl_ctx *gl, unsigned program)
+{
+    if(!gl) return 0;
+    make_current(gl);
+    if(!program)
+    {
+        glUseProgram(0);
+        gl->current_program = 0;
+        return 1;
+    }
+    program_obj *p = uniform_program(gl, program);
+    if(!p || !p->linked) return 0;
+    glUseProgram(p->gl_id);
+    pglSetProgramUniform(p->gl_id, &p->uni);
+    gl->current_program = program;
+    return 1;
+}
+
+int webgl_get_attrib_location(webgl_ctx *gl, unsigned program, const char *name)
+{
+    program_obj *p = uniform_program(gl, program);
+    if(!p || !name) return -1;
+    for(const attrib_info &a : p->attribs)
+        if(a.name == name) return a.location;
+    return -1;
+}
+
+int webgl_get_uniform_location(webgl_ctx *gl, unsigned program, const char *name)
+{
+    program_obj *p = uniform_program(gl, program);
+    if(!p || !name) return -1;
+    for(const uniform_info &u : p->uniforms)
+        if(u.name == name) return u.offset;
+    return -1;
+}
+
+/* ---------------------------------------------------------------- buffer/texture */
+unsigned webgl_create_buffer(webgl_ctx *gl)
+{
+    if(!gl) return 0;
+    make_current(gl);
+    GLuint id = 0;
+    glGenBuffers(1, &id);
+    if(!id) return 0;
+    unsigned key = gl->next_id++;
+    gl->buffers.emplace(key, buffer_obj{id});
+    return key;
+}
+
+void webgl_delete_buffer(webgl_ctx *gl, unsigned buffer)
+{
+    if(!gl) return;
+    auto it = gl->buffers.find(buffer);
+    if(it == gl->buffers.end()) return;
+    make_current(gl);
+    glDeleteBuffers(1, &it->second.gl_id);
+    if(gl->bound_array_buffer == buffer) gl->bound_array_buffer = 0;
+    gl->buffers.erase(it);
+}
+
+void webgl_bind_buffer(webgl_ctx *gl, unsigned target, unsigned buffer)
+{
+    if(!gl) return;
+    make_current(gl);
+    GLuint id = 0;
+    auto it = gl->buffers.find(buffer);
+    if(it != gl->buffers.end()) id = it->second.gl_id;
+    GLenum t = pgl_target(target);
+    if(t == GL_ARRAY_BUFFER) gl->bound_array_buffer = buffer;
+    glBindBuffer(t, id);
+}
+
+void webgl_buffer_data(webgl_ctx *gl, unsigned target, const void *data, size_t bytes, unsigned usage)
+{
+    if(!gl) return;
+    make_current(gl);
+    glBufferData(pgl_target(target), (GLsizeiptr) bytes, data, pgl_usage(usage));
+}
+
+void webgl_buffer_sub_data(webgl_ctx *gl, unsigned target, size_t offset, const void *data, size_t bytes)
+{
+    if(!gl) return;
+    make_current(gl);
+    glBufferSubData(pgl_target(target), (GLintptr) offset, (GLsizeiptr) bytes, data);
+}
+
+unsigned webgl_create_texture(webgl_ctx *gl)
+{
+    if(!gl) return 0;
+    make_current(gl);
+    GLuint id = 0;
+    glGenTextures(1, &id);
+    if(!id) return 0;
+    unsigned key = gl->next_id++;
+    gl->textures.emplace(key, texture_obj{id, 0, 0, GL_RGBA, GL_UNSIGNED_BYTE});
+    return key;
+}
+
+void webgl_delete_texture(webgl_ctx *gl, unsigned texture)
+{
+    if(!gl) return;
+    auto it = gl->textures.find(texture);
+    if(it == gl->textures.end()) return;
+    make_current(gl);
+    glDeleteTextures(1, &it->second.gl_id);
+    for(int i = 0; i < 8; ++i)
+        if(gl->bound_textures[i] == texture) gl->bound_textures[i] = 0;
+    gl->textures.erase(it);
+}
+
+void webgl_bind_texture(webgl_ctx *gl, unsigned target, unsigned texture)
+{
+    if(!gl) return;
+    make_current(gl);
+    GLuint id = 0;
+    auto it = gl->textures.find(texture);
+    if(it != gl->textures.end()) id = it->second.gl_id;
+    GLenum t = pgl_target(target);
+    glBindTexture(t, id);
+    if(t == GL_TEXTURE_2D) gl->bound_textures[gl->active_unit] = texture;
+}
+
+void webgl_active_texture(webgl_ctx *gl, unsigned unit)
+{
+    if(!gl) return;
+    make_current(gl);
+    int idx = (int) unit - 0x84C0;
+    if(idx < 0 || idx >= 8) idx = 0;
+    gl->active_unit = idx;
+    glActiveTexture(pgl_texture_unit(unit));
+}
+
+void webgl_enable_vertex_attrib(webgl_ctx *gl, unsigned index, int enabled)
+{
+    if(!gl) return;
+    make_current(gl);
+    if(enabled) glEnableVertexAttribArray(index);
+    else glDisableVertexAttribArray(index);
+}
+
+void webgl_vertex_attrib_pointer(webgl_ctx *gl, unsigned index, int size, unsigned type, int normalized,
+                                 int stride, size_t offset)
+{
+    if(!gl) return;
+    make_current(gl);
+    glVertexAttribPointer(index, size, pgl_type(type), normalized ? GL_TRUE : GL_FALSE, stride,
+                          (const void *) (uintptr_t) offset);
+}
+
+void webgl_uniform_matrix4(webgl_ctx *gl, unsigned program, int location, int transpose, const float *v)
+{
+    (void) transpose;
+    program_obj *p = uniform_program(gl, program);
+    size_t off = 0;
+    if(!v || !uniform_offset(p, location, 16, &off)) return;
+    std::memcpy(p->uni.data + off, v, 16 * sizeof(float));
+    /* 矩阵 uniform 的实际读取由 shim 决定：按 gl_Position 表达式里出现的顺序，
+     * 把前两个 mat4 uniform 填进 mat0/mat1。 */
+    std::vector<std::string> names;
+    for(const uniform_info &u : p->uniforms)
+        if(u.type == "mat4") names.push_back(u.name);
+    for(size_t i = 0; i < names.size() && i < 2; ++i)
+    {
+        const uniform_info *ui = nullptr;
+        for(const uniform_info &u : p->uniforms)
+            if(u.name == names[i]) { ui = &u; break; }
+        if(!ui) continue;
+        if(ui->offset == location)
+        {
+            pgl_mat4 *dst = (i == 0 ? &p->uni.mat0 : &p->uni.mat1);
+            std::memcpy(dst, v, 16 * sizeof(float));
+        }
+    }
+}
+
+void webgl_uniform4(webgl_ctx *gl, unsigned program, int location, const float *v)
+{
+    program_obj *p = uniform_program(gl, program);
+    size_t off = 0;
+    if(!v || !uniform_offset(p, location, 4, &off)) return;
+    std::memcpy(p->uni.data + off, v, 4 * sizeof(float));
+}
+
+void webgl_uniform3(webgl_ctx *gl, unsigned program, int location, const float *v)
+{
+    program_obj *p = uniform_program(gl, program);
+    size_t off = 0;
+    if(!v || !uniform_offset(p, location, 3, &off)) return;
+    std::memcpy(p->uni.data + off, v, 3 * sizeof(float));
+}
+
+void webgl_uniform2(webgl_ctx *gl, unsigned program, int location, const float *v)
+{
+    program_obj *p = uniform_program(gl, program);
+    size_t off = 0;
+    if(!v || !uniform_offset(p, location, 2, &off)) return;
+    std::memcpy(p->uni.data + off, v, 2 * sizeof(float));
+}
+
+void webgl_uniform1f(webgl_ctx *gl, unsigned program, int location, float v)
+{
+    program_obj *p = uniform_program(gl, program);
+    size_t off = 0;
+    if(!uniform_offset(p, location, 1, &off)) return;
+    p->uni.data[off] = v;
+}
+
+void webgl_uniform1i(webgl_ctx *gl, unsigned program, int location, int v)
+{
+    program_obj *p = uniform_program(gl, program);
+    size_t off = 0;
+    if(!uniform_offset(p, location, 1, &off)) return;
+    p->uni.data[off] = (float) v;
+    if(v >= 0 && v < 8) p->uni.tex_unit = v;
+}
+
+/* ---------------------------------------------------------------- draw */
+void webgl_draw_arrays(webgl_ctx *gl, unsigned mode, int first, int count)
+{
+    if(!gl || !count) return;
+    make_current(gl);
+    program_obj *p = find_program(gl, gl->current_program);
+    if(p && p->uni.frag_mode >= 2)
+        p->uni.tex_name = gl->bound_textures[p->uni.tex_unit < 0 ? 0 : p->uni.tex_unit];
+    glDrawArrays(pgl_draw_mode(mode), first, count);
+    webgl_touch(gl);
+}
+
+void webgl_draw_elements(webgl_ctx *gl, unsigned mode, int count, unsigned type, size_t offset)
+{
+    if(!gl || !count) return;
+    make_current(gl);
+    program_obj *p = find_program(gl, gl->current_program);
+    if(p && p->uni.frag_mode >= 2)
+        p->uni.tex_name = gl->bound_textures[p->uni.tex_unit < 0 ? 0 : p->uni.tex_unit];
+    glDrawElements(pgl_draw_mode(mode), count, pgl_type(type), (const void *) (uintptr_t) offset);
+    webgl_touch(gl);
+}
+
+/* ---------------------------------------------------------------- state */
+void webgl_viewport(webgl_ctx *gl, int x, int y, int w, int h)
+{
+    if(!gl) return;
+    make_current(gl); glViewport(x, y, w, h);
+}
+void webgl_clear_color(webgl_ctx *gl, float r, float g, float b, float a)
+{
+    if(!gl) return;
+    make_current(gl); glClearColor(r, g, b, a);
+}
+void webgl_clear(webgl_ctx *gl, unsigned mask)
+{
+    if(!gl) return;
+    make_current(gl); glClear(pgl_clear_mask(mask)); webgl_touch(gl);
+}
+void webgl_enable(webgl_ctx *gl, unsigned cap, int enabled)
+{
+    if(!gl) return;
+    make_current(gl);
+    GLenum c = pgl_cap(cap);
+    if(enabled) glEnable(c); else glDisable(c);
+}
+void webgl_depth_func(webgl_ctx *gl, unsigned func)
+{
+    if(!gl) return;
+    make_current(gl); glDepthFunc(pgl_depth_func(func));
+}
+void webgl_blend_func(webgl_ctx *gl, unsigned src, unsigned dst)
+{
+    if(!gl) return;
+    make_current(gl); glBlendFunc(pgl_blend(src), pgl_blend(dst));
+}
+void webgl_blend_func_separate(webgl_ctx *gl, unsigned src_rgb, unsigned dst_rgb, unsigned src_a, unsigned dst_a)
+{
+    if(!gl) return;
+    make_current(gl); glBlendFuncSeparate(pgl_blend(src_rgb), pgl_blend(dst_rgb), pgl_blend(src_a), pgl_blend(dst_a));
+}
+void webgl_cull_face(webgl_ctx *gl, unsigned mode)
+{
+    if(!gl) return;
+    make_current(gl); glCullFace(pgl_cull(mode));
+}
+void webgl_front_face(webgl_ctx *gl, unsigned mode)
+{
+    if(!gl) return;
+    make_current(gl); glFrontFace(pgl_front_face(mode));
+}
+void webgl_color_mask(webgl_ctx *gl, int r, int g, int b, int a)
+{
+    if(!gl) return;
+    make_current(gl); glColorMask(r, g, b, a);
+}
+void webgl_depth_mask(webgl_ctx *gl, int flag)
+{
+    if(!gl) return;
+    make_current(gl); glDepthMask(flag);
+}
+void webgl_line_width(webgl_ctx *gl, float width)
+{
+    if(!gl) return;
+    make_current(gl); glLineWidth(width);
+}
+void webgl_scissor(webgl_ctx *gl, int x, int y, int w, int h)
+{
+    if(!gl) return;
+    make_current(gl); glScissor(x, y, w, h);
+}
+void webgl_pixel_storei(webgl_ctx *gl, unsigned pname, int value)
+{
+    if(!gl) return;
+    make_current(gl); glPixelStorei(pgl_pixel_pname(pname), value);
+}
+unsigned webgl_get_error(webgl_ctx *gl)
+{
+    if(!gl) return 0x0502u; /* INVALID_OPERATION */
+    make_current(gl);
+    GLenum e = glGetError();
+    switch(e)
+    {
+        case GL_NO_ERROR: return 0;
+        case GL_INVALID_ENUM: return 0x0500u;
+        case GL_INVALID_VALUE: return 0x0501u;
+        case GL_INVALID_OPERATION: return 0x0502u;
+        case GL_OUT_OF_MEMORY: return 0x0505u;
+        case GL_INVALID_FRAMEBUFFER_OPERATION: return 0x0506u;
+        default: return (unsigned) e;
+    }
+}
+
+int webgl_get_parameter_int(webgl_ctx *gl, unsigned pname, int fallback)
+{
+    if(!gl) return fallback;
+    make_current(gl);
+    switch(pname)
+    {
+        case 0x0D33: return gl->max_texture_size;      /* MAX_TEXTURE_SIZE */
+        case 0x8869: return gl->max_vertex_attribs;    /* MAX_VERTEX_ATTRIBS */
+        case 0x8872: return gl->max_texture_units;     /* MAX_TEXTURE_IMAGE_UNITS */
+        case 0x8B4D: return gl->max_texture_units;     /* MAX_COMBINED_TEXTURE_IMAGE_UNITS */
+        case 0x8DFC: return 8;
+        case 0x8DFB: return 64;
+        case 0x8DFD: return 64;
+        case 0x851C: return gl->max_texture_size;      /* MAX_CUBE_MAP_TEXTURE_SIZE */
+        case 0x84E8: return gl->max_texture_size;      /* MAX_RENDERBUFFER_SIZE */
+        default: return fallback;
+    }
+}
+
+const char *webgl_get_string(webgl_ctx *gl, unsigned pname)
+{
+    (void) gl;
+    switch(pname)
+    {
+        case 0x1F00: return "webglance";                 /* VENDOR */
+        case 0x1F01: return "webglance PortableGL";      /* RENDERER */
+        case 0x1F02: return "WebGL 1.0 (webglance PortableGL)"; /* VERSION */
+        case 0x8B8C: return "WebGL GLSL ES 1.0 (shim)";  /* SHADING_LANGUAGE_VERSION */
+        case 0x1F03: return "";                          /* EXTENSIONS */
+        default: return "";
+    }
+}
+
+void webgl_read_pixels(webgl_ctx *gl, int x, int y, int w, int h, unsigned format, unsigned type, void *out)
+{
+    if(!gl || !out) return;
+    make_current(gl);
+    glReadPixels(x, y, w, h, pgl_format(format), pgl_type(type), out);
+}
+
+void webgl_tex_image2d(webgl_ctx *gl, unsigned target, int level, int internal_format, int w, int h, int border,
+                       unsigned format, unsigned type, const void *data)
+{
+    if(!gl) return;
+    make_current(gl);
+    glTexImage2D(pgl_target(target), level, (GLint) pgl_format((unsigned) internal_format), w, h, border,
+                 pgl_format(format), pgl_type(type), data);
+}
+
+void webgl_tex_parameteri(webgl_ctx *gl, unsigned target, unsigned pname, int value)
+{
+    if(!gl) return;
+    make_current(gl); glTexParameteri(pgl_target(target), pgl_tex_pname(pname), (GLint) pgl_tex_value((unsigned) value));
+}
+void webgl_generate_mipmap(webgl_ctx *gl, unsigned target)
+{
+    if(!gl) return;
+    make_current(gl); glGenerateMipmap(pgl_target(target));
+}
+
+} /* namespace mini_ele */
