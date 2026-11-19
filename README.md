@@ -12,7 +12,7 @@ webglance 是一个面向 Windows 桌面的轻量 Web 运行时。目标不是�
 ## 当前状态
 
 - 基线：`mini-ele` 阶段 42（gzip 响应解压），源提交 `754895b`。
-- 首次构建：`build\webglance.exe`，约 17.39 MB（阶段 62，含 PortableGL / libpsl / libdeflate / BearSSL / IXWebSocket / mbedTLS / zlib / libiconv / SLJIT / SQLite / miniaudio）；便携 zip 15.97 MB（本机未含 pure-admin dist；含语料时约 16.4 MB）。
+- 首次构建：`build\webglance.exe`，约 17.41 MB（阶段 63，含 PortableGL / libpsl / libdeflate / BearSSL / IXWebSocket / mbedTLS / zlib / libiconv / SLJIT / SQLite / miniaudio）；便携 zip 15.98 MB（本机未含 pure-admin dist；含语料时约 16.4 MB）。
 - 宿主嵌入：`build\webglance.dll` + `include\webglance.h` + `webglance_embed_host.exe` 最小闭环已落地；子 HWND 渲染、加载、求值、缩放、事件回调都有自检与抓图证据。
 - 宿主导航：`webglance_navigate` 支持同步 HTTP/HTTPS、302 最终 URL、响应头/`<meta>` charset、gzip/deflate/br 和相对资源基准；`webglance_navigate_async` 把抓取放到后台线程，`webglance_is_loading` 查在途状态，`webglance_cancel_navigation` 做协作式取消。
 - 字符集：HTTP 文档按响应头或 `<meta charset>` 解码，统一走 `src/text_encoding.cpp` + libiconv，Windows 与 Android 共用同一实现；覆盖 GBK/GB18030、Big5/Big5-HKSCS、Shift_JIS/CP932、EUC-KR/CP949、windows-1252、UTF-16LE/BE 等，非法字节替换为 U+FFFD，未知编码保留原始字节。
