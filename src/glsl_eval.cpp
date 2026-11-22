@@ -2509,7 +2509,7 @@ static Value eval_binary_fast(int op, const Value &a, const Value &b, RunCtx &c,
                     }
                     return out;
                 case GB_MOD:
-                    for(int i = 0; i < n; ++i) out.f[i] = std::fmod(a.f[i], b.f[i]);
+                    for(int i = 0; i < n; ++i) out.f[i] = fm::mod_t(a.f[i], b.f[i]);
                     return out;
                 default: return eval_binary(text, a, b, c, line);
             }
@@ -2530,7 +2530,7 @@ static Value eval_binary_fast(int op, const Value &a, const Value &b, RunCtx &c,
                     }
                     return out;
                 case GB_MOD:
-                    for(int i = 0; i < n; ++i) out.f[i] = std::fmod(x, b.f[i]);
+                    for(int i = 0; i < n; ++i) out.f[i] = fm::mod_t(x, b.f[i]);
                     return out;
                 default: return eval_binary(text, a, b, c, line);
             }
@@ -2545,7 +2545,7 @@ static Value eval_binary_fast(int op, const Value &a, const Value &b, RunCtx &c,
                 for(int i = 0; i < n; ++i) out.f[i] = (y == 0.0f) ? 0.0f : a.f[i] / y;
                 return out;
             case GB_MOD:
-                for(int i = 0; i < n; ++i) out.f[i] = std::fmod(a.f[i], y);
+                for(int i = 0; i < n; ++i) out.f[i] = fm::mod_t(a.f[i], y);
                 return out;
             default: return eval_binary(text, a, b, c, line);
         }
@@ -2557,7 +2557,7 @@ static Value eval_binary_fast(int op, const Value &a, const Value &b, RunCtx &c,
         case GB_SUB: return make_float(x - y);
         case GB_MUL: return make_float(x * y);
         case GB_DIV: return make_float(y == 0.0f ? 0.0f : x / y);
-        case GB_MOD: return make_float(std::fmod(x, y));
+        case GB_MOD: return make_float(fm::mod_t(x, y));
         default: return eval_binary(text, a, b, c, line);
     }
 }
