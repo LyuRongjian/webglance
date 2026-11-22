@@ -190,3 +190,31 @@ fishtank 是 `draw≈85ms / resolve≈1.2ms / vs≈1.4ms`——铺满几乎不�
 `dynamic-cubemap` 110 → 105～108ms、`fishtank` 91 → 89ms、`blob` 105 → 101ms。
 默认自适应配置下 `fishtank` 反而读到 141ms，因为省下的时间被控制器换成了更细的渲染档位：
 `ZCAT_RS_TARGET` 定在 120ms 时，省下的预算优先买画质，不是买帧率。比帧率请用固定档位。
+
+## 逐车道向量算术（`src\glsl_vm.inc`）
+
+寄存器本来就是 4 个 float（`float regs[IR_MAXREG][4]`），`IR_ADD/SUB/MUL/MOV/NEG/MULK`
+以前按标量循环四条车道。现在这些指令用 `__attribute__((vector_size(16)))` 的 `v4f`
+一次算完，`regs` 加 `aligned(16)` 保住对齐；`IR_DIV` 仍是标量，因为逐车道的除零保护
+要按车道判断。
+
+微基准（`build\_gb4_vec.cpp` 依赖链，ns/片元）：`alu0` 106 → 96、`alu10` 370 → 300、
+`alu20` 645 → 518；模糊基准 `blur9` 528 → 520、`blur4` 280 → 276。
+
+页面级**没有收益**（固定档位 4，同一台机器两个二进制）：`electricflower` 269 → 272ms、
+`city` 269 → 279～288ms，`field`/`space` 持平。原因在这一节下一段：这两页的片元成本
+压在纹理采样上，不在乘加。
+
+## 片元成本归属：`ZCAT_GLSL_IR_OPS`
+
+IR 编好一段函数体后，直方图打印指令构成（`[glsl-ops] n= regs=: op=count ...`）。这是
+判断"该优化哪一类指令"的入口，比猜快。
+
+`electricflower` 主着色器 57 条指令：`texw=9 tex2d=2`（即 **11 次纹理采样**）、`add=13`、
+`sub=5`、`mulk=4`、`load=4`、`stld=9`、`stst=11`。该页 664ns/片元，按双线性单 tap
+约 27～30ns 估，11 个 tap 就是 300～330ns，剩下的大头是 varying/局部变量的读写。
+
+对一个 tap 的结构化瘦身（把 `sample_level_bilinear` 里 4 次 `texel_ptr_lv` 的 wrap/clamp
+收成一次邻居解析、两行指针直接算）**实测无收益**：`blur9` 519～542 → 534～578ns，
+`blur4` 基本持平。结论是每 tap 的 27ns 已经是访存（纹素跨行、贴图超出 L2）成本，不是
+指针算术——继续在这条线上抠指令没有意义，要动就得动纹素带宽。

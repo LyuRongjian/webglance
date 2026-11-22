@@ -1015,6 +1015,16 @@ static bool ir_compile_raw(const ExprPtr &e, RunCtx &c, IrProg &pr, int *out_reg
 /* Runs a compiled expression into `regs`.  Returns false when an operand type
  * no longer matches the compiled lane count. */
 #define IRFAIL() do { return false; } while(0)
+
+/* Lane arithmetic is done four lanes at a time.  GCC lowers this vector type to
+ * SSE on x86 and to NEON on ARMv7, so the same source buys both targets; the
+ * lane count is fixed at compile time and unused lanes are never read, so a
+ * wide result writing noise into them is harmless. */
+typedef float v4f __attribute__((vector_size(16)));
+static inline v4f ir_v4(const float *p) { return *(const v4f *) p; }
+static inline void ir_s4(float *p, v4f v) { *(v4f *) p = v; }
+static inline v4f ir_splat(float x) { return (v4f) { x, x, x, x }; }
+
 static bool ir_exec(const IrProg &pr, RunCtx &c, float (*__restrict regs)[4])
 {
     const IrInst *__restrict code = pr.code.data();
@@ -1032,8 +1042,7 @@ static bool ir_exec(const IrProg &pr, RunCtx &c, float (*__restrict regs)[4])
                 break;
             case IR_MOV:
             {
-                const float *a = regs[in.a];
-                for(int j = 0; j < in.la; ++j) d[j] = a[j];
+                ir_s4(d, ir_v4(regs[in.a]));
                 break;
             }
             case IR_LOAD:
@@ -1047,8 +1056,18 @@ static bool ir_exec(const IrProg &pr, RunCtx &c, float (*__restrict regs)[4])
                 for(int j = 0; j < have; ++j) d[j] = v.f[j];
                 break;
             }
-            case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV:
+            case IR_ADD: case IR_SUB: case IR_MUL:
             {
+                const v4f a = ir_v4(regs[in.a]);
+                const v4f b = ir_v4(regs[in.b]);
+                const v4f x = in.la == 1 ? ir_splat(a[0]) : a;
+                const v4f y = in.lb == 1 ? ir_splat(b[0]) : b;
+                ir_s4(d, in.op == IR_ADD ? x + y : in.op == IR_SUB ? x - y : x * y);
+                break;
+            }
+            case IR_DIV:
+            {
+                /* Division keeps its per-lane zero guard, so it stays scalar. */
                 const float *a = regs[in.a];
                 const float *b = regs[in.b];
                 const int na = in.la, nb = in.lb;
@@ -1057,16 +1076,13 @@ static bool ir_exec(const IrProg &pr, RunCtx &c, float (*__restrict regs)[4])
                 {
                     const float x = na == 1 ? a[0] : a[j];
                     const float y = nb == 1 ? b[0] : b[j];
-                    d[j] = in.op == IR_ADD ? x + y :
-                           in.op == IR_SUB ? x - y :
-                           in.op == IR_MUL ? x * y : (y == 0.0f ? 0.0f : x / y);
+                    d[j] = y == 0.0f ? 0.0f : x / y;
                 }
                 break;
             }
             case IR_NEG:
             {
-                const float *a = regs[in.a];
-                for(int j = 0; j < in.la; ++j) d[j] = -a[j];
+                ir_s4(d, -ir_v4(regs[in.a]));
                 break;
             }
             case IR_SWZ:
@@ -1200,9 +1216,7 @@ static bool ir_exec(const IrProg &pr, RunCtx &c, float (*__restrict regs)[4])
             }
             case IR_MULK:
             {
-                const float *a = regs[in.a];
-                const float k = in.k[0];
-                for(int j = 0; j < in.la; ++j) d[j] = a[j] * k;
+                ir_s4(d, ir_v4(regs[in.a]) * ir_splat(in.k[0]));
                 break;
             }
             case IR_TEX2D: case IR_TEXCUBE: case IR_TEXW:
@@ -1649,6 +1663,28 @@ static bool ir_compile_body(const StmtPtr &body, RunCtx &c, IrProg &pr, IrLocals
     return !pr.code.empty();
 }
 
+/* Where the instructions actually go: prints a per-op count for one compiled
+ * body.  Useful when a page is arithmetic bound and it is not obvious which
+ * operation to attack next. */
+static void ir_op_histogram(const IrProg &pr)
+{
+    static const char *kNames[] = {
+        "const", "load", "mov", "add", "sub", "mul", "div", "neg", "swz", "ctor",
+        "dot", "norm", "len", "abs", "min", "max", "clamp", "mix", "sqrt", "rsqrt",
+        "pow", "sin", "cos", "exp2", "log2", "floor", "ceil", "step", "smooth",
+        "tex2d", "texcube", "mulk", "texw", "texoff2", "matload", "matctor",
+        "matvec", "vecmat", "matmat", "matcol", "refract", "reflect", "cross",
+        "dist", "mod", "stld", "stst", "stsw", "stclr" };
+    int cnt[64];
+    for(int i = 0; i < 64; ++i) cnt[i] = 0;
+    for(size_t i = 0; i < pr.code.size(); ++i) ++cnt[pr.code[i].op & 63];
+    std::fprintf(stderr, "[glsl-ops] n=%zu regs=%d:", pr.code.size(), pr.nreg);
+    for(int i = 0; i < 64; ++i)
+        if(cnt[i]) std::fprintf(stderr, " %s=%d", i < (int) (sizeof(kNames) / sizeof(kNames[0]) )
+                     ? kNames[i] : "?", cnt[i]);
+    std::fprintf(stderr, "\n");
+}
+
 static bool ir_body_program(const StmtPtr &body, RunCtx &c, IrProg &pr)
 {
     IrLocals locals;
@@ -1656,9 +1692,9 @@ static bool ir_body_program(const StmtPtr &body, RunCtx &c, IrProg &pr)
     g_ir_cur_locals = &locals;
     const bool ok = ir_compile_body(body, c, pr, locals);
     g_ir_cur_locals = prev;
+    if(ok && std::getenv("ZCAT_GLSL_IR_OPS")) ir_op_histogram(pr);
     return ok;
 }
-
 static bool ir_run_body(const StmtPtr &body, RunCtx &c)
 {
     if(!ir_on() || !body) return false;
@@ -1681,7 +1717,7 @@ static bool ir_run_body(const StmtPtr &body, RunCtx &c)
     }
     IrProg *pr = (IrProg *) body->ir;
     if(!pr) return false;
-    static float regs[IR_MAXREG][4];
+    static float regs[IR_MAXREG][4] __attribute__((aligned(16)));
     if(!ir_exec(*pr, c, regs))
     {
         /* A partial run is harmless: the caller replays the whole body through
@@ -1720,7 +1756,7 @@ static bool ir_eval_into(const ExprPtr &e, RunCtx &c, Value *out)
     }
     IrProg *pr = (IrProg *) e->ir;
     if(!pr || pr->root < 0) return false;
-    static float regs[IR_MAXREG][4];
+    static float regs[IR_MAXREG][4] __attribute__((aligned(16)));
     if(!ir_exec(*pr, c, regs))
     {
         ++g_ir_stat.bail;
