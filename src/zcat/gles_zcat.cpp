@@ -429,6 +429,10 @@ struct ZFramebuffer
      * dynamic-cubemap-lower-res 的 256x256 画布 + 256x256 立方体贴图）会共用，
      * 主画布会沿用最后一张立方体面的深度，整屏 z-fail 成黑屏。 */
     std::vector<unsigned short> lit_depth;
+    /* Coarse shading state for this offscreen colour target: the step it was
+       shaded at, and whether the pixels still need expanding. */
+    int  rs_step = 0;
+    bool rs_dirty = false;
 };
 
 struct ZGles
@@ -802,6 +806,11 @@ static void flush()
    the frame is read back. Default 1 keeps the exact full-resolution behaviour. */
 static bool  g_rs_dirty = true;
 static double g_rs_resolve_ms = 0.0;
+static double g_prof_vs_ms = 0.0;   /* vertex-shader share of the draw time */
+static int    g_rs_last_step = 0;    /* step the frame just resolved was shaded at */
+static int    g_rs_prev_step = 0;    /* step the previous measurement was shaded at */
+static double g_rs_prev_ms = -1.0;
+static bool   g_rs_sat = false;      /* climbing the step stopped paying off */
 static int g_rs_step_frame = 0;        /* step actually used by the current frame */
 static int g_rs_auto = 3;              /* current step used by ZCAT_RSCALE=0 */
 static double g_rs_draw_ms = 0.0;      /* shaded+raster time since the last adapt */
@@ -846,7 +855,49 @@ static int rscale_factor(const Target &t)
 
 static bool rscale_target(const Target &t)
 {
-    return rscale_factor(t) > 1 && t.pixels && t.pixels == g_ctx.default_fb.pixels.data();
+    return rscale_factor(t) > 1 && t.pixels != nullptr;
+}
+
+/* Offscreen targets take their step ceiling from their own area: a 256x256
+   shadow or cube face must not be shaded at the 720p adaptive step. */
+static int rscale_area_factor(const Target &t)
+{
+    const double px = (double) t.width * (double) t.height;
+    if(px >= 1200000.0) return 4;
+    if(px >= 300000.0) return 3;
+    if(px >= 120000.0) return 2;
+    return 1;
+}
+
+static int rscale_step(const Target &t)
+{
+    const int s = rscale_factor(t);
+    if(!t.pixels || t.pixels == g_ctx.default_fb.pixels.data()) return s;
+    const int a = rscale_area_factor(t);
+    return s < a ? s : a;
+}
+
+static ZFramebuffer *fb_from_pixels(const uint32_t *px)
+{
+    if(!px) return nullptr;
+    for(auto &kv : g_ctx.framebuffers)
+        if(kv.second.fb.pixels.data() == px) return &kv.second;
+    return nullptr;
+}
+
+static void rscale_note_coarse(const Target &t, int rs)
+{
+    if(t.pixels && t.pixels != g_ctx.default_fb.pixels.data())
+    {
+        if(ZFramebuffer *f = fb_from_pixels(t.pixels))
+        {
+            f->rs_step = rs;
+            f->rs_dirty = true;
+        }
+        return;
+    }
+    g_rs_step_frame = rs;
+    g_rs_dirty = true;
 }
 
 static bool rscale_bilinear()
@@ -908,6 +959,24 @@ static void rscale_adapt()
     if(target <= 0.0 || rscale_value() > 0) return;
     ++g_rs_frame;
     if(g_rs_frame < 3) return;                  /* ignore load-time frames */
+    /* Saturation: the last climb quadrupled the sampled area yet draw time
+       barely moved, so this page is bound by vertices, setup or host work
+       rather than by fragments.  Climbing further would only blur the picture,
+       so step back to the last good step and stop climbing. */
+    if(g_rs_prev_ms > 0.0 && g_rs_last_step > g_rs_prev_step && g_rs_draw_ms > g_rs_prev_ms * 0.75)
+    {
+        g_rs_sat = true;
+        if(g_rs_auto > g_rs_prev_step) g_rs_auto = g_rs_prev_step;
+        g_rs_prev_ms = -1.0;
+        g_rs_prev_step = g_rs_last_step;
+    }
+    else
+    {
+        g_rs_prev_step = g_rs_last_step;
+        g_rs_prev_ms = g_rs_draw_ms;
+    }
+    if(g_rs_sat && g_rs_draw_ms < target * 0.55) g_rs_sat = false;
+    if(g_rs_sat) { g_rs_frame = 0; return; }
     if(g_rs_draw_ms > target * 1.2)
     {
         if(g_rs_auto < 16) ++g_rs_auto;
@@ -925,16 +994,27 @@ static void rscale_resolve(Target &t)
     /* Expand with the step the frame was actually shaded at: the controller may
        have changed the step since the last draw, and a mismatched grid would
        mix stale texels into the output. */
-    int s = g_rs_step_frame;
-    if(s <= 1) s = rscale_factor(t);
-    if(s <= 1 || !t.pixels || t.pixels != g_ctx.default_fb.pixels.data()) return;
-    if(!g_rs_dirty) return;
+    ZFramebuffer *fb = fb_from_pixels(t.pixels);
+    int  s = 0;
+    bool dirty = false;
+    if(fb) { s = fb->rs_step; dirty = fb->rs_dirty; }
+    else if(t.pixels && t.pixels == g_ctx.default_fb.pixels.data()) { s = g_rs_step_frame; dirty = g_rs_dirty; }
+    if(!dirty) return;
+    if(s <= 1) s = rscale_step(t);
+    if(s <= 1 || !t.pixels)
+    {
+        if(fb) { fb->rs_dirty = false; fb->rs_step = 0; }
+        else { g_rs_dirty = false; g_rs_step_frame = 0; }
+        return;
+    }
     const auto rs_t0 = std::chrono::high_resolution_clock::now();
     struct RsScope { std::chrono::high_resolution_clock::time_point t0; ~RsScope() {
         g_rs_resolve_ms += std::chrono::duration<double, std::milli>(
             std::chrono::high_resolution_clock::now() - t0).count(); } } rs_scope{rs_t0};
     g_rs_dirty = false;
+    g_rs_last_step = s;
     g_rs_step_frame = 0;
+    if(fb) { fb->rs_dirty = false; fb->rs_step = 0; }
     if(rscale_bilinear())
     {
         rscale_resolve_bilinear(t, s);
@@ -6456,8 +6536,11 @@ static void draw_generic(const ZProgram &p, const std::vector<GLuint> &indices, 
                 for(int j = 0; j < 4; ++j) s_abuf[a.location * 4 + j] = tmp[j];
             }
             float pos[4] = {0, 0, 0, 1};
+            const auto vs_t0 = std::chrono::steady_clock::now();
             const bool vsok = mini_ele::glsl_run_vertex(g, s_abuf.data(), s_ubuf.data(),
                                                         dst_vary, pos) != 0;
+            g_prof_vs_ms += std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - vs_t0).count();
             s_vc_key[vc] = (size_t) vi;
             s_vc_ok[vc] = vsok ? 1 : 0;
             if(!vsok)
@@ -6504,13 +6587,9 @@ static void draw_generic(const ZProgram &p, const std::vector<GLuint> &indices, 
         const float s0_base = -e0y * x[2] - e0x * y[2];
         const float s1_base = -e1y * x[2] - e1x * y[2];
 
-        const int rs = rscale_factor(t);
+        const int rs = rscale_step(t);
         const bool coarse = rs > 1 && rscale_target(t);
-        if(coarse)
-        {
-            g_rs_dirty = true;
-            g_rs_step_frame = rs;
-        }
+        if(coarse) rscale_note_coarse(t, rs);
         for(int py = miny; py <= maxy; ++py)
         {
             if(coarse && (py % rs)) continue;
@@ -9374,6 +9453,11 @@ GL_APICALL void GL_APIENTRY glBindFramebuffer(GLenum target, GLuint framebuffer)
         auto old = g_ctx.framebuffers.find(g_ctx.bound_framebuffer);
         if(old != g_ctx.framebuffers.end())
         {
+            {
+                Target ot = make_target(old->second.width, old->second.height,
+                                        old->second.fb.pixels.data());
+                rscale_resolve(ot);
+            }
             sync_framebuffer_texture(old->second);
             /* 把离屏 pass 的深度缓冲快照下来：columns 这类“深度贴图”页面在下一 pass
              * 采样深度做阴影，而主 pass 一开始深度缓冲就会按画布尺寸重建。 */
@@ -9618,11 +9702,12 @@ GL_APICALL void GL_APIENTRY glClear(GLbitfield mask)
     }
     if(std::getenv("ZCAT_PROFILE2"))
     {
-        std::fprintf(stderr, "[zcat-prof2] draws=%lld tris=%lld tex=%.1fms lit=%.1fms pre=%.1fms draw=%.1fms px=%lld kept=%lld box=%lld iter=%lld cover=%lld blend=%lld resolve=%.1fms\n",
+        std::fprintf(stderr, "[zcat-prof2] draws=%lld tris=%lld tex=%.1fms lit=%.1fms pre=%.1fms draw=%.1fms px=%lld kept=%lld box=%lld iter=%lld cover=%lld blend=%lld resolve=%.1fms vs=%.1fms\n",
                      g_prof_draws, g_prof_tris, g_prof_tex_ms, g_prof_lit_ms, g_prof_pre_ms, g_prof_draw_ms,
                      g_prof_pixels, g_prof_passed, g_prof_box_px, g_prof_iter_px, g_stat_cover_px, g_stat_blend_px,
-                     g_rs_resolve_ms);
+                     g_rs_resolve_ms, g_prof_vs_ms);
         g_rs_resolve_ms = 0.0;
+        g_prof_vs_ms = 0.0;
         std::fprintf(stderr, "[zcat-prof2b] covrej=%lld iterations=%lld px=%lld\n",
                      g_prof_cov_rej, g_prof_iter_px, g_prof_pixels);
         g_prof_draws = 0; g_prof_tris = 0; g_prof_tex_ms = 0.0; g_prof_lit_ms = 0.0;
