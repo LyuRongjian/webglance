@@ -808,9 +808,10 @@ static bool  g_rs_dirty = true;
 static double g_rs_resolve_ms = 0.0;
 static double g_prof_vs_ms = 0.0;   /* vertex-shader share of the draw time */
 static int    g_rs_last_step = 0;    /* step the frame just resolved was shaded at */
-static int    g_rs_prev_step = 0;    /* step the previous measurement was shaded at */
-static double g_rs_prev_ms = -1.0;
 static bool   g_rs_sat = false;      /* climbing the step stopped paying off */
+static int    g_rs_hi_n = 0;         /* consecutive frames far over budget while saturated */
+static int    g_rs_ref_step = 0;     /* last step we settled on when judging saturation */
+static double g_rs_ref_ms = -1.0;    /* its draw time */
 static int g_rs_step_frame = 0;        /* step actually used by the current frame */
 static int g_rs_auto = 3;              /* current step used by ZCAT_RSCALE=0 */
 static double g_rs_draw_ms = 0.0;      /* shaded+raster time since the last adapt */
@@ -872,9 +873,12 @@ static int rscale_area_factor(const Target &t)
         if(ZFramebuffer *f = fb_from_pixels(t.pixels))
             if(f->texture_face >= 0) return 2;
     }
+    /* 自适应只在"够便宜"的档位里挑，所以上限决定了一个页面上限帧率：
+       以前 720p 主目标最高只到 4，electricflower 这种一帧 240ms 的页面
+       就被钉死在 4（268ms），控制器再调也降不下去。上限放到 8 后同样的
+       预算能换到 191ms。小目标和立方体面不动。 */
     const double px = (double) t.width * (double) t.height;
-    if(px >= 1000000.0) return 5;
-    if(px >= 250000.0) return 4;
+    if(px >= 250000.0) return 6;
     if(px >= 60000.0) return 3;
     if(px >= 20000.0) return 2;
     return 1;
@@ -884,6 +888,8 @@ static int rscale_step(const Target &t)
 {
     const int s = rscale_factor(t);
     if(!t.pixels || t.pixels == g_ctx.default_fb.pixels.data()) return s;
+    /* 显式档位（ZCAT_RSCALE）不受目标面积上限约束：A/B 时必须能越过默认上限。 */
+    if(rscale_value() > 0) return s;
     const int a = rscale_area_factor(t);
     return s < a ? s : a;
 }
@@ -967,25 +973,52 @@ static void rscale_adapt()
 {
     const double target = rs_target_ms();
     if(target <= 0.0 || rscale_value() > 0) return;
+    static const bool s_dbg = std::getenv("ZCAT_RSDBG") != nullptr;
     ++g_rs_frame;
     if(g_rs_frame < 3) return;                  /* ignore load-time frames */
-    /* Saturation: the last climb quadrupled the sampled area yet draw time
-       barely moved, so this page is bound by vertices, setup or host work
-       rather than by fragments.  Climbing further would only blur the picture,
-       so step back to the last good step and stop climbing. */
-    if(g_rs_prev_ms > 0.0 && g_rs_last_step > g_rs_prev_step && g_rs_draw_ms > g_rs_prev_ms * 0.75)
+    /* Saturation is judged against a reference point, not against the previous
+       frame.  Comparing neighbour steps failed on both ends: with city's +-15%
+       frame noise a single bad sample set the flag at step 3 (370ms) and parked
+       the page there for good, while electricflower's 4 -> 5 step (1.56x area)
+       got flagged even though coarser steps did keep paying off.
+       So remember the step/ms we last settled on and require that at least two
+       steps of climb bought 20%: only then is the page really bound by
+       vertices, setup or host work instead of fragments. */
+    if(g_rs_ref_step == 0 || g_rs_last_step <= g_rs_ref_step)
+    {
+        g_rs_ref_step = g_rs_last_step;
+        g_rs_ref_ms = g_rs_draw_ms;
+    }
+    if(!g_rs_sat && g_rs_ref_ms > 0.0 && g_rs_last_step >= g_rs_ref_step + 2 &&
+       g_rs_draw_ms > g_rs_ref_ms * 0.8)
     {
         g_rs_sat = true;
-        if(g_rs_auto > g_rs_prev_step) g_rs_auto = g_rs_prev_step;
-        g_rs_prev_ms = -1.0;
-        g_rs_prev_step = g_rs_last_step;
-    }
-    else
-    {
-        g_rs_prev_step = g_rs_last_step;
-        g_rs_prev_ms = g_rs_draw_ms;
+        g_rs_auto = g_rs_ref_step + 1;
+        g_rs_ref_ms = -1.0;
     }
     if(g_rs_sat && g_rs_draw_ms < target * 0.55) g_rs_sat = false;
+    /* A saturated page used to be parked forever; retry a climb after a long
+       stretch of being far over budget. */
+    if(g_rs_sat)
+    {
+        if(g_rs_draw_ms > target * 1.2)
+        {
+            if(++g_rs_hi_n >= 60)
+            {
+                g_rs_sat = false;
+                g_rs_hi_n = 0;
+            }
+        }
+        else
+            g_rs_hi_n = 0;
+    }
+    else
+        g_rs_hi_n = 0;
+    if(s_dbg)
+        std::fprintf(stderr,
+                     "[rs-adapt] auto=%d last=%d ms=%.1f ref=%d/%.1f sat=%d f=%d\n",
+                     g_rs_auto, g_rs_last_step, g_rs_draw_ms, g_rs_ref_step, g_rs_ref_ms,
+                     (int) g_rs_sat, g_rs_frame);
     if(g_rs_sat) { g_rs_frame = 0; return; }
     if(g_rs_draw_ms > target * 1.2)
     {
