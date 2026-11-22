@@ -169,6 +169,7 @@ struct Expr
     int array_slot = -1; /* index into RunCtx::arrays when this names a uniform array */
     int bin = -1;        /* GlslBinOp id for Binary nodes, resolved at link time */
     int un = -1;         /* GlslUnOp id for Unary nodes, resolved at link time */
+    int swz[4] = {-1, -1, -1, -1}; /* Field component indices, -1 = needs the slow path */
 };
 
 struct Stmt;
@@ -189,6 +190,7 @@ struct Stmt
     StmtPtr then_stmt;          /* If/For/While/DoWhile 主体 */
     StmtPtr else_stmt;
     int line = 1;
+    int op_id = 0;   /* 0 = plain assign, >0 = GlslBinOp id + 1, -1 = unresolved */
 };
 
 struct Param
@@ -1667,7 +1669,10 @@ struct SlotBinder
         if (e->kind == Expr::Ident)
         {
             int s = lookup(e->text);
+            if (s < 0 && e->text == "true") s = -2;
+            else if (s < 0 && e->text == "false") s = -3;
             if (s >= 0) e->slot = s;
+            else if (s <= -2) e->slot = s;
             auto ai = st->array_of.find(e->text);
             if (ai != st->array_of.end()) e->array_slot = ai->second;
             return;
@@ -1683,6 +1688,24 @@ struct SlotBinder
         }
         else if (e->kind == Expr::Binary) e->bin = bin_op_of(e->text);
         else if (e->kind == Expr::Unary) e->un = un_op_of(e->text);
+        else if (e->kind == Expr::Field)
+        {
+            /* Pre-decode .xyzw / .rgba / .stpq so the interpreter does not rescan
+               the field name for every fragment. */
+            int n = 0;
+            for(size_t k = 0; k < e->text.size() && n < 4; ++k)
+            {
+                const char ch = e->text[k];
+                const int p = (ch == 'x' || ch == 'r' || ch == 's') ? 0
+                            : (ch == 'y' || ch == 'g' || ch == 't') ? 1
+                            : (ch == 'z' || ch == 'b' || ch == 'p') ? 2
+                            : (ch == 'w' || ch == 'a' || ch == 'q') ? 3 : -1;
+                if(p < 0) { n = 0; break; }
+                e->swz[n++] = p;
+            }
+            for(int i = n; i < 4; ++i) e->swz[i] = -1;
+            if(n == 0) e->swz[0] = -1;
+        }
         for (const ExprPtr &a : e->args) bind_expr(a);
     }
 
@@ -1716,6 +1739,12 @@ struct SlotBinder
             case Stmt::Assign:
                 bind_expr(s->lhs);
                 bind_expr(s->expr);
+                if(s->op != "=" && s->op.size() == 2)
+                {
+                    int bop = bin_op_of(s->op.substr(0, 1));
+                    s->op_id = bop >= 0 ? bop + 1 : -1;
+                }
+                else if(s->op != "=") s->op_id = -1;
                 return;
             case Stmt::If:
                 bind_expr(s->expr);
@@ -2062,8 +2091,10 @@ static void cache_const_values(StageInfo &st)
 }
 static Value eval_ident(const ExprPtr &e, RunCtx &c)
 {
-    if (e->text == "true") return make_bool(true);
-    if (e->text == "false") return make_bool(false);
+    if (e->slot == -2) return make_bool(true);
+    if (e->slot == -3) return make_bool(false);
+    if (e->slot < 0 && e->text == "true") return make_bool(true);
+    if (e->slot < 0 && e->text == "false") return make_bool(false);
     if (e->array_slot >= 0)
     {
         fail(c, "uniform array " + e->text + " needs a subscript", e->line);
@@ -3055,6 +3086,15 @@ static Value eval_expr(const ExprPtr &e, RunCtx &c)
         case Expr::Field:
         {
             Value base = eval_expr(e->args[0], c);
+            if(e->swz[0] >= 0 && type_is_vector(base.type))
+            {
+                if(e->swz[1] < 0) return make_float(base.f[e->swz[0]]);
+                int n = 2;
+                while(n < 4 && e->swz[n] >= 0) ++n;
+                Value out = make_vec(n);
+                for(int i = 0; i < n; ++i) out.f[i] = base.f[e->swz[i]];
+                return out;
+            }
             return eval_swizzle(base, e->text, c, e->line);
         }
         case Expr::Index:
@@ -3163,11 +3203,11 @@ static bool exec_stmt(const StmtPtr &s, RunCtx &c)
         {
             Value rhs = eval_expr(s->expr, c);
             if(c.failed) return false;
-            if(s->op != "=")
+            if(s->op_id != 0)
             {
                 Value old = eval_expr(s->lhs, c);
-                std::string bop = s->op.substr(0, 1);
-                rhs = eval_binary(bop, old, rhs, c, s->line);
+                if(s->op_id > 0) rhs = eval_binary_fast(s->op_id - 1, old, rhs, c, s->line, s->op);
+                else rhs = eval_binary(s->op.substr(0, 1), old, rhs, c, s->line);
                 if(c.failed) return false;
             }
             return set_lvalue(s->lhs, rhs, c);
