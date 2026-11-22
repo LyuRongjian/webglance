@@ -2800,7 +2800,7 @@ static bool program_blur9(const ZProgram &p)
 
 static bool vertex_source_has(const ZProgram &p, const char *needle)
 {
-    /* ?????? draw ???????(6 ???? × ????),??????
+    /* ?????? draw ???????(6 ???? ï¿½ ????),??????
      * ????(??, ???, ??????)??,attach ????????? */
     struct Key { const ZProgram *p; std::string needle; std::size_t n; };
     struct Less { bool operator()(const Key &a, const Key &b) const
@@ -2851,7 +2851,7 @@ static bool frag_vertex_color_only(const ZProgram &p)
     return false;
 }
 
-/* ???????:?? draw ? find_mat4 ??????? × ?? uniform ???,
+/* ???????:?? draw ? find_mat4 ??????? ï¿½ ?? uniform ???,
  * ?? 600 draw ????????????????? pre ???????????
  * ??????,????,uniforms ????(?? uniform)?????? */
 static std::map<std::pair<const ZProgram *, std::string>, std::pair<const float *, std::size_t> > g_umat_memo;
@@ -5970,6 +5970,7 @@ static void draw_generic_prims(const ZProgram &p, const std::vector<GLuint> &ind
     const bool dt_on = g_ctx.depth_test;
     const bool dmask_on = g_ctx.depth_mask;
     const int df_id = (int) g_ctx.depth_func;
+    const bool late_z = mini_ele::glsl_uses_fragdepth(g) != 0;
     /* viewport band in top-down screen rows */
     const int vy_top = t.height - (vy + vh);
     const int vy_bot = t.height - vy - 1;
@@ -6020,6 +6021,15 @@ static void draw_generic_prims(const ZProgram &p, const std::vector<GLuint> &ind
         }
         if(vfail) continue;
 
+        int psize = 1;
+        if(points)
+        {
+            float ps = 1.0f;
+            if(mini_ele::glsl_last_point_size(g, &ps))
+                psize = (int) std::lround(ps);
+            if(psize < 1) psize = 1;
+            if(psize > 64) psize = 64;
+        }
         int steps = 1;
         if(!points)
         {
@@ -6028,11 +6038,18 @@ static void draw_generic_prims(const ZProgram &p, const std::vector<GLuint> &ind
             if(steps < 1) steps = 1;
             if(steps > 4096) steps = 4096;
         }
+        else steps = psize * psize - 1;
         for(int i = 0; i <= steps; ++i)
         {
             const float tt = points ? 0.0f : (float) i / (float) steps;
-            const float fx = points ? x[0] : x[0] + (x[1] - x[0]) * tt;
-            const float fy = points ? y[0] : y[0] + (y[1] - y[0]) * tt;
+            const float fx = points ? (x[0] + (float) ((i % psize) - psize / 2))
+                                    : x[0] + (x[1] - x[0]) * tt;
+            const float fy = points ? (y[0] + (float) ((i / psize) - psize / 2))
+                                    : y[0] + (y[1] - y[0]) * tt;
+            if(points)
+                mini_ele::glsl_set_point_coord(g,
+                    psize > 1 ? ((float) (i % psize) + 0.5f) / (float) psize : 0.5f,
+                    psize > 1 ? 1.0f - ((float) (i / psize) + 0.5f) / (float) psize : 0.5f);
             int px = (int) std::floor(fx), py = (int) std::floor(fy);
             if(px < 0 || px >= t.width || py < 0 || py >= t.height) continue;
             if(px < vx || px >= vx + vw || py < vy_top || py > vy_bot) continue;
@@ -6050,10 +6067,10 @@ static void draw_generic_prims(const ZProgram &p, const std::vector<GLuint> &ind
             pw0 *= inv_sum;
             pw1 *= inv_sum;
             const float zn = points ? z[0] : z[0] * pw0 + z[1] * pw1;
-            const unsigned short depth = (unsigned short)
+            unsigned short depth = (unsigned short)
                 (zn <= 0.0f ? 0u : (zn >= 1.0f ? 65535u : zn * 65535.0f));
             const size_t di = (size_t) py * (size_t) t.width + (size_t) px;
-            if(dt_on)
+            if(dt_on && !late_z)
             {
                 const unsigned short old = g_ctx.lit_depth[di];
                 bool pass;
@@ -6105,6 +6122,29 @@ static void draw_generic_prims(const ZProgram &p, const std::vector<GLuint> &ind
                 continue;
             }
             if(disc) continue;
+            if(late_z)
+            {
+                float fd = zn;
+                if(mini_ele::glsl_last_frag_depth(g, &fd))
+                {
+                    fd = std::max(0.0f, std::min(1.0f, fd));
+                    depth = (unsigned short) (fd * 65535.0f);
+                    if(dt_on)
+                    {
+                        const unsigned short old = g_ctx.lit_depth[di];
+                        bool pass;
+                        if(df_id == GL_LESS || df_id == GL_LEQUAL) pass = depth <= old + 1;
+                        else if(df_id == GL_NEVER) pass = false;
+                        else if(df_id == GL_GREATER) pass = depth > old;
+                        else if(df_id == GL_GEQUAL) pass = depth >= old;
+                        else if(df_id == GL_NOTEQUAL) pass = depth != old;
+                        else if(df_id == GL_EQUAL) pass = (depth > old ? depth - old : old - depth) <= 1;
+                        else pass = true;
+                        if(!pass) continue;
+                    }
+                    if(dmask_on) g_ctx.lit_depth[di] = depth;
+                }
+            }
             float rr = std::max(0.0f, std::min(1.0f, col[0]));
             float gg = std::max(0.0f, std::min(1.0f, col[1]));
             float bb = std::max(0.0f, std::min(1.0f, col[2]));
@@ -6183,6 +6223,7 @@ static void draw_generic(const ZProgram &p, const std::vector<GLuint> &indices, 
     const bool dt_on = g_ctx.depth_test;
     const bool dmask_on = g_ctx.depth_mask;
     const int df_id = (int) g_ctx.depth_func;
+    const bool late_z = mini_ele::glsl_uses_fragdepth(g) != 0;
     int failures = 0;
     g_samp_px = -1; g_samp_py = -1;
     for(int si = 0; si < 8; ++si) g_samp_prev[si].px = -1;
@@ -6262,10 +6303,10 @@ static void draw_generic(const ZProgram &p, const std::vector<GLuint> &indices, 
                 float w2 = 1.0f - w0 - w1;
                 if(w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f) continue;
                 const float zn = (z[0] * w0 + z[1] * w1 + z[2] * w2) * 0.5f + 0.5f;
-                const unsigned short depth = (unsigned short)
+                unsigned short depth = (unsigned short)
                     (zn <= 0.0f ? 0u : (zn >= 1.0f ? 65535u : zn * 65535.0f));
                 const size_t di = (size_t) py * (size_t) t.width + (size_t) px;
-                if(dt_on)
+                if(dt_on && !late_z)
                 {
                     const unsigned short old = drow[px];
                     bool pass;
@@ -6315,6 +6356,29 @@ static void draw_generic(const ZProgram &p, const std::vector<GLuint> &indices, 
                     continue;
                 }
                 if(disc) continue;
+                if(late_z)
+                {
+                    float fd = zn;
+                    if(mini_ele::glsl_last_frag_depth(g, &fd))
+                    {
+                        fd = std::max(0.0f, std::min(1.0f, fd));
+                        depth = (unsigned short) (fd * 65535.0f);
+                        if(dt_on)
+                        {
+                            const unsigned short old = drow[px];
+                            bool pass;
+                            if(df_id == GL_LESS || df_id == GL_LEQUAL) pass = depth <= old + 1;
+                            else if(df_id == GL_NEVER) pass = false;
+                            else if(df_id == GL_GREATER) pass = depth > old;
+                            else if(df_id == GL_GEQUAL) pass = depth >= old;
+                            else if(df_id == GL_NOTEQUAL) pass = depth != old;
+                            else if(df_id == GL_EQUAL) pass = (depth > old ? depth - old : old - depth) <= 1;
+                            else pass = true;
+                            if(!pass) continue;
+                        }
+                        if(dmask_on) drow[px] = depth;
+                    }
+                }
                 float rr = std::max(0.0f, std::min(1.0f, col[0]));
                 float gg = std::max(0.0f, std::min(1.0f, col[1]));
                 float bb = std::max(0.0f, std::min(1.0f, col[2]));

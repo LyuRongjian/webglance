@@ -118,12 +118,121 @@ int main()
     glViewport(0, 0, 160, 120);
     unsigned char default_px[4];
     read_px(40, 60, default_px);
+    /* ---- gl_FragDepth: late depth test must honour the shader-written value ---- */
+    static const char *FD_VS =
+        "attribute vec3 aPos;\n"
+        "uniform float uZ;\n"
+        "void main(){ gl_Position = vec4(aPos.xy, uZ, 1.0); }\n";
+    static const char *FD_FS =
+        "precision mediump float;\n"
+        "uniform float uFD;\n"
+        "uniform vec4 uColor;\n"
+        "void main(){ gl_FragDepth = uFD; gl_FragColor = uColor; }\n";
+    GLuint fdv = make_shader(GL_VERTEX_SHADER, FD_VS);
+    GLuint fdf = make_shader(GL_FRAGMENT_SHADER, FD_FS);
+    GLuint fdp = glCreateProgram();
+    glAttachShader(fdp, fdv);
+    glAttachShader(fdp, fdf);
+    glLinkProgram(fdp);
+    GLint fd_linked = 0;
+    glGetProgramiv(fdp, GL_LINK_STATUS, &fd_linked);
+    glUseProgram(fdp);
+    GLint fd_z = glGetUniformLocation(fdp, "uZ");
+    GLint fd_fd = glGetUniformLocation(fdp, "uFD");
+    GLint fd_col = glGetUniformLocation(fdp, "uColor");
+
+    GLuint full = 0;
+    {
+        glGenVertexArrays(1, &full);
+        glBindVertexArray(full);
+        GLuint buf = 0;
+        glGenBuffers(1, &buf);
+        glBindBuffer(GL_ARRAY_BUFFER, buf);
+        float tri[9] = {-1.0f, -1.0f, 0.0f, 3.0f, -1.0f, 0.0f, -1.0f, 3.0f, 0.0f};
+        glBufferData(GL_ARRAY_BUFFER, sizeof(tri), tri, GL_STATIC_DRAW);
+        GLint loc = glGetAttribLocation(fdp, "aPos");
+        glEnableVertexAttribArray((GLuint) loc);
+        glVertexAttribPointer((GLuint) loc, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
+    }
+
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glDepthMask(GL_TRUE);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    /* pass 1: far geometry (z=0.9) but shader writes gl_FragDepth=0.1 -> should store */
+    glBindVertexArray(full);
+    glUniform1f(fd_z, 0.9f);
+    glUniform1f(fd_fd, 0.1f);
+    glUniform4f(fd_col, 1.0f, 0.0f, 1.0f, 1.0f);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    /* pass 2: near geometry (z=-0.9) but shader writes gl_FragDepth=0.9 -> must be rejected */
+    glUniform1f(fd_z, -0.9f);
+    glUniform1f(fd_fd, 0.9f);
+    glUniform4f(fd_col, 0.0f, 1.0f, 1.0f, 1.0f);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    unsigned char fd_px[4];
+    read_px(80, 60, fd_px);
+    glDisable(GL_DEPTH_TEST);
+
+    /* ---- gl_PointSize + gl_PointCoord ---- */
+    static const char *PT_VS =
+        "attribute vec3 aPos;\n"
+        "uniform float uSize;\n"
+        "void main(){ gl_Position = vec4(aPos, 1.0); gl_PointSize = uSize; }\n";
+    static const char *PT_FS =
+        "precision mediump float;\n"
+        "void main(){ gl_FragColor = vec4(gl_PointCoord.x, 0.0, gl_PointCoord.y, 1.0); }\n";
+    GLuint ptv = make_shader(GL_VERTEX_SHADER, PT_VS);
+    GLuint ptf = make_shader(GL_FRAGMENT_SHADER, PT_FS);
+    GLuint ptp = glCreateProgram();
+    glAttachShader(ptp, ptv);
+    glAttachShader(ptp, ptf);
+    glLinkProgram(ptp);
+    glUseProgram(ptp);
+    GLint pt_size = glGetUniformLocation(ptp, "uSize");
+
+    GLuint ptvao = 0;
+    {
+        glGenVertexArrays(1, &ptvao);
+        glBindVertexArray(ptvao);
+        GLuint buf = 0;
+        glGenBuffers(1, &buf);
+        glBindBuffer(GL_ARRAY_BUFFER, buf);
+        float one[3] = {0.0f, 0.0f, 0.0f};
+        glBufferData(GL_ARRAY_BUFFER, sizeof(one), one, GL_STATIC_DRAW);
+        GLint loc = glGetAttribLocation(ptp, "aPos");
+        glEnableVertexAttribArray((GLuint) loc);
+        glVertexAttribPointer((GLuint) loc, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
+    }
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindVertexArray(ptvao);
+    glUniform1f(pt_size, 16.0f);
+    glDrawArrays(GL_POINTS, 0, 1);
+
+    unsigned char pt_c[4], pt_e[4], pt_l[4], pt_t[4], pt_b[4];
+    read_px(80, 60, pt_c);
+    read_px(73, 60, pt_l);
+    read_px(90, 60, pt_e);
+    read_px(80, 55, pt_t);
+    read_px(80, 65, pt_b);
+    bool point_ok = pt_c[0] != 0 || pt_c[2] != 0;
+    point_ok = point_ok && (pt_l[0] != 0 || pt_l[2] != 0);
+    point_ok = point_ok && (pt_e[0] == 0 && pt_e[2] == 0);
+    point_ok = point_ok && pt_t[2] != pt_b[2];
 
     bool pass = status == GL_FRAMEBUFFER_COMPLETE
              && left_px[2] > 150 && left_px[0] < 90
              && right_px[1] > 150 && right_px[0] < 90
              && fbo_px[0] > 180 && fbo_px[1] > 160 && fbo_px[2] < 100
              && default_px[2] > 150
+             && fd_linked != 0
+             && fd_px[0] > 150 && fd_px[1] < 90 && fd_px[2] > 150
+             && point_ok
              && fbo_binding == (GLint) fbo && rb_binding == (GLint) rb;
 
     std::printf("%s zcat_gles status=%04x left=%u,%u,%u,%u right=%u,%u,%u,%u fbo=%u,%u,%u,%u default=%u,%u,%u,%u fboBinding=%d rbBinding=%d error=%04x\n",
@@ -134,5 +243,12 @@ int main()
                 fbo_px[0], fbo_px[1], fbo_px[2], fbo_px[3],
                 default_px[0], default_px[1], default_px[2], default_px[3],
                 (int) fbo_binding, (int) rb_binding, glGetError());
+    std::printf("fragdepth=%u,%u,%u,%u pointC=%u,%u,%u,%u pointLeft=%u,%u,%u,%u pointOut=%u,%u,%u,%u pointTop=%u,%u,%u,%u pointBot=%u,%u,%u,%u\n",
+                fd_px[0], fd_px[1], fd_px[2], fd_px[3],
+                pt_c[0], pt_c[1], pt_c[2], pt_c[3],
+                pt_l[0], pt_l[1], pt_l[2], pt_l[3],
+                pt_e[0], pt_e[1], pt_e[2], pt_e[3],
+                pt_t[0], pt_t[1], pt_t[2], pt_t[3],
+                pt_b[0], pt_b[1], pt_b[2], pt_b[3]);
     return pass ? 0 : 1;
 }

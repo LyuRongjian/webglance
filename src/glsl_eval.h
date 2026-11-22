@@ -69,6 +69,13 @@ void glsl_free(GlslProgram *p);
 
 int glsl_varying_floats(const GlslProgram *p);
 int glsl_uses_discard(const GlslProgram *p);
+/* Fragment shader assigns gl_FragDepth: depth test must run after shading. */
+int glsl_uses_fragdepth(const GlslProgram *p);
+/* gl_PointCoord for the current point fragment (normalized, origin bottom-left). */
+void glsl_set_point_coord(GlslProgram *p, float u, float v);
+/* Read back the values written by the last run of the stage (for late-z / point size). */
+int glsl_last_frag_depth(const GlslProgram *p, float *out);
+int glsl_last_point_size(const GlslProgram *p, float *out);
 
 /*
  * attribs 指向 pgl_vec4 数组的第一个 float，每个 attribute 固定 4 个 float。

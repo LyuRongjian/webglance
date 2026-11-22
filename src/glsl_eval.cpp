@@ -1166,6 +1166,8 @@ struct GlslProgram
     std::vector<Value> fs_scratch;
     std::vector<ArrayView> vs_arrays;
     std::vector<ArrayView> fs_arrays;
+    bool  uses_fragdepth = false;
+    float point_coord[2] = { 0.5f, 0.5f };
     std::vector<Value> vs_args;
     std::vector<Value> fs_args;
 };
@@ -1303,6 +1305,64 @@ static bool validate_stmt(const StmtPtr &s,
             return !s->expr || validate_expr(s->expr, funcs, error);
     }
     return true;
+}
+
+static bool expr_is_named_ident(const ExprPtr &e, const std::string &name)
+{
+    if (!e) return false;
+    if (e->kind == Expr::Ident) return e->text == name;
+    if (e->kind == Expr::Field || e->kind == Expr::Index)
+        return expr_is_named_ident(e->args.empty() ? ExprPtr() : e->args[0], name);
+    return false;
+}
+
+static bool expr_assigns_name(const ExprPtr &e, const std::string &name)
+{
+    if (!e) return false;
+    if (e->kind == Expr::Unary &&
+        (e->text == "pre++" || e->text == "pre--" || e->text == "post++" || e->text == "post--"))
+        return expr_is_named_ident(e->args.empty() ? ExprPtr() : e->args[0], name);
+    for (const ExprPtr &a : e->args)
+        if (expr_assigns_name(a, name)) return true;
+    return false;
+}
+
+static bool stmt_assigns_name(const StmtPtr &s, const std::string &name)
+{
+    if (!s) return false;
+    switch (s->kind)
+    {
+        case Stmt::Block:
+            for (const StmtPtr &c : s->stmts)
+                if (stmt_assigns_name(c, name)) return true;
+            return false;
+        case Stmt::Assign:
+            if (expr_is_named_ident(s->lhs, name)) return true;
+            if (expr_assigns_name(s->lhs, name) || expr_assigns_name(s->expr, name)) return true;
+            return false;
+        case Stmt::ExprStmt:
+            return expr_assigns_name(s->expr, name);
+        case Stmt::Decl:
+            for (const auto &v : s->vars)
+                if (expr_assigns_name(v.second, name)) return true;
+            return false;
+        case Stmt::If:
+            return expr_assigns_name(s->expr, name) ||
+                   stmt_assigns_name(s->then_stmt, name) ||
+                   stmt_assigns_name(s->else_stmt, name);
+        case Stmt::For:
+            return stmt_assigns_name(s->init, name) ||
+                   expr_assigns_name(s->expr, name) ||
+                   expr_assigns_name(s->incr, name) ||
+                   stmt_assigns_name(s->then_stmt, name);
+        case Stmt::While:
+        case Stmt::DoWhile:
+            return expr_assigns_name(s->expr, name) || stmt_assigns_name(s->then_stmt, name);
+        case Stmt::Return:
+            return expr_assigns_name(s->expr, name);
+        default:
+            return false;
+    }
 }
 
 static bool stmt_uses_discard(const StmtPtr &s)
@@ -1890,8 +1950,8 @@ static bool init_globals(RunCtx &c, StageInfo &st, bool is_vertex)
         if (Value *dst = slot_at(c, st.slot_pointcoord))
         {
             Value pc = make_vec(2);
-            pc.f[0] = 0.5f;
-            pc.f[1] = 0.5f;
+            pc.f[0] = c.p ? c.p->point_coord[0] : 0.5f;
+            pc.f[1] = c.p ? c.p->point_coord[1] : 0.5f;
             *dst = pc;
         }
         if (Value *dst = slot_at(c, st.slot_value_out))
@@ -3115,6 +3175,9 @@ GlslProgram *glsl_compile(const std::string &vertex_src,
     p->uses_discard = stmt_uses_discard(fs.main_body);
     for(const auto &kv : fs.functions)
         if(stmt_uses_discard(kv.second.body)) p->uses_discard = true;
+    p->uses_fragdepth = stmt_assigns_name(fs.main_body, "gl_FragDepth");
+    for(const auto &kv : fs.functions)
+        if(stmt_assigns_name(kv.second.body, "gl_FragDepth")) p->uses_fragdepth = true;
 
     /* varying 布局：按 vertex 声明顺序分配 float 槽位。 */
     std::vector<GlslVaryingDesc> layout;
@@ -3232,6 +3295,34 @@ int glsl_varying_floats(const GlslProgram *p)
 int glsl_uses_discard(const GlslProgram *p)
 {
     return p && p->uses_discard ? 1 : 0;
+}
+
+int glsl_uses_fragdepth(const GlslProgram *p)
+{
+    return p && p->uses_fragdepth ? 1 : 0;
+}
+
+void glsl_set_point_coord(GlslProgram *p, float u, float v)
+{
+    if (!p) return;
+    p->point_coord[0] = u;
+    p->point_coord[1] = v;
+}
+
+int glsl_last_frag_depth(const GlslProgram *p, float *out)
+{
+    if (!p || !out || p->fs_stage.slot_fragdepth < 0) return 0;
+    if (p->fs_stage.slot_fragdepth >= (int) p->fs_scratch.size()) return 0;
+    *out = p->fs_scratch[(size_t) p->fs_stage.slot_fragdepth].f[0];
+    return 1;
+}
+
+int glsl_last_point_size(const GlslProgram *p, float *out)
+{
+    if (!p || !out || p->vs_stage.slot_pointsize < 0) return 0;
+    if (p->vs_stage.slot_pointsize >= (int) p->vs_scratch.size()) return 0;
+    *out = p->vs_scratch[(size_t) p->vs_stage.slot_pointsize].f[0];
+    return 1;
 }
 
 const char *glsl_last_error(const GlslProgram *p)
@@ -3797,7 +3888,16 @@ std::string glsl_es3_normalize(const std::string &src, bool is_vertex)
             continue;
         }
         if(line[b] == '#') continue;
-        if(line.compare(b, 9, "precision") == 0) continue;
+        if(line.compare(b, 9, "precision") == 0)
+        {
+            /* strip just the statement: minified shaders put everything on one line */
+            size_t semi = line.find(';', b);
+            if(semi == std::string::npos) continue;
+            line.erase(b, semi - b + 1);
+            size_t nb = line.find_first_not_of(" \t");
+            if(nb == std::string::npos) continue;
+            b = nb;
+        }
         while(true)
         {
             size_t L = line.find("layout");
