@@ -800,28 +800,100 @@ static void flush()
 /* Coarse raster for boards without a 3D GPU: shade one fragment per
    s_rscale x s_rscale block on the default framebuffer and expand the block when
    the frame is read back. Default 1 keeps the exact full-resolution behaviour. */
+static bool g_rs_dirty = true;
+
 static int rscale_value()
 {
     static int v = -1;
     if(v < 0)
     {
         const char *e = std::getenv("ZCAT_RSCALE");
-        v = e ? std::atoi(e) : 1;
-        if(v < 1) v = 1;
-        if(v > 4) v = 4;
+        v = e ? std::atoi(e) : 1;   /* 0 = auto, 1 = off */
+        if(v < 0) v = 0;
+        if(v > 8) v = 8;
     }
     return v;
 }
 
+static int rscale_factor(const Target &t)
+{
+    const int v = rscale_value();
+    if(v > 0) return v;
+    const double px = (double) t.width * (double) t.height;
+    if(px >= 1200000.0) return 4;
+    if(px >= 300000.0) return 3;
+    if(px >= 120000.0) return 2;
+    return 1;
+}
+
 static bool rscale_target(const Target &t)
 {
-    return rscale_value() > 1 && t.pixels && t.pixels == g_ctx.default_fb.pixels.data();
+    return rscale_factor(t) > 1 && t.pixels && t.pixels == g_ctx.default_fb.pixels.data();
+}
+
+static bool rscale_bilinear()
+{
+    static int v = -1;
+    if(v < 0)
+    {
+        const char *e = std::getenv("ZCAT_RSB");
+        v = e ? (std::atoi(e) ? 1 : 0) : 1;
+    }
+    return v != 0;
+}
+
+static inline uint32_t rs_blend(uint32_t a, uint32_t b, uint32_t k1, uint32_t k2)
+{
+    uint32_t lo = (((a & 0x00FF00FFu) * k1) + ((b & 0x00FF00FFu) * k2)) >> 4;
+    uint32_t hi = ((((a >> 8) & 0x00FF00FFu) * k1) + (((b >> 8) & 0x00FF00FFu) * k2)) >> 4;
+    return (lo & 0x00FF00FFu) | ((hi & 0x00FF00FFu) << 8);
+}
+
+/* Bilinear upsample of the coarse sample grid. Rows are gathered once up
+   front so later writes to the destination cannot feed back into samples. */
+static void rscale_resolve_bilinear(Target &t, int s)
+{
+    const int w = t.width, h = t.height;
+    const int sw = (w + s - 1) / s, sh = (h + s - 1) / s;
+    std::vector<uint32_t> grid((size_t) sw * (size_t) sh);
+    for(int gy = 0; gy < sh; ++gy)
+    {
+        const int sy = gy * s < h ? gy * s : h - 1;
+        const uint32_t *src = t.pixels + (size_t) sy * (size_t) w;
+        uint32_t *row = &grid[(size_t) gy * (size_t) sw];
+        for(int c = 0; c < sw; ++c) row[c] = src[c * s < w ? c * s : w - 1];
+    }
+    std::vector<uint32_t> tmp((size_t) sw);
+    for(int py = 0; py < h; ++py)
+    {
+        const int gy0 = py / s;
+        const int gy1 = gy0 + 1 < sh ? gy0 + 1 : gy0;
+        const int ky = gy1 == gy0 ? 0 : ((py - gy0 * s) * 16) / s;
+        const uint32_t *r0 = &grid[(size_t) gy0 * (size_t) sw];
+        const uint32_t *r1 = &grid[(size_t) gy1 * (size_t) sw];
+        const uint32_t k1y = (uint32_t) (16 - ky), k2y = (uint32_t) ky;
+        for(int c = 0; c < sw; ++c) tmp[c] = rs_blend(r0[c], r1[c], k1y, k2y);
+        uint32_t *dst = t.pixels + (size_t) py * (size_t) w;
+        for(int px = 0; px < w; ++px)
+        {
+            const int c0 = px / s;
+            const int c1 = c0 + 1 < sw ? c0 + 1 : c0;
+            const int kx = c1 == c0 ? 0 : ((px - c0 * s) * 16) / s;
+            dst[px] = rs_blend(tmp[c0], tmp[c1], (uint32_t) (16 - kx), (uint32_t) kx);
+        }
+    }
 }
 
 static void rscale_resolve(Target &t)
 {
-    const int s = rscale_value();
+    const int s = rscale_factor(t);
     if(s <= 1 || !t.pixels || t.pixels != g_ctx.default_fb.pixels.data()) return;
+    if(!g_rs_dirty) return;
+    if(rscale_bilinear())
+    {
+        rscale_resolve_bilinear(t, s);
+        return;
+    }
     const int w = t.width, h = t.height;
     if(w <= 0 || h <= 0) return;
     for(int py = 0; py < h; ++py)
@@ -6334,8 +6406,9 @@ static void draw_generic(const ZProgram &p, const std::vector<GLuint> &indices, 
         const float s0_base = -e0y * x[2] - e0x * y[2];
         const float s1_base = -e1y * x[2] - e1x * y[2];
 
-        const int rs = rscale_value();
+        const int rs = rscale_factor(t);
         const bool coarse = rs > 1 && rscale_target(t);
+        if(coarse) g_rs_dirty = true;
         for(int py = miny; py <= maxy; ++py)
         {
             if(coarse && (py % rs)) continue;
