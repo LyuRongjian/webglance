@@ -35,7 +35,7 @@ enum IrOp
     IR_ABS, IR_MIN, IR_MAX, IR_CLAMP, IR_MIX, IR_SQRT, IR_RSQRT,
     IR_POW, IR_SIN, IR_COS, IR_EXP2, IR_LOG2, IR_FLOOR, IR_CEIL,
     IR_STEP, IR_SMOOTH, IR_TEX2D, IR_TEXCUBE,
-    IR_MULK, IR_TEXW,
+    IR_MULK, IR_TEXW, IR_TEXOFF2,
     /* matrix class: dst/a carry IR_MATBIT | matrix register index */
     IR_MATLOAD, IR_MATCTOR, IR_MATVEC, IR_VECMAT, IR_MATMAT, IR_MATCOL,
     IR_REFRACT, IR_REFLECT, IR_CROSS, IR_DIST, IR_MOD,
@@ -140,6 +140,173 @@ static bool ir_unary_builtin(const ExprPtr &e, RunCtx &c, IrProg &pr,
     return false;
 }
 
+/* ---- per-draw texture coordinate offsets -------------------------------
+ *
+ * A blur tap reads `v_texCoord.x - 0.5 * blurSize.x`: one half changes with
+ * every fragment, the other at most once per draw.  The second half is
+ * compiled into a small instruction list of its own and re-run only when a
+ * slot it reads has changed value - for a uniform that is once per draw, for a
+ * varying it is every fragment and the split simply costs what it cost before.
+ * Nothing is approximated here, only cached; if the guess about which half is
+ * stable turns out wrong the check fails on every fragment and the arithmetic
+ * is exactly the arithmetic of the unsplit form. */
+struct IrOff
+{
+    IrProg *sub = nullptr;
+    int root = 0;
+    int nslots = 0;
+    int slots[4] = {0, 0, 0, 0};
+    bool valid = false;
+    float last[4][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
+    float val = 0.0f;
+};
+
+static std::vector<IrOff> g_ir_offs;
+static float g_ir_offregs[16][4];
+static bool g_ir_no_off = false;   /* set while compiling an offset list itself */
+static bool ir_off_fetch(int idx, RunCtx &c, float *out);
+
+/* Walks an expression for the two properties the split heuristic needs. */
+static void ir_expr_scan(const ExprPtr &e, int depth, bool *has_id, bool *has_num)
+{
+    if(!e || depth > 6) return;
+    if(e->kind == Expr::Ident) { *has_id = true; return; }
+    if(e->kind == Expr::Number) { *has_num = true; return; }
+    for(size_t i = 0; i < e->args.size(); ++i)
+        ir_expr_scan(e->args[i], depth + 1, has_id, has_num);
+}
+
+/* The offset list runs on its own register file, so it must be small and must
+ * not fetch textures. */
+static bool ir_off_simple(const IrProg &sub)
+{
+    if(sub.nreg > 16 || sub.code.size() > 24) return false;
+    for(size_t i = 0; i < sub.code.size(); ++i)
+    {
+        const int op = sub.code[i].op;
+        if(op == IR_TEX2D || op == IR_TEXCUBE || op == IR_TEXW || op == IR_TEXOFF2) return false;
+    }
+    return true;
+}
+
+static int ir_add_off(const IrProg &sub, int root)
+{
+    if((int) g_ir_offs.size() >= 128) return -1;
+    IrOff o;
+    o.root = root;
+    for(size_t i = 0; i < sub.code.size(); ++i)
+    {
+        if(sub.code[i].op != IR_LOAD) continue;
+        const int sl = (int) sub.code[i].k[0];
+        bool dup = false;
+        for(int j = 0; j < o.nslots; ++j) if(o.slots[j] == sl) dup = true;
+        if(!dup)
+        {
+            if(o.nslots >= 4) return -1;
+            o.slots[o.nslots++] = sl;
+        }
+    }
+    o.sub = new IrProg(sub);
+    g_ir_offs.push_back(o);
+    return (int) g_ir_offs.size() - 1;
+}
+
+/* Which half of one coordinate channel stays in the main instruction list: the
+ * other half is the one that can be cached per draw. */
+static const ExprPtr *ir_uv_base(const ExprPtr &ch, int *sign)
+{
+    *sign = 1;
+    if(!ch || ch->kind != Expr::Binary || ch->args.size() != 2) return nullptr;
+    if(ch->bin == GB_SUB) { *sign = -1; return &ch->args[0]; }
+    if(ch->bin != GB_ADD) return nullptr;
+    bool idA = false, numA = false, idB = false, numB = false;
+    ir_expr_scan(ch->args[0], 0, &idA, &numA);
+    ir_expr_scan(ch->args[1], 0, &idB, &numB);
+    /* A constant-scaled term is the usual shape of a per-draw offset. */
+    return (numA && !numB) ? &ch->args[1] : &ch->args[0];
+}
+
+/* Single-component swizzle of an identifier, e.g. v_texCoord.x. */
+static bool ir_uv_field(const ExprPtr &e, int *slot, int *idx)
+{
+    *slot = -1;
+    *idx = -1;
+    if(!e || e->kind != Expr::Field || e->args.size() != 1 || !e->args[0]) return false;
+    if(e->args[0]->kind != Expr::Ident) return false;
+    if(e->swz[0] < 0 || e->swz[1] >= 0) return false;
+    *slot = e->args[0]->slot;
+    *idx = e->swz[0];
+    return *slot >= 0;
+}
+
+/* Compiles the non-base half of a channel into an offset entry. */
+static bool ir_uv_offidx(const ExprPtr &ch, const ExprPtr &base, int sign,
+                         RunCtx &c, int *off_idx)
+{
+    *off_idx = -1;
+    const ExprPtr &offs = (&ch->args[0] == &base) ? ch->args[1] : ch->args[0];
+    IrProg sub;
+    const bool saved = g_ir_no_off;
+    g_ir_no_off = true;
+    int orr = 0, ol = 0;
+    const bool ok = ir_compile(offs, c, sub, &orr, &ol);
+    g_ir_no_off = saved;
+    if(!ok || ol != 1) return false;
+    if(sign < 0)
+    {
+        const int nr = ir_new_reg(sub);
+        if(nr < 0) return false;
+        ir_push(sub, IR_NEG, nr, orr, 0, 0, 1, 0, 0);
+        orr = nr;
+    }
+    if(!ir_off_simple(sub)) return false;
+    *off_idx = ir_add_off(sub, orr);
+    return *off_idx >= 0;
+}
+
+/* Base vec2 of a fetch whose coordinate is (base + per-draw offset). */
+static bool ir_compile_uvoff(const ExprPtr &uv, RunCtx &c, IrProg &pr,
+                             int *out_reg, int *off_x, int *off_y)
+{
+    if(!uv || uv->kind != Expr::Call || uv->builtin != GLB_vec2) return false;
+    if(uv->args.size() != 2 || !uv->args[0] || !uv->args[1]) return false;
+    int s0 = 1, s1 = 1, ox = -1, oy = -1;
+    const ExprPtr *b0 = ir_uv_base(uv->args[0], &s0);
+    const ExprPtr *b1 = ir_uv_base(uv->args[1], &s1);
+    if(!b0 || !b1) return false;
+    if(!ir_uv_offidx(uv->args[0], *b0, s0, c, &ox)) return false;
+    if(!ir_uv_offidx(uv->args[1], *b1, s1, c, &oy)) return false;
+    if(ox < 0 && oy < 0) return false;
+    /* vec2(v.x + dx, v.y + dy) needs neither a swizzle nor a constructor per
+     * fragment: the whole varying is already in a slot as a vec2. */
+    int breg = -1;
+    int fsx = -1, fsi = -1, fsy = -1, fji = -1;
+    if(ir_uv_field(*b0, &fsx, &fsi) && ir_uv_field(*b1, &fsy, &fji) &&
+       fsx >= 0 && fsx == fsy && fsi == 0 && fji == 1)
+    {
+        int r = 0, l = 0;
+        if(ir_compile((*b0)->args[0], c, pr, &r, &l) && l == 2) breg = r;
+    }
+    if(breg < 0)
+    {
+        int r0 = 0, l0 = 0, r1 = 0, l1 = 0;
+        if(!ir_compile(*b0, c, pr, &r0, &l0) || l0 != 1) return false;
+        if(!ir_compile(*b1, c, pr, &r1, &l1) || l1 != 1) return false;
+        const int dst = ir_new_reg(pr);
+        if(dst < 0) return false;
+        ir_push(pr, IR_CTOR, dst, r0, r1, -1, 1, 1, 0);
+        IrInst &ci = pr.code.back();
+        ci.k[0] = -1.0f;
+        ci.k[1] = -1.0f;
+        ci.k[2] = 2.0f;
+        ci.k[3] = 0.0f;
+        breg = dst;
+    }
+    *out_reg = breg;
+    *off_x = ox;
+    *off_y = oy;
+    return true;
+}
 static bool ir_compile_call(const ExprPtr &e, RunCtx &c, IrProg &pr,
                             int *out_reg, int *out_lanes)
 {
@@ -189,9 +356,30 @@ static bool ir_compile_call(const ExprPtr &e, RunCtx &c, IrProg &pr,
         if(e->args.size() < 2) return false;
         const ExprPtr &samp = e->args[0];
         if(!samp || samp->kind != Expr::Ident || samp->slot < 0) return false;
+        const bool cube = (bid == GLB_textureCube);
+        /* A 2D fetch whose coordinate splits into a per-fragment part plus a
+         * per-draw offset needs no per-fragment arithmetic for the offset at
+         * all: base stays in one register, the offset is recomputed once. */
+        if(!cube && !g_ir_no_off)
+        {
+            int br = 0, ox = -1, oy = -1;
+            if(ir_compile_uvoff(e->args[1], c, pr, &br, &ox, &oy))
+            {
+                const int dst = ir_new_reg(pr);
+                if(dst < 0) return false;
+                ir_push(pr, IR_TEXOFF2, dst, br, -1, 0, 2, 0, 0);
+                IrInst &ti = pr.code.back();
+                ti.k[0] = (float) ox;
+                ti.k[1] = 0.0f;
+                ti.k[2] = (float) samp->slot;
+                ti.k[3] = (float) oy;
+                *out_reg = dst;
+                *out_lanes = 4;
+                return true;
+            }
+        }
         int uvreg = 0, uvl = 0;
         if(!ir_arg(e, 1, c, pr, &uvreg, &uvl)) return false;
-        const bool cube = (bid == GLB_textureCube);
         if(uvl != (cube ? 3 : 2)) return false;
         const int dst = ir_new_reg(pr);
         if(dst < 0) return false;
@@ -590,6 +778,15 @@ static bool ir_compile(const ExprPtr &e, RunCtx &c, IrProg &pr, int *out_reg, in
                             *out_lanes = 4;
                             return true;
                         }
+                        if(last.op == IR_TEXOFF2 && last.dst == r)
+                        {
+                            /* Same idea for the offset form: the weight rides
+                             * along in the fetch instead of a MULK. */
+                            last.k[1] = k;
+                            *out_reg = r;
+                            *out_lanes = 4;
+                            return true;
+                        }
                     }
                     const int dst = ir_new_reg(pr);
                     if(dst < 0) return false;
@@ -874,6 +1071,23 @@ static bool ir_exec(const IrProg &pr, RunCtx &c, float (*__restrict regs)[4])
                 for(int j = 0; j < 4; ++j) d[j] = rgba[j];
                 break;
             }
+            case IR_TEXOFF2:
+            {
+                const int slot = (int) in.k[2];
+                if(!c.slots || slot < 0 || slot >= (int) c.slots->size()) IRFAIL();
+                if(!c.sample) IRFAIL();
+                const int unit = (int) (*c.slots)[(size_t) slot].f[0];
+                float ox = 0.0f, oy = 0.0f;
+                if(!ir_off_fetch((int) in.k[0], c, &ox)) IRFAIL();
+                if(!ir_off_fetch((int) in.k[3], c, &oy)) IRFAIL();
+                const float *uv = regs[in.a];
+                float rgba[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                c.sample(c.sample_user, unit, uv[0] + ox, uv[1] + oy, rgba);
+                const float w = in.k[1];
+                if(w != 0.0f) { for(int j = 0; j < 4; ++j) d[j] = rgba[j] * w; break; }
+                for(int j = 0; j < 4; ++j) d[j] = rgba[j];
+                break;
+            }
             case IR_REFLECT:
             {
                 const float *iv = regs[in.a], *nv = regs[in.b];
@@ -1072,6 +1286,40 @@ static bool ir_exec(const IrProg &pr, RunCtx &c, float (*__restrict regs)[4])
 /* Local slots are not yet written when the body is compiled for the first
  * fragment, so their type cannot be read from the slot; the declaration is the
  * source of truth and it is recorded in `locals` as the body is walked. */
+
+/* Re-runs the offset list only when one of the slots it reads has changed
+ * value, so a uniform-driven offset costs one comparison per fragment and a
+ * per-fragment one costs exactly what the unsplit expression cost. */
+static bool ir_off_fetch(int idx, RunCtx &c, float *out)
+{
+    if(idx < 0) { *out = 0.0f; return true; }
+    if(idx >= (int) g_ir_offs.size()) return false;
+    IrOff &o = g_ir_offs[(size_t) idx];
+    bool stale = !o.valid;
+    for(int s = 0; !stale && s < o.nslots; ++s)
+    {
+        const int sl = o.slots[s];
+        if(!c.slots || sl < 0 || sl >= (int) c.slots->size()) return false;
+        const float *f = (*c.slots)[(size_t) sl].f;
+        if(f[0] != o.last[s][0] || f[1] != o.last[s][1] ||
+           f[2] != o.last[s][2] || f[3] != o.last[s][3]) stale = true;
+    }
+    if(stale)
+    {
+        if(!ir_exec(*o.sub, c, g_ir_offregs)) return false;
+        o.val = g_ir_offregs[o.root][0];
+        for(int s = 0; s < o.nslots; ++s)
+        {
+            const int sl = o.slots[s];
+            if(!c.slots || sl < 0 || sl >= (int) c.slots->size()) return false;
+            const float *f = (*c.slots)[(size_t) sl].f;
+            for(int j = 0; j < 4; ++j) o.last[s][j] = f[j];
+        }
+        o.valid = true;
+    }
+    *out = o.val;
+    return true;
+}
 
 static int ir_slot_lanes(int slot, RunCtx &c, const IrLocals &locals)
 {

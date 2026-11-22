@@ -125,6 +125,17 @@ fishtank 是 `draw≈85ms / resolve≈1.2ms / vs≈1.4ms`——铺满几乎不�
 再叠一层编译期窥孔（常量乘法直接进指令 `IR_MULK`、带权采样合成一条 `IR_TEXW`）后
 `blur4` 685 → 422ns，`blur9` 1269ns。
 
+### 每 draw 的纹理坐标偏移（`IR_TEXOFF2`）
+
+模糊的每个 tap 都是 `texture2D(s, vec2(v_texCoord.x - k*blurSize.x, ...))`：一半随片元变，
+另一半每 draw 才变一次。后半段单独编译成一小段指令，只有在它读的 slot **取值变化**时才重算，
+于是 uniform 驱动的偏移每片元只付一次比较；万一被拆出来的那半其实是随片元变的，比较每片元
+都会失败，退回的代价就是原本那段算式的代价——这里没有近似，只有缓存。
+
+同一份基准：`blur9` 双线性 1269 → 570ns，`blur4` 422 → 293ns（每 tap 141 → 63ns）。
+720p 固定档位 4 的 `field`：IR 关 157ms，IR 开 112 → **100ms**（单次测量 93～107ms）。
+`blob`、`dynamic-cubemap` 这类不带偏移的 shader 不受影响。
+
 720p 页面（IR 关 → 开，固定档位 4 消除控制器抖动）：`field` 159 → 112ms，
 `blob` 140 → 105ms，`dynamic-cubemap` 168 → 137ms，`fishtank` 108 → 95ms。
 
