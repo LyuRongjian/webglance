@@ -167,6 +167,8 @@ struct Expr
     void *fn = nullptr;  /* resolved user function for Call nodes */
     int builtin = -1;    /* GlslBuiltin id when this Call names a builtin */
     int array_slot = -1; /* index into RunCtx::arrays when this names a uniform array */
+    int bin = -1;        /* GlslBinOp id for Binary nodes, resolved at link time */
+    int un = -1;         /* GlslUnOp id for Unary nodes, resolved at link time */
 };
 
 struct Stmt;
@@ -910,7 +912,9 @@ static bool type_is_vector(VType t)
 struct Value
 {
     VType type = VType::Float;
-    float f[16] = {0};
+    /* Deliberately not zero-initialised: every producer writes the lanes its type
+       covers, and the 64-byte memset used to dominate the per-node cost. */
+    float f[16];
 };
 
 /* Light view over the argument arena: existing builtin code can keep using
@@ -1607,6 +1611,39 @@ static int builtin_id_of(const std::string &name)
     return it == tbl.end() ? GLB_unknown : it->second;
 }
 
+/* Operator ids: the interpreter used to compare operator strings on every binary
+   and unary node, which cost more than the arithmetic itself. They are resolved
+   once at link time and the hot path switches on an int. */
+enum GlslBinOp
+{
+    GB_ADD = 0, GB_SUB, GB_MUL, GB_DIV, GB_MOD,
+    GB_LT, GB_LE, GB_GT, GB_GE, GB_EQ, GB_NE, GB_AND, GB_OR
+};
+
+enum GlslUnOp
+{
+    GBU_NOT = 0, GBU_POS, GBU_NEG, GBU_PREINC, GBU_PREDEC, GBU_POSTINC, GBU_POSTDEC
+};
+
+static int bin_op_of(const std::string &s)
+{
+    static const char *names[] = { "+", "-", "*", "/", "%", "<", "<=", ">", ">=", "==", "!=", "&&", "||" };
+    for(int i = 0; i < 13; ++i) if(s == names[i]) return i;
+    return -1;
+}
+
+static int un_op_of(const std::string &s)
+{
+    if(s == "!") return GBU_NOT;
+    if(s == "+") return GBU_POS;
+    if(s == "-") return GBU_NEG;
+    if(s == "pre++") return GBU_PREINC;
+    if(s == "pre--") return GBU_PREDEC;
+    if(s == "post++") return GBU_POSTINC;
+    if(s == "post--") return GBU_POSTDEC;
+    return -1;
+}
+
 struct SlotBinder
 {
     StageInfo *st = nullptr;
@@ -1644,6 +1681,8 @@ struct SlotBinder
             }
             if (!e->fn) e->builtin = builtin_id_of(e->text);
         }
+        else if (e->kind == Expr::Binary) e->bin = bin_op_of(e->text);
+        else if (e->kind == Expr::Unary) e->un = un_op_of(e->text);
         for (const ExprPtr &a : e->args) bind_expr(a);
     }
 
@@ -2243,6 +2282,96 @@ static Value eval_binary(const std::string &op, const Value &a, const Value &b, 
 }
 
 
+/* Same semantics as eval_binary, but the operator arrives as an id so the common
+   arithmetic paths skip the chain of string comparisons on every node. */
+static Value eval_binary_fast(int op, const Value &a, const Value &b, RunCtx &c, int line,
+                              const std::string &text)
+{
+    if(type_is_matrix(a.type) || type_is_matrix(b.type)) return eval_binary(text, a, b, c, line);
+    if(op == GB_EQ || op == GB_NE) return eval_binary(text, a, b, c, line);
+    if(op >= GB_LT && op <= GB_GE)
+    {
+        float x = 0, y = 0;
+        if(!to_float(a, &x) || !to_float(b, &y)) return eval_binary(text, a, b, c, line);
+        if(op == GB_LT) return make_bool(x < y);
+        if(op == GB_LE) return make_bool(x <= y);
+        if(op == GB_GT) return make_bool(x > y);
+        return make_bool(x >= y);
+    }
+    if(type_is_vector(a.type) || type_is_vector(b.type))
+    {
+        const int na = type_components(a.type);
+        const int nb = type_components(b.type);
+        if(na != 1 && nb != 1 && na != nb) return eval_binary(text, a, b, c, line);
+        const int n = na > nb ? na : nb;
+        Value out = make_vec(n);
+        if(na == nb)
+        {
+            switch(op)
+            {
+                case GB_ADD: for(int i = 0; i < n; ++i) out.f[i] = a.f[i] + b.f[i]; return out;
+                case GB_SUB: for(int i = 0; i < n; ++i) out.f[i] = a.f[i] - b.f[i]; return out;
+                case GB_MUL: for(int i = 0; i < n; ++i) out.f[i] = a.f[i] * b.f[i]; return out;
+                case GB_DIV:
+                    for(int i = 0; i < n; ++i)
+                    {
+                        const float y = b.f[i];
+                        out.f[i] = (y == 0.0f) ? 0.0f : a.f[i] / y;
+                    }
+                    return out;
+                case GB_MOD:
+                    for(int i = 0; i < n; ++i) out.f[i] = std::fmod(a.f[i], b.f[i]);
+                    return out;
+                default: return eval_binary(text, a, b, c, line);
+            }
+        }
+        if(na == 1)
+        {
+            const float x = a.f[0];
+            switch(op)
+            {
+                case GB_ADD: for(int i = 0; i < n; ++i) out.f[i] = x + b.f[i]; return out;
+                case GB_SUB: for(int i = 0; i < n; ++i) out.f[i] = x - b.f[i]; return out;
+                case GB_MUL: for(int i = 0; i < n; ++i) out.f[i] = x * b.f[i]; return out;
+                case GB_DIV:
+                    for(int i = 0; i < n; ++i)
+                    {
+                        const float y = b.f[i];
+                        out.f[i] = (y == 0.0f) ? 0.0f : x / y;
+                    }
+                    return out;
+                case GB_MOD:
+                    for(int i = 0; i < n; ++i) out.f[i] = std::fmod(x, b.f[i]);
+                    return out;
+                default: return eval_binary(text, a, b, c, line);
+            }
+        }
+        const float y = b.f[0];
+        switch(op)
+        {
+            case GB_ADD: for(int i = 0; i < n; ++i) out.f[i] = a.f[i] + y; return out;
+            case GB_SUB: for(int i = 0; i < n; ++i) out.f[i] = a.f[i] - y; return out;
+            case GB_MUL: for(int i = 0; i < n; ++i) out.f[i] = a.f[i] * y; return out;
+            case GB_DIV:
+                for(int i = 0; i < n; ++i) out.f[i] = (y == 0.0f) ? 0.0f : a.f[i] / y;
+                return out;
+            case GB_MOD:
+                for(int i = 0; i < n; ++i) out.f[i] = std::fmod(a.f[i], y);
+                return out;
+            default: return eval_binary(text, a, b, c, line);
+        }
+    }
+    const float x = a.f[0], y = b.f[0];
+    switch(op)
+    {
+        case GB_ADD: return make_float(x + y);
+        case GB_SUB: return make_float(x - y);
+        case GB_MUL: return make_float(x * y);
+        case GB_DIV: return make_float(y == 0.0f ? 0.0f : x / y);
+        case GB_MOD: return make_float(std::fmod(x, y));
+        default: return eval_binary(text, a, b, c, line);
+    }
+}
 struct ArgPop
 {
     RunCtx &c;
@@ -2322,7 +2451,9 @@ static Value eval_call(const ExprPtr &e, RunCtx &c)
 {
     int bid = e->builtin;
     if(e->fn) return call_user_function(*(const FunctionDef *) e->fn, e, c);
-    if(c.functions)
+    /* Builtins are already resolved to an id at link time; only unresolved call
+       names need the per-call string lookup. */
+    if(bid < 0 && c.functions)
     {
         auto fit = c.functions->find(e->text);
         if(fit != c.functions->end()) return call_user_function(fit->second, e, c);
@@ -2870,8 +3001,8 @@ static Value eval_expr(const ExprPtr &e, RunCtx &c)
         case Expr::Ident: return eval_ident(e, c);
         case Expr::Unary:
         {
-            if(e->text == "pre++" || e->text == "pre--" ||
-               e->text == "post++" || e->text == "post--")
+            const int uo = e->un;
+            if(uo == GBU_PREINC || uo == GBU_PREDEC || uo == GBU_POSTINC || uo == GBU_POSTDEC)
             {
                 Value old = eval_expr(e->args[0], c);
                 if(c.failed) return make_float(0);
@@ -2887,9 +3018,9 @@ static Value eval_expr(const ExprPtr &e, RunCtx &c)
                 return e->text.rfind("pre", 0) == 0 ? next : old;
             }
             Value a = eval_expr(e->args[0], c);
-            if(e->text == "!") return make_bool(!truthy(a));
-            if(e->text == "+") return a;
-            if(e->text == "-")
+            if(uo == GBU_NOT) return make_bool(!truthy(a));
+            if(uo == GBU_POS) return a;
+            if(uo < 0 ? (e->text == "-") : (uo == GBU_NEG))
             {
                 if(type_is_matrix(a.type) || type_is_vector(a.type))
                 {
@@ -2906,10 +3037,12 @@ static Value eval_expr(const ExprPtr &e, RunCtx &c)
         }
         case Expr::Binary:
         {
+            const int bo = e->bin;
             Value a = eval_expr(e->args[0], c);
-            if(e->text == "&&" && !truthy(a)) return make_bool(false);
-            if(e->text == "||" && truthy(a)) return make_bool(true);
+            if(bo == GB_AND && !truthy(a)) return make_bool(false);
+            if(bo == GB_OR && truthy(a)) return make_bool(true);
             Value b = eval_expr(e->args[1], c);
+            if(bo >= 0) return eval_binary_fast(bo, a, b, c, e->line, e->text);
             return eval_binary(e->text, a, b, c, e->line);
         }
         case Expr::Ternary:
