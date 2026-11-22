@@ -6054,6 +6054,20 @@ static void draw_generic_prims(const ZProgram &p, const std::vector<GLuint> &ind
     if((int) s_abuf.size() < nmax * 4) s_abuf.resize((size_t) nmax * 4);
     if((int) s_ubuf.size() < p.glsl_uni_floats + 4) s_ubuf.resize((size_t) p.glsl_uni_floats + 4);
     if((int) s_vthree.size() < 4 * nvary + 8) s_vthree.resize((size_t) 4 * nvary + 8);
+    /* Post-transform vertex cache: consecutive triangles share vertices, and the
+       attribute + uniform state is fixed for the whole draw call. */
+    enum { VC_N = 64 };
+    static size_t s_vc_key[VC_N];
+    static unsigned char s_vc_ok[VC_N];
+    static float s_vc_clip[VC_N][4];
+    static std::vector<float> s_vc_vary;
+    static int s_vc_nvary = -1;
+    if(s_vc_nvary != nvary)
+    {
+        s_vc_nvary = nvary;
+        s_vc_vary.assign((size_t) VC_N * (size_t) std::max(nvary, 1), 0.0f);
+    }
+    for(int i = 0; i < VC_N; ++i) s_vc_key[i] = (size_t) -1;
     std::fill(s_ubuf.begin(), s_ubuf.end(), 0.0f);
     std::fill(s_abuf.begin(), s_abuf.end(), 0.0f);
     for(size_t i = 0; i < p.uniforms.size() && i < p.glsl_uni_off.size(); ++i)
@@ -6298,6 +6312,20 @@ static void draw_generic(const ZProgram &p, const std::vector<GLuint> &indices, 
     if((int) s_abuf.size() < nmax * 4) s_abuf.resize((size_t) nmax * 4);
     if((int) s_ubuf.size() < p.glsl_uni_floats + 4) s_ubuf.resize((size_t) p.glsl_uni_floats + 4);
     if((int) s_vthree.size() < 4 * nvary + 8) s_vthree.resize((size_t) 4 * nvary + 8);
+    /* Post-transform vertex cache: consecutive triangles share vertices, and the
+       attribute + uniform state is fixed for the whole draw call. */
+    enum { VC_N = 64 };
+    static size_t s_vc_key[VC_N];
+    static unsigned char s_vc_ok[VC_N];
+    static float s_vc_clip[VC_N][4];
+    static std::vector<float> s_vc_vary;
+    static int s_vc_nvary = -1;
+    if(s_vc_nvary != nvary)
+    {
+        s_vc_nvary = nvary;
+        s_vc_vary.assign((size_t) VC_N * (size_t) std::max(nvary, 1), 0.0f);
+    }
+    for(int i = 0; i < VC_N; ++i) s_vc_key[i] = (size_t) -1;
     std::fill(s_ubuf.begin(), s_ubuf.end(), 0.0f);
     std::fill(s_abuf.begin(), s_abuf.end(), 0.0f);
 
@@ -6356,6 +6384,16 @@ static void draw_generic(const ZProgram &p, const std::vector<GLuint> &indices, 
         for(int v = 0; v < 3; ++v)
         {
             int vi = (int) indices[k + v];
+            const int vc = vi & (VC_N - 1);
+            float *dst_vary = &s_vthree[(size_t) v * (size_t) nvary];
+            if(s_vc_key[vc] == (size_t) vi)
+            {
+                if(!s_vc_ok[vc]) continue;
+                for(int j = 0; j < 4; ++j) clip[v][j] = s_vc_clip[vc][j];
+                const float *src_vary = &s_vc_vary[(size_t) vc * (size_t) std::max(nvary, 1)];
+                for(int c = 0; c < nvary; ++c) dst_vary[c] = src_vary[c];
+                continue;
+            }
             for(const ZActiveAttrib &a : p.attribs)
             {
                 if(a.location < 0 || a.location + 1 > nmax) continue;
@@ -6364,8 +6402,11 @@ static void draw_generic(const ZProgram &p, const std::vector<GLuint> &indices, 
                 for(int j = 0; j < 4; ++j) s_abuf[a.location * 4 + j] = tmp[j];
             }
             float pos[4] = {0, 0, 0, 1};
-            if(!mini_ele::glsl_run_vertex(g, s_abuf.data(), s_ubuf.data(),
-                                          &s_vthree[(size_t) v * nvary], pos))
+            const bool vsok = mini_ele::glsl_run_vertex(g, s_abuf.data(), s_ubuf.data(),
+                                                        dst_vary, pos) != 0;
+            s_vc_key[vc] = (size_t) vi;
+            s_vc_ok[vc] = vsok ? 1 : 0;
+            if(!vsok)
             {
                 if(generic_dbg() && failures < 4)
                 {
@@ -6375,6 +6416,9 @@ static void draw_generic(const ZProgram &p, const std::vector<GLuint> &indices, 
                 }
                 continue;
             }
+            for(int j = 0; j < 4; ++j) s_vc_clip[vc][j] = pos[j];
+            float *store_vary = &s_vc_vary[(size_t) vc * (size_t) std::max(nvary, 1)];
+            for(int c = 0; c < nvary; ++c) store_vary[c] = dst_vary[c];
             for(int j = 0; j < 4; ++j) clip[v][j] = pos[j];
         }
         if(failures) continue;
