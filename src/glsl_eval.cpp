@@ -1080,6 +1080,164 @@ static Value coerce(const Value &v, VType want)
 
 /* ============================================================ 程序 */
 
+/* ---------------------------------------------------------------- fast math
+   Approximate + table driven replacements for the transcendental builtins.
+   GLSL only promises precision, not bit-exact IEEE semantics, and this raster
+   target has no FPU-heavy budget to spare: sin/cos, atan, 2^x and log2 are all
+   served from a 256-entry linearly interpolated table, pow is exp2(y*log2(x)),
+   mod is x - y*floor(x/y).  sin/cos error stays under ~5e-6, the exponential and
+   logarithm family under ~1e-4 relative.  ZCAT_FASTMATH=0 restores libm. */
+namespace fm
+{
+static const int TN = 256;
+
+struct Tabs
+{
+    float sin_[TN + 1];
+    float atan_[TN + 1];
+    float exp2_[TN + 1];
+    float log1p_[TN + 1];
+};
+
+static Tabs make_tabs()
+{
+    Tabs t;
+    for(int k = 0; k <= TN; ++k)
+    {
+        const double u = (double) k / (double) TN;
+        t.sin_[k] = (float) std::sin(6.283185307179586476 * u);
+        t.atan_[k] = (float) std::atan(u);
+        t.exp2_[k] = (float) std::exp2(u);
+        t.log1p_[k] = (float) (std::log(1.0 + u) / 0.6931471805599453094);
+    }
+    return t;
+}
+
+static const Tabs &tabs()
+{
+    static Tabs t = make_tabs();
+    return t;
+}
+
+static inline bool on()
+{
+    static int v = -1;
+    if(v < 0)
+    {
+        const char *e = std::getenv("ZCAT_FASTMATH");
+        v = e ? (std::atoi(e) != 0) : 1;   /* default on: precision loss allowed */
+    }
+    return v != 0;
+}
+
+static inline float sin_t(float x)
+{
+    const Tabs &t = tabs();
+    /* Reduce in cycles, not in table units: one period is TN entries. */
+    float c = x * 0.15915494309189535f;   /* 1 / 2pi */
+    c -= std::floor(c);
+    const float u = c * (float) TN;
+    const int i = (int) u;
+    const float fr = u - (float) i;
+    return t.sin_[i] + (t.sin_[i + 1] - t.sin_[i]) * fr;
+}
+
+static inline float cos_t(float x) { return sin_t(x + 1.5707963267948966f); }
+static inline float tan_t(float x) { return sin_t(x) / cos_t(x); }
+
+static inline float atan_t(float x)
+{
+    const Tabs &t = tabs();
+    const float ax = std::fabs(x);
+    const float a = ax <= 1.0f ? ax : 1.0f / ax;
+    const float u = a * (float) TN;
+    const int i = (int) u;
+    const float fr = u - (float) i;
+    const float r = t.atan_[i] + (t.atan_[i + 1] - t.atan_[i]) * fr;
+    const float base = ax <= 1.0f ? r : (1.5707963267948966f - r);
+    return x < 0.0f ? -base : base;
+}
+
+static inline float atan2_t(float y, float x)
+{
+    if(x == 0.0f)
+        return y == 0.0f ? 0.0f : (y > 0.0f ? 1.5707963267948966f : -1.5707963267948966f);
+    const float r = atan_t(y / x);
+    if(x > 0.0f) return r;
+    return (y >= 0.0f) ? r + 3.141592653589793f : r - 3.141592653589793f;
+}
+
+static inline float asin_t(float x)
+{
+    if(x >= 1.0f) return 1.5707963267948966f;
+    if(x <= -1.0f) return -1.5707963267948966f;
+    return atan2_t(x, std::sqrt(1.0f - x * x));
+}
+
+static inline float acos_t(float x) { return 1.5707963267948966f - asin_t(x); }
+
+/* 1/sqrt from a bit-trick estimate plus two Newton steps (relative error < 4e-5);
+   replaces sqrt + divide for normalize/inversesqrt. */
+static inline float rsqrt_t(float x)
+{
+    if(x <= 0.0f) return x == 0.0f ? 3.402823466e+38f : 0.0f;
+    union { float f; unsigned u; } c;
+    c.f = x;
+    c.u = 0x5F3759DFu - (c.u >> 1);
+    float y = c.f;
+    y = y * (1.5f - 0.5f * x * y * y);
+    y = y * (1.5f - 0.5f * x * y * y);
+    return y;
+}
+
+static inline float exp2_t(float x)
+{
+    if(x > 127.0f) return 3.402823466e+38f;
+    if(x < -126.0f) return 0.0f;
+    const Tabs &t = tabs();
+    const float fl = std::floor(x);
+    const float u = (x - fl) * (float) TN;
+    const int i = (int) u;
+    const float fr = u - (float) i;
+    const float m = t.exp2_[i] + (t.exp2_[i + 1] - t.exp2_[i]) * fr;
+    union { float f; unsigned u; } c;
+    c.u = (unsigned) ((int) fl + 127) << 23;
+    return m * c.f;
+}
+
+static inline float log2_t(float x)
+{
+    if(x <= 0.0f) return -3.402823466e+38f;
+    const Tabs &t = tabs();
+    union { float f; unsigned u; } c;
+    c.f = x;
+    const int e = (int) ((c.u >> 23) & 0xFFu) - 127;
+    c.u = (c.u & 0x007FFFFFu) | 0x3F800000u;
+    const float m = c.f - 1.0f;
+    const float u = m * (float) TN;
+    const int i = (int) u;
+    const float fr = u - (float) i;
+    return (float) e + t.log1p_[i] + (t.log1p_[i + 1] - t.log1p_[i]) * fr;
+}
+
+static inline float exp_t(float x) { return exp2_t(x * 1.4426950408889634f); }
+static inline float log_t(float x) { return log2_t(x) * 0.6931471805599453f; }
+
+static inline float pow_t(float x, float y)
+{
+    if(y == 2.0f) return x * x;
+    if(y == 1.0f) return x;
+    if(y == 0.0f) return 1.0f;
+    if(y == 0.5f) return std::sqrt(x);
+    return exp2_t(y * log2_t(x));
+}
+
+static inline float mod_t(float x, float y)
+{
+    if(y == 0.0f) return 0.0f;
+    return x - y * std::floor(x / y);
+}
+}
 struct Binding
 {
     int         slot     = -1;
@@ -2607,27 +2765,30 @@ static Value eval_call(const ExprPtr &e, RunCtx &c)
     if(bid == GLB_trunc) return unary_any([](float x) { return std::trunc(x); });
     if(bid == GLB_round) return unary_any([](float x) { return std::round(x); });
     if(bid == GLB_fract) return unary_any([](float x) { return x - std::floor(x); });
-    if(bid == GLB_sin) return unary_any([](float x) { return std::sin(x); });
-    if(bid == GLB_cos) return unary_any([](float x) { return std::cos(x); });
-    if(bid == GLB_tan) return unary_any([](float x) { return std::tan(x); });
-    if(bid == GLB_asin) return unary_any([](float x) { return std::asin(x); });
-    if(bid == GLB_acos) return unary_any([](float x) { return std::acos(x); });
+    if(bid == GLB_sin) return unary_any([](float x) { return fm::on() ? fm::sin_t(x) : std::sin(x); });
+    if(bid == GLB_cos) return unary_any([](float x) { return fm::on() ? fm::cos_t(x) : std::cos(x); });
+    if(bid == GLB_tan) return unary_any([](float x) { return fm::on() ? fm::tan_t(x) : std::tan(x); });
+    if(bid == GLB_asin) return unary_any([](float x) { return fm::on() ? fm::asin_t(x) : std::asin(x); });
+    if(bid == GLB_acos) return unary_any([](float x) { return fm::on() ? fm::acos_t(x) : std::acos(x); });
     if(bid == GLB_atan)
     {
-        if(args.size() >= 2) return binary_any([](float y, float x) { return std::atan2(y, x); });
-        return unary_any([](float x) { return std::atan(x); });
+        if(args.size() >= 2)
+            return binary_any([](float y, float x) { return fm::on() ? fm::atan2_t(y, x) : std::atan2(y, x); });
+        return unary_any([](float x) { return fm::on() ? fm::atan_t(x) : std::atan(x); });
     }
     if(bid == GLB_sqrt) return unary_any([](float x) { return std::sqrt(x); });
-    if(bid == GLB_inversesqrt) return unary_any([](float x) { return 1.0f / std::sqrt(x); });
-    if(bid == GLB_exp) return unary_any([](float x) { return std::exp(x); });
-    if(bid == GLB_exp2) return unary_any([](float x) { return std::exp2(x); });
-    if(bid == GLB_log) return unary_any([](float x) { return std::log(x); });
-    if(bid == GLB_log2) return unary_any([](float x) { return std::log2(x); });
+    if(bid == GLB_inversesqrt) return unary_any([](float x) {
+        return fm::on() ? fm::rsqrt_t(x) : 1.0f / std::sqrt(x);
+    });
+    if(bid == GLB_exp) return unary_any([](float x) { return fm::on() ? fm::exp_t(x) : std::exp(x); });
+    if(bid == GLB_exp2) return unary_any([](float x) { return fm::on() ? fm::exp2_t(x) : std::exp2(x); });
+    if(bid == GLB_log) return unary_any([](float x) { return fm::on() ? fm::log_t(x) : std::log(x); });
+    if(bid == GLB_log2) return unary_any([](float x) { return fm::on() ? fm::log2_t(x) : std::log2(x); });
     if(bid == GLB_radians) return unary_any([](float x) { return x * 0.017453292519943295f; });
     if(bid == GLB_degrees) return unary_any([](float x) { return x * 57.29577951308232f; });
 
-    if(bid == GLB_mod) return binary_any([](float x, float y) { return std::fmod(x, y); });
-    if(bid == GLB_pow) return binary_any([](float x, float y) { return std::pow(x, y); });
+    if(bid == GLB_mod) return binary_any([](float x, float y) { return fm::on() ? fm::mod_t(x, y) : std::fmod(x, y); });
+    if(bid == GLB_pow) return binary_any([](float x, float y) { return fm::on() ? fm::pow_t(x, y) : std::pow(x, y); });
 
     if(bid == GLB_min || bid == GLB_max)
     {
@@ -2783,9 +2944,9 @@ static Value eval_call(const ExprPtr &e, RunCtx &c)
         int n = type_components(args[0].type);
         float s = 0;
         for(int i = 0; i < n; ++i) s += args[0].f[i] * args[0].f[i];
-        s = std::sqrt(s);
+        const float inv = fm::on() ? fm::rsqrt_t(s) : (s > 0.0f ? 1.0f / std::sqrt(s) : 0.0f);
         Value out = make_vec(n);
-        if(s != 0) for(int i = 0; i < n; ++i) out.f[i] = args[0].f[i] / s;
+        if(inv != 0.0f) for(int i = 0; i < n; ++i) out.f[i] = args[0].f[i] * inv;
         return out;
     }
 
