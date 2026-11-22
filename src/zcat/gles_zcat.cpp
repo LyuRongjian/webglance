@@ -858,14 +858,25 @@ static bool rscale_target(const Target &t)
     return rscale_factor(t) > 1 && t.pixels != nullptr;
 }
 
+static ZFramebuffer *fb_from_pixels(const uint32_t *px);
+
 /* Offscreen targets take their step ceiling from their own area: a 256x256
    shadow or cube face must not be shaded at the 720p adaptive step. */
 static int rscale_area_factor(const Target &t)
 {
+    /* A cube face is mirror-sampled: shading it coarsely shows up as blocky
+       reflections, and measurements on dynamic-cubemap put the sweet spot at 2
+       (step 1 costs 240ms, step 2 costs 137ms, step 3 costs 160ms). */
+    if(t.pixels && t.pixels != g_ctx.default_fb.pixels.data())
+    {
+        if(ZFramebuffer *f = fb_from_pixels(t.pixels))
+            if(f->texture_face >= 0) return 2;
+    }
     const double px = (double) t.width * (double) t.height;
-    if(px >= 1200000.0) return 4;
-    if(px >= 300000.0) return 3;
-    if(px >= 40000.0) return 2;
+    if(px >= 1000000.0) return 5;
+    if(px >= 250000.0) return 4;
+    if(px >= 60000.0) return 3;
+    if(px >= 20000.0) return 2;
     return 1;
 }
 
@@ -879,8 +890,7 @@ static int rscale_step(const Target &t)
 
 static ZFramebuffer *fb_from_pixels(const uint32_t *px)
 {
-    if(!px) return nullptr;
-    for(auto &kv : g_ctx.framebuffers)
+    if(!px) return nullptr;    for(auto &kv : g_ctx.framebuffers)
         if(kv.second.fb.pixels.data() == px) return &kv.second;
     return nullptr;
 }
@@ -6062,6 +6072,9 @@ static bool generic_dbg()
     return v;
 }
 
+/* Last triangle's coarse-shading decision, for the debug print. */
+static int g_dbg_rs = 0, g_dbg_coarse = 0, g_dbg_box[4] = { 0, 0, 0, 0 };
+
 static int gl_type_floats(GLenum ty)
 {
     switch(ty)
@@ -6625,6 +6638,8 @@ static void draw_generic(const ZProgram &p, const std::vector<GLuint> &indices, 
         const int rs = rscale_step(t);
         const bool coarse = rs > 1 && rscale_target(t);
         if(coarse) rscale_note_coarse(t, rs);
+        g_dbg_rs = rs; g_dbg_coarse = coarse ? 1 : 0;
+        g_dbg_box[0] = minx; g_dbg_box[1] = maxx; g_dbg_box[2] = miny; g_dbg_box[3] = maxy;
         for(int py = miny; py <= maxy; ++py)
         {
             if(coarse && (py % rs)) continue;
@@ -6733,9 +6748,13 @@ static void draw_generic(const ZProgram &p, const std::vector<GLuint> &indices, 
         double ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - gt0).count();
         std::fprintf(stderr, "[zcat-generic] draw done tris=%zu frags=%ld failures=%d ms=%.1f"
-                             " fs_us=%.0f per_frag=%.0fns\n",
+                             " fs_us=%.0f per_frag=%.0fns tgt=%dx%d rs=%d auto=%d"
+                             " box=%d,%d..%d,%d coarse=%d px=%d\n",
                      indices.size() / 3, frags, failures, ms, fs_us,
-                     frags ? fs_us * 1000.0 / (double) frags : 0.0);
+                     frags ? fs_us * 1000.0 / (double) frags : 0.0,
+                     t.width, t.height, rscale_step(t), g_rs_auto,
+                     g_dbg_box[0], g_dbg_box[2], g_dbg_box[1], g_dbg_box[3],
+                     g_dbg_coarse, t.pixels ? 1 : 0);
     }
 }
 

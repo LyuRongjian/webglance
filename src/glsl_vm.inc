@@ -23,8 +23,8 @@ struct IrInst
 {
     int op;
     int dst;
-    int a, b, c;
-    int la, lb, lc;
+    int a, b, c, d;
+    int la, lb, lc, ld;
     float k[4];
 };
 
@@ -34,21 +34,31 @@ enum IrOp
     IR_NEG, IR_SWZ, IR_CTOR, IR_DOT, IR_NORM, IR_LEN,
     IR_ABS, IR_MIN, IR_MAX, IR_CLAMP, IR_MIX, IR_SQRT, IR_RSQRT,
     IR_POW, IR_SIN, IR_COS, IR_EXP2, IR_LOG2, IR_FLOOR, IR_CEIL,
-    IR_STEP, IR_SMOOTH, IR_TEX2D, IR_TEXCUBE
+    IR_STEP, IR_SMOOTH, IR_TEX2D, IR_TEXCUBE,
+    /* matrix class: dst/a carry IR_MATBIT | matrix register index */
+    IR_MATLOAD, IR_MATCTOR, IR_MATVEC, IR_VECMAT, IR_MATMAT, IR_MATCOL,
+    IR_REFRACT, IR_REFLECT, IR_CROSS, IR_DIST, IR_MOD
 };
 
-enum { IR_MAXREG = 128 };
+enum { IR_MAXREG = 128, IR_MAXMAT = 32 };
+/* Matrix operands live in a separate 16-float register file and are tagged
+ * with this bit so a vector instruction can never mistake one for a vec4. */
+enum { IR_MATBIT = 0x100, IR_MATIDX = 0xff };
 
 struct IrProg
 {
     std::vector<IrInst> code;
     int nreg = 0;
+    int nmat = 0;
     int root = -1;
-    int lanes = 1;
+    int lanes = 1;      /* >0 vector lane count, <0 matrix dimension (negated) */
 };
+
+static float g_ir_mregs[IR_MAXMAT][16];
 
 struct IrStat { long long ok = 0, miss = 0, run = 0, bail = 0; };
 static IrStat g_ir_stat;
+static void ir_report_stats();
 
 static bool ir_on()
 {
@@ -69,13 +79,20 @@ static void ir_push(IrProg &pr, int op, int dst, int a, int b, int cc,
                     int la, int lb, int lc)
 {
     IrInst in;
-    in.op = op; in.dst = dst; in.a = a; in.b = b; in.c = cc;
-    in.la = la; in.lb = lb; in.lc = lc;
+    in.op = op; in.dst = dst; in.a = a; in.b = b; in.c = cc; in.d = -1;
+    in.la = la; in.lb = lb; in.lc = lc; in.ld = 0;
     in.k[0] = in.k[1] = in.k[2] = in.k[3] = 0.0f;
     pr.code.push_back(in);
 }
 
+static int ir_new_mat(IrProg &pr)
+{
+    if(pr.nmat >= IR_MAXMAT) return -1;
+    return pr.nmat++;
+}
+
 static bool ir_compile(const ExprPtr &e, RunCtx &c, IrProg &pr, int *out_reg, int *out_lanes);
+static bool ir_compile_mat(const ExprPtr &e, RunCtx &c, IrProg &pr, int *out_reg, int *out_dim);
 
 static bool ir_arg(const ExprPtr &e, size_t i, RunCtx &c, IrProg &pr, int *reg, int *lanes)
 {
@@ -199,7 +216,7 @@ static bool ir_compile_call(const ExprPtr &e, RunCtx &c, IrProg &pr,
         return true;
     }
 
-    if(bid == GLB_min || bid == GLB_max || bid == GLB_pow)
+    if(bid == GLB_min || bid == GLB_max || bid == GLB_pow || bid == GLB_mod)
     {
         int ar = 0, al = 0, br = 0, bl = 0;
         if(!ir_arg(e, 0, c, pr, &ar, &al)) return false;
@@ -208,10 +225,57 @@ static bool ir_compile_call(const ExprPtr &e, RunCtx &c, IrProg &pr,
         if(!ir_binary_lanes(al, bl, &n) || n > 4) return false;
         const int dst = ir_new_reg(pr);
         if(dst < 0) return false;
-        ir_push(pr, bid == GLB_min ? IR_MIN : bid == GLB_max ? IR_MAX : IR_POW,
+        ir_push(pr, bid == GLB_min ? IR_MIN : bid == GLB_max ? IR_MAX :
+                bid == GLB_pow ? IR_POW : IR_MOD,
                 dst, ar, br, 0, al, bl, 0);
         *out_reg = dst;
         *out_lanes = n;
+        return true;
+    }
+
+    if(bid == GLB_reflect || bid == GLB_refract || bid == GLB_cross)
+    {
+        const int want = bid == GLB_refract ? 3 : 2;
+        if((int) e->args.size() < want) return false;
+        int ar = 0, al = 0, br = 0, bl = 0, cr = 0, cl = 0;
+        if(!ir_arg(e, 0, c, pr, &ar, &al)) return false;
+        if(!ir_arg(e, 1, c, pr, &br, &bl)) return false;
+        if(al != bl || al < 1 || al > 4) return false;
+        if(bid == GLB_cross && al != 3) return false;
+        if(bid == GLB_refract)
+        {
+            if(!ir_arg(e, 2, c, pr, &cr, &cl)) return false;
+            if(cl != 1) return false;
+        }
+        if(bid == GLB_cross)
+        {
+            const int dst = ir_new_reg(pr);
+            if(dst < 0) return false;
+            ir_push(pr, IR_CROSS, dst, ar, br, 0, al, bl, 0);
+            *out_reg = dst;
+            *out_lanes = 3;
+            return true;
+        }
+        const int dst = ir_new_reg(pr);
+        if(dst < 0) return false;
+        ir_push(pr, bid == GLB_reflect ? IR_REFLECT : IR_REFRACT, dst, ar, br, cr, al, bl, cl);
+        *out_reg = dst;
+        *out_lanes = al;
+        return true;
+    }
+
+    if(bid == GLB_distance)
+    {
+        int ar = 0, al = 0, br = 0, bl = 0;
+        if(!ir_arg(e, 0, c, pr, &ar, &al)) return false;
+        if(!ir_arg(e, 1, c, pr, &br, &bl)) return false;
+        int n = 0;
+        if(!ir_binary_lanes(al, bl, &n) || n > 4) return false;
+        const int dst = ir_new_reg(pr);
+        if(dst < 0) return false;
+        ir_push(pr, IR_DIST, dst, ar, br, 0, al, bl, 0);
+        *out_reg = dst;
+        *out_lanes = 1;
         return true;
     }
 
@@ -282,6 +346,76 @@ static bool ir_compile_call(const ExprPtr &e, RunCtx &c, IrProg &pr,
     }
 
     return false;
+}
+
+/* Matrix-class compiler.  Matrix values never enter the 4-float register file;
+ * they live in g_ir_mregs and every reference is tagged with IR_MATBIT so a
+ * vector instruction can never mistake a 4x4 for a vec4. */
+static bool ir_compile_mat(const ExprPtr &e, RunCtx &c, IrProg &pr, int *out_reg, int *out_dim)
+{
+    if(!e) return false;
+    if(e->kind == Expr::Ident)
+    {
+        if(e->slot < 0 || !c.slots) return false;
+        if(e->slot >= (int) c.slots->size()) return false;
+        const VType t = (*c.slots)[(size_t) e->slot].type;
+        if(!type_is_matrix(t)) return false;
+        const int dim = t == VType::Mat2 ? 2 : t == VType::Mat3 ? 3 : 4;
+        const int midx = ir_new_mat(pr);
+        if(midx < 0) return false;
+        ir_push(pr, IR_MATLOAD, IR_MATBIT | midx, 0, 0, 0, dim, 0, 0);
+        pr.code.back().k[0] = (float) e->slot;
+        *out_reg = IR_MATBIT | midx;
+        *out_dim = dim;
+        return true;
+    }
+    if(e->kind != Expr::Call) return false;
+    const int bid = e->builtin;
+    if(bid != GLB_mat2 && bid != GLB_mat3 && bid != GLB_mat4) return false;
+    const int dim = bid == GLB_mat2 ? 2 : bid == GLB_mat3 ? 3 : 4;
+    const int nargs = (int) e->args.size();
+    if(nargs <= 0 || nargs > 4) return false;
+    if(nargs == 1 && (e->args[0]->kind == Expr::Call || e->args[0]->kind == Expr::Ident))
+    {
+        int sr = 0, sd = 0;
+        if(ir_compile_mat(e->args[0], c, pr, &sr, &sd) && sd == dim)
+        {
+            *out_reg = sr;  /* matN(matN) is a no-op copy in eval_construct */
+            *out_dim = dim;
+            return true;
+        }
+    }
+
+    int r[4] = { -1, -1, -1, -1 }, l[4] = { 0, 0, 0, 0 };
+    int total = 0;
+    for(int i = 0; i < nargs; ++i)
+    {
+        int li = 0;
+        if(!ir_compile(e->args[(size_t) i], c, pr, &r[i], &li)) return false;
+        if(li < 1 || li > 4) return false;
+        l[i] = li;
+        total += li;
+    }
+    const int midx = ir_new_mat(pr);
+    if(midx < 0) return false;
+    if(nargs == 1 && total == 1)
+    {
+        /* matN(scalar) is the identity matrix in eval_construct. */
+        ir_push(pr, IR_MATCTOR, IR_MATBIT | midx, 0, 0, 0, 0, 0, 0);
+        pr.code.back().k[0] = (float) dim;
+        pr.code.back().k[1] = 1.0f;
+        *out_reg = IR_MATBIT | midx;
+        *out_dim = dim;
+        return true;
+    }
+    if(total < dim * dim) return false;
+    ir_push(pr, IR_MATCTOR, IR_MATBIT | midx, r[0], r[1], r[2], l[0], l[1], l[2]);
+    pr.code.back().k[0] = (float) dim;
+    pr.code.back().d = r[3];
+    pr.code.back().ld = l[3];
+    *out_reg = IR_MATBIT | midx;
+    *out_dim = dim;
+    return true;
 }
 
 static bool ir_compile(const ExprPtr &e, RunCtx &c, IrProg &pr, int *out_reg, int *out_lanes)
@@ -355,6 +489,47 @@ static bool ir_compile(const ExprPtr &e, RunCtx &c, IrProg &pr, int *out_reg, in
         case Expr::Binary:
         {
             const int bop = e->bin;
+            if(bop == GB_MUL)
+            {
+                /* Matrix products stay inside the matrix class; a matrix times a
+                 * vector produces an ordinary vecN register.  If neither operand
+                 * is a matrix the expression simply falls through to the plain
+                 * element-wise path below. */
+                int m0 = 0, d0 = 0, m1 = 0, d1 = 0, vr = 0, vl = 0;
+                if(ir_compile_mat(e->args[0], c, pr, &m0, &d0))
+                {
+                    if(ir_compile_mat(e->args[1], c, pr, &m1, &d1))
+                    {
+                        if(d0 != d1) return false;
+                        const int midx = ir_new_mat(pr);
+                        if(midx < 0) return false;
+                        ir_push(pr, IR_MATMAT, IR_MATBIT | midx, m0, m1, 0, d0, 0, 0);
+                        *out_reg = IR_MATBIT | midx;
+                        *out_lanes = -d0;
+                        return true;
+                    }
+                    if(ir_arg(e, 1, c, pr, &vr, &vl) && vl == d0)
+                    {
+                        const int dst = ir_new_reg(pr);
+                        if(dst < 0) return false;
+                        ir_push(pr, IR_MATVEC, dst, m0, vr, 0, d0, vl, 0);
+                        *out_reg = dst;
+                        *out_lanes = d0;
+                        return true;
+                    }
+                    return false;
+                }
+                if(ir_compile_mat(e->args[1], c, pr, &m1, &d1) &&
+                   ir_arg(e, 0, c, pr, &vr, &vl) && vl == d1)
+                {
+                    const int dst = ir_new_reg(pr);
+                    if(dst < 0) return false;
+                    ir_push(pr, IR_VECMAT, dst, vr, m1, 0, vl, d1, 0);
+                    *out_reg = dst;
+                    *out_lanes = d1;
+                    return true;
+                }
+            }
             if(bop != GB_ADD && bop != GB_SUB && bop != GB_MUL && bop != GB_DIV) return false;
             int ar = 0, al = 0, br = 0, bl = 0;
             if(!ir_arg(e, 0, c, pr, &ar, &al)) return false;
@@ -371,7 +546,38 @@ static bool ir_compile(const ExprPtr &e, RunCtx &c, IrProg &pr, int *out_reg, in
             return true;
         }
         case Expr::Call:
+        {
+            const int bid = e->builtin;
+            if(bid == GLB_mat2 || bid == GLB_mat3 || bid == GLB_mat4)
+            {
+                int mr = 0, md = 0;
+                if(ir_compile_mat(e, c, pr, &mr, &md))
+                {
+                    *out_reg = mr;
+                    *out_lanes = -md;
+                    return true;
+                }
+                return false;
+            }
             return ir_compile_call(e, c, pr, out_reg, out_lanes);
+        }
+        case Expr::Index:
+        {
+            /* matrix[i] is a column; the index has to be a literal. */
+            if(e->args.size() < 2 || !e->args[0] || !e->args[1]) return false;
+            int mr = 0, md = 0;
+            if(!ir_compile_mat(e->args[0], c, pr, &mr, &md)) return false;
+            if(e->args[1]->kind != Expr::Number) return false;
+            const int ci = (int) e->args[1]->number;
+            if(ci < 0 || ci >= md) return false;
+            const int dst = ir_new_reg(pr);
+            if(dst < 0) return false;
+            ir_push(pr, IR_MATCOL, dst, mr, 0, 0, md, 0, 0);
+            pr.code.back().k[0] = (float) ci;
+            *out_reg = dst;
+            *out_lanes = md;
+            return true;
+        }
         default:
             return false;
     }
@@ -379,9 +585,9 @@ static bool ir_compile(const ExprPtr &e, RunCtx &c, IrProg &pr, int *out_reg, in
 
 /* Runs a compiled expression into `regs`.  Returns false when an operand type
  * no longer matches the compiled lane count. */
-static bool ir_exec(const IrProg &pr, RunCtx &c, float (*regs)[4])
+static bool ir_exec(const IrProg &pr, RunCtx &c, float (*__restrict regs)[4])
 {
-    const IrInst *code = pr.code.data();
+    const IrInst *__restrict code = pr.code.data();
     const int n = (int) pr.code.size();
     for(int i = 0; i < n; ++i)
     {
@@ -496,7 +702,7 @@ static bool ir_exec(const IrProg &pr, RunCtx &c, float (*regs)[4])
                 }
                 break;
             }
-            case IR_MIN: case IR_MAX: case IR_POW:
+            case IR_MIN: case IR_MAX: case IR_POW: case IR_MOD:
             {
                 const float *a = regs[in.a], *b = regs[in.b];
                 const int na = in.la, nb = in.lb;
@@ -506,7 +712,8 @@ static bool ir_exec(const IrProg &pr, RunCtx &c, float (*regs)[4])
                     const float x = na == 1 ? a[0] : a[j];
                     const float y = nb == 1 ? b[0] : b[j];
                     d[j] = in.op == IR_MIN ? (x < y ? x : y) :
-                           in.op == IR_MAX ? (x > y ? x : y) : fm::pow_t(x, y);
+                           in.op == IR_MAX ? (x > y ? x : y) :
+                           in.op == IR_MOD ? fm::mod_t(x, y) : fm::pow_t(x, y);
                 }
                 break;
             }
@@ -574,6 +781,138 @@ static bool ir_exec(const IrProg &pr, RunCtx &c, float (*regs)[4])
                 for(int j = 0; j < 4; ++j) d[j] = rgba[j];
                 break;
             }
+            case IR_REFLECT:
+            {
+                const float *iv = regs[in.a], *nv = regs[in.b];
+                const int dim = in.la;
+                float dot = 0.0f;
+                for(int j = 0; j < dim; ++j) dot += iv[j] * nv[j];
+                for(int j = 0; j < dim; ++j) d[j] = iv[j] - 2.0f * dot * nv[j];
+                break;
+            }
+            case IR_REFRACT:
+            {
+                const float *iv = regs[in.a], *nv = regs[in.b];
+                const int dim = in.la;
+                const float eta = regs[in.c][0];
+                float dot = 0.0f;
+                for(int j = 0; j < dim; ++j) dot += iv[j] * nv[j];
+                const float k = 1.0f - eta * eta * (1.0f - dot * dot);
+                for(int j = 0; j < dim; ++j) d[j] = 0.0f;
+                if(k >= 0.0f)
+                {
+                    const float t = eta * dot + std::sqrt(k);
+                    for(int j = 0; j < dim; ++j) d[j] = eta * iv[j] - t * nv[j];
+                }
+                break;
+            }
+            case IR_CROSS:
+            {
+                const float *a = regs[in.a], *b = regs[in.b];
+                d[0] = a[1] * b[2] - a[2] * b[1];
+                d[1] = a[2] * b[0] - a[0] * b[2];
+                d[2] = a[0] * b[1] - a[1] * b[0];
+                break;
+            }
+            case IR_DIST:
+            {
+                const float *a = regs[in.a], *b = regs[in.b];
+                const int na = in.la, nb = in.lb;
+                const int n = na > nb ? na : nb;
+                float s = 0.0f;
+                for(int j = 0; j < n; ++j)
+                {
+                    const float x = na == 1 ? a[0] : a[j];
+                    const float y = nb == 1 ? b[0] : b[j];
+                    s += (x - y) * (x - y);
+                }
+                d[0] = std::sqrt(s);
+                break;
+            }
+            case IR_MATLOAD:
+            {
+                const int slot = (int) in.k[0];
+                if(!c.slots || slot < 0 || slot >= (int) c.slots->size()) return false;
+                const Value &v = (*c.slots)[(size_t) slot];
+                if(!type_is_matrix(v.type)) return false;
+                const int dim = v.type == VType::Mat2 ? 2 : v.type == VType::Mat3 ? 3 : 4;
+                if(dim != in.la) return false;
+                float *m = g_ir_mregs[in.dst & IR_MATIDX];
+                for(int j = 0; j < dim * dim; ++j) m[j] = v.f[j];
+                break;
+            }
+            case IR_MATCTOR:
+            {
+                const int dim = (int) in.k[0];
+                const int nn = dim * dim;
+                float *m = g_ir_mregs[in.dst & IR_MATIDX];
+                for(int j = 0; j < 16; ++j) m[j] = 0.0f;
+                if(in.k[1] != 0.0f)
+                {
+                    for(int j = 0; j < dim; ++j) m[j * dim + j] = 1.0f;
+                    break;
+                }
+                int at = 0;
+                const int src[4] = { in.a, in.b, in.c, in.d };
+                const int len[4] = { in.la, in.lb, in.lc, in.ld };
+                for(int s = 0; s < 4 && at < nn; ++s)
+                {
+                    if(src[s] < 0 || len[s] <= 0) continue;
+                    const float *a = regs[src[s]];
+                    for(int j = 0; j < len[s] && at < nn; ++j) m[at++] = a[j];
+                }
+                if(at < nn) return false;
+                break;
+            }
+            case IR_MATVEC:
+            {
+                const float *m = g_ir_mregs[in.a & IR_MATIDX];
+                const float *v = regs[in.b];
+                const int dim = in.la;
+                for(int row = 0; row < dim; ++row)
+                {
+                    float s = 0.0f;
+                    for(int col = 0; col < dim; ++col) s += m[col * dim + row] * v[col];
+                    d[row] = s;
+                }
+                break;
+            }
+            case IR_VECMAT:
+            {
+                const float *v = regs[in.a];
+                const float *m = g_ir_mregs[in.b & IR_MATIDX];
+                const int dim = in.lb;
+                for(int col = 0; col < dim; ++col)
+                {
+                    float s = 0.0f;
+                    for(int row = 0; row < dim; ++row) s += v[row] * m[col * dim + row];
+                    d[col] = s;
+                }
+                break;
+            }
+            case IR_MATMAT:
+            {
+                const float *am = g_ir_mregs[in.a & IR_MATIDX];
+                const float *bm = g_ir_mregs[in.b & IR_MATIDX];
+                float *om = g_ir_mregs[in.dst & IR_MATIDX];
+                const int dim = in.la;
+                for(int col = 0; col < dim; ++col)
+                    for(int row = 0; row < dim; ++row)
+                    {
+                        float s = 0.0f;
+                        for(int kk = 0; kk < dim; ++kk) s += am[kk * dim + row] * bm[col * dim + kk];
+                        om[col * dim + row] = s;
+                    }
+                break;
+            }
+            case IR_MATCOL:
+            {
+                const float *m = g_ir_mregs[in.a & IR_MATIDX];
+                const int dim = in.la;
+                const int col = (int) in.k[0];
+                for(int j = 0; j < dim; ++j) d[j] = m[col * dim + j];
+                break;
+            }
             default:
                 return false;
         }
@@ -616,7 +955,18 @@ static bool ir_eval_into(const ExprPtr &e, RunCtx &c, Value *out)
         return false;
     }
     ++g_ir_stat.run;
+    if((g_ir_stat.run & 0x3fff) == 0) ir_report_stats();
     const int lanes = pr->lanes;
+    if(lanes <= 0)
+    {
+        /* Matrix result: copy the 16-float register back into a Value. */
+        const int dim = -lanes;
+        Value mv = make_mat(dim);
+        const float *m = g_ir_mregs[pr->root & IR_MATIDX];
+        for(int j = 0; j < dim * dim; ++j) mv.f[j] = m[j];
+        *out = mv;
+        return true;
+    }
     Value v = (lanes == 1) ? make_float(regs[pr->root][0]) : make_vec(lanes);
     for(int j = 0; j < lanes && j < 4; ++j) v.f[j] = regs[pr->root][j];
     *out = v;
@@ -629,3 +979,11 @@ static void ir_report_stats()
     std::fprintf(stderr, "[glsl-ir] compiled=%lld fastpath=%lld miss=%lld bail=%lld\n",
                  g_ir_stat.ok, g_ir_stat.run, g_ir_stat.miss, g_ir_stat.bail);
 }
+
+/* Prints coverage once at exit, so a single page run reports how much of its
+ * fragment/vertex code actually reached the fast path. */
+struct IrStatDump
+{
+    ~IrStatDump() { ir_report_stats(); }
+};
+static IrStatDump g_ir_stat_dump;
