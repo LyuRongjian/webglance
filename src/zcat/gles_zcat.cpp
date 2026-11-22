@@ -849,7 +849,7 @@ static int rscale_factor(const Target &t)
     const double px = (double) t.width * (double) t.height;
     if(px >= 1200000.0) return 4;
     if(px >= 300000.0) return 3;
-    if(px >= 120000.0) return 2;
+    if(px >= 40000.0) return 2;
     return 1;
 }
 
@@ -865,7 +865,7 @@ static int rscale_area_factor(const Target &t)
     const double px = (double) t.width * (double) t.height;
     if(px >= 1200000.0) return 4;
     if(px >= 300000.0) return 3;
-    if(px >= 120000.0) return 2;
+    if(px >= 40000.0) return 2;
     return 1;
 }
 
@@ -1556,8 +1556,16 @@ static inline const unsigned char *texel_ptr_lv(const ZTexture &t, const unsigne
                                                 int w, int h, int x, int y)
 {
     if(!d || w <= 0 || h <= 0) return nullptr;
-    if(t.wrap_s == GL_REPEAT) { x %= w; if(x < 0) x += w; }
-    if(t.wrap_t == GL_REPEAT) { y %= h; if(y < 0) y += h; }
+    if(t.wrap_s == GL_REPEAT)
+    {
+        if(x < 0) x += w; else if(x >= w) x -= w;
+        if(x < 0 || x >= w) { x %= w; if(x < 0) x += w; }
+    }
+    if(t.wrap_t == GL_REPEAT)
+    {
+        if(y < 0) y += h; else if(y >= h) y -= h;
+        if(y < 0 || y >= h) { y %= h; if(y < 0) y += h; }
+    }
     if(x < 0) x = 0; if(x >= w) x = w - 1;
     if(y < 0) y = 0; if(y >= h) y = h - 1;
     return d + ((size_t) y * (size_t) w + (size_t) x) * 4;
@@ -1583,13 +1591,14 @@ static void sample_level_bilinear(const ZTexture &t, const unsigned char *d, int
     const unsigned char *p11 = texel_ptr_lv(t, d, w, h, x0 + 1, y0 + 1);
     if(!p00) p00 = kZero; if(!p10) p10 = kZero;
     if(!p01) p01 = kZero; if(!p11) p11 = kZero;
-    const float sx = 1.0f - tx, sy = 1.0f - ty;
+    const int wxi = (int) (std::max(0.0f, std::min(1.0f, tx)) * 256.0f);
+    const int wyi = (int) (std::max(0.0f, std::min(1.0f, ty)) * 256.0f);
+    const int ixi = 256 - wxi, iyi = 256 - wyi;
     for(int c = 0; c < 4; ++c)
     {
-        const float top = (float) p00[c] * sx + (float) p10[c] * tx;
-        const float bot = (float) p01[c] * sx + (float) p11[c] * tx;
-        const float val = top * sy + bot * ty;
-        out[c] = (unsigned char) std::max(0.0f, std::min(255.0f, val));
+        const int top = (int) p00[c] * ixi + (int) p10[c] * wxi;
+        const int bot = (int) p01[c] * ixi + (int) p11[c] * wxi;
+        out[c] = (unsigned char) ((top * iyi + bot * wyi) >> 16);
     }
 }
 
@@ -1648,12 +1657,14 @@ static void sample_texture(const ZTexture &t, float u, float v, unsigned char ou
     }
     /* 鍙岀嚎鎬ф敼鍐欐垚涓ゆ姘村钩鎻掑€煎啀绔栫洿娣峰悎锛氭瘡涓€氶亾鍙墿 4 娆′箻鍔狅紝
      * 鑰屼笖 4 涓?texel 鐨勬寚閽堟棭宸茬畻濂斤紝涓嶅啀閲嶅鍙栨ā/閽冲埗銆?*/
+    const int wxi = (int) (std::max(0.0f, std::min(1.0f, 1.0f - sx)) * 256.0f);
+    const int wyi = (int) (std::max(0.0f, std::min(1.0f, 1.0f - sy)) * 256.0f);
+    const int ixi = 256 - wxi, iyi = 256 - wyi;
     for(int c = 0; c < 4; ++c)
     {
-        float top = (float) p00[c] * sx + (float) p10[c] * tx;
-        float bot = (float) p01[c] * sx + (float) p11[c] * tx;
-        float value = top * sy + bot * ty;
-        out[c] = (unsigned char) std::max(0.0f, std::min(255.0f, value));
+        const int top = (int) p00[c] * ixi + (int) p10[c] * wxi;
+        const int bot = (int) p01[c] * ixi + (int) p11[c] * wxi;
+        out[c] = (unsigned char) ((top * iyi + bot * wyi) >> 16);
     }
 }
 
@@ -6086,15 +6097,38 @@ static std::string gl_type_name(GLenum ty)
     return "";
 }
 
+static const ZTexture *g_samp_c2d[8] = {nullptr, nullptr, nullptr, nullptr,
+                                        nullptr, nullptr, nullptr, nullptr};
+static const ZTexture *g_samp_ccube[8] = {nullptr, nullptr, nullptr, nullptr,
+                                          nullptr, nullptr, nullptr, nullptr};
+static bool g_samp_cok = false;
+
+/* Sampler bindings cannot change inside a draw call, so resolve the unit ->
+ * texture lookup once per draw instead of once per texture fetch. */
+static void sampler_cache_build()
+{
+    for(int u = 0; u < 8; ++u)
+    {
+        auto it2 = g_ctx.textures.find(g_ctx.bound_texture[u]);
+        g_samp_c2d[u] = it2 == g_ctx.textures.end() ? nullptr : &it2->second;
+        auto itc = g_ctx.textures.find(g_ctx.bound_cube[u]);
+        g_samp_ccube[u] = itc == g_ctx.textures.end() ? nullptr : &itc->second;
+    }
+    g_samp_cok = true;
+}
+static void sampler_cache_kill() { g_samp_cok = false; }
+
 static const ZTexture *generic_tex2d(int unit)
 {
     if(unit < 0 || unit >= 8) return nullptr;
+    if(g_samp_cok) return g_samp_c2d[unit];
     auto it = g_ctx.textures.find(g_ctx.bound_texture[unit]);
     return it == g_ctx.textures.end() ? nullptr : &it->second;
 }
 static const ZTexture *generic_texcube(int unit)
 {
     if(unit < 0 || unit >= 8) return nullptr;
+    if(g_samp_cok) return g_samp_ccube[unit];
     auto it = g_ctx.textures.find(g_ctx.bound_cube[unit]);
     return it == g_ctx.textures.end() ? nullptr : &it->second;
 }
@@ -6512,6 +6546,7 @@ static void draw_generic(const ZProgram &p, const std::vector<GLuint> &indices, 
     std::chrono::steady_clock::time_point bstart;
     auto gt0 = std::chrono::steady_clock::now();
 
+    sampler_cache_build();
     for(size_t k = 0; k + 2 < indices.size(); k += 3)
     {
         float clip[3][4];
