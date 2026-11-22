@@ -1,0 +1,49 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>webgl color probe</title>
+<style>
+html,body{margin:0;padding:0;background:#111;color:#eee;font:13px monospace}
+canvas{display:block;width:320px;height:240px;margin:8px;border:1px solid #fff}
+</style></head>
+<body>
+<div id="out">start</div>
+<canvas id="c" width="320" height="240"></canvas>
+<script>
+var log=[];
+function say(s){log.push(s);document.getElementById('out').textContent=log.join(' | ');}
+var c=document.getElementById('c');
+var gl=c.getContext('webgl');
+say('ctx='+(gl?'ok':'null'));
+var vs=gl.createShader(gl.VERTEX_SHADER);
+gl.shaderSource(vs,'attribute vec3 a_pos; attribute vec4 a_col; varying vec4 v_col; void main(){ gl_Position=vec4(a_pos,1.0); v_col=a_col; }');
+gl.compileShader(vs);
+say('vs='+gl.getShaderParameter(vs,gl.COMPILE_STATUS)+' log='+gl.getShaderInfoLog(vs));
+var fs=gl.createShader(gl.FRAGMENT_SHADER);
+gl.shaderSource(fs,'precision mediump float; varying vec4 v_col; void main(){ gl_FragColor=v_col; }');
+gl.compileShader(fs);
+say('fs='+gl.getShaderParameter(fs,gl.COMPILE_STATUS)+' log='+gl.getShaderInfoLog(fs));
+var p=gl.createProgram(); gl.attachShader(p,vs); gl.attachShader(p,fs); gl.linkProgram(p);
+say('link='+gl.getProgramParameter(p,gl.LINK_STATUS));
+gl.useProgram(p);
+var posLoc=gl.getAttribLocation(p,'a_pos');
+var colLoc=gl.getAttribLocation(p,'a_col');
+say('loc='+posLoc+'/'+colLoc);
+var data=new Float32Array([
+ 0.0, 0.8, 1.0,0.0,0.0,1.0,
+ -0.8,-0.8, 0.0,1.0,0.0,1.0,
+ 0.8,-0.8, 0.0,0.0,1.0,1.0
+]);
+var buf=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);
+var stride=6*4;
+gl.enableVertexAttribArray(posLoc); gl.vertexAttribPointer(posLoc,2,gl.FLOAT,false,stride,0);
+gl.enableVertexAttribArray(colLoc); gl.vertexAttribPointer(colLoc,4,gl.FLOAT,false,stride,8);
+gl.clearColor(0,0,0,1); gl.clear(gl.COLOR_BUFFER_BIT);
+gl.drawArrays(gl.TRIANGLES,0,3);
+say('err='+gl.getError());
+var px=new Uint8Array(4);
+gl.readPixels(160,30,1,1,gl.RGBA,gl.UNSIGNED_BYTE,px); say('top='+px.join(','));
+gl.readPixels(60,210,1,1,gl.RGBA,gl.UNSIGNED_BYTE,px); say('left='+px.join(','));
+gl.readPixels(260,210,1,1,gl.RGBA,gl.UNSIGNED_BYTE,px); say('right='+px.join(','));
+gl.readPixels(160,120,1,1,gl.RGBA,gl.UNSIGNED_BYTE,px); say('center='+px.join(','));
+</script>
+</body></html>

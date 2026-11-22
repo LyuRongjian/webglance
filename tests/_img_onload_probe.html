@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html><head><title>img onload probe</title></head>
+<body>
+<div id="out">before</div>
+<script>
+var i = new Image();
+i.onload = function() {
+  document.getElementById('out').textContent = 'IMG_LOADED ' + i.width + 'x' + i.height;
+};
+i.onerror = function() {
+  document.getElementById('out').textContent = 'IMG_ERROR';
+};
+i.src = 'http://127.0.0.1:8123/sprites/images/ship_fbmark.png';
+setTimeout(function() {
+  if (document.getElementById('out').textContent === 'before')
+    document.getElementById('out').textContent = 'IMG_PENDING';
+}, 200);
+</script>
+</body></html>

@@ -221,6 +221,10 @@ void js_engine_destroy(js_engine *engine);
  * 运行时保持存活，注册的事件回调留在这里。 */
 bool js_run_document_scripts(js_engine *engine);
 
+/* 脚本执行完、首次布局完成后派发 DOMContentLoaded / load。
+ * 覆盖 window.addEventListener、document.addEventListener、body onload 和 window.onload。 */
+void js_fire_document_load_events(js_engine *engine);
+
 /* 视口尺寸变化时更新 innerWidth/innerHeight */
 void js_set_viewport(js_engine *engine, int width, int height);
 

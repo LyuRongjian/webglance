@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -172,12 +173,32 @@ static void release_backbuffer(webglance_impl *h)
     h->full_paint  = true;
 }
 
+/* -------- 分阶段计时（ZCAT_STAGE_STATS） --------
+ * 帧时间到底花在 JS/定时器、页面绘制还是窗口呈现，只看 GL 侧的 raster 分不出来。
+ * 这里在三个唯一出口各记一次钟，每 10 帧打一行，用来定性能预算。 */
+static double    g_stage_tick  = 0.0;
+static double    g_stage_paint = 0.0;
+static double    g_stage_blit  = 0.0;
+static long long g_stage_frames = 0;
+static bool stage_stats_on()
+{
+    static int on = -1;
+    if(on < 0) on = std::getenv("ZCAT_STAGE_STATS") ? 1 : 0;
+    return on == 1;
+}
+static double stage_now_ms()
+{
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 static void render(webglance_impl *h, HDC target)
 {
     if(!h || !target || !h->page) return;
     if(!ensure_backbuffer(h)) return;
 
-    int rc;
+    int  rc;
+    double t0 = stage_stats_on() ? stage_now_ms() : 0.0;
     if(h->full_paint)
     {
         rc = page_render(h->page, h->pixels, h->width, h->height, h->width);
@@ -188,13 +209,23 @@ static void render(webglance_impl *h, HDC target)
         rc = page_render_dirty(h->page, h->pixels, h->width, h->height, h->width);
         /* rc==1 表示没有脏区，缓冲区仍然有效；rc==0 表示已经更新。两种都 blit。 */
     }
+    if(stage_stats_on()) g_stage_paint += stage_now_ms() - t0;
     if(rc != 0 && rc != 1)
     {
         /* 渲染失败时至少把缓冲区涂成页面背景，避免显示旧帧。 */
         uint32_t bg = h->background ? h->background : 0xFFFFFFFFu;
         for(int i = 0; i < h->width * h->height; i++) h->pixels[i] = bg;
     }
+    double tb = stage_stats_on() ? stage_now_ms() : 0.0;
     BitBlt(target, 0, 0, h->width, h->height, h->memdc, 0, 0, SRCCOPY);
+    if(stage_stats_on())
+    {
+        g_stage_blit += stage_now_ms() - tb;
+        if(++g_stage_frames % 10 == 0)
+            std::fprintf(stderr, "[host-stage] n=%lld tick=%.1fms paint=%.1fms blit=%.1fms\n",
+                         g_stage_frames, g_stage_tick, g_stage_paint, g_stage_blit);
+        g_stage_tick = g_stage_paint = g_stage_blit = 0.0;
+    }
 }
 
 static void resize_internal(webglance_impl *h, int width, int height)
@@ -513,7 +544,9 @@ static int tick_events(webglance_impl *h, double now_ms)
 {
     if(!h || !h->page) return 0;
 
+    double t_tick = stage_stats_on() ? stage_now_ms() : 0.0;
     int dirty = page_tick(h->page, now_ms);
+    if(stage_stats_on()) g_stage_tick += stage_now_ms() - t_tick;
 
     const char *title = page_title(h->page);
     if(title && h->title_cache != title)

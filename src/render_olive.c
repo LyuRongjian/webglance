@@ -95,6 +95,36 @@ void render_destroy(render_ctx_t *ctx)
     free(ctx);
 }
 
+/* 调试用：读回 ctx 画布上的一个像素（内存序 R,G,B,A）。 */
+int render_debug_get_px(render_ctx_t *ctx, int x, int y, unsigned char out[4])
+{
+    if(!ctx || !out) return 0;
+    if(x < 0 || y < 0 || x >= (int) ctx->canvas.width || y >= (int) ctx->canvas.height) return 0;
+    const unsigned char *px = (const unsigned char *) ctx->canvas.pixels +
+                              ((size_t) y * (size_t) ctx->canvas.stride + (size_t) x) * 4;
+    out[0] = px[0];
+    out[1] = px[1];
+    out[2] = px[2];
+    out[3] = px[3];
+    return 1;
+}
+
+/* 把裁剪栈恢复成"整块画布"。
+ * 用于页面最后阶段的整体贴图（canvas 位图、子帧）：这些绘制不属于任何一个元素的
+ * 盒子，若沿用上一轮绘制残留的裁剪（litehtml 的 push/pop 一旦不平衡就会留一层），
+ * 贴图会被整块裁掉，表现为"画了但看不见"。 */
+void render_reset_clip(render_ctx_t *ctx)
+{
+    if(!ctx) return;
+    ctx->clip[0].rect.x0 = 0;
+    ctx->clip[0].rect.y0 = 0;
+    ctx->clip[0].rect.x1 = (int) ctx->canvas.width;
+    ctx->clip[0].rect.y1 = (int) ctx->canvas.height;
+    ctx->clip[0].has_rr  = 0;
+    ctx->clip_top        = 0;
+    ctx->rounded_depth   = 0;
+}
+
 void render_clear(render_ctx_t *ctx, uint32_t color)
 {
     if(!ctx) return;
@@ -1464,9 +1494,49 @@ void render_blit_rgba(render_ctx_t *ctx, const unsigned char *rgba, int iw, int 
     recti clip = ctx_clip_bounds(ctx);
     recti want = {x, y, x + w, y + h};
     recti in   = rect_intersect(clip, want);
+    {
+        static int _dbg = 0;
+        if(getenv("ZCAT_DEBUG_BLIT") && _dbg < 4)
+        {
+            ++_dbg;
+            const unsigned char *m = rgba + ((size_t) (ih / 2) * iw + iw / 2) * 4;
+            fprintf(stderr, "[blit-dbg] clip=%d,%d-%d,%d in=%d,%d-%d,%d src=%d,%d mid=%d,%d,%d,%d canvas=%ux%u\n",
+                    clip.x0, clip.y0, clip.x1, clip.y1, in.x0, in.y0, in.x1, in.y1, iw, ih,
+                    (int) m[0], (int) m[1], (int) m[2], (int) m[3],
+                    (unsigned) ctx->canvas.width, (unsigned) ctx->canvas.height);
+        }
+    }
     if(in.x1 <= in.x0 || in.y1 <= in.y0) return;
 
     const int stride = iw * 4;
+
+    /* 横向采样点（源列、次列、混合系数）只跟 x 映射有关，跟 py 无关：
+     * 一次算好整行复用。原来的写法每像素都要算一遍 u → sx → clamp → fx，
+     * 400×300 放大到 700×528 就是 37 万次除法和 clamp，全是重复劳动。 */
+    int cw = in.x1 - in.x0;
+    static int   *tc0 = NULL;
+    static int   *tc1 = NULL;
+    static int    tcap = 0;
+    static float *tfx = NULL;
+    if(cw > tcap)
+    {
+        tc0 = (int *) realloc(tc0, (size_t) cw * sizeof(int));
+        tc1 = (int *) realloc(tc1, (size_t) cw * sizeof(int));
+        tfx = (float *) realloc(tfx, (size_t) cw * sizeof(float));
+        tcap = cw;
+    }
+    for(int i = 0; i < cw; ++i)
+    {
+        int   px = in.x0 + i;
+        float u  = ((float) (px - x) + 0.5f) / (float) w;
+        float sx = u * (float) iw - 0.5f;
+        if(sx < 0.0f) sx = 0.0f;
+        if(sx > (float) (iw - 1)) sx = (float) (iw - 1);
+        int x0 = (int) sx;
+        tc0[i]  = x0;
+        tc1[i]  = x0 + 1 < iw ? x0 + 1 : x0;
+        tfx[i]  = sx - (float) x0;
+    }
 
     for(int py = in.y0; py < in.y1; ++py)
     {
@@ -1478,15 +1548,11 @@ void render_blit_rgba(render_ctx_t *ctx, const unsigned char *rgba, int iw, int 
         int   y1 = y0 + 1 < ih ? y0 + 1 : y0;
         float fy = sy - (float) y0;
 
-        for(int px = in.x0; px < in.x1; ++px)
+        for(int i = 0; i < cw; ++i)
         {
-            float u  = ((float) (px - x) + 0.5f) / (float) w;
-            float sx = u * (float) iw - 0.5f;
-            if(sx < 0.0f) sx = 0.0f;
-            if(sx > (float) (iw - 1)) sx = (float) (iw - 1);
-            int   x0 = (int) sx;
-            int   x1 = x0 + 1 < iw ? x0 + 1 : x0;
-            float fx = sx - (float) x0;
+            int   px = in.x0 + i;
+            int   x0 = tc0[i], x1 = tc1[i];
+            float fx = tfx[i];
 
             const unsigned char *p00 = rgba + (size_t) y0 * stride + x0 * 4;
             const unsigned char *p10 = rgba + (size_t) y0 * stride + x1 * 4;

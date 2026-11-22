@@ -33,6 +33,20 @@ bool Painter::empty() const
     return tris_.empty() && lines_.empty();
 }
 
+static float target_blend_factor(unsigned f, float src_a, float dst_a)
+{
+    switch(f)
+    {
+        case 0x0000u: return 0.0f;                    /* GL_ZERO */
+        case 0x0001u: return 1.0f;                    /* GL_ONE */
+        case 0x0302u: return src_a;                   /* GL_SRC_ALPHA */
+        case 0x0303u: return 1.0f - src_a;            /* GL_ONE_MINUS_SRC_ALPHA */
+        case 0x0304u: return dst_a;                   /* GL_DST_ALPHA */
+        case 0x0305u: return 1.0f - dst_a;            /* GL_ONE_MINUS_DST_ALPHA */
+        default: return 1.0f;
+    }
+}
+
 void Painter::put(const Target& target, int x, int y, float r, float g, float b, float a) const
 {
     if(!target.pixels || x < 0 || y < 0 || x >= target.width || y >= target.height) return;
@@ -46,18 +60,31 @@ void Painter::put(const Target& target, int x, int y, float r, float g, float b,
     unsigned char aa = (unsigned char) (ca * 255.0f + 0.5f);
     size_t idx = (size_t) y * (size_t) target.width + (size_t) x;
     uint32_t old = target.pixels[idx];
-    if(aa >= 255)
+    if(!target.blend)
     {
-        target.pixels[idx] = target.pack(rr, gg, bb, aa);
+        if(aa >= 255)
+        {
+            target.pixels[idx] = target.pack(rr, gg, bb, aa);
+            return;
+        }
+        unsigned char orr, ogg, obb, oaa;
+        target.unpack(old, &orr, &ogg, &obb, &oaa);
+        float alpha = ca;
+        unsigned char nr = (unsigned char) (rr * alpha + orr * (1.0f - alpha));
+        unsigned char ng = (unsigned char) (gg * alpha + ogg * (1.0f - alpha));
+        unsigned char nb = (unsigned char) (bb * alpha + obb * (1.0f - alpha));
+        unsigned char na = (unsigned char) (aa + oaa * (1.0f - alpha));
+        target.pixels[idx] = target.pack(nr, ng, nb, na);
         return;
     }
     unsigned char orr, ogg, obb, oaa;
     target.unpack(old, &orr, &ogg, &obb, &oaa);
-    float alpha = ca;
-    unsigned char nr = (unsigned char) (rr * alpha + orr * (1.0f - alpha));
-    unsigned char ng = (unsigned char) (gg * alpha + ogg * (1.0f - alpha));
-    unsigned char nb = (unsigned char) (bb * alpha + obb * (1.0f - alpha));
-    unsigned char na = (unsigned char) (aa + oaa * (1.0f - alpha));
+    float sf = target_blend_factor(target.blend_src, ca, oaa / 255.0f);
+    float df = target_blend_factor(target.blend_dst, ca, oaa / 255.0f);
+    unsigned char nr = (unsigned char) std::min(255.0f, std::max(0.0f, (float) rr * sf + (float) orr * df));
+    unsigned char ng = (unsigned char) std::min(255.0f, std::max(0.0f, (float) gg * sf + (float) ogg * df));
+    unsigned char nb = (unsigned char) std::min(255.0f, std::max(0.0f, (float) bb * sf + (float) obb * df));
+    unsigned char na = (unsigned char) std::min(255.0f, std::max(0.0f, (float) aa * sf + (float) oaa * df));
     target.pixels[idx] = target.pack(nr, ng, nb, na);
 }
 
@@ -154,7 +181,11 @@ void Painter::fill_triangle(const Target& target, const Triangle& t)
                 if(dz > zbuf_[at]) continue;
                 zbuf_[at] = dz;
             }
-            put(target, x, y, t.r, t.g, t.b, t.a);
+            float cr = t.r[0] * w0 + t.r[1] * w1 + t.r[2] * w2;
+            float cg = t.g[0] * w0 + t.g[1] * w1 + t.g[2] * w2;
+            float cb = t.b[0] * w0 + t.b[1] * w1 + t.b[2] * w2;
+            float ca = t.a[0] * w0 + t.a[1] * w1 + t.a[2] * w2;
+            put(target, x, y, cr, cg, cb, ca);
         }
 }
 
@@ -177,14 +208,15 @@ bool Painter::flush(const Target& target)
 }
 
 void Painter::add_triangle(const Target& target, const float model[3][3],
-                           const float clip[3][4], const float color[4])
+                           const float clip[3][4], const float color[4],
+                           const float (*vcolor)[4])
 {
     int vx = target.viewport[0], vy = target.viewport[1];
     int vw = target.viewport[2], vh = target.viewport[3];
     if(vw <= 0) { vw = target.width; vx = 0; }
     if(vh <= 0) { vh = target.height; vy = 0; }
 
-    struct zvert { float x, y, z; };
+    struct zvert { float x, y, z; float c[4]; };
     auto project = [&](const float c[4], zvert& v) -> bool
     {
         if(c[3] < 1e-5f) return false;
@@ -211,7 +243,11 @@ void Painter::add_triangle(const Target& target, const float model[3][3],
         if(inside[i])
         {
             zvert v;
-            if(project(clip[i], v) && pn < 4) poly[pn++] = v;
+            if(project(clip[i], v))
+            {
+                for(int k = 0; k < 4; ++k) v.c[k] = vcolor ? vcolor[i][k] : color[k];
+                if(pn < 4) poly[pn++] = v;
+            }
         }
         if(inside[i] != inside[j])
         {
@@ -219,7 +255,16 @@ void Painter::add_triangle(const Target& target, const float model[3][3],
             float h[4];
             for(int k = 0; k < 4; ++k) h[k] = clip[i][k] + (clip[j][k] - clip[i][k]) * t;
             zvert v;
-            if(project(h, v) && pn < 4) poly[pn++] = v;
+            if(project(h, v))
+            {
+                for(int k = 0; k < 4; ++k)
+                {
+                    float ci = vcolor ? vcolor[i][k] : color[k];
+                    float cj = vcolor ? vcolor[j][k] : color[k];
+                    v.c[k] = ci + (cj - ci) * t;
+                }
+                if(pn < 4) poly[pn++] = v;
+            }
         }
     }
     if(pn < 3) return;
@@ -248,10 +293,14 @@ void Painter::add_triangle(const Target& target, const float model[3][3],
         t.x[1] = b->x; t.y[1] = b->y; t.zv[1] = b->z;
         t.x[2] = c->x; t.y[2] = c->y; t.zv[2] = c->z;
         t.z = (a->z + b->z + c->z) / 3.0f;
-        t.r = std::min(1.0f, std::max(0.0f, color[0] * shade));
-        t.g = std::min(1.0f, std::max(0.0f, color[1] * shade));
-        t.b = std::min(1.0f, std::max(0.0f, color[2] * shade));
-        t.a = color[3];
+        const zvert* vv[3] = {a, b, c};
+        for(int k = 0; k < 3; ++k)
+        {
+            t.r[k] = std::min(1.0f, std::max(0.0f, vv[k]->c[0] * shade));
+            t.g[k] = std::min(1.0f, std::max(0.0f, vv[k]->c[1] * shade));
+            t.b[k] = std::min(1.0f, std::max(0.0f, vv[k]->c[2] * shade));
+            t.a[k] = std::min(1.0f, std::max(0.0f, vv[k]->c[3]));
+        }
         tris_.push_back(t);
     }
 

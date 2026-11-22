@@ -59,6 +59,10 @@ void render_push_clip(render_ctx_t *ctx, int x, int y, int w, int h);
 void render_push_clip_rounded(render_ctx_t *ctx, int x, int y, int w, int h,
                               const render_corner corners[4]);
 void render_pop_clip(render_ctx_t *ctx);
+/* 清空裁剪栈（回到整块画布）。给"页面级整体贴图"用，见 render_olive.c 里的说明。 */
+void render_reset_clip(render_ctx_t *ctx);
+/* 调试用：读回画布像素（R,G,B,A）。 */
+int render_debug_get_px(render_ctx_t *ctx, int x, int y, unsigned char out[4]);
 
 /* ---------------- 绘制 ---------------- */
 

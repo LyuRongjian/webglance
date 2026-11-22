@@ -36,6 +36,9 @@ struct Target
     int      ashift = 0;
     int      viewport[4] = {0, 0, 0, 0};
     bool     depth_test = false;
+    bool     blend = false;
+    unsigned blend_src = 1;
+    unsigned blend_dst = 0;
 
     uint32_t pack(unsigned char r, unsigned char g, unsigned char b, unsigned char a) const
     {
@@ -68,7 +71,7 @@ struct Triangle
     float y[3];
     float zv[3];
     float z;
-    float r, g, b, a;
+    float r[3], g[3], b[3], a[3];
 };
 
 struct Line
@@ -88,6 +91,10 @@ public:
     bool empty() const;
     size_t triangle_count() const { return tris_.size(); }
 
+    /* 静态层缓存要把深度图一起存取，故开放引用。 */
+    std::vector<unsigned short>& zbuf_ref() { return zbuf_; }
+    const std::vector<unsigned short>& zbuf_ref() const { return zbuf_; }
+
     /* clear 前先把上一帧队列落盘；返回值表示是否真的写入了像素，
      * 调用方据此决定是否标脏。 */
     bool flush(const Target& target);
@@ -97,7 +104,8 @@ public:
 
     /* model 是模型空间三顶点（用于面法线明暗），clip 是齐次裁剪坐标。 */
     void add_triangle(const Target& target, const float model[3][3],
-                      const float clip[3][4], const float color[4]);
+                      const float clip[3][4], const float color[4],
+                      const float (*vcolor)[4] = nullptr);
 
 private:
     void put(const Target& target, int x, int y, float r, float g, float b, float a) const;

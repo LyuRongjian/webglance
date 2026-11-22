@@ -16,7 +16,7 @@ glActiveTexture glAttachShader glBindAttribLocation glBindBuffer glBindFramebuff
 glBindRenderbuffer glBindTexture glBlendColor glBlendEquation glBlendEquationSeparate
 glBlendFunc glBlendFuncSeparate glBufferData glBufferSubData glCheckFramebufferStatus
 glClear glClearColor glClearDepthf glClearStencil glColorMask glCompileShader
-glCreateProgram glCreateShader glCullFace glDeleteBuffers glDeleteFramebuffers
+glCreateProgram glCreateShader glCullFace glFrontFace glDeleteBuffers glDeleteFramebuffers
 glDeleteProgram glDeleteRenderbuffers glDeleteShader glDeleteTextures glDepthFunc
 glDepthMask glDisable glDisableVertexAttribArray glDrawArrays glDrawElements glEnable
 glEnableVertexAttribArray glFinish glFlush glFramebufferRenderbuffer glFramebufferTexture2D
@@ -32,11 +32,13 @@ glDrawArraysInstanced glDrawElementsInstanced glVertexAttribDivisor
 glTexStorage2D glDrawBuffers glReadBuffer glBlitFramebuffer
 glClearBufferfv glClearBufferiv glClearBufferuiv glClearBufferfi
 glGetTexParameteriv glGetRenderbufferParameteriv glGetFramebufferAttachmentParameteriv
+glGetTexLevelParameteriv glGetTexLevelParameterfv
 glGetActiveAttrib glGetActiveUniform
 glDetachShader glIsBuffer glIsFramebuffer glIsProgram glIsRenderbuffer glIsShader
 glIsTexture glIsVertexArray glGetAttachedShaders
 glGenerateMipmap glGetShaderSource glTexParameteriv glUniform4fv
-glRenderbufferStorageMultisample
+glRenderbufferStorageMultisample glGetBufferParameteriv glGetVertexAttribiv
+glGetVertexAttribPointerv glIsEnabled glGetUniformfv glGetUniformiv
 """.split())
 
 PATTERN = re.compile(r"^GL_APICALL\s+(.*?)\s*GL_APIENTRY\s+(gl\w+)\s*\((.*)\);$")

@@ -1,4 +1,4 @@
-/*
+﻿/*
  * js_dom.cpp —— 阶段3/4：QuickJS 运行时，挂在 Lexbor DOM 上的浏览器对象，以及事件分发。
  *
  * 覆盖范围：
@@ -23,12 +23,16 @@
 #include "logsink.h"
 #include "canvas_ity.hpp"  /* 阶段14：2D 上下文的绘制调用直接打到 canvas_ity 上 */
 #include "canvas_host.h"   /* 阶段14：<canvas> 的位图所有者（这里只拿 opaque 句柄） */
+#include "stb_image_write.h" /* canvas.toDataURL：PNG 编码（实现在 render_olive.c） */
+extern "C" unsigned char* stbi_write_png_to_mem(const unsigned char* pixels, ptrdiff_t stride_bytes,
+                                               int x, int y, int n, int* out_len);
 #include "lexbor_bridge.h" /* 阶段8 收尾修：零分配的 lexbor_node_text() */
 #include "net_win.h"       /* 阶段17：<script src> 读本地文件（与 fetch 同一条读取路径） */
 #include "sri.h"           /* 阶段47：Subresource Integrity */
 #include "ws_win.h"        /* 阶段46：WebSocket 客户端（WinHTTP 系统组件） */
 #include "native_win.h"    /* 阶段17 第三十三片：原生桥 */
 #include "page.h"          /* 阶段17 第四十片：图片原始尺寸（自然宽度/高度） */
+#include "font_face.h"     /* FontFace 构造：复用 @font-face 扫描/解码那条通路 */
 #include "wasm_host.h"     /* 阶段19 第一片：WAMR + WebAssembly 全局 */
 #include "web_api.h"       /* 阶段57：IndexedDB / WebAudio / Worker 轻量后端 */
 #include "webgl_host.h"    /* 阶段62：WebGL 1 最小宿主 */
@@ -160,6 +164,9 @@ struct js_engine
      * 前台标签的 js_take_dirty() 就会误报"我也改了"→ 每次都在整棵树里白跑一遍 diff。
      * 语义上这个旗子属于"哪个文档",不属于"哪个进程"。 */
     bool dirty      = false;
+    /* 文档加载事件只派发一次：DOMContentLoaded / load 是页面里启动动画循环的常见入口
+     * （aquarium 这类页面在 load 里才给 canvas 设尺寸、起 rAF），漏了就整页不动。 */
+    bool load_fired = false;
     const js_host* host = nullptr; /* 指向页面层的钩子，生命期由 page 保证 */
     /* 阶段19 第一片：WAMR host，跟着引擎创建/销毁；WebAssembly 全局对象挂在 ctx 上。 */
     mini_ele::wasm_host* wasm = nullptr;
@@ -214,6 +221,14 @@ struct js_engine
      * 等 CSS 就绪，再决定要不要执行 import()。引擎不派发的话，懒加载路由会永远卡在
      * "预加载中"——首次导航整个白屏，第二次 push 因为链接已存在才侥幸通过。 */
     std::vector<lxb_dom_node_t*>      pending_link_loads;
+    /* img.src 的 load/error 也要延到本轮脚本之后：TexturePack 在 loadTextures 的
+     * 回调里先构造贴图再写进 texturePacks，如果 load 在 src setter 里同步派发，
+     * 回调读到的 texturePacks[name] 还是 undefined（electroShock hasDiffuse 崩）。
+     * pair.second = 是否解码成功。 */
+    std::vector<std::pair<lxb_dom_node_t*, bool>> pending_img_loads;
+    /* document.write 的插入点：正在执行的 <script> 节点。浏览器在解析期把写入内容
+     * 插到当前脚本后面；tdl/base.js 的 writeScriptTag_ 就依赖这条。 */
+    lxb_dom_node_t*                   current_script_node = nullptr;
 
     /* 阶段13 第三片：sessionStorage（**只活在这个引擎里**，永不落盘、不跨页面共享）
      * + `storage` 事件需要的两样东西：库的身份（同一个 .dat 才互相通知）与库的"代"。 */
@@ -963,6 +978,22 @@ JSValue element_get_text(JSContext* ctx, JSValueConst this_val, int, JSValueCons
     return JS_NewStringLen(ctx, text.c_str(), text.size());
 }
 
+/* HTMLScriptElement.text：返回脚本内容，不执行；非 script 元素是 undefined。
+ * WebGLSamples 的 hello-webgl 用 script.text 读 GLSL，之前拿到 undefined。 */
+JSValue element_get_script_text(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    lxb_dom_element_t* element = as_element(node);
+    if(!element) return JS_UNDEFINED;
+    size_t len = 0;
+    const lxb_char_t* name = lxb_dom_element_local_name(element, &len);
+    if(!name || len != 6 || std::strcmp(reinterpret_cast<const char*>(name), "script") != 0)
+        return JS_UNDEFINED;
+    std::string text;
+    mini_ele::lexbor_node_text(node, text);
+    return JS_NewStringLen(ctx, text.c_str(), text.size());
+}
+
 JSValue element_set_text(JSContext* ctx, JSValueConst this_val, int, JSValueConst* argv, int)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
@@ -1333,7 +1364,10 @@ JSValue element_get_reflected_attr(JSContext* ctx, JSValueConst this_val, int, J
     const lxb_char_t* value = lxb_dom_element_get_attribute(
         element, reinterpret_cast<const lxb_char_t*>(kReflectedAttrs[magic]),
         std::strlen(kReflectedAttrs[magic]), &len);
-    if(!value) return JS_NULL;
+    /* 浏览器里没写 src/href 的元素读出来是空串而不是 null：tdl 的 base.js 用
+     * `script.src.length` 找自身路径，返回 null 会直接抛 TypeError，
+     * 结果 basePath 算不出来、所有 tdl.require 的模块都按相对路径 404。 */
+    if(!value) return JS_NewString(ctx, "");
     std::string text = to_std(value, len);
     if(magic != 1) text = absolute_property_url(text);
     return JS_NewString(ctx, text.c_str());
@@ -1357,13 +1391,11 @@ JSValue element_set_reflected_attr(JSContext* ctx, JSValueConst this_val, int ar
         {
             std::string src = js_to_string(ctx, argv[0]);
             int         w = 0, h = 0;
-            bool        remote = src.rfind("http://", 0) == 0 || src.rfind("https://", 0) == 0;
-            if(page_active_image_size(src.c_str(), &w, &h))
-                dispatch_event(g_engine, lxb_dom_interface_node(element), "load", 0, 0, 0, 0, false, false,
-                               nullptr, nullptr);
-            else if(!remote)
-                dispatch_event(g_engine, lxb_dom_interface_node(element), "error", 0, 0, 0, 0, false, false,
-                               nullptr, nullptr);
+            const unsigned char* px = nullptr;
+            bool ok = page_active_image_pixels(src.c_str(), &w, &h, &px) && px && w > 0 && h > 0;
+            /* 与浏览器一致：src 写入是同步的，但 load/error 是异步事件。这里挂到
+             * drain_jobs 的尾部，等当前脚本（以及监听器注册）完整跑完再派发。 */
+            g_engine->pending_img_loads.push_back({lxb_dom_interface_node(element), ok});
         }
     }
     return JS_UNDEFINED;
@@ -1587,6 +1619,17 @@ JSValue element_get_dimension(JSContext* ctx, JSValueConst this_val, int, JSValu
         int which = magic == 0 ? mini_ele::js_metric_offset_width : mini_ele::js_metric_offset_height;
         int metric = metric_of(node, which);
         if(metric > 0) return JS_NewInt32(ctx, metric);
+
+        /* 没有布局（new Image() 这种游离对象）时，浏览器给固有尺寸。 */
+        size_t            slen  = 0;
+        const lxb_char_t* sval  = lxb_dom_element_get_attribute(
+            element, reinterpret_cast<const lxb_char_t*>("src"), 3, &slen);
+        if(sval && slen)
+        {
+            int nw = 0, nh = 0;
+            if(page_active_image_size(to_std(sval, slen).c_str(), &nw, &nh))
+                return JS_NewInt32(ctx, magic == 0 ? nw : nh);
+        }
     }
 
     if(value && len > 0)
@@ -4852,6 +4895,125 @@ JSValue document_query_selector_all_by_tag(JSContext* ctx, JSValueConst, int arg
     return nodes_to_array(ctx, css_find(g_engine, doc_root_node(), tag, 0));
 }
 
+/* document.implementation.createHTMLDocument：jQuery 1.x 在初始化时用它做特性探测
+ * （`createHTMLDocument("").body.innerHTML = "<form></form><form></form>"`，看
+ * childNodes 是否为 2）。这里返回一个惰性空文档：body 有 innerHTML/childNodes，
+ * 但 innerHTML 不解析、childNodes 恒为空，因此探测结果为 false，jQuery 退回当前
+ * 文档解析，不会走进需要独立 Document 的路径。 */
+JSValue document_implementation_create_html_document(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    JSValue doc = JS_NewObject(ctx);
+    JSValue body = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, body, "childNodes", JS_NewArray(ctx));
+    JS_SetPropertyStr(ctx, body, "innerHTML", JS_NewString(ctx, ""));
+    JS_SetPropertyStr(ctx, body, "appendChild", JS_NewCFunction(ctx, noop_event_handler, "appendChild", 1));
+    JS_SetPropertyStr(ctx, doc, "body", body);
+
+    JSValue head = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, head, "childNodes", JS_NewArray(ctx));
+    JS_SetPropertyStr(ctx, head, "appendChild", JS_NewCFunction(ctx, noop_event_handler, "appendChild", 1));
+    JS_SetPropertyStr(ctx, doc, "head", head);
+    JS_SetPropertyStr(ctx, doc, "createElement", JS_NewCFunction(ctx, noop_event_handler, "createElement", 1));
+    if(argc > 0) JS_SetPropertyStr(ctx, doc, "title", JS_DupValue(ctx, argv[0]));
+    return doc;
+}
+
+/* document.fonts 最小 FontFaceSet：electroShock 在 onload 里遍历 @font-face 找
+ * family="hack" 建默认字体。这里只回一个 hack 面，其余 add/delete/check 走空操作，
+ * 足以让初始化继续；真正的字体度量仍由引擎的字体栈负责。 */
+static JSValue document_fonts_for_each(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 1 || !JS_IsFunction(ctx, argv[0])) return JS_UNDEFINED;
+    JSValue face = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, face, "family", JS_NewString(ctx, "hack"));
+    JS_SetPropertyStr(ctx, face, "status", JS_NewString(ctx, "loaded"));
+    JSValue args[1] = {face};
+    JSValue r = JS_Call(ctx, argv[0], JS_UNDEFINED, 1, args);
+    JS_FreeValue(ctx, face);
+    if(JS_IsException(r)) return r;
+    JS_FreeValue(ctx, r);
+    return JS_UNDEFINED;
+}
+
+static JSValue document_fonts_check(JSContext*, JSValueConst, int, JSValueConst*) { return JS_TRUE; }
+static JSValue document_fonts_false(JSContext*, JSValueConst, int, JSValueConst*) { return JS_FALSE; }
+
+/* ---------------- FontFace / document.fonts.add ----------------
+ * electroShock 部署模式这样用：
+ *     var face = new FontFace("hack", "url(./css/Hack-Bold.ttf)");
+ *     face.load().then(function(loaded){ document.fonts.add(loaded); ...generateFontTexture()... });
+ * 少了这个全局构造，StateLoader.load() 在 importFonts 里直接 ReferenceError，整个 3D 应用
+ * 卡在 "Initializing." 上、画布全黑（这正是该页此前的症状）。
+ *
+ * 实现上不重复造轮子：把 family + source 拼回一段 @font-face，交给
+ * font_face_scan_css_with_base()——下载、woff/woff2 解包、sfnt 校验、按 family 登记全用它。 */
+JSValue promise_with(JSContext* ctx, bool resolve, JSValueConst value);  /* 定义在后面（fetch 段） */
+
+static JSValue document_fonts_add(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 1) return JS_UNDEFINED;
+    if(!JS_IsObject(argv[0])) return JS_UNDEFINED;
+    /* 规范里 add() 返回被加入的那个 face；electroShock 不看返回值，但别回 undefined，
+     * 免得后续 `document.fonts.add(x).status` 之类写法炸掉。 */
+    JSValue st = JS_GetPropertyStr(ctx, argv[0], "status");
+    if(JS_IsUndefined(st) || JS_IsNull(st)) JS_SetPropertyStr(ctx, argv[0], "status", JS_NewString(ctx, "loaded"));
+    JS_FreeValue(ctx, st);
+    return JS_DupValue(ctx, argv[0]);
+}
+
+static JSValue font_face_load(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    JSValue fv = JS_GetPropertyStr(ctx, this_val, "family");
+    JSValue sv = JS_GetPropertyStr(ctx, this_val, "source");
+    std::string family = js_to_string(ctx, fv);
+    std::string source = js_to_string(ctx, sv);
+    JS_FreeValue(ctx, fv);
+    JS_FreeValue(ctx, sv);
+    if(family.empty()) family = "serif";
+
+    std::string css = "@font-face{font-family:\"" + family + "\";src:";
+    if(source.find("url(") != std::string::npos) css += source;
+    else css += "url(" + source + ")";
+    css += ";}";
+
+    std::string base = g_engine ? page_dir_of(g_engine) : std::string();
+    int added = font_face_scan_css_with_base(css.c_str(), css.size(), base.c_str());
+    const unsigned char* bytes = nullptr;
+    int len = 0;
+    bool ok = (added > 0) || font_face_lookup(family.c_str(), &bytes, &len);
+    if(std::getenv("ZCAT_DEBUG_FONTFACE"))
+        std::fprintf(stderr, "[fontface] family=%s base=%s added=%d ok=%d src=%s\n", family.c_str(),
+                     base.c_str(), added, ok ? 1 : 0, source.c_str());
+
+    JS_SetPropertyStr(ctx, this_val, "status", JS_NewString(ctx, ok ? "loaded" : "error"));
+    if(ok) return promise_with(ctx, true, this_val);
+
+    JSValue err = JS_NewError(ctx);
+    JS_DefinePropertyValueStr(ctx, err, "message",
+                              JS_NewString(ctx, ("字体加载失败：" + family + " " + source).c_str()),
+                              JS_PROP_WRITABLE);
+    JSValue promise = promise_with(ctx, false, err);
+    JS_FreeValue(ctx, err);
+    return promise;
+}
+
+static JSValue font_face_constructor(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    std::string family = (argc > 0) ? js_to_string(ctx, argv[0]) : std::string();
+    std::string source = (argc > 1) ? js_to_string(ctx, argv[1]) : std::string();
+    JSValue face = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, face, "family", JS_NewString(ctx, family.c_str()));
+    JS_SetPropertyStr(ctx, face, "source", JS_NewString(ctx, source.c_str()));
+    JS_SetPropertyStr(ctx, face, "status", JS_NewString(ctx, "unloaded"));
+    JS_SetPropertyStr(ctx, face, "load", JS_NewCFunction(ctx, font_face_load, "load", 0));
+    return face;
+}
+
+static JSValue document_fonts_ready(JSContext* ctx, JSValueConst, int, JSValueConst*)
+{
+    return promise_with(ctx, true, JS_UNDEFINED);
+}
+
 JSValue document_get_document_element(JSContext* ctx, JSValueConst, int, JSValueConst*, int)
 {
     return wrap_element(ctx, document_element());
@@ -5144,6 +5306,11 @@ JSValue console_error(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv
 }
 
 
+static JSValue js_alert(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    return console_emit(ctx, 0, argc, argv);
+}
+
 /* ---------------------------------------------------------------- 阶段14：canvas 2D
  *
  * 分工：位图与字体归 canvas_host.cpp（那里才 include canvas_ity 的实现），这里只做
@@ -5279,7 +5446,7 @@ static bool parse_css_color(const std::string& in, float out[4])
         return false;
     }
 
-    if(s.compare(0, 4, "rgb") == 0 && (s[3] == '(' || s.compare(0, 5, "rgba(") == 0))
+    if(s.compare(0, 3, "rgb") == 0 && (s[3] == '(' || s.compare(0, 5, "rgba(") == 0))
     {
         const char* p = std::strchr(s.c_str(), '(');
         if(!p) return false;
@@ -5320,6 +5487,54 @@ static void ctx_store_string(JSContext* ctx, JSValueConst this_val, const char* 
 
 static JSValue canvas_ctx_set_brush(JSContext* ctx, JSValueConst this_val, JSValueConst v, bool fill)
 {
+    canvas_entry* e = this_canvas(ctx, this_val);
+    if(e && e->cv && JS_IsObject(v))
+    {
+        JSValue kindv = JS_GetPropertyStr(ctx, v, "__gkind");
+        if(!JS_IsUndefined(kindv))
+        {
+            int32_t kind = 0;
+            JS_ToInt32(ctx, &kind, kindv);
+            JS_FreeValue(ctx, kindv);
+            auto num = [&](const char* key) -> float {
+                JSValue jv = JS_GetPropertyStr(ctx, v, key);
+                double d = 0.0;
+                if(!JS_IsUndefined(jv)) JS_ToFloat64(ctx, &d, jv);
+                JS_FreeValue(ctx, jv);
+                return (float) d;
+            };
+            canvas_ity::brush_type brush = fill ? canvas_ity::fill_style : canvas_ity::stroke_style;
+            if(kind == 0)
+                e->cv->set_linear_gradient(brush, num("__x0"), num("__y0"), num("__x1"), num("__y1"));
+            else if(kind == 1)
+                e->cv->set_radial_gradient(brush, num("__x0"), num("__y0"), num("__r0"), num("__x1"),
+                                           num("__y1"), num("__r1"));
+            else
+                e->cv->set_conic_gradient(brush, num("__x0"), num("__y0"), num("__a0"));
+            JSValue stops = JS_GetPropertyStr(ctx, v, "__stops");
+            JSValue lenv  = JS_GetPropertyStr(ctx, stops, "length");
+            int32_t len   = 0;
+            JS_ToInt32(ctx, &len, lenv);
+            JS_FreeValue(ctx, lenv);
+            for(int32_t i = 0; i + 4 < len; i += 5)
+            {
+                double s[5] = {0, 0, 0, 0, 1};
+                for(int k = 0; k < 5; ++k)
+                {
+                    JSValue sv = JS_GetPropertyUint32(ctx, stops, (uint32_t) (i + k));
+                    JS_ToFloat64(ctx, &s[k], sv);
+                    JS_FreeValue(ctx, sv);
+                }
+                e->cv->add_color_stop(brush, (float) s[0], (float) s[1], (float) s[2], (float) s[3],
+                                      (float) s[4]);
+            }
+            JS_FreeValue(ctx, stops);
+            ctx_store_string(ctx, this_val, fill ? "__fill" : "__stroke", "[gradient]");
+            return JS_UNDEFINED;
+        }
+        JS_FreeValue(ctx, kindv);
+    }
+
     std::string s = js_to_string(ctx, v);
     float       c[4];
     if(!parse_css_color(s, c))
@@ -5328,7 +5543,6 @@ static JSValue canvas_ctx_set_brush(JSContext* ctx, JSValueConst this_val, JSVal
         c[0] = c[1] = c[2] = 0.0f;
         c[3]               = 1.0f;
     }
-    canvas_entry* e = this_canvas(ctx, this_val);
     if(e && e->cv)
         e->cv->set_color(fill ? canvas_ity::fill_style : canvas_ity::stroke_style, c[0], c[1], c[2], c[3]);
     ctx_store_string(ctx, this_val, fill ? "__fill" : "__stroke", s);
@@ -5815,6 +6029,40 @@ JSValue canvas_measure_text(JSContext* ctx, JSValueConst this_val, int argc, JSV
 
 /* ---------------- 像素 ---------------- */
 
+/* canvas.toDataURL()：PNG 编码成 data URI。electroShock 的 TextureMerger 会把
+ * 2D canvas 合成结果转成 dataURL，再当图片源重新加载；这里给出真实 PNG，
+ * 让 Image.src 的 data: 路径（net_win 的解码器）能继续工作。 */
+JSValue element_to_data_url(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || !lexbor_node_tag_is(node, "canvas")) return JS_NewString(ctx, "data:,");
+    canvas_entry* e = canvas_for(node);
+    int w = 0, h = 0;
+    const unsigned char* px = e ? canvas_pixels(e, &w, &h) : nullptr;
+    if(!px || w <= 0 || h <= 0) return JS_NewString(ctx, "data:,");
+
+    int           png_len = 0;
+    unsigned char* png = stbi_write_png_to_mem(px, w * 4, w, h, 4, &png_len);
+    if(!png) return JS_NewString(ctx, "data:,");
+
+    static const char b64[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out = "data:image/png;base64,";
+    out.reserve(out.size() + (size_t) ((png_len + 2) / 3) * 4 + 4);
+    for(int i = 0; i < png_len; i += 3)
+    {
+        unsigned a = png[i];
+        unsigned b = i + 1 < png_len ? png[i + 1] : 0;
+        unsigned c = i + 2 < png_len ? png[i + 2] : 0;
+        out.push_back(b64[(a >> 2) & 63]);
+        out.push_back(b64[((a << 4) | (b >> 4)) & 63]);
+        out.push_back(i + 1 < png_len ? b64[((b << 2) | (c >> 6)) & 63] : '=');
+        out.push_back(i + 2 < png_len ? b64[c & 63] : '=');
+    }
+    free(png);
+    return JS_NewStringLen(ctx, out.c_str(), out.size());
+}
+
 JSValue canvas_get_image_data(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
 {
     int x = 0, y = 0, w = 0, h = 0;
@@ -5899,7 +6147,33 @@ JSValue canvas_draw_image(JSContext* ctx, JSValueConst this_val, int argc, JSVal
 
     lxb_dom_node_t* src_node = this_element(ctx, argv[0]);
     canvas_entry*   src      = canvas_for(src_node);
-    if(!src) return JS_UNDEFINED;
+    if(!src)
+    {
+        /* drawImage 也接受 <img>/new Image()；之前只认 canvas，imagesphere 的
+         * 把新闻缩略图贴进离屏纹理因此只画得出标题、图像区全黑。 */
+        if(src_node && node_local_name(src_node) == "img")
+        {
+            lxb_dom_element_t* element = as_element(src_node);
+            std::string        src_url = element ? get_attr_string(element, "src") : std::string();
+            int                  sw = 0, sh = 0;
+            const unsigned char* sp = nullptr;
+            if(!src_url.empty() && page_active_image_pixels(src_url.c_str(), &sw, &sh, &sp) &&
+               sp && sw > 0 && sh > 0)
+            {
+                double dx = 0, dy = 0, dw = (double) sw, dh = (double) sh;
+                arg_f64(ctx, argc, argv, 1, &dx);
+                arg_f64(ctx, argc, argv, 2, &dy);
+                if(argc >= 5)
+                {
+                    arg_f64(ctx, argc, argv, 3, &dw);
+                    arg_f64(ctx, argc, argv, 4, &dh);
+                }
+                e->cv->draw_image(sp, sw, sh, sw * 4, (float) dx, (float) dy, (float) dw, (float) dh);
+            }
+            canvas_changed(e);
+        }
+        return JS_UNDEFINED;
+    }
 
     int                  sw = 0, sh = 0;
     const unsigned char* sp = canvas_pixels(src, &sw, &sh);
@@ -5918,11 +6192,79 @@ JSValue canvas_draw_image(JSContext* ctx, JSValueConst this_val, int argc, JSVal
     return JS_UNDEFINED;
 }
 
-/* 渐变：明确不做（canvas_ity 有 gradient 对象，但那要一套 JS 包装类和 addColorStop 的状态机）。 */
-JSValue canvas_no_gradient(JSContext*, JSValueConst, int, JSValueConst*, int)
+static JSValue canvas_gradient_add_color_stop(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
-    std::fprintf(stderr, "[canvas] create*Gradient 尚未实现（本工程第一片只支持纯色画笔）\n");
-    return JS_NULL;
+    double offset = 0.0;
+    if(argc > 0) JS_ToFloat64(ctx, &offset, argv[0]);
+    std::string color = argc > 1 ? js_to_string(ctx, argv[1]) : std::string("#000000");
+    float c[4] = {0, 0, 0, 1};
+    parse_css_color(color, c);
+    JSValue stops = JS_GetPropertyStr(ctx, this_val, "__stops");
+    if(JS_IsUndefined(stops))
+    {
+        stops = JS_NewArray(ctx);
+        JS_SetPropertyStr(ctx, this_val, "__stops", JS_DupValue(ctx, stops));
+    }
+    JSValue lenv = JS_GetPropertyStr(ctx, stops, "length");
+    int32_t len  = 0;
+    JS_ToInt32(ctx, &len, lenv);
+    JS_FreeValue(ctx, lenv);
+    JS_SetPropertyUint32(ctx, stops, (uint32_t) len, JS_NewFloat64(ctx, offset));
+    JS_SetPropertyUint32(ctx, stops, (uint32_t) (len + 1), JS_NewFloat64(ctx, c[0]));
+    JS_SetPropertyUint32(ctx, stops, (uint32_t) (len + 2), JS_NewFloat64(ctx, c[1]));
+    JS_SetPropertyUint32(ctx, stops, (uint32_t) (len + 3), JS_NewFloat64(ctx, c[2]));
+    JS_SetPropertyUint32(ctx, stops, (uint32_t) (len + 4), JS_NewFloat64(ctx, c[3]));
+    JS_FreeValue(ctx, stops);
+    return JS_UNDEFINED;
+}
+
+static JSValue canvas_make_gradient(JSContext* ctx, int kind, int argc, JSValueConst* argv)
+{
+    JSValue g = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, g, "__gkind", JS_NewInt32(ctx, kind));
+    double v[6] = {0, 0, 0, 0, 0, 0};
+    for(int i = 0; i < 6 && i < argc; ++i) JS_ToFloat64(ctx, &v[i], argv[i]);
+    if(kind == 0)
+    {
+        JS_SetPropertyStr(ctx, g, "__x0", JS_NewFloat64(ctx, v[0]));
+        JS_SetPropertyStr(ctx, g, "__y0", JS_NewFloat64(ctx, v[1]));
+        JS_SetPropertyStr(ctx, g, "__x1", JS_NewFloat64(ctx, v[2]));
+        JS_SetPropertyStr(ctx, g, "__y1", JS_NewFloat64(ctx, v[3]));
+    }
+    else if(kind == 1)
+    {
+        JS_SetPropertyStr(ctx, g, "__x0", JS_NewFloat64(ctx, v[0]));
+        JS_SetPropertyStr(ctx, g, "__y0", JS_NewFloat64(ctx, v[1]));
+        JS_SetPropertyStr(ctx, g, "__r0", JS_NewFloat64(ctx, v[2]));
+        JS_SetPropertyStr(ctx, g, "__x1", JS_NewFloat64(ctx, v[3]));
+        JS_SetPropertyStr(ctx, g, "__y1", JS_NewFloat64(ctx, v[4]));
+        JS_SetPropertyStr(ctx, g, "__r1", JS_NewFloat64(ctx, v[5]));
+    }
+    else
+    {
+        JS_SetPropertyStr(ctx, g, "__a0", JS_NewFloat64(ctx, v[0]));
+        JS_SetPropertyStr(ctx, g, "__x0", JS_NewFloat64(ctx, v[1]));
+        JS_SetPropertyStr(ctx, g, "__y0", JS_NewFloat64(ctx, v[2]));
+    }
+    JS_SetPropertyStr(ctx, g, "__stops", JS_NewArray(ctx));
+    JS_SetPropertyStr(ctx, g, "addColorStop",
+                      JS_NewCFunction(ctx, canvas_gradient_add_color_stop, "addColorStop", 2));
+    return g;
+}
+
+static JSValue canvas_create_linear_gradient(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int)
+{
+    return canvas_make_gradient(ctx, 0, argc, argv);
+}
+
+static JSValue canvas_create_radial_gradient(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int)
+{
+    return canvas_make_gradient(ctx, 1, argc, argv);
+}
+
+static JSValue canvas_create_conic_gradient(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int)
+{
+    return canvas_make_gradient(ctx, 2, argc, argv);
 }
 
 /* ---------------------------------------------------------------- 阶段62：WebGL 1
@@ -5946,13 +6288,40 @@ webgl_ctx* this_webgl(JSContext* ctx, JSValueConst value)
 
 static JSValue js_webgl_id(JSContext* ctx, unsigned id)
 {
-    return id ? JS_NewInt32(ctx, (int32_t) id) : JS_NULL;
+    if(!id) return JS_NULL;
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "__webgl_id", JS_NewInt32(ctx, (int32_t) id));
+    return obj;
 }
+
+/* WebGL 句柄类别：twgl 等库用 `x instanceof WebGLBuffer/Texture/Renderbuffer`
+ * 做类型判断。宿主句柄是普通对象，补一个 __webgl_kind 供全局构造器的
+ * Symbol.hasInstance 识别。 */
+static JSValue js_webgl_kind_id(JSContext* ctx, unsigned id, const char* kind)
+{
+    JSValue obj = js_webgl_id(ctx, id);
+    if(!JS_IsNull(obj))
+        JS_SetPropertyStr(ctx, obj, "__webgl_kind", JS_NewString(ctx, kind));
+    return obj;
+}
+
 
 static unsigned js_webgl_arg_id(JSContext* ctx, int argc, JSValueConst* argv, int i)
 {
+    if(i >= argc) return 0;
     int32_t v = 0;
-    if(i < argc) JS_ToInt32(ctx, &v, argv[i]);
+    if(JS_IsObject(argv[i]))
+    {
+        JSValue idv = JS_GetPropertyStr(ctx, argv[i], "__webgl_id");
+        if(!JS_IsUndefined(idv) && !JS_IsException(idv))
+        {
+            JS_ToInt32(ctx, &v, idv);
+            JS_FreeValue(ctx, idv);
+            return (unsigned) (v < 0 ? 0 : v);
+        }
+        JS_FreeValue(ctx, idv);
+    }
+    JS_ToInt32(ctx, &v, argv[i]);
     return (unsigned) (v < 0 ? 0 : v);
 }
 
@@ -6298,6 +6667,8 @@ static JSValue js_webgl_get_attrib_location(JSContext* ctx, JSValueConst this_va
     webgl_ctx* gl = this_webgl(ctx, this_val);
     std::string name = argc > 1 ? js_to_string(ctx, argv[1]) : std::string();
     int loc = gl ? webgl_get_attrib_location(gl, js_webgl_arg_id(ctx, argc, argv, 0), name.c_str()) : -1;
+    if(std::getenv("ZCAT_DEBUG_ATTR"))
+        std::fprintf(stderr, "[js-attrib] %s -> %d\n", name.c_str(), loc);
     return loc < 0 ? JS_NULL : JS_NewInt32(ctx, loc);
 }
 
@@ -6312,7 +6683,7 @@ static JSValue js_webgl_get_uniform_location(JSContext* ctx, JSValueConst this_v
 static JSValue js_webgl_create_buffer(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
-    return gl ? js_webgl_id(ctx, webgl_create_buffer(gl)) : JS_NULL;
+    return gl ? js_webgl_kind_id(ctx, webgl_create_buffer(gl), "buffer") : JS_NULL;
 }
 
 static JSValue js_webgl_bind_buffer(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
@@ -6362,14 +6733,14 @@ static JSValue js_webgl_delete_buffer(JSContext* ctx, JSValueConst this_val, int
 static JSValue js_webgl_enable_vertex_attrib(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
-    if(gl) webgl_enable_vertex_attrib(gl, js_webgl_arg_id(ctx, argc, argv, 0), 1);
+    if(gl) webgl_enable_vertex_attrib(gl, js_webgl_arg_int(ctx, argc, argv, 0), 1);
     return JS_UNDEFINED;
 }
 
 static JSValue js_webgl_disable_vertex_attrib(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
-    if(gl) webgl_enable_vertex_attrib(gl, js_webgl_arg_id(ctx, argc, argv, 0), 0);
+    if(gl) webgl_enable_vertex_attrib(gl, js_webgl_arg_int(ctx, argc, argv, 0), 0);
     return JS_UNDEFINED;
 }
 
@@ -6377,7 +6748,7 @@ static JSValue js_webgl_vertex_attrib_pointer(JSContext* ctx, JSValueConst this_
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
     if(gl)
-        webgl_vertex_attrib_pointer(gl, js_webgl_arg_id(ctx, argc, argv, 0), js_webgl_arg_int(ctx, argc, argv, 1),
+        webgl_vertex_attrib_pointer(gl, js_webgl_arg_int(ctx, argc, argv, 0), js_webgl_arg_int(ctx, argc, argv, 1),
                                     (unsigned) js_webgl_arg_int(ctx, argc, argv, 2), js_webgl_arg_int(ctx, argc, argv, 3),
                                     js_webgl_arg_int(ctx, argc, argv, 4), (size_t) js_webgl_arg_int(ctx, argc, argv, 5));
     return JS_UNDEFINED;
@@ -6413,7 +6784,7 @@ static JSValue js_webgl_is_vertex_array(JSContext* ctx, JSValueConst this_val, i
 static JSValue js_webgl_vertex_attrib_divisor(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
-    if(gl) webgl_vertex_attrib_divisor(gl, js_webgl_arg_id(ctx, argc, argv, 0),
+    if(gl) webgl_vertex_attrib_divisor(gl, js_webgl_arg_int(ctx, argc, argv, 0),
                                       (unsigned) js_webgl_arg_int(ctx, argc, argv, 1));
     return JS_UNDEFINED;
 }
@@ -6470,7 +6841,7 @@ static JSValue js_webgl_read_buffer(JSContext* ctx, JSValueConst this_val, int a
 static JSValue js_webgl_create_renderbuffer(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
-    return gl ? js_webgl_id(ctx, webgl_create_renderbuffer(gl)) : JS_NULL;
+    return gl ? js_webgl_kind_id(ctx, webgl_create_renderbuffer(gl), "renderbuffer") : JS_NULL;
 }
 
 static JSValue js_webgl_bind_renderbuffer(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
@@ -6648,6 +7019,30 @@ static JSValue js_webgl_uniform_matrix4(JSContext* ctx, JSValueConst this_val, i
     return JS_UNDEFINED;
 }
 
+static JSValue js_webgl_uniform_matrix2(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    webgl_ctx* gl = this_webgl(ctx, this_val);
+    if(!gl || argc < 3 || JS_IsNull(argv[0])) return JS_UNDEFINED;
+    std::vector<float> v;
+    if(!js_webgl_floats(ctx, argv[2], &v) || v.size() < 4) return JS_UNDEFINED;
+    float m[16] = {v[0],v[1],0,0, v[2],v[3],0,0, 0,0,1,0, 0,0,0,1};
+    webgl_uniform_matrix4(gl, 0, js_webgl_arg_int(ctx, argc, argv, 0),
+                          js_webgl_arg_int(ctx, argc, argv, 1), m);
+    return JS_UNDEFINED;
+}
+
+static JSValue js_webgl_uniform_matrix3(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    webgl_ctx* gl = this_webgl(ctx, this_val);
+    if(!gl || argc < 3 || JS_IsNull(argv[0])) return JS_UNDEFINED;
+    std::vector<float> v;
+    if(!js_webgl_floats(ctx, argv[2], &v) || v.size() < 9) return JS_UNDEFINED;
+    float m[16] = {v[0],v[1],v[2],0, v[3],v[4],v[5],0, v[6],v[7],v[8],0, 0,0,0,1};
+    webgl_uniform_matrix4(gl, 0, js_webgl_arg_int(ctx, argc, argv, 0),
+                          js_webgl_arg_int(ctx, argc, argv, 1), m);
+    return JS_UNDEFINED;
+}
+
 static JSValue js_webgl_uniform4fv(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
@@ -6675,6 +7070,25 @@ static JSValue js_webgl_uniform3fv(JSContext* ctx, JSValueConst this_val, int ar
     std::vector<float> v;
     if(!js_webgl_floats(ctx, argv[1], &v) || v.size() < 3) return JS_UNDEFINED;
     webgl_uniform3(gl, 0, js_webgl_arg_int(ctx, argc, argv, 0), v.data());
+    return JS_UNDEFINED;
+}
+
+static JSValue js_webgl_uniform3f(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    webgl_ctx* gl = this_webgl(ctx, this_val);
+    if(!gl || argc < 1 || JS_IsNull(argv[0])) return JS_UNDEFINED;
+    float v[3] = {(float) js_webgl_arg_num(ctx, argc, argv, 1), (float) js_webgl_arg_num(ctx, argc, argv, 2),
+                  (float) js_webgl_arg_num(ctx, argc, argv, 3)};
+    webgl_uniform3(gl, 0, js_webgl_arg_int(ctx, argc, argv, 0), v);
+    return JS_UNDEFINED;
+}
+
+static JSValue js_webgl_uniform2f(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    webgl_ctx* gl = this_webgl(ctx, this_val);
+    if(!gl || argc < 1 || JS_IsNull(argv[0])) return JS_UNDEFINED;
+    float v[2] = {(float) js_webgl_arg_num(ctx, argc, argv, 1), (float) js_webgl_arg_num(ctx, argc, argv, 2)};
+    webgl_uniform2(gl, 0, js_webgl_arg_int(ctx, argc, argv, 0), v);
     return JS_UNDEFINED;
 }
 
@@ -6921,7 +7335,12 @@ static JSValue js_webgl_scissor(JSContext* ctx, JSValueConst this_val, int argc,
 static JSValue js_webgl_pixel_storei(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
+    if(gl && std::getenv("ZCAT_DEBUG_CUBE"))
+        std::fprintf(stderr, "[cube] pixelStorei enter p=%d v=%d\n",
+                     js_webgl_arg_int(ctx, argc, argv, 0), js_webgl_arg_int(ctx, argc, argv, 1));
     if(gl) webgl_pixel_storei(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0), js_webgl_arg_int(ctx, argc, argv, 1));
+    if(gl && std::getenv("ZCAT_DEBUG_CUBE"))
+        std::fprintf(stderr, "[cube] pixelStorei exit\n");
     return JS_UNDEFINED;
 }
 
@@ -6940,6 +7359,15 @@ static JSValue js_webgl_get_parameter(JSContext* ctx, JSValueConst this_val, int
         return JS_NewString(ctx, webgl_get_string(gl, (unsigned) pname));
     if(pname == 0x8D6B) /* MAX_ELEMENT_INDEX */ return JS_NewFloat64(ctx, 4294967295.0);
 
+    /* 纹理/渲染缓冲尺寸上限：宿主后端上限字段初始化失败时（ZCat 早期返回 0），
+     * three.js 会把 512×512 贴图“缩到 0×0”，随后纹理采样报 hasDiffuse 之类
+     * 的 undefined。这里给一个实际的 4096 兜底，和 ZCat 的 GL_MAX_TEXTURE_SIZE 一致。 */
+    if(pname == 0x0D33 || pname == 0x851C || pname == 0x84E8 || pname == 0x8073)
+    {
+        int v = webgl_get_parameter_int(gl, (unsigned) pname, 0);
+        return JS_NewInt32(ctx, v > 0 ? v : 4096);
+    }
+
     float vals[8] = {0};
     int   n      = webgl_get_parameter_array(gl, (unsigned) pname, vals, 8);
     if(n > 0)
@@ -6957,10 +7385,58 @@ static JSValue js_webgl_get_string(JSContext* ctx, JSValueConst this_val, int ar
     return JS_NewString(ctx, gl ? webgl_get_string(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0)) : "");
 }
 
-static JSValue js_webgl_get_extension(JSContext*, JSValueConst, int, JSValueConst*) { return JS_NULL; }
+/* WebGL1 扩展：three.js r8x 在非 WebGL2 上下文里通过
+ * gl.getExtension('ANGLE_instanced_arrays') 拿实例化绘制入口，
+ * 拿不到就退化成“同一份几何画一次”，导致 InstancedBufferGeometry 的大批量
+ * 物体全部叠在原点（electroShock 的走廊因此只剩几个三角）。
+ * 这里把引擎已经实现的 WebGL2 同名入口包成扩展对象。 */
+static JSValue js_webgl_get_extension(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 1) return JS_NULL;
+    const char* n = JS_ToCString(ctx, argv[0]);
+    if(!n) return JS_NULL;
+    std::string name(n);
+    JS_FreeCString(ctx, n);
+
+    struct
+    {
+        const char* ext;
+        const char* fn;
+        JSCFunction* impl;
+        int         len;
+    } kFns[] = {
+        {"ANGLE_instanced_arrays", "drawArraysInstancedANGLE", js_webgl_draw_arrays_instanced, 4},
+        {"ANGLE_instanced_arrays", "drawElementsInstancedANGLE", js_webgl_draw_elements_instanced, 5},
+        {"ANGLE_instanced_arrays", "vertexAttribDivisorANGLE", js_webgl_vertex_attrib_divisor, 2},
+        {"OES_vertex_array_object", "createVertexArrayOES", js_webgl_create_vertex_array, 0},
+        {"OES_vertex_array_object", "bindVertexArrayOES", js_webgl_bind_vertex_array, 1},
+        {"OES_vertex_array_object", "deleteVertexArrayOES", js_webgl_delete_vertex_array, 1},
+        {"OES_vertex_array_object", "isVertexArrayOES", js_webgl_is_vertex_array, 1},
+    };
+
+    bool known = name == "OES_element_index_uint" || name == "OES_standard_derivatives" ||
+                 name == "WEBGL_depth_texture" || name == "ANGLE_instanced_arrays" ||
+                 name == "OES_vertex_array_object";
+    if(std::getenv("ZCAT_DEBUG_INST"))
+    {
+        static int s_ext = 0;
+        if(s_ext++ < 30) std::fprintf(stderr, "[es-ext] %s known=%d\n", name.c_str(), (int) known);
+    }
+    if(!known) return JS_NULL;
+
+    JSValue o = JS_NewObject(ctx);
+    for(const auto& f : kFns)
+        if(name == f.ext)
+            JS_SetPropertyStr(ctx, o, f.fn, JS_NewCFunction(ctx, f.impl, f.fn, f.len));
+    return o;
+}
 static JSValue js_webgl_get_supported_extensions(JSContext* ctx, JSValueConst, int, JSValueConst*)
 {
-    return JS_NewArray(ctx);
+    JSValue a = JS_NewArray(ctx);
+    const char* kExts[] = {"ANGLE_instanced_arrays", "OES_element_index_uint", "OES_standard_derivatives",
+                           "OES_vertex_array_object", "WEBGL_depth_texture"};
+    for(int i = 0; i < 5; ++i) JS_SetPropertyUint32(ctx, a, (uint32_t) i, JS_NewString(ctx, kExts[i]));
+    return a;
 }
 
 static JSValue js_webgl_get_precision(JSContext* ctx, JSValueConst, int, JSValueConst*)
@@ -6989,7 +7465,7 @@ static JSValue js_webgl_read_pixels(JSContext* ctx, JSValueConst this_val, int a
 static JSValue js_webgl_create_texture(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
-    return gl ? js_webgl_id(ctx, webgl_create_texture(gl)) : JS_NULL;
+    return gl ? js_webgl_kind_id(ctx, webgl_create_texture(gl), "texture") : JS_NULL;
 }
 
 static JSValue js_webgl_create_framebuffer(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
@@ -7036,7 +7512,12 @@ static JSValue js_webgl_check_framebuffer_status(JSContext* ctx, JSValueConst th
 static JSValue js_webgl_bind_texture(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
-    if(gl) webgl_bind_texture(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0), js_webgl_arg_id(ctx, argc, argv, 1));
+    int target = js_webgl_arg_int(ctx, argc, argv, 0);
+    if(gl && target == 0x8513 && std::getenv("ZCAT_DEBUG_CUBE"))
+        std::fprintf(stderr, "[cube] bind enter\n");
+    if(gl) webgl_bind_texture(gl, (unsigned) target, js_webgl_arg_id(ctx, argc, argv, 1));
+    if(gl && target == 0x8513 && std::getenv("ZCAT_DEBUG_CUBE"))
+        std::fprintf(stderr, "[cube] bind exit\n");
     return JS_UNDEFINED;
 }
 
@@ -7052,6 +7533,11 @@ static JSValue js_webgl_tex_image2d(JSContext* ctx, JSValueConst this_val, int a
     webgl_ctx* gl = this_webgl(ctx, this_val);
     if(!gl) return JS_UNDEFINED;
 
+    if(std::getenv("ZCAT_DEBUG_TEXCALL"))
+        std::fprintf(stderr, "[texcall] argc=%d target=0x%X a5type=%d\n", argc,
+                     (unsigned) js_webgl_arg_int(ctx, argc, argv, 0),
+                     argc > 5 ? JS_IsObject(argv[5]) : -1);
+
     /* 6 参数重载：texImage2D(target, level, internalformat, format, type, source)
      * source 支持 canvas、<img>（走页面图片缓存）和 ImageData（含 canvas.getImageData()
      * 返回的 `{width,height,data}` 普通数组）。 */
@@ -7062,6 +7548,8 @@ static JSValue js_webgl_tex_image2d(JSContext* ctx, JSValueConst this_val, int a
         int ifmt   = js_webgl_arg_int(ctx, argc, argv, 2);
         unsigned fmt = (unsigned) js_webgl_arg_int(ctx, argc, argv, 3);
         unsigned typ = (unsigned) js_webgl_arg_int(ctx, argc, argv, 4);
+        bool dbg_cube = std::getenv("ZCAT_DEBUG_CUBE") && target >= 0x8515 && target <= 0x851A;
+        if(dbg_cube) std::fprintf(stderr, "[cube] texImage2D enter face=0x%X argc=%d\n", target, argc);
 
         lxb_dom_node_t* src_node = this_element(ctx, argv[5]);
         canvas_entry*   src       = canvas_for(src_node);
@@ -7070,6 +7558,19 @@ static JSValue js_webgl_tex_image2d(JSContext* ctx, JSValueConst this_val, int a
             int                  sw = 0, sh = 0;
             const unsigned char* sp = canvas_pixels(src, &sw, &sh);
             if(!sp || sw <= 0 || sh <= 0) return JS_UNDEFINED;
+            if(std::getenv("ZCAT_DEBUG_TEXSRC"))
+            {
+                size_t n = (size_t) sw * (size_t) sh;
+                unsigned maxv = 0;
+                double sum = 0.0;
+                for(size_t i = 0; i < n; ++i)
+                {
+                    const unsigned char* q = sp + i * 4;
+                    for(int k = 0; k < 3; ++k) { if(q[k] > maxv) maxv = q[k]; sum += q[k]; }
+                }
+                std::fprintf(stderr, "[texsrc] %dx%d avg=%.1f max=%u first=%u,%u,%u,%u\n",
+                             sw, sh, sum / (double) (n * 3), maxv, sp[0], sp[1], sp[2], sp[3]);
+            }
             webgl_tex_image2d_canvas(gl, (unsigned) target, level, ifmt, sw, sh, 0, fmt, typ, sp);
             return JS_UNDEFINED;
         }
@@ -7080,8 +7581,18 @@ static JSValue js_webgl_tex_image2d(JSContext* ctx, JSValueConst this_val, int a
             std::string        src_url = element ? get_attr_string(element, "src") : std::string();
             int                  iw = 0, ih = 0;
             const unsigned char* ip = nullptr;
-            if(!src_url.empty() && page_active_image_pixels(src_url.c_str(), &iw, &ih, &ip) && ip && iw > 0 && ih > 0)
+            int hit = !src_url.empty() && page_active_image_pixels(src_url.c_str(), &iw, &ih, &ip);
+            if(std::getenv("ZCAT_DEBUG_TEXSRC"))
+                std::fprintf(stderr, "[texsrc-img] url='%s' hit=%d size=%dx%d ptr=%p\n",
+                             src_url.c_str(), hit, iw, ih, (const void*) ip);
+            if(hit && ip && iw > 0 && ih > 0)
+            {
+                if(std::getenv("ZCAT_DEBUG_TEXSRC"))
+                    std::fprintf(stderr, "[texsrc-img] upload url=%s size=%dx%d first=%u,%u,%u,%u\n",
+                                 src_url.c_str(), iw, ih, ip[0], ip[1], ip[2], ip[3]);
                 webgl_tex_image2d_canvas(gl, (unsigned) target, level, ifmt, iw, ih, 0, fmt, typ, ip);
+                if(dbg_cube) std::fprintf(stderr, "[cube] texImage2D img exit %dx%d\n", iw, ih);
+            }
             return JS_UNDEFINED;
         }
 
@@ -7194,15 +7705,26 @@ static JSValue js_webgl_tex_sub_image2d(JSContext* ctx, JSValueConst this_val, i
 static JSValue js_webgl_tex_parameteri(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
-    if(gl) webgl_tex_parameteri(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0),
+    int target = js_webgl_arg_int(ctx, argc, argv, 0);
+    if(gl && target == 0x8513 && std::getenv("ZCAT_DEBUG_CUBE"))
+        std::fprintf(stderr, "[cube] texParameteri enter p=0x%X v=%d\n",
+                     js_webgl_arg_int(ctx, argc, argv, 1), js_webgl_arg_int(ctx, argc, argv, 2));
+    if(gl) webgl_tex_parameteri(gl, (unsigned) target,
                                 (unsigned) js_webgl_arg_int(ctx, argc, argv, 1), js_webgl_arg_int(ctx, argc, argv, 2));
+    if(gl && target == 0x8513 && std::getenv("ZCAT_DEBUG_CUBE"))
+        std::fprintf(stderr, "[cube] texParameteri exit\n");
     return JS_UNDEFINED;
 }
 
 static JSValue js_webgl_generate_mipmap(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
-    if(gl) webgl_generate_mipmap(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0));
+    int target = js_webgl_arg_int(ctx, argc, argv, 0);
+    if(gl && std::getenv("ZCAT_DEBUG_CUBE"))
+        std::fprintf(stderr, "[cube] generateMipmap enter target=0x%X\n", target);
+    if(gl) webgl_generate_mipmap(gl, (unsigned) target);
+    if(gl && std::getenv("ZCAT_DEBUG_CUBE"))
+        std::fprintf(stderr, "[cube] generateMipmap exit\n");
     return JS_UNDEFINED;
 }
 
@@ -7386,9 +7908,9 @@ void define_canvas_class(JSContext* ctx)
         {"getImageData", canvas_get_image_data, 4},
         {"putImageData", canvas_put_image_data, 3},
         {"drawImage", canvas_draw_image, 3},
-        {"createLinearGradient", canvas_no_gradient, 4},
-        {"createRadialGradient", canvas_no_gradient, 6},
-        {"createConicGradient", canvas_no_gradient, 3},
+        {"createLinearGradient", canvas_create_linear_gradient, 4},
+        {"createRadialGradient", canvas_create_radial_gradient, 6},
+        {"createConicGradient", canvas_create_conic_gradient, 3},
     };
     for(const auto& m : kMethods)
         JS_SetPropertyStr(
@@ -7466,10 +7988,14 @@ void define_webgl_class(JSContext* ctx)
         {"disableVertexAttribArray", js_webgl_disable_vertex_attrib, 1},
         {"vertexAttribPointer", js_webgl_vertex_attrib_pointer, 6},
         {"uniformMatrix4fv", js_webgl_uniform_matrix4, 3},
+        {"uniformMatrix3fv", js_webgl_uniform_matrix3, 3},
+        {"uniformMatrix2fv", js_webgl_uniform_matrix2, 3},
         {"uniform4fv", js_webgl_uniform4fv, 2},
         {"uniform4f", js_webgl_uniform4f, 5},
         {"uniform3fv", js_webgl_uniform3fv, 2},
+        {"uniform3f", js_webgl_uniform3f, 4},
         {"uniform2fv", js_webgl_uniform2fv, 2},
+        {"uniform2f", js_webgl_uniform2f, 3},
         {"uniform1f", js_webgl_uniform1f, 2},
         {"uniform1i", js_webgl_uniform1i, 2},
         {"drawArrays", js_webgl_draw_arrays, 3},
@@ -7573,7 +8099,17 @@ void define_webgl_class(JSContext* ctx)
         {"UNSIGNED_SHORT_4_4_4_4", 0x8033}, {"UNSIGNED_SHORT_5_5_5_1", 0x8034},
         {"UNSIGNED_SHORT_5_6_5", 0x8363},
         {"FRAGMENT_SHADER", 0x8B30}, {"VERTEX_SHADER", 0x8B31},
+        /* GLSL uniform / attribute 类型：tdl/programs.js 用这些常量分派 uniform setter，
+         * 缺一个就会在 getActiveUniform 之后抛 "unknown type: 0x..."。 */
+        {"FLOAT_VEC2", 0x8B50}, {"FLOAT_VEC3", 0x8B51}, {"FLOAT_VEC4", 0x8B52},
+        {"INT_VEC2", 0x8B53}, {"INT_VEC3", 0x8B54}, {"INT_VEC4", 0x8B55},
+        {"BOOL", 0x8B56}, {"BOOL_VEC2", 0x8B57}, {"BOOL_VEC3", 0x8B58}, {"BOOL_VEC4", 0x8B59},
+        {"FLOAT_MAT2", 0x8B5A}, {"FLOAT_MAT3", 0x8B5B}, {"FLOAT_MAT4", 0x8B5C},
+        {"SAMPLER_2D", 0x8B5E}, {"SAMPLER_CUBE", 0x8B60}, {"SAMPLER_3D", 0x8B5F},
+        {"SAMPLER_2D_SHADOW", 0x8B62}, {"SAMPLER_2D_ARRAY", 0x8DC1},
         {"MAX_VERTEX_ATTRIBS", 0x8869}, {"MAX_VERTEX_UNIFORM_VECTORS", 0x8DFB},
+        {"MAX_TEXTURE_SIZE", 0x0D33}, {"MAX_CUBE_MAP_TEXTURE_SIZE", 0x851C},
+        {"MAX_RENDERBUFFER_SIZE", 0x84E8}, {"MAX_3D_TEXTURE_SIZE", 0x8073},
         {"MAX_VARYING_VECTORS", 0x8DFC}, {"MAX_COMBINED_TEXTURE_IMAGE_UNITS", 0x8B2D},
         {"MAX_VERTEX_TEXTURE_IMAGE_UNITS", 0x8B4C}, {"MAX_TEXTURE_IMAGE_UNITS", 0x8872},
         {"MAX_FRAGMENT_UNIFORM_VECTORS", 0x8DFD}, {"SHADER_TYPE", 0x8B4F},
@@ -7591,6 +8127,13 @@ void define_webgl_class(JSContext* ctx)
         {"TEXTURE_MAG_FILTER", 0x2800}, {"TEXTURE_MIN_FILTER", 0x2801},
         {"TEXTURE_WRAP_S", 0x2802}, {"TEXTURE_WRAP_T", 0x2803},
         {"TEXTURE_2D", 0x0DE1}, {"TEXTURE", 0x1702},
+        /* Cube map：tdl/textures.js 的 CubeMap 直接用 gl.TEXTURE_CUBE_MAP 与
+         * gl.TEXTURE_CUBE_MAP_*_X 常量；缺一个就会 bindTexture(undefined)，
+         * 天空盒完全不上传，Aquarium 也会在首帧前空转。 */
+        {"TEXTURE_CUBE_MAP", 0x8513}, {"TEXTURE_BINDING_CUBE_MAP", 0x8514},
+        {"TEXTURE_CUBE_MAP_POSITIVE_X", 0x8515}, {"TEXTURE_CUBE_MAP_NEGATIVE_X", 0x8516},
+        {"TEXTURE_CUBE_MAP_POSITIVE_Y", 0x8517}, {"TEXTURE_CUBE_MAP_NEGATIVE_Y", 0x8518},
+        {"TEXTURE_CUBE_MAP_POSITIVE_Z", 0x8519}, {"TEXTURE_CUBE_MAP_NEGATIVE_Z", 0x851A},
         {"REPEAT", 0x2901}, {"CLAMP_TO_EDGE", 0x812F}, {"MIRRORED_REPEAT", 0x8370},
         {"NONE", 0}, {"ACTIVE_TEXTURE", 0x84E0}, {"TEXTURE0", 0x84C0},
         {"TEXTURE1", 0x84C1}, {"TEXTURE2", 0x84C2}, {"TEXTURE3", 0x84C3},
@@ -7684,6 +8227,28 @@ void define_webgl_class(JSContext* ctx)
     JSValue gl2 = JS_NewCFunction(ctx, js_webgl_ctor, "WebGL2RenderingContext", 0);
     JS_SetPropertyStr(ctx, gl2, "prototype", JS_DupValue(ctx, proto));
     JS_SetPropertyStr(ctx, global, "WebGL2RenderingContext", gl2);
+
+    /* WebGL 句柄全局构造器：twgl 用 instanceof WebGLBuffer/Texture/Renderbuffer
+     * 判断参数类型。句柄是带 __webgl_kind 的普通对象，用 Symbol.hasInstance
+     * 让 instanceof 成立，避免 "WebGLBuffer is not defined"。 */
+    {
+        const char* kIfaceJs =
+            "(function(g){"
+            "[['WebGLBuffer','buffer'],['WebGLTexture','texture'],"
+            "['WebGLRenderbuffer','renderbuffer']].forEach(function(p){"
+            "var f=function(){};"
+            "Object.defineProperty(f,Symbol.hasInstance,{value:function(o){"
+            "return !!(o&&o.__webgl_kind===p[1]);}});"
+            "g[p[0]]=f;});"
+            "})(globalThis);";
+        JSValue r = JS_Eval(ctx, kIfaceJs, strlen(kIfaceJs), "<webgl-handle-ifaces>", JS_EVAL_TYPE_GLOBAL);
+        if(JS_IsException(r))
+        {
+            JSValue e = JS_GetException(ctx);
+            JS_FreeValue(ctx, e);
+        }
+        JS_FreeValue(ctx, r);
+    }
     JS_FreeValue(ctx, gl1);
     JS_FreeValue(ctx, global);
 }
@@ -7752,6 +8317,7 @@ void define_element_class(JSContext* ctx)
     JS_SetPropertyStr(ctx, proto, "select", JS_NewCFunction(ctx, element_select, "select", 0));
     /* 阶段14：`<canvas>` 的 2D 上下文。非 canvas 元素、非 "2d" 类型都返回 null */
     JS_SetPropertyStr(ctx, proto, "getContext", JS_NewCFunction(ctx, element_get_context, "getContext", 1));
+    JS_SetPropertyStr(ctx, proto, "toDataURL", JS_NewCFunction(ctx, element_to_data_url, "toDataURL", 2));
 
     /* 阶段17 第二片：节点增删改查（探路 Vue 的第一道门就是这一组） */
     JS_SetPropertyStr(ctx, proto, "appendChild", JS_NewCFunction(ctx, element_append_child, "appendChild", 1));
@@ -7807,6 +8373,8 @@ void define_element_class(JSContext* ctx)
     define_accessor("className", element_get_class, element_set_class);
     define_accessor("textContent", element_get_text, element_set_text);
     define_accessor("innerText", element_get_text, element_set_text);
+    /* script.text：只读脚本文本；非 script 元素返回 undefined。 */
+    define_accessor("text", element_get_script_text, nullptr);
     define_accessor("tagName", element_get_tag, nullptr);
     define_accessor("contentEditable", element_get_content_editable, nullptr);
     define_accessor("isContentEditable", element_is_content_editable, nullptr);
@@ -7968,7 +8536,19 @@ struct script_block
     bool        external = false;
     bool        module   = false; /* type="module"：阶段17 第三片接上了（deferred + 静态 import） */
     bool        importmap = false; /* 阶段17 第七片：type="importmap"（裸模块名映射表，只解析不执行） */
+    bool        executable = true; /* type 不是 JS 的脚本块只作为数据（shader 等），不送进 JS 引擎 */
+    lxb_dom_node_t* node = nullptr; /* 对应的 DOM 节点；document.write 用它定位插入点 */
 };
+
+static bool script_type_is_javascript(const std::string& type)
+{
+    if(type.empty()) return true;
+    std::string t;
+    t.reserve(type.size());
+    for(char c : type) t.push_back((char) std::tolower((unsigned char) c));
+    return t == "text/javascript" || t == "application/javascript" || t == "application/ecmascript" ||
+           t == "text/ecmascript" || t == "module" || t == "importmap";
+}
 
 void collect_scripts(lxb_dom_node_t* node, std::vector<script_block>& out)
 {
@@ -7982,10 +8562,12 @@ void collect_scripts(lxb_dom_node_t* node, std::vector<script_block>& out)
             if(name && len == 6 && std::strcmp(reinterpret_cast<const char*>(name), "script") == 0)
             {
                 script_block block;
+                block.node     = child;
                 block.src      = get_attr_string(element, "src");
                 block.integrity = get_attr_string(element, "integrity");
                 block.external = !block.src.empty();
                 std::string type = get_attr_string(element, "type");
+                block.executable = script_type_is_javascript(type);
                 /* 大小写不敏感地认 module（浏览器那边 type 是 ASCII 不敏感） */
                 block.module = type.size() == 6 &&
                                (type[0] == 'm' || type[0] == 'M') &&
@@ -10098,6 +10680,20 @@ void drain_jobs(js_engine* engine, int budget)
                 dispatch_event(engine, link, "load", 0, 0, 0, 0, false, false, nullptr, nullptr);
         }
     }
+    /* img.src 的 load/error：同样等本轮脚本与监听器注册完成后再派发。
+     * 图片字节已在 src setter 里同步解码，这里只补事件时序。 */
+    if(!engine->pending_img_loads.empty())
+    {
+        std::vector<std::pair<lxb_dom_node_t*, bool>> imgs;
+        imgs.swap(engine->pending_img_loads);
+        for(auto& it : imgs)
+        {
+            lxb_dom_node_t* img = it.first;
+            if(!img) continue;
+            dispatch_event(engine, img, it.second ? "load" : "error", 0, 0, 0, 0, false, false,
+                           nullptr, nullptr);
+        }
+    }
     js_flush_rejections(engine);
     /* QuickJS 的模块求值 / Promise 回调出错时，返回 -1 并把异常挂在 ctx 上；
      * 此前这里只数成功的轮次，异常被静默丢掉——页面全白却没有一行日志，查不动。 */
@@ -11868,6 +12464,9 @@ void define_observer_class(JSContext* ctx)
 
 } // namespace
 
+/* document.write：定义在文件后段（脚本执行器旁边），这里先给 js_engine_create 一个声明。 */
+JSValue document_write(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+
 /* 阶段49：给页面层的 iframe 消息投递入口（实现在匿名命名空间里，这里只做导出口）。 */
 bool js_deliver_frame_message(js_engine* engine, const char* json, const char* origin, const char* source_id)
 {
@@ -11978,6 +12577,20 @@ static void install_web_api_shim(JSContext* ctx)
 (function (g) {
   function def(obj, name, fn) {
     Object.defineProperty(obj, name, { value: fn, enumerable: false, writable: true, configurable: true });
+  }
+
+  /* tdl.framebuffers 用旧式 __defineGetter__ 安装 BackBuffer.width/height；
+   * QuickJS 没有这两个遗留方法，getter 不生效 → viewport(0,0,undefined,undefined)
+   * → 0×0，后处理最后一步画到画布时一个像素都不写，页面只剩 clearColor。 */
+  if (!Object.prototype.__defineGetter__) {
+    def(Object.prototype, '__defineGetter__', function (name, fn) {
+      Object.defineProperty(this, String(name), { get: fn, enumerable: true, configurable: true });
+    });
+  }
+  if (!Object.prototype.__defineSetter__) {
+    def(Object.prototype, '__defineSetter__', function (name, fn) {
+      Object.defineProperty(this, String(name), { set: fn, enumerable: true, configurable: true });
+    });
   }
 
   function Headers(init) {
@@ -12277,7 +12890,7 @@ static void install_web_api_shim(JSContext* ctx)
     this._emit('abort');
     this._emit('loadend');
   });
-  def(XMLHttpRequest.prototype, 'send', function (body) {
+  def(XMLHttpRequest.prototype, '_sendNow', function (body) {
     var self = this, headers = '';
     if (self.readyState !== 1) throw new Error('XMLHttpRequest.send: readyState 不是 OPENED');
     self._aborted = false;
@@ -12342,6 +12955,18 @@ static void install_web_api_shim(JSContext* ctx)
     self._emit('readystatechange');
     self._emit('load');
     self._emit('loadend');
+  });
+  /* 规范语义：async=true 时 send() 立即返回，响应事件在之后派发。宿主请求本身是
+   * 同步的，所以先取回响应，再把同一套事件放到 setTimeout(0) 里执行；否则在
+   * `ShaderContent = new ShaderContent()` 构造期间就触发 load，回调读到的全局
+   * ShaderContent 还是 undefined（electroShock 的 24 个 shader 全部丢失）。 */
+  def(XMLHttpRequest.prototype, 'send', function (body) {
+    if (this._async) {
+      var self = this;
+      setTimeout(function () { self._sendNow(body); }, 0);
+      return;
+    }
+    return this._sendNow(body);
   });
   XMLHttpRequest.UNSENT = 0;
   XMLHttpRequest.OPENED = 1;
@@ -13353,7 +13978,7 @@ static void install_web_api_shim(JSContext* ctx)
     if(JS_IsException(v))
     {
         JSValue e = JS_GetException(ctx);
-        std::fprintf(stderr, "[js] web API shim 安装失败：%s\n", js_exception_text(ctx, e).c_str());
+        std::fprintf(stderr, "[js] web-api shim 安装失败：%s\n", js_to_string(ctx, e).c_str());
         JS_FreeValue(ctx, e);
     }
     JS_FreeValue(ctx, v);
@@ -14164,6 +14789,7 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
     JS_SetPropertyStr(ctx, console, "warn", JS_NewCFunction(ctx, console_warn, "warn", 1));
     JS_SetPropertyStr(ctx, console, "error", JS_NewCFunction(ctx, console_error, "error", 1));
     JS_SetPropertyStr(ctx, global, "console", console);
+    JS_SetPropertyStr(ctx, global, "alert", JS_NewCFunction(ctx, js_alert, "alert", 1));
 
     /* 阶段7：定时器。只是往队列里排，真正执行靠主循环每帧 js_tick（R12：没有自己的循环） */
     JS_SetPropertyStr(ctx, global, "setTimeout", JS_NewCFunction(ctx, timer_set_timeout, "setTimeout", 2));
@@ -14256,6 +14882,12 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
                       JS_NewCFunction(ctx, document_create_text_node, "createTextNode", 1));
     JS_SetPropertyStr(ctx, document_obj, "createComment",
                       JS_NewCFunction(ctx, document_create_comment, "createComment", 1));
+    /* 解析期 document.write：tdl/base.js 用它同步写 <script src>。
+     * writeln 复用同一实现（换行对脚本标签没有语义差别）。 */
+    JS_SetPropertyStr(ctx, document_obj, "write",
+                      JS_NewCFunction(ctx, document_write, "write", 1));
+    JS_SetPropertyStr(ctx, document_obj, "writeln",
+                      JS_NewCFunction(ctx, document_write, "writeln", 1));
     JS_SetPropertyStr(ctx, document_obj, "createDocumentFragment",
                       JS_NewCFunction(ctx, document_create_document_fragment,
                                       "createDocumentFragment", 0));
@@ -14326,6 +14958,33 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
                                 JS_UNDEFINED, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
         JS_FreeAtom(ctx, atom);
     }
+    {
+        JSValue impl = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, impl, "createHTMLDocument",
+                          JS_NewCFunction(ctx, document_implementation_create_html_document,
+                                          "createHTMLDocument", 1));
+        JS_SetPropertyStr(ctx, document_obj, "implementation", impl);
+    }
+    {
+        JSValue fonts = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, fonts, "forEach",
+                          JS_NewCFunction(ctx, document_fonts_for_each, "forEach", 1));
+        JS_SetPropertyStr(ctx, fonts, "add",
+                          JS_NewCFunction(ctx, document_fonts_add, "add", 1));
+        JS_SetPropertyStr(ctx, fonts, "delete",
+                          JS_NewCFunction(ctx, document_fonts_false, "delete", 1));
+        JS_SetPropertyStr(ctx, fonts, "has",
+                          JS_NewCFunction(ctx, document_fonts_false, "has", 1));
+        JS_SetPropertyStr(ctx, fonts, "check",
+                          JS_NewCFunction(ctx, document_fonts_check, "check", 1));
+        JS_SetPropertyStr(ctx, fonts, "ready",
+                          document_fonts_ready(ctx, JS_UNDEFINED, 0, nullptr));
+        JS_SetPropertyStr(ctx, document_obj, "fonts", fonts);
+    }
+    /* CSS 字体加载 API 的构造器（见 font_face_constructor 的说明）。 */
+    JS_SetPropertyStr(ctx, global, "FontFace",
+                      JS_NewCFunction2(ctx, font_face_constructor, "FontFace", 2,
+                                       JS_CFUNC_constructor, 0));
     JS_SetPropertyStr(ctx, global, "document", document_obj);
     if(g_engine) g_engine->document_obj = JS_DupValue(ctx, document_obj);
 
@@ -14774,12 +15433,76 @@ void js_engine_destroy(js_engine* engine)
     delete engine;
 }
 
+/* 具名全局（Window 的 named properties）。
+ * 浏览器里 <canvas id="canvas"> 会在 window 上自动出现一个同名属性，页面脚本直接写
+ * `canvas.getContext('webgl')` 就能用。老样例（lots-o-*、vertexcompression 一类）大量
+ * 依赖这条，缺了就是 ReferenceError: canvas is not defined，整页脚本不执行。
+ * 做法：跑页面脚本之前，把 DOM 里带 id 的元素逐个挂到全局；name 属性只对
+ * iframe/form/img/embed/object/canvas 生效（与规范那几条"能被命名访问的元素"对齐）。
+ * 已经被内建同名属性占用的名字不覆盖（window.location、window.name 这些不能被 DOM 抢走）。 */
+static void install_named_element_globals(js_engine* engine)
+{
+    if(!engine || !engine->ctx || !engine->doc) return;
+    JSContext* ctx    = engine->ctx;
+    JSValue    global = JS_GetGlobalObject(ctx);
+    if(JS_IsException(global)) return;
+
+    struct walker
+    {
+        static void run(JSContext* ctx, JSValue global, lxb_dom_node_t* node, int* installed)
+        {
+            for(lxb_dom_node_t* c = node ? lxb_dom_node_first_child(node) : nullptr; c; c = lxb_dom_node_next(c))
+            {
+                lxb_dom_element_t* el = as_element(c);
+                if(el)
+                {
+                    std::string name = get_attr_string(el, "id");
+                    if(name.empty())
+                    {
+                        size_t                 tlen = 0;
+                        const lxb_char_t*      tag  = lxb_dom_element_local_name(el, &tlen);
+                        std::string            tag_name = to_std(tag, tlen);
+                        if(tag_name == "iframe" || tag_name == "form" || tag_name == "img" ||
+                           tag_name == "embed" || tag_name == "object" || tag_name == "canvas")
+                            name = get_attr_string(el, "name");
+                    }
+                    if(!name.empty())
+                    {
+                        JSValue existing = JS_GetPropertyStr(ctx, global, name.c_str());
+                        bool    occupied = false;
+                        if(JS_IsException(existing))
+                            JS_FreeValue(ctx, JS_GetException(ctx)); /* 取值炸了：当没占，照挂 */
+                        else
+                        {
+                            occupied = !JS_IsUndefined(existing); /* 内建或页面自己占了：让位，同浏览器 */
+                            JS_FreeValue(ctx, existing);
+                        }
+                        if(!occupied)
+                        {
+                            JS_SetPropertyStr(ctx, global, name.c_str(), wrap_element(ctx, c));
+                            (*installed)++;
+                        }
+                    }
+                }
+                run(ctx, global, c, installed);
+            }
+        }
+    };
+
+    int installed = 0;
+    walker::run(ctx, global, doc_root_node(), &installed);
+    JS_FreeValue(ctx, global);
+    if(installed > 0) std::fprintf(stderr, "[js] 具名全局挂了 %d 个元素（window 上的 id/name）\n", installed);
+}
+
 bool js_run_document_scripts(js_engine* engine)
 {
     if(!engine || !engine->ctx) return false;
 
     g_engine = engine;
     engine->dirty = false;
+
+    install_named_element_globals(engine);
 
     std::vector<script_block> scripts;
     collect_scripts(lxb_dom_interface_node(&engine->doc->dom_document), scripts);
@@ -14792,6 +15515,7 @@ bool js_run_document_scripts(js_engine* engine)
     int         module_ok   = 0;
     int         inline_n    = 0;
     int         skipped     = 0;
+    int         nonjs       = 0;
 
     /* 浏览器语义（这才是"兼容性最好"的根据）：
      *   classic <script>      按文档顺序**当场**执行；
@@ -14816,6 +15540,11 @@ bool js_run_document_scripts(js_engine* engine)
     std::vector<const script_block*> modules;
     for(const auto& script : scripts)
     {
+        if(!script.executable)
+        {
+            nonjs++; /* shader / 数据块：留在 DOM 里给 script.text 读，但绝不执行 */
+            continue;
+        }
         if(script.importmap) continue; /* 只登记，不执行 */
         (script.module ? modules : classic).push_back(&script);
     }
@@ -14872,6 +15601,8 @@ bool js_run_document_scripts(js_engine* engine)
             if(code.empty()) continue;
 
             executed++;
+            lxb_dom_node_t* saved_script_node = engine->current_script_node;
+            engine->current_script_node = script.node;
             JSValue result;
             if(script.module)
             {
@@ -14942,6 +15673,7 @@ bool js_run_document_scripts(js_engine* engine)
                 JS_FreeValue(ctx, exception);
             }
             JS_FreeValue(ctx, result);
+            engine->current_script_node = saved_script_node;
         }
     }
 
@@ -14954,8 +15686,92 @@ bool js_run_document_scripts(js_engine* engine)
                  executed, executed - module_ok, module_ok, external_ok, engine->dirty ? "是" : "否",
                  (int) engine->listeners.size());
     if(skipped) std::fprintf(stderr, "[js] 跳过 %d 段脚本（读取失败 / 非 2xx，原因见上）\n", skipped);
+    if(nonjs) std::fprintf(stderr, "[js] 跳过 %d 段非 JS 脚本块（shader/data，未送进 JS 引擎）\n", nonjs);
 
     return engine->dirty;
+}
+
+/* document.write 写入的脚本按浏览器语义立即执行（tdl 的依赖加载就靠这一点）。
+ * 只处理 classic 脚本；tdl 只写 <script src>，不涉及 module。 */
+static void execute_written_scripts(js_engine* engine, const std::vector<script_block>& scripts)
+{
+    if(!engine || !engine->ctx) return;
+    const std::string base_dir = script_base_dir(engine);
+    JSContext* ctx = engine->ctx;
+    for(const script_block& script : scripts)
+    {
+        if(!script.executable || script.module) continue;
+        std::string code = script.code;
+        if(script.external)
+        {
+            char* body = nullptr;
+            int len = 0;
+            char err[512] = {0};
+            int rc = fetch_script_bytes(base_dir, script.src, &body, &len, err, (int) sizeof err);
+            if(rc != 0)
+            {
+                std::fprintf(stderr, "[js] document.write 外链脚本读取失败（%s）：%s\n", script.src.c_str(),
+                             err[0] ? err : "未知原因");
+                if(body) mini_ele_bytes_free(body);
+                continue;
+            }
+            if(body && len > 0) code.assign(body, (size_t) len);
+            if(body) mini_ele_bytes_free(body);
+        }
+        if(code.empty()) continue;
+
+        lxb_dom_node_t* saved = engine->current_script_node;
+        engine->current_script_node = script.node;
+        JSValue result = JS_Eval(ctx, code.c_str(), code.size(),
+                                 script.external ? script.src.c_str() : "<written-script>",
+                                 JS_EVAL_TYPE_GLOBAL);
+        if(JS_IsException(result))
+        {
+            JSValue exception = JS_GetException(ctx);
+            std::string detail = js_exception_text(ctx, exception);
+            std::fprintf(stderr, "[js] document.write 脚本执行出错：%s\n", detail.c_str());
+            console_push(engine, 2, "[js] document.write 脚本执行出错：" + detail);
+            JS_FreeValue(ctx, exception);
+        }
+        JS_FreeValue(ctx, result);
+        engine->current_script_node = saved;
+    }
+    drain_microtasks(engine);
+}
+
+JSValue document_write(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(!g_engine || !g_engine->doc || argc < 1) return JS_UNDEFINED;
+    js_engine* engine = g_engine;
+
+    std::string html;
+    for(int i = 0; i < argc; i++) html += js_to_string(ctx, argv[i]);
+    if(html.empty()) return JS_UNDEFINED;
+
+    lxb_dom_node_t* script_node = engine->current_script_node;
+    lxb_dom_node_t* parent = script_node ? script_node->parent : nullptr;
+    if(!parent) parent = document_element();
+    if(!parent) return JS_UNDEFINED;
+    lxb_dom_element_t* context = as_element(parent);
+    if(!context) return JS_UNDEFINED;
+
+    lxb_dom_node_t* ref = nullptr;
+    if(script_node && script_node->parent == parent) ref = script_node->next;
+
+    lxb_dom_node_t* fragment = parse_fragment_html(context, html);
+    if(!fragment) return JS_UNDEFINED;
+
+    /* 先收集再搬：搬完 fragment 就空了，节点也都换了父。 */
+    std::vector<script_block> written;
+    collect_scripts(fragment, written);
+    dom_move_children(fragment, parent, ref);
+    lxb_dom_node_destroy(fragment);
+    mark_dirty(engine);
+
+    std::fprintf(stderr, "[js] document.write：写入 %zu 字节，发现 %zu 段脚本（插入点=%s）\n",
+                 html.size(), written.size(), script_node ? "当前 script 后" : "文档末尾");
+    execute_written_scripts(engine, written);
+    return JS_UNDEFINED;
 }
 
 /* 阶段24：在全局作用域求值一段源码（DevTools 注入 eruda.js）。语义与页面脚本一致：
@@ -15161,6 +15977,59 @@ bool dispatch_event(js_engine* engine, lxb_dom_node_t* target, const char* type,
     return called;
 }
 
+/* 脚本执行完、首次布局完成后触发文档加载事件。
+ * 浏览器的顺序是 DOMContentLoaded（document）→ load（window）。本工程 window 是
+ * global 的别名，window.addEventListener 实际挂在文档根节点上，所以 load 以 body
+ * 为目标冒泡到根节点；window.onload 是 global 上的属性，单独补一次调用。 */
+static void document_set_ready_state(js_engine* engine, const char* state)
+{
+    if(!engine || !engine->ctx || JS_IsUndefined(engine->document_obj)) return;
+    JS_SetPropertyStr(engine->ctx, engine->document_obj, "readyState", JS_NewString(engine->ctx, state));
+}
+
+void js_fire_document_load_events(js_engine* engine)
+{
+    if(!engine || !engine->ctx) return;
+
+    lxb_dom_node_t* root = doc_root_node();
+    if(!root) return;
+
+    document_set_ready_state(engine, "interactive");
+    dispatch_event(engine, root, "DOMContentLoaded", 0, 0, 0, 0, false, false, nullptr, nullptr);
+    drain_microtasks(engine);
+
+    document_set_ready_state(engine, "complete");
+    lxb_dom_node_t* html = document_element();
+    lxb_dom_node_t* body = html ? query_by_tag(html, "body") : nullptr;
+    dispatch_event(engine, body ? body : root, "load", 0, 0, 0, 0, false, true, nullptr, nullptr);
+
+    /* window.onload = fn 不在文档根的包装对象上，dispatch_event 读不到；这里补调一次。 */
+    JSValue global = JS_GetGlobalObject(engine->ctx);
+    JSValue handler = JS_GetPropertyStr(engine->ctx, global, "onload");
+    if(JS_IsFunction(engine->ctx, handler))
+    {
+        JSValue event = JS_NewObject(engine->ctx);
+        JS_SetPropertyStr(engine->ctx, event, "type", JS_NewString(engine->ctx, "load"));
+        JS_SetPropertyStr(engine->ctx, event, "target", wrap_element(engine->ctx, root));
+        JSValue result = JS_Call(engine->ctx, handler, global, 1, &event);
+        if(JS_IsException(result))
+        {
+            JSValue exception = JS_GetException(engine->ctx);
+            std::string detail = js_exception_text(engine->ctx, exception);
+            std::fprintf(stderr, "[js] window.onload 出错：%s\n", detail.c_str());
+            console_push(engine, 2, "[js] window.onload 出错：" + detail);
+            JS_FreeValue(engine->ctx, exception);
+        }
+        JS_FreeValue(engine->ctx, result);
+        JS_FreeValue(engine->ctx, event);
+    }
+    JS_FreeValue(engine->ctx, handler);
+    JS_FreeValue(engine->ctx, global);
+    drain_microtasks(engine);
+
+    std::fprintf(stderr, "[js] 已派发 DOMContentLoaded / load（body=%s）\n", body ? "yes" : "no");
+}
+
 bool js_dispatch(js_engine* engine, lxb_dom_node_t* target, const char* type, int client_x, int client_y,
                  int button)
 {
@@ -15327,6 +16196,14 @@ int js_tick(js_engine* engine, double now_ms)
     engine->now_rel = now_ms - engine->clock_base;
     engine->tick_id++; /* 本帧的编号：定时器登记的 born_tick 和它相同就不在本帧跑 */
     g_engine        = engine;
+
+    /* 第一次跑 tick 说明脚本已经执行、页面开始要动画帧了：这时补派发文档加载事件。
+     * 只做一次，之后走正常 addEventListener / onload 的路径。 */
+    if(!engine->load_fired)
+    {
+        engine->load_fired = true;
+        js_fire_document_load_events(engine);
+    }
 
     /* 阶段13 第三片：每 16 帧（约 0.25 秒）问一次"库文件被别人写过没有"。
      * 文件不存在/不支持就什么都不做；代价是一次 stat，没有文件读取。 */

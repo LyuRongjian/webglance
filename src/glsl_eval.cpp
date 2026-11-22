@@ -163,6 +163,10 @@ struct Expr
     std::string text; /* ident/op/field/function name */
     std::vector<ExprPtr> args;
     int line = 1;
+    int slot = -1;       /* stage slot of the resolved name; -1 = unresolved */
+    void *fn = nullptr;  /* resolved user function for Call nodes */
+    int builtin = -1;    /* GlslBuiltin id when this Call names a builtin */
+    int array_slot = -1; /* index into RunCtx::arrays when this names a uniform array */
 };
 
 struct Stmt;
@@ -174,6 +178,7 @@ struct Stmt
     std::vector<StmtPtr> stmts; /* Block */
     std::string type;           /* Decl */
     std::vector<std::pair<std::string, ExprPtr>> vars;
+    std::vector<int> var_slots; /* per-declared name, filled at link time */
     ExprPtr expr;               /* If/For/While/DoWhile condition / ExprStmt / Return value */
     ExprPtr lhs;                /* Assign lhs */
     std::string op;             /* Assign op */
@@ -194,12 +199,14 @@ struct FunctionDef
 {
     std::string ret_type;
     std::vector<Param> params;
+    std::vector<int> param_slots;
     StmtPtr body;
     int line = 1;
 };
 
 struct GlobalDecl
 {
+    int         count = 1;
     std::string qualifier; /* attribute/uniform/varying/const/空 */
     std::string type;
     std::string name;
@@ -215,7 +222,7 @@ static bool is_type_name(const std::string &s)
         "void", "float", "int", "bool",
         "vec2", "vec3", "vec4",
         "mat2", "mat3", "mat4",
-        "sampler2D"
+        "sampler2D", "samplerCube"
     };
     return names.count(s) != 0;
 }
@@ -339,6 +346,17 @@ struct Parser
         std::string name = cur().text;
         advance();
 
+        int count = 1;
+        if(cur().text == "[")
+        {
+            advance();
+            if(cur().kind != TokKind::Number) { error = "array size must be a constant integer"; return false; }
+            count = (int) std::atoi(cur().text.c_str());
+            advance();
+            if(!expect("]", " (array decl)")) return false;
+            if(count < 1) count = 1;
+        }
+
         if(cur().text == "(")
             return parse_function(type, name, line);
 
@@ -354,6 +372,7 @@ struct Parser
             g.qualifier = qualifier;
             g.type = type;
             g.name = name;
+            g.count = count;
             g.line = line;
             if(accept("=")) g.init = parse_expression();
             globals.push_back(g);
@@ -366,6 +385,16 @@ struct Parser
                 }
                 name = cur().text;
                 advance();
+                count = 1;
+                if(cur().text == "[")
+                {
+                    advance();
+                    if(cur().kind != TokKind::Number) { error = "array size must be a constant integer"; return false; }
+                    count = (int) std::atoi(cur().text.c_str());
+                    advance();
+                    if(!expect("]", " (array decl)")) return false;
+                    if(count < 1) count = 1;
+                }
                 continue;
             }
             break;
@@ -383,7 +412,8 @@ struct Parser
             {
                 bool by_ref = false;
                 while(cur().text == "in" || cur().text == "out" || cur().text == "inout" ||
-                      cur().text == "const")
+                      cur().text == "const" || cur().text == "varying" ||
+                      cur().text == "attribute")
                 {
                     if(cur().text == "out" || cur().text == "inout") by_ref = true;
                     advance();
@@ -883,6 +913,18 @@ struct Value
     float f[16] = {0};
 };
 
+/* Light view over the argument arena: existing builtin code can keep using
+   args[i] / args.size() without allocating a vector per call. */
+struct ArgView
+{
+    const Value *p = nullptr;
+    size_t      n = 0;
+    const Value &operator[](size_t i) const { return p[i]; }
+    size_t size() const { return n; }
+    bool empty() const { return n == 0; }
+    const Value *begin() const { return p; }
+    const Value *end() const { return p + n; }
+};
 static Value make_float(float x)
 {
     Value v;
@@ -947,6 +989,7 @@ static VType type_from_name(const std::string &s)
     if(s == "mat3") return VType::Mat3;
     if(s == "mat4") return VType::Mat4;
     if(s == "sampler2D") return VType::Sampler;
+    if(s == "samplerCube") return VType::Sampler;
     return VType::Float;
 }
 
@@ -1033,11 +1076,40 @@ static Value coerce(const Value &v, VType want)
 
 struct Binding
 {
-    enum Kind { Attribute, Uniform, Varying, ConstVar } kind = Uniform;
+    int         slot     = -1;
+    int         count    = 1;
+    enum Kind { Attribute, Uniform, Varying, ConstVar, GlobalVar } kind = Uniform;
     std::string type;
     int         location = -1;
     int         offset   = -1;
     int         floats   = 0;
+};
+
+struct ArrayView
+{
+    const float *data = nullptr;
+    int comps = 0;
+    int count = 0;
+};
+
+/* One pre-baked per-fragment variable write. */
+struct InitOp
+{
+    enum Kind { Attribute = 0, Uniform = 1, UniformArray = 2, Varying = 3 };
+    int   slot     = -1;
+    int   kind     = Attribute;
+    VType type     = VType::Float;
+    int   comps    = 1;
+    int   count    = 0;   /* floats (varying) or element count (uniform array) */
+    int   offset   = 0;
+    int   location = 0;
+    int   array    = -1;
+};
+
+struct ConstVal
+{
+    int   slot = -1;
+    Value val;
 };
 
 struct StageInfo
@@ -1045,6 +1117,33 @@ struct StageInfo
     std::unordered_map<std::string, Binding> bindings;
     std::vector<std::string>                 const_names;
     std::vector<ExprPtr>                     const_inits;
+    std::vector<std::string>                 global_names;
+    std::vector<ExprPtr>                     global_inits;
+
+    /* Flat value layout: every name that can hold a value gets a fixed index,
+       so shading a fragment needs no string hashing at all. */
+    int                                  slot_count  = 0;
+    int                                  array_count = 0;
+    std::unordered_map<std::string, int> slot_of;
+    std::unordered_map<std::string, int> array_of;
+    std::vector<VType>                   slot_type;
+    std::vector<int>                     slot_kind;   /* Binding::Kind, -1 = local */
+    std::vector<InitOp>                  init_ops;
+    std::vector<int>                     const_slots;
+    std::vector<int>                     global_slots;
+    std::vector<ConstVal>                const_vals;
+    bool                                 const_cache_ok = false;
+    std::vector<ArrayView>               dummy_arrays;
+
+    /* Builtin slots. */
+    int slot_value_out  = -1; /* gl_Position (VS) / gl_FragColor (FS) */
+    int slot_pointsize  = -1;
+    int slot_vertexid   = -1;
+    int slot_instanceid = -1;
+    int slot_fragcoord  = -1;
+    int slot_fragdepth  = -1;
+    int slot_frontfacing = -1;
+    int slot_pointcoord = -1;
 };
 
 } /* namespace */
@@ -1062,6 +1161,13 @@ struct GlslProgram
     std::vector<GlslVaryingDesc> varyings;
     int         varying_floats = 0;
     bool        uses_discard = false;
+    /* Reused per-draw value slots; keeps the per-fragment path allocation free. */
+    std::vector<Value> vs_scratch;
+    std::vector<Value> fs_scratch;
+    std::vector<ArrayView> vs_arrays;
+    std::vector<ArrayView> fs_arrays;
+    std::vector<Value> vs_args;
+    std::vector<Value> fs_args;
 };
 
 namespace
@@ -1099,7 +1205,7 @@ static bool validate_call_name(const std::string &name,
         "vec2", "vec3", "vec4",
         "mat2", "mat3", "mat4",
         "float", "int", "bool",
-        "texture2D",
+        "texture2D", "texture", "textureCube",
         "mix", "clamp", "min", "max", "step", "smoothstep",
         "abs", "sign", "floor", "ceil", "trunc", "round", "fract",
         "dot", "cross", "length", "distance", "normalize", "faceforward",
@@ -1250,6 +1356,8 @@ static bool bind_stage(const Parser &ps, const std::vector<GlslVaryingDesc> *var
             }
             b.kind = Binding::Uniform;
             b.offset = u->offset;
+            b.count = g.count;
+            if(u->size > 1) b.count = u->size;
         }
         else if(g.qualifier == "varying")
         {
@@ -1286,8 +1394,10 @@ static bool bind_stage(const Parser &ps, const std::vector<GlslVaryingDesc> *var
         }
         else
         {
-            *error = "受限 GLSL 不支持无 qualifier 的全局变量 " + g.name;
-            return false;
+            /* 无 qualifier 的全局变量：每次 main() 进入时按声明顺序求初值 */
+            b.kind = Binding::GlobalVar;
+            out->global_names.push_back(g.name);
+            out->global_inits.push_back(g.init);
         }
         out->bindings[g.name] = b;
     }
@@ -1296,11 +1406,352 @@ static bool bind_stage(const Parser &ps, const std::vector<GlslVaryingDesc> *var
 
 /* ============================================================ 运行时 */
 
+static inline void ensure_slot(StageInfo &st, int id)
+{
+    if ((int) st.slot_type.size() <= id) st.slot_type.resize((size_t) id + 1, VType::Float);
+    if ((int) st.slot_kind.size() <= id) st.slot_kind.resize((size_t) id + 1, -1);
+}
+
+/* Intern a stage-global name (binding / const / global / builtin). */
+static int stage_slot(StageInfo &st, const std::string &name, VType type)
+{
+    auto it = st.slot_of.find(name);
+    if (it != st.slot_of.end()) return it->second;
+    int id = st.slot_count++;
+    ensure_slot(st, id);
+    st.slot_of[name] = id;
+    st.slot_type[(size_t) id] = type;
+    return id;
+}
+
+/* A fresh anonymous slot for a local or a parameter (never name-interned). */
+static int fresh_slot(StageInfo &st, VType type)
+{
+    int id = st.slot_count++;
+    ensure_slot(st, id);
+    st.slot_type[(size_t) id] = type;
+    return id;
+}
+
+/* Resolve every identifier in one stage to a slot index. GLSL ES forbids
+   shadowing across scopes, so name -> slot stays unambiguous. */
+/* Builtin ids, resolved at link time so shading never hashes a name. */
+ enum GlslBuiltin
+{
+    GLB_unknown = -1,
+    GLB_abs = 0,
+    GLB_acos = 1,
+    GLB_asin = 2,
+    GLB_atan = 3,
+    GLB_bool = 4,
+    GLB_ceil = 5,
+    GLB_clamp = 6,
+    GLB_cos = 7,
+    GLB_cross = 8,
+    GLB_degrees = 9,
+    GLB_distance = 10,
+    GLB_dot = 11,
+    GLB_exp = 12,
+    GLB_exp2 = 13,
+    GLB_faceforward = 14,
+    GLB_float = 15,
+    GLB_floor = 16,
+    GLB_fract = 17,
+    GLB_int = 18,
+    GLB_inversesqrt = 19,
+    GLB_length = 20,
+    GLB_log = 21,
+    GLB_log2 = 22,
+    GLB_mat2 = 23,
+    GLB_mat3 = 24,
+    GLB_mat4 = 25,
+    GLB_max = 26,
+    GLB_min = 27,
+    GLB_mix = 28,
+    GLB_mod = 29,
+    GLB_normalize = 30,
+    GLB_pow = 31,
+    GLB_radians = 32,
+    GLB_reflect = 33,
+    GLB_refract = 34,
+    GLB_round = 35,
+    GLB_sign = 36,
+    GLB_sin = 37,
+    GLB_smoothstep = 38,
+    GLB_sqrt = 39,
+    GLB_step = 40,
+    GLB_tan = 41,
+    GLB_texture = 42,
+    GLB_texture2D = 43,
+    GLB_textureCube = 44,
+    GLB_trunc = 45,
+    GLB_vec2 = 46,
+    GLB_vec3 = 47,
+    GLB_vec4 = 48,
+};
+
+static int builtin_id_of(const std::string &name)
+{
+    static const std::unordered_map<std::string, int> tbl = {
+        { "abs", 0 },
+        { "acos", 1 },
+        { "asin", 2 },
+        { "atan", 3 },
+        { "bool", 4 },
+        { "ceil", 5 },
+        { "clamp", 6 },
+        { "cos", 7 },
+        { "cross", 8 },
+        { "degrees", 9 },
+        { "distance", 10 },
+        { "dot", 11 },
+        { "exp", 12 },
+        { "exp2", 13 },
+        { "faceforward", 14 },
+        { "float", 15 },
+        { "floor", 16 },
+        { "fract", 17 },
+        { "int", 18 },
+        { "inversesqrt", 19 },
+        { "length", 20 },
+        { "log", 21 },
+        { "log2", 22 },
+        { "mat2", 23 },
+        { "mat3", 24 },
+        { "mat4", 25 },
+        { "max", 26 },
+        { "min", 27 },
+        { "mix", 28 },
+        { "mod", 29 },
+        { "normalize", 30 },
+        { "pow", 31 },
+        { "radians", 32 },
+        { "reflect", 33 },
+        { "refract", 34 },
+        { "round", 35 },
+        { "sign", 36 },
+        { "sin", 37 },
+        { "smoothstep", 38 },
+        { "sqrt", 39 },
+        { "step", 40 },
+        { "tan", 41 },
+        { "texture", 42 },
+        { "texture2D", 43 },
+        { "textureCube", 44 },
+        { "trunc", 45 },
+        { "vec2", 46 },
+        { "vec3", 47 },
+        { "vec4", 48 },
+    };
+    auto it = tbl.find(name);
+    return it == tbl.end() ? GLB_unknown : it->second;
+}
+
+struct SlotBinder
+{
+    StageInfo *st = nullptr;
+    std::unordered_map<std::string, FunctionDef> *funcs = nullptr;
+    std::vector<std::unordered_map<std::string, int> > scopes;
+
+    int lookup(const std::string &n) const
+    {
+        for (auto it = scopes.rbegin(); it != scopes.rend(); ++it)
+        {
+            auto f = it->find(n);
+            if (f != it->end()) return f->second;
+        }
+        auto g = st->slot_of.find(n);
+        return g == st->slot_of.end() ? -1 : g->second;
+    }
+
+    void bind_expr(const ExprPtr &e)
+    {
+        if (!e) return;
+        if (e->kind == Expr::Ident)
+        {
+            int s = lookup(e->text);
+            if (s >= 0) e->slot = s;
+            auto ai = st->array_of.find(e->text);
+            if (ai != st->array_of.end()) e->array_slot = ai->second;
+            return;
+        }
+        if (e->kind == Expr::Call)
+        {
+            if (funcs)
+            {
+                auto fit = funcs->find(e->text);
+                if (fit != funcs->end()) e->fn = (void *) &fit->second;
+            }
+            if (!e->fn) e->builtin = builtin_id_of(e->text);
+        }
+        for (const ExprPtr &a : e->args) bind_expr(a);
+    }
+
+    void bind_block(const StmtPtr &s)
+    {
+        if (!s) return;
+        switch (s->kind)
+        {
+            case Stmt::Block:
+            {
+                scopes.push_back(std::unordered_map<std::string, int>());
+                for (const StmtPtr &ch : s->stmts) bind_block(ch);
+                scopes.pop_back();
+                return;
+            }
+            case Stmt::Decl:
+            {
+                s->var_slots.assign(s->vars.size(), -1);
+                for (size_t i = 0; i < s->vars.size(); ++i)
+                {
+                    if (s->vars[i].second) bind_expr(s->vars[i].second);
+                    int id = fresh_slot(*st, type_from_name(s->type));
+                    if (!scopes.empty()) scopes.back()[s->vars[i].first] = id;
+                    s->var_slots[i] = id;
+                }
+                return;
+            }
+            case Stmt::ExprStmt:
+                bind_expr(s->expr);
+                return;
+            case Stmt::Assign:
+                bind_expr(s->lhs);
+                bind_expr(s->expr);
+                return;
+            case Stmt::If:
+                bind_expr(s->expr);
+                bind_block(s->then_stmt);
+                bind_block(s->else_stmt);
+                return;
+            case Stmt::For:
+            {
+                scopes.push_back(std::unordered_map<std::string, int>());
+                bind_block(s->init);
+                bind_expr(s->expr);
+                bind_expr(s->incr);
+                bind_block(s->then_stmt);
+                scopes.pop_back();
+                return;
+            }
+            case Stmt::While:
+            case Stmt::DoWhile:
+                bind_expr(s->expr);
+                bind_block(s->then_stmt);
+                return;
+            case Stmt::Return:
+                bind_expr(s->expr);
+                return;
+            default:
+                return;
+        }
+    }
+};
+
+static void assign_stage_slots(StageInfo *st, const StmtPtr &main_body,
+                               std::unordered_map<std::string, FunctionDef> *funcs,
+                               bool is_vertex)
+{
+    for (auto &kv : st->bindings)
+    {
+        Binding &b = kv.second;
+        b.slot = stage_slot(*st, kv.first, type_from_name(b.type));
+        if ((int) st->slot_kind.size() > b.slot) st->slot_kind[(size_t) b.slot] = (int) b.kind;
+        if (b.kind == Binding::Uniform && b.count > 1 &&
+            st->array_of.find(kv.first) == st->array_of.end())
+            st->array_of[kv.first] = st->array_count++;
+    }
+
+    for (size_t i = 0; i < st->const_names.size(); ++i)
+    {
+        auto bit = st->bindings.find(st->const_names[i]);
+        if (bit == st->bindings.end()) continue;
+        st->const_slots.push_back(stage_slot(*st, st->const_names[i],
+                                             type_from_name(bit->second.type)));
+    }
+    for (size_t i = 0; i < st->global_names.size(); ++i)
+    {
+        auto bit = st->bindings.find(st->global_names[i]);
+        if (bit == st->bindings.end()) continue;
+        st->global_slots.push_back(stage_slot(*st, st->global_names[i],
+                                              type_from_name(bit->second.type)));
+    }
+
+    for (const auto &kv : st->bindings)
+    {
+        const Binding &b = kv.second;
+        if (b.kind != Binding::Attribute && b.kind != Binding::Uniform &&
+            b.kind != Binding::Varying) continue;
+        InitOp op;
+        op.slot     = b.slot;
+        op.type     = type_from_name(b.type);
+        op.comps    = type_components(op.type);
+        op.offset   = b.offset;
+        op.location = b.location;
+        if (b.kind == Binding::Attribute) op.kind = InitOp::Attribute;
+        else if (b.kind == Binding::Varying)
+        {
+            op.kind  = InitOp::Varying;
+            op.count = b.floats;
+        }
+        else if (b.count > 1)
+        {
+            op.kind  = InitOp::UniformArray;
+            op.count = b.count;
+            auto ai  = st->array_of.find(kv.first);
+            op.array = ai == st->array_of.end() ? -1 : ai->second;
+        }
+        else op.kind = InitOp::Uniform;
+        st->init_ops.push_back(op);
+    }
+
+    if (is_vertex)
+    {
+        st->slot_value_out  = stage_slot(*st, "gl_Position", VType::Vec4);
+        st->slot_pointsize  = stage_slot(*st, "gl_PointSize", VType::Float);
+        st->slot_vertexid   = stage_slot(*st, "gl_VertexID", VType::Int);
+        st->slot_instanceid = stage_slot(*st, "gl_InstanceID", VType::Int);
+    }
+    else
+    {
+        st->slot_value_out   = stage_slot(*st, "gl_FragColor", VType::Vec4);
+        st->slot_fragcoord   = stage_slot(*st, "gl_FragCoord", VType::Vec4);
+        st->slot_fragdepth   = stage_slot(*st, "gl_FragDepth", VType::Float);
+        st->slot_frontfacing = stage_slot(*st, "gl_FrontFacing", VType::Bool);
+        st->slot_pointcoord  = stage_slot(*st, "gl_PointCoord", VType::Vec2);
+    }
+
+    SlotBinder sb;
+    sb.st = st;
+    sb.funcs = funcs;
+    for (size_t i = 0; i < st->const_inits.size(); ++i) sb.bind_expr(st->const_inits[i]);
+    for (size_t i = 0; i < st->global_inits.size(); ++i) sb.bind_expr(st->global_inits[i]);
+
+    sb.scopes.push_back(std::unordered_map<std::string, int>());
+    for (auto &kv : *funcs)
+    {
+        FunctionDef &fn = kv.second;
+        sb.scopes.push_back(std::unordered_map<std::string, int>());
+        fn.param_slots.assign(fn.params.size(), -1);
+        for (size_t i = 0; i < fn.params.size(); ++i)
+        {
+            int id = fresh_slot(*st, type_from_name(fn.params[i].type));
+            fn.param_slots[i] = id;
+            sb.scopes.back()[fn.params[i].name] = id;
+        }
+        sb.bind_block(fn.body);
+        sb.scopes.pop_back();
+    }
+    sb.scopes.pop_back();
+
+    sb.bind_block(main_body);
+}
 struct RunCtx
 {
+    std::vector<ArrayView> *arrays = nullptr;
+    std::vector<Value> *slots = nullptr;
+    std::vector<Value> *argarena = nullptr; /* argument scratch, one push stack per context */
+    int argsp = 0;
     GlslProgram *p = nullptr;
-    std::unordered_map<std::string, Value> vars;
-    std::vector<std::unordered_map<std::string, Value>> scopes;
     const std::unordered_map<std::string, FunctionDef> *functions = nullptr;
     Value return_value;
     int call_depth = 0;
@@ -1311,6 +1762,8 @@ struct RunCtx
     bool front_facing = true;
     GlslSampleFn sample = nullptr;
     void *sample_user = nullptr;
+    GlslSampleCubeFn sample_cube = nullptr;
+    void *sample_cube_user = nullptr;
     bool failed = false;
     bool discarded = false;
     bool returned = false;
@@ -1326,131 +1779,205 @@ static void fail(RunCtx &c, const std::string &msg, int line)
     c.error = oss.str();
 }
 
-static Value *find_var(RunCtx &c, const std::string &name)
+static inline Value *slot_at(RunCtx &c, int slot)
 {
-    for(auto it = c.scopes.rbegin(); it != c.scopes.rend(); ++it)
+    if (!c.slots || slot < 0 || slot >= (int) c.slots->size()) return nullptr;
+    return &(*c.slots)[(size_t) slot];
+}
+
+static inline VType slot_type_of(const StageInfo &st, int slot)
+{
+    if (slot < 0 || slot >= (int) st.slot_type.size()) return VType::Float;
+    return st.slot_type[(size_t) slot];
+}
+
+static Value eval_expr(const ExprPtr &e, RunCtx &c);
+static bool set_lvalue(const ExprPtr &lhs, const Value &rhs, RunCtx &c);
+static bool exec_stmt(const StmtPtr &s, RunCtx &c);
+static Value call_user_function(const FunctionDef &fn, const ExprPtr &call, RunCtx &c);
+
+static bool init_globals(RunCtx &c, StageInfo &st, bool is_vertex)
+{
+    std::vector<ArrayView> *avs = c.arrays ? c.arrays : &st.dummy_arrays;
+
+    for (const InitOp &op : st.init_ops)
     {
-        auto f = it->find(name);
-        if(f != it->end()) return &f->second;
-    }
-    auto f = c.vars.find(name);
-    return f == c.vars.end() ? nullptr : &f->second;
-}
-
-static void declare_var(RunCtx &c, const std::string &name, const Value &v)
-{
-    if(!c.scopes.empty()) c.scopes.back()[name] = v;
-    else c.vars[name] = v;
-}
-
-static Value uniform_value(const Binding &b, const float *data)
-{
-    VType t = type_from_name(b.type);
-    Value v = make_default(t);
-    int n = type_components(t);
-    if(!data || b.offset < 0) return v;
-    for(int i = 0; i < n; ++i) v.f[i] = data[b.offset + i];
-    return v;
-}
-
-static Value attribute_value(const Binding &b, const float *attribs)
-{
-    VType t = type_from_name(b.type);
-    Value v = make_default(t);
-    int n = type_components(t);
-    if(!attribs || b.location < 0) return v;
-    for(int i = 0; i < n; ++i) v.f[i] = attribs[b.location * 4 + i];
-    return v;
-}
-
-static Value varying_value(const Binding &b, const float *input)
-{
-    VType t = type_from_name(b.type);
-    Value v = make_default(t);
-    if(!input || b.offset < 0) return v;
-    for(int i = 0; i < b.floats; ++i) v.f[i] = input[b.offset + i];
-    return v;
-}
-
-static void init_globals(RunCtx &c, const StageInfo &stage, bool is_vertex)
-{
-    for(const auto &kv : stage.bindings)
-    {
-        const Binding &b = kv.second;
-        if(b.kind == Binding::Attribute)
-            c.vars[kv.first] = attribute_value(b, c.attribs);
-        else if(b.kind == Binding::Uniform)
-            c.vars[kv.first] = uniform_value(b, c.uniform_data);
-        else if(b.kind == Binding::Varying)
+        if (op.kind == InitOp::UniformArray)
         {
-            if(is_vertex) c.vars[kv.first] = make_default(type_from_name(b.type));
-            else c.vars[kv.first] = varying_value(b, c.varyings_in);
+            if (op.array < 0 || op.array >= (int) avs->size()) continue;
+            ArrayView &av = (*avs)[(size_t) op.array];
+            av.comps = op.comps;
+            av.count = op.count;
+            av.data  = (c.uniform_data && op.offset >= 0) ? c.uniform_data + op.offset : nullptr;
+            continue;
+        }
+        Value *dst = slot_at(c, op.slot);
+        if (!dst) continue;
+        Value v = make_default(op.type);
+        if (op.kind == InitOp::Attribute)
+        {
+            if (c.attribs && op.location >= 0)
+                for (int i = 0; i < op.comps; ++i) v.f[i] = c.attribs[op.location * 4 + i];
+        }
+        else if (op.kind == InitOp::Uniform)
+        {
+            if (c.uniform_data && op.offset >= 0)
+                for (int i = 0; i < op.comps; ++i) v.f[i] = c.uniform_data[op.offset + i];
+        }
+        else if (op.kind == InitOp::Varying && !is_vertex)
+        {
+            if (c.varyings_in && op.offset >= 0)
+                for (int i = 0; i < op.count && i < 16; ++i) v.f[i] = c.varyings_in[op.offset + i];
+        }
+        *dst = v;
+    }
+
+    /* const is loop invariant: evaluated once at link, copied here. */
+    if (st.const_cache_ok)
+    {
+        for (const ConstVal &cv : st.const_vals)
+        {
+            Value *dst = slot_at(c, cv.slot);
+            if (dst) *dst = cv.val;
+        }
+    }
+    else
+    {
+        for (size_t i = 0; i < st.const_slots.size() && i < st.const_inits.size(); ++i)
+        {
+            int slot = st.const_slots[i];
+            Value *dst = slot_at(c, slot);
+            if (!dst) continue;
+            VType t = slot_type_of(st, slot);
+            const ExprPtr &init = st.const_inits[i];
+            *dst = init ? coerce(eval_expr(init, c), t) : make_default(t);
+            if (c.failed) return false;
         }
     }
 
-    /* const 可以引用前面的 const；顺序按源码声明。 */
-    for(size_t i = 0; i < stage.const_names.size(); ++i)
-        c.vars[stage.const_names[i]] = make_default(type_from_name(
-            stage.bindings.at(stage.const_names[i]).type));
-
-    if(is_vertex)
+    /* plain globals may read uniforms, so they are re-evaluated every call */
+    for (size_t i = 0; i < st.global_slots.size() && i < st.global_inits.size(); ++i)
     {
-        Value pos = make_vec(4);
-        pos.f[0] = 0; pos.f[1] = 0; pos.f[2] = 0; pos.f[3] = 1;
-        c.vars["gl_Position"] = pos;
+        int slot = st.global_slots[i];
+        Value *dst = slot_at(c, slot);
+        if (!dst) continue;
+        VType t = slot_type_of(st, slot);
+        const ExprPtr &init = st.global_inits[i];
+        *dst = init ? coerce(eval_expr(init, c), t) : make_default(t);
+        if (c.failed) return false;
+    }
+
+    if (is_vertex)
+    {
+        if (Value *dst = slot_at(c, st.slot_value_out))
+        {
+            Value pos = make_vec(4);
+            pos.f[3] = 1.0f;
+            *dst = pos;
+        }
+        if (Value *dst = slot_at(c, st.slot_pointsize)) *dst = make_float(1.0f);
+        if (Value *dst = slot_at(c, st.slot_vertexid)) *dst = make_float(0.0f);
+        if (Value *dst = slot_at(c, st.slot_instanceid)) *dst = make_float(0.0f);
     }
     else
     {
         Value frag = make_vec(4);
-        if(c.frag_coord)
-            for(int i = 0; i < 4; ++i) frag.f[i] = c.frag_coord[i];
-        c.vars["gl_FragCoord"] = frag;
-        c.vars["gl_FrontFacing"] = make_bool(c.front_facing);
-
-        Value col = make_vec(4);
-        col.f[0] = 0; col.f[1] = 0; col.f[2] = 0; col.f[3] = 1;
-        c.vars["gl_FragColor"] = col;
+        if (c.frag_coord)
+            for (int i = 0; i < 4; ++i) frag.f[i] = c.frag_coord[i];
+        if (Value *dst = slot_at(c, st.slot_fragcoord)) *dst = frag;
+        if (Value *dst = slot_at(c, st.slot_fragdepth)) *dst = make_float(frag.f[2]);
+        if (Value *dst = slot_at(c, st.slot_frontfacing)) *dst = make_bool(c.front_facing);
+        if (Value *dst = slot_at(c, st.slot_pointcoord))
+        {
+            Value pc = make_vec(2);
+            pc.f[0] = 0.5f;
+            pc.f[1] = 0.5f;
+            *dst = pc;
+        }
+        if (Value *dst = slot_at(c, st.slot_value_out))
+        {
+            Value col = make_vec(4);
+            col.f[3] = 1.0f;
+            *dst = col;
+        }
     }
+    return !c.failed;
 }
 
-static Value eval_expr(const ExprPtr &e, RunCtx &c);
-
-static bool set_lvalue(const ExprPtr &lhs, const Value &rhs, RunCtx &c);
-
-static bool exec_stmt(const StmtPtr &s, RunCtx &c);
-
-static Value call_user_function(const FunctionDef &fn, const ExprPtr &call, RunCtx &c);
-
-static bool init_consts(RunCtx &c, const StageInfo &stage)
+/* Evaluate const initializers once, at link time. A const that reads a uniform,
+   attribute or varying is not a constant expression, so caching is skipped and
+   the interpreter falls back to the per-fragment path. */
+static bool expr_reads_stage_input(const ExprPtr &e, const StageInfo &st)
 {
-    for(size_t i = 0; i < stage.const_names.size(); ++i)
+    if (!e) return false;
+    if (e->kind == Expr::Ident)
     {
-        const std::string &name = stage.const_names[i];
-        auto bit = stage.bindings.find(name);
-        if(bit == stage.bindings.end()) continue;
-        VType t = type_from_name(bit->second.type);
-        const ExprPtr &init = stage.const_inits[i];
-        Value val = init ? coerce(eval_expr(init, c), t) : make_default(t);
-        c.vars[name] = val;
-        if(c.failed) return false;
+        int slot = e->slot;
+        if (slot >= 0 && slot < (int) st.slot_kind.size())
+        {
+            int k = st.slot_kind[(size_t) slot];
+            if (k == (int) Binding::Uniform || k == (int) Binding::Attribute ||
+                k == (int) Binding::Varying) return true;
+        }
+        return false;
     }
-    return true;
+    for (const ExprPtr &a : e->args)
+        if (expr_reads_stage_input(a, st)) return true;
+    return false;
 }
 
+static void cache_const_values(StageInfo &st)
+{
+    st.const_cache_ok = false;
+    st.const_vals.clear();
+    if (st.const_slots.empty())
+    {
+        st.const_cache_ok = true;
+        return;
+    }
+    for (size_t i = 0; i < st.const_inits.size(); ++i)
+        if (expr_reads_stage_input(st.const_inits[i], st)) return;
 
+    std::vector<Value> buf((size_t) (st.slot_count > 0 ? st.slot_count : 1));
+    RunCtx c;
+    c.slots = &buf;
+    std::vector<ArrayView> abuf((size_t) (st.array_count > 0 ? st.array_count : 1));
+    std::vector<Value> cbuf(128);
+    c.arrays = &abuf;
+    c.argarena = &cbuf;
+    for (size_t i = 0; i < st.const_slots.size(); ++i)
+    {
+        int slot = st.const_slots[i];
+        Value *dst = slot_at(c, slot);
+        if (!dst) return;
+        VType t = slot_type_of(st, slot);
+        const ExprPtr &init = i < st.const_inits.size() ? st.const_inits[i] : ExprPtr();
+        *dst = init ? coerce(eval_expr(init, c), t) : make_default(t);
+        if (c.failed) return;
+        ConstVal cv;
+        cv.slot = slot;
+        cv.val  = *dst;
+        st.const_vals.push_back(cv);
+    }
+    st.const_cache_ok = true;
+}
 static Value eval_ident(const ExprPtr &e, RunCtx &c)
 {
-    if(e->text == "true") return make_bool(true);
-    if(e->text == "false") return make_bool(false);
-    Value *v = find_var(c, e->text);
-    if(!v)
+    if (e->text == "true") return make_bool(true);
+    if (e->text == "false") return make_bool(false);
+    if (e->array_slot >= 0)
     {
-        fail(c, "未声明的变量/函数 " + e->text, e->line);
+        fail(c, "uniform array " + e->text + " needs a subscript", e->line);
+        return make_float(0);
+    }
+    Value *v = slot_at(c, e->slot);
+    if (!v)
+    {
+        fail(c, "undeclared identifier " + e->text, e->line);
         return make_float(0);
     }
     return *v;
 }
-
 static Value vec_from_components(const std::vector<float> &comp, int n)
 {
     Value v = make_vec(n);
@@ -1475,7 +2002,7 @@ static bool collect_components(const Value &v, std::vector<float> *out, RunCtx &
     return true;
 }
 
-static Value eval_construct(const std::string &name, const std::vector<Value> &args, RunCtx &c, int line)
+static Value eval_construct(const std::string &name, const ArgView &args, RunCtx &c, int line)
 {
     int n = 0;
     if(name == "vec2") n = 2;
@@ -1655,6 +2182,37 @@ static Value eval_binary(const std::string &op, const Value &a, const Value &b, 
     return make_float(0);
 }
 
+
+struct ArgPop
+{
+    RunCtx &c;
+    int saved;
+    explicit ArgPop(RunCtx &cc) : c(cc), saved(cc.argsp) {}
+    ~ArgPop() { c.argsp = saved; }
+};
+
+static ArgView collect_args(const ExprPtr &e, RunCtx &c)
+{
+    size_t n = e->args.size();
+    int base = c.argsp;
+    if (!c.argarena)
+    {
+        c.argarena = new std::vector<Value>();
+        c.argarena->reserve(64);
+    }
+    c.argsp += (int) n;
+    if ((int) c.argarena->size() < c.argsp) c.argarena->resize((size_t) c.argsp + 16);
+    for (size_t i = 0; i < n; ++i)
+    {
+        (*c.argarena)[(size_t) base + i] = eval_expr(e->args[i], c);
+        if (c.failed) break;
+    }
+    ArgView v;
+    v.p = c.argarena->data() + base;
+    v.n = n;
+    return v;
+}
+
 static Value call_user_function(const FunctionDef &fn, const ExprPtr &call, RunCtx &c)
 {
     if(c.call_depth >= 32)
@@ -1668,19 +2226,23 @@ static Value call_user_function(const FunctionDef &fn, const ExprPtr &call, RunC
         return make_default(type_from_name(fn.ret_type));
     }
 
-    std::vector<Value> args;
-    for(const ExprPtr &a : call->args)
-    {
-        args.push_back(eval_expr(a, c));
-        if(c.failed) return make_default(type_from_name(fn.ret_type));
-    }
+    ArgPop ap(c);
+    ArgView args = collect_args(call, c);
+    if(c.failed) return make_default(type_from_name(fn.ret_type));
 
     ++c.call_depth;
-    c.scopes.push_back({});
     for(size_t i = 0; i < fn.params.size(); ++i)
     {
         VType pt = type_from_name(fn.params[i].type);
-        declare_var(c, fn.params[i].name, coerce(args[i], pt));
+        int slot = i < fn.param_slots.size() ? fn.param_slots[i] : -1;
+        Value *dst = slot_at(c, slot);
+        if(!dst)
+        {
+            --c.call_depth;
+            fail(c, "missing parameter slot in " + call->text, call->line);
+            return make_default(type_from_name(fn.ret_type));
+        }
+        *dst = coerce(args[i], pt);
     }
 
     bool saved_returned = c.returned;
@@ -1689,7 +2251,6 @@ static Value call_user_function(const FunctionDef &fn, const ExprPtr &call, RunC
     bool ok = exec_stmt(fn.body, c);
     Value result = c.return_value;
     c.returned = saved_returned;
-    c.scopes.pop_back();
     --c.call_depth;
 
     if(!ok || c.failed) return make_default(type_from_name(fn.ret_type));
@@ -1699,21 +2260,23 @@ static Value call_user_function(const FunctionDef &fn, const ExprPtr &call, RunC
 
 static Value eval_call(const ExprPtr &e, RunCtx &c)
 {
+    int bid = e->builtin;
+    if(e->fn) return call_user_function(*(const FunctionDef *) e->fn, e, c);
     if(c.functions)
     {
         auto fit = c.functions->find(e->text);
         if(fit != c.functions->end()) return call_user_function(fit->second, e, c);
     }
-    if(e->text == "vec2" || e->text == "vec3" || e->text == "vec4" ||
-       e->text == "mat2" || e->text == "mat3" || e->text == "mat4" ||
-       e->text == "float" || e->text == "int" || e->text == "bool")
+    if(bid == GLB_vec2 || bid == GLB_vec3 || bid == GLB_vec4 ||
+       bid == GLB_mat2 || bid == GLB_mat3 || bid == GLB_mat4 ||
+       bid == GLB_float || bid == GLB_int || bid == GLB_bool)
     {
-        std::vector<Value> args;
-        for(const ExprPtr &a : e->args) args.push_back(eval_expr(a, c));
+        ArgPop ap(c);
+        ArgView args = collect_args(e, c);
         return eval_construct(e->text, args, c, e->line);
     }
 
-    if(e->text == "texture2D")
+    if(bid == GLB_texture2D)
     {
         if(e->args.size() < 2)
         {
@@ -1734,8 +2297,33 @@ static Value eval_call(const ExprPtr &e, RunCtx &c)
         return out;
     }
 
-    std::vector<Value> args;
-    for(const ExprPtr &a : e->args) args.push_back(eval_expr(a, c));
+    if(bid == GLB_textureCube || bid == GLB_texture)
+    {
+        if(e->args.size() < 2)
+        {
+            fail(c, "textureCube 需要 sampler 和 vec3 参数", e->line);
+            return make_vec(4);
+        }
+        Value samp = eval_expr(e->args[0], c);
+        Value dir = eval_expr(e->args[1], c);
+        Value out = make_vec(4);
+        float rgba[4] = {1, 1, 1, 1};
+        if(c.sample_cube && type_is_vector(dir.type))
+        {
+            float d[3] = {0, 0, 0};
+            for(int i = 0; i < 3; ++i) d[i] = dir.f[i];
+            c.sample_cube(c.sample_cube_user, (int) samp.f[0], d, rgba);
+        }
+        else if(c.sample && type_is_vector(dir.type))
+        {
+            c.sample(c.sample_user, (int) samp.f[0], dir.f[0], dir.f[1], rgba);
+        }
+        for(int i = 0; i < 4; ++i) out.f[i] = rgba[i];
+        return out;
+    }
+
+    ArgPop ap(c);
+    ArgView args = collect_args(e, c);
 
     auto unary_any = [&](float (*fn)(float)) -> Value {
         if(args.empty())
@@ -1790,36 +2378,36 @@ static Value eval_call(const ExprPtr &e, RunCtx &c)
         return make_float(fn(args[0].f[0], args[1].f[0]));
     };
 
-    if(e->text == "abs") return unary_any([](float x) { return std::fabs(x); });
-    if(e->text == "sign") return unary_any([](float x) { return (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f); });
-    if(e->text == "floor") return unary_any([](float x) { return std::floor(x); });
-    if(e->text == "ceil") return unary_any([](float x) { return std::ceil(x); });
-    if(e->text == "trunc") return unary_any([](float x) { return std::trunc(x); });
-    if(e->text == "round") return unary_any([](float x) { return std::round(x); });
-    if(e->text == "fract") return unary_any([](float x) { return x - std::floor(x); });
-    if(e->text == "sin") return unary_any([](float x) { return std::sin(x); });
-    if(e->text == "cos") return unary_any([](float x) { return std::cos(x); });
-    if(e->text == "tan") return unary_any([](float x) { return std::tan(x); });
-    if(e->text == "asin") return unary_any([](float x) { return std::asin(x); });
-    if(e->text == "acos") return unary_any([](float x) { return std::acos(x); });
-    if(e->text == "atan")
+    if(bid == GLB_abs) return unary_any([](float x) { return std::fabs(x); });
+    if(bid == GLB_sign) return unary_any([](float x) { return (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f); });
+    if(bid == GLB_floor) return unary_any([](float x) { return std::floor(x); });
+    if(bid == GLB_ceil) return unary_any([](float x) { return std::ceil(x); });
+    if(bid == GLB_trunc) return unary_any([](float x) { return std::trunc(x); });
+    if(bid == GLB_round) return unary_any([](float x) { return std::round(x); });
+    if(bid == GLB_fract) return unary_any([](float x) { return x - std::floor(x); });
+    if(bid == GLB_sin) return unary_any([](float x) { return std::sin(x); });
+    if(bid == GLB_cos) return unary_any([](float x) { return std::cos(x); });
+    if(bid == GLB_tan) return unary_any([](float x) { return std::tan(x); });
+    if(bid == GLB_asin) return unary_any([](float x) { return std::asin(x); });
+    if(bid == GLB_acos) return unary_any([](float x) { return std::acos(x); });
+    if(bid == GLB_atan)
     {
         if(args.size() >= 2) return binary_any([](float y, float x) { return std::atan2(y, x); });
         return unary_any([](float x) { return std::atan(x); });
     }
-    if(e->text == "sqrt") return unary_any([](float x) { return std::sqrt(x); });
-    if(e->text == "inversesqrt") return unary_any([](float x) { return 1.0f / std::sqrt(x); });
-    if(e->text == "exp") return unary_any([](float x) { return std::exp(x); });
-    if(e->text == "exp2") return unary_any([](float x) { return std::exp2(x); });
-    if(e->text == "log") return unary_any([](float x) { return std::log(x); });
-    if(e->text == "log2") return unary_any([](float x) { return std::log2(x); });
-    if(e->text == "radians") return unary_any([](float x) { return x * 0.017453292519943295f; });
-    if(e->text == "degrees") return unary_any([](float x) { return x * 57.29577951308232f; });
+    if(bid == GLB_sqrt) return unary_any([](float x) { return std::sqrt(x); });
+    if(bid == GLB_inversesqrt) return unary_any([](float x) { return 1.0f / std::sqrt(x); });
+    if(bid == GLB_exp) return unary_any([](float x) { return std::exp(x); });
+    if(bid == GLB_exp2) return unary_any([](float x) { return std::exp2(x); });
+    if(bid == GLB_log) return unary_any([](float x) { return std::log(x); });
+    if(bid == GLB_log2) return unary_any([](float x) { return std::log2(x); });
+    if(bid == GLB_radians) return unary_any([](float x) { return x * 0.017453292519943295f; });
+    if(bid == GLB_degrees) return unary_any([](float x) { return x * 57.29577951308232f; });
 
-    if(e->text == "mod") return binary_any([](float x, float y) { return std::fmod(x, y); });
-    if(e->text == "pow") return binary_any([](float x, float y) { return std::pow(x, y); });
+    if(bid == GLB_mod) return binary_any([](float x, float y) { return std::fmod(x, y); });
+    if(bid == GLB_pow) return binary_any([](float x, float y) { return std::pow(x, y); });
 
-    if(e->text == "min" || e->text == "max")
+    if(bid == GLB_min || bid == GLB_max)
     {
         if(args.size() < 2)
         {
@@ -1834,15 +2422,15 @@ static Value eval_call(const ExprPtr &e, RunCtx &c)
             {
                 float x = type_components(args[0].type) == 1 ? args[0].f[0] : args[0].f[i];
                 float y = type_components(args[1].type) == 1 ? args[1].f[0] : args[1].f[i];
-                out.f[i] = e->text == "min" ? std::min(x, y) : std::max(x, y);
+                out.f[i] = bid == GLB_min ? std::min(x, y) : std::max(x, y);
             }
             return out;
         }
-        return make_float(e->text == "min" ? std::min(args[0].f[0], args[1].f[0])
+        return make_float(bid == GLB_min ? std::min(args[0].f[0], args[1].f[0])
                                           : std::max(args[0].f[0], args[1].f[0]));
     }
 
-    if(e->text == "clamp")
+    if(bid == GLB_clamp)
     {
         if(args.size() < 3)
         {
@@ -1866,7 +2454,7 @@ static Value eval_call(const ExprPtr &e, RunCtx &c)
         return make_float(std::min(std::max(x, lo), hi));
     }
 
-    if(e->text == "mix")
+    if(bid == GLB_mix)
     {
         if(args.size() < 3)
         {
@@ -1890,7 +2478,7 @@ static Value eval_call(const ExprPtr &e, RunCtx &c)
         return make_float(args[0].f[0] + (args[1].f[0] - args[0].f[0]) * t);
     }
 
-    if(e->text == "step")
+    if(bid == GLB_step)
     {
         if(args.size() < 2)
         {
@@ -1911,7 +2499,7 @@ static Value eval_call(const ExprPtr &e, RunCtx &c)
         return make_float(args[1].f[0] < args[0].f[0] ? 0.0f : 1.0f);
     }
 
-    if(e->text == "smoothstep")
+    if(bid == GLB_smoothstep)
     {
         if(args.size() < 3)
         {
@@ -1937,7 +2525,7 @@ static Value eval_call(const ExprPtr &e, RunCtx &c)
         return make_float(t * t * (3.0f - 2.0f * t));
     }
 
-    if(e->text == "dot")
+    if(bid == GLB_dot)
     {
         if(args.size() < 2 || !type_is_vector(args[0].type) || !type_is_vector(args[1].type))
         {
@@ -1950,7 +2538,7 @@ static Value eval_call(const ExprPtr &e, RunCtx &c)
         return make_float(s);
     }
 
-    if(e->text == "length")
+    if(bid == GLB_length)
     {
         if(args.empty() || !type_is_vector(args[0].type))
         {
@@ -1963,7 +2551,7 @@ static Value eval_call(const ExprPtr &e, RunCtx &c)
         return make_float(std::sqrt(s));
     }
 
-    if(e->text == "normalize")
+    if(bid == GLB_normalize)
     {
         if(args.empty() || !type_is_vector(args[0].type))
         {
@@ -1979,7 +2567,7 @@ static Value eval_call(const ExprPtr &e, RunCtx &c)
         return out;
     }
 
-    if(e->text == "distance")
+    if(bid == GLB_distance)
     {
         if(args.size() < 2)
         {
@@ -2001,7 +2589,7 @@ static Value eval_call(const ExprPtr &e, RunCtx &c)
         return make_float(std::fabs(args[0].f[0] - args[1].f[0]));
     }
 
-    if(e->text == "cross")
+    if(bid == GLB_cross)
     {
         if(args.size() < 2 || args[0].type != VType::Vec3 || args[1].type != VType::Vec3)
         {
@@ -2015,7 +2603,7 @@ static Value eval_call(const ExprPtr &e, RunCtx &c)
         return out;
     }
 
-    if(e->text == "reflect")
+    if(bid == GLB_reflect)
     {
         if(args.size() < 2 || !type_is_vector(args[0].type) || !type_is_vector(args[1].type))
         {
@@ -2030,7 +2618,7 @@ static Value eval_call(const ExprPtr &e, RunCtx &c)
         return out;
     }
 
-    if(e->text == "refract")
+    if(bid == GLB_refract)
     {
         if(args.size() < 3 || !type_is_vector(args[0].type) || !type_is_vector(args[1].type))
         {
@@ -2051,7 +2639,7 @@ static Value eval_call(const ExprPtr &e, RunCtx &c)
         return out;
     }
 
-    if(e->text == "faceforward")
+    if(bid == GLB_faceforward)
     {
         if(args.size() < 3 || !type_is_vector(args[0].type) ||
            !type_is_vector(args[1].type) || !type_is_vector(args[2].type))
@@ -2118,7 +2706,7 @@ static bool set_lvalue(const ExprPtr &lhs, const Value &rhs, RunCtx &c)
 {
     if(lhs->kind == Expr::Ident)
     {
-        Value *slot = find_var(c, lhs->text);
+        Value *slot = slot_at(c, lhs->slot);
         if(!slot)
         {
             fail(c, "赋值目标未声明 " + lhs->text, lhs->line);
@@ -2130,7 +2718,7 @@ static bool set_lvalue(const ExprPtr &lhs, const Value &rhs, RunCtx &c)
     if(lhs->kind == Expr::Field && lhs->args[0]->kind == Expr::Ident)
     {
         const std::string &name = lhs->args[0]->text;
-        Value *slot = find_var(c, name);
+        Value *slot = slot_at(c, lhs->args[0]->slot);
         if(!slot || !type_is_vector(slot->type))
         {
             fail(c, "swizzle 赋值目标非法 " + name, lhs->line);
@@ -2176,7 +2764,7 @@ static bool set_lvalue(const ExprPtr &lhs, const Value &rhs, RunCtx &c)
     }
     if(lhs->kind == Expr::Index && lhs->args[0]->kind == Expr::Ident)
     {
-        Value *slot = find_var(c, lhs->args[0]->text);
+        Value *slot = slot_at(c, lhs->args[0]->slot);
         if(!slot)
         {
             fail(c, "下标赋值目标未声明", lhs->line);
@@ -2278,6 +2866,32 @@ static Value eval_expr(const ExprPtr &e, RunCtx &c)
         }
         case Expr::Index:
         {
+            if(e->args[0] && e->args[0]->kind == Expr::Ident)
+            {
+                int as = e->args[0]->array_slot;
+                if (c.arrays && as >= 0 && as < (int) c.arrays->size())
+                {
+                    Value iv = eval_expr(e->args[1], c);
+                    int ai_n = 0;
+                    if(!to_int(iv, &ai_n))
+                    {
+                        fail(c, "uniform array subscript is not an int", e->line);
+                        return make_float(0);
+                    }
+                    const int av_comps = (*c.arrays)[(size_t) as].comps;
+                    const int av_count = (*c.arrays)[(size_t) as].count;
+                    const float *av_data = (*c.arrays)[(size_t) as].data;
+                    /* GL 对越界下标是未定义行为；这里夹紧到合法范围，
+                       避免整条 draw 因为脏索引而直接失败。 */
+                    if(ai_n < 0) ai_n = 0;
+                    if(ai_n >= av_count) ai_n = av_count > 0 ? av_count - 1 : 0;
+                    Value out = (av_comps == 1) ? make_float(0.0f) : make_vec(av_comps);
+                    if(av_data)
+                        for(int k = 0; k < av_comps; ++k)
+                            out.f[k] = av_data[(size_t) ai_n * (size_t) av_comps + k];
+                    return out;
+                }
+            }
             Value base = eval_expr(e->args[0], c);
             Value idx = eval_expr(e->args[1], c);
             int n = 0;
@@ -2324,22 +2938,28 @@ static bool exec_stmt(const StmtPtr &s, RunCtx &c)
             return true;
         case Stmt::Block:
         {
-            c.scopes.push_back({});
             for(const StmtPtr &child : s->stmts)
             {
-                if(!exec_stmt(child, c)) { c.scopes.pop_back(); return false; }
+                if(!exec_stmt(child, c)) return false;
                 if(c.discarded || c.returned) break;
             }
-            c.scopes.pop_back();
             return true;
         }
         case Stmt::Decl:
         {
             VType t = type_from_name(s->type);
-            for(const auto &v : s->vars)
+            for(size_t i = 0; i < s->vars.size(); ++i)
             {
-                Value val = v.second ? coerce(eval_expr(v.second, c), t) : make_default(t);
-                declare_var(c, v.first, val);
+                Value val = s->vars[i].second ? coerce(eval_expr(s->vars[i].second, c), t)
+                                              : make_default(t);
+                int slot = i < s->var_slots.size() ? s->var_slots[i] : -1;
+                Value *dst = slot_at(c, slot);
+                if(!dst)
+                {
+                    fail(c, "missing slot for " + s->vars[i].first, s->line);
+                    return false;
+                }
+                *dst = val;
             }
             return !c.failed;
         }
@@ -2368,7 +2988,6 @@ static bool exec_stmt(const StmtPtr &s, RunCtx &c)
         }
         case Stmt::For:
         {
-            c.scopes.push_back({});
             bool ok = true;
             int guard = 0;
             if(s->init) ok = exec_stmt(s->init, c);
@@ -2391,7 +3010,6 @@ static bool exec_stmt(const StmtPtr &s, RunCtx &c)
                     break;
                 }
             }
-            c.scopes.pop_back();
             return ok && !c.failed;
         }
         case Stmt::While:
@@ -2451,8 +3069,12 @@ static void write_varyings(GlslProgram *p, RunCtx &c, float *out)
     for(const GlslVaryingDesc &v : p->varyings)
     {
         Value val = make_default(type_from_name(v.type));
-        auto it = c.vars.find(v.name);
-        if(it != c.vars.end()) val = it->second;
+        auto sit = p->vs_stage.slot_of.find(v.name);
+        if(sit != p->vs_stage.slot_of.end())
+        {
+            Value *sv = slot_at(c, sit->second);
+            if(sv) val = *sv;
+        }
         int n = type_components(type_from_name(v.type));
         for(int i = 0; i < v.floats && i < n; ++i) out[v.offset + i] = val.f[i];
     }
@@ -2582,6 +3204,17 @@ GlslProgram *glsl_compile(const std::string &vertex_src,
             return nullptr;
         }
 
+    assign_stage_slots(&p->vs_stage, p->vs_body, &p->vs_functions, true);
+    assign_stage_slots(&p->fs_stage, p->fs_body, &p->fs_functions, false);
+    cache_const_values(p->vs_stage);
+    cache_const_values(p->fs_stage);
+    p->vs_scratch.resize((size_t) p->vs_stage.slot_count);
+    p->fs_scratch.resize((size_t) p->fs_stage.slot_count);
+    p->vs_arrays.resize((size_t) (p->vs_stage.array_count > 0 ? p->vs_stage.array_count : 1));
+    p->fs_arrays.resize((size_t) (p->fs_stage.array_count > 0 ? p->fs_stage.array_count : 1));
+    if (p->vs_args.size() < 128) p->vs_args.resize(128);
+    if (p->fs_args.size() < 128) p->fs_args.resize(128);
+
     if(out_varyings) *out_varyings = layout;
     return p.release();
 }
@@ -2613,18 +3246,33 @@ int glsl_run_vertex(GlslProgram *p, const float *attribs, const float *uniform_d
     if(!p || !p->vs_body) return 0;
     p->runtime_error.clear();
 
+    p->vs_scratch.resize((size_t) p->vs_stage.slot_count);
     RunCtx c;
     c.p = p;
+    c.slots = &p->vs_scratch;
+    c.arrays = &p->vs_arrays;
+    c.argarena = &p->vs_args;
     c.attribs = attribs;
     c.uniform_data = uniform_data;
     c.functions = &p->vs_functions;
-    init_globals(c, p->vs_stage, true);
-    if(!init_consts(c, p->vs_stage)) return 0;
-    if(!exec_stmt(p->vs_body, c)) return 0;
+    if(!init_globals(c, p->vs_stage, true))
+    {
+        p->runtime_error = c.error;
+        if(std::getenv("GLSL_DBG_RT"))
+            std::fprintf(stderr, "[glsl-dbg] vs init fail '%s'\n", c.error.c_str());
+        return 0;
+    }
+    if(!exec_stmt(p->vs_body, c))
+    {
+        p->runtime_error = c.error;
+        if(std::getenv("GLSL_DBG_RT"))
+            std::fprintf(stderr, "[glsl-dbg] vs exec fail failed=%d '%s'\n",
+                         c.failed, c.error.c_str());
+        return 0;
+    }
 
     Value pos = make_vec(4);
-    auto it = c.vars.find("gl_Position");
-    if(it != c.vars.end()) pos = coerce(it->second, VType::Vec4);
+    if(Value *pv = slot_at(c, p->vs_stage.slot_value_out)) pos = coerce(*pv, VType::Vec4);
     if(out_position)
     {
         out_position[0] = pos.f[0];
@@ -2646,11 +3294,25 @@ int glsl_run_fragment(GlslProgram *p, const float *varyings_in, const float *uni
                       GlslSampleFn sample, void *sample_user, int *out_discarded,
                       float out_color[4])
 {
+    return glsl_run_fragment_cube(p, varyings_in, uniform_data, frag_coord, front_facing,
+                                  sample, sample_user, nullptr, nullptr, out_discarded, out_color);
+}
+
+int glsl_run_fragment_cube(GlslProgram *p, const float *varyings_in, const float *uniform_data,
+                           const float frag_coord[4], int front_facing,
+                           GlslSampleFn sample, void *sample_user,
+                           GlslSampleCubeFn sample_cube, void *sample_cube_user,
+                           int *out_discarded, float out_color[4])
+{
     if(!p || !p->fs_body) return 0;
     p->runtime_error.clear();
 
+    p->fs_scratch.resize((size_t) p->fs_stage.slot_count);
     RunCtx c;
     c.p = p;
+    c.slots = &p->fs_scratch;
+    c.arrays = &p->fs_arrays;
+    c.argarena = &p->fs_args;
     c.varyings_in = varyings_in;
     c.uniform_data = uniform_data;
     c.frag_coord = frag_coord;
@@ -2658,13 +3320,26 @@ int glsl_run_fragment(GlslProgram *p, const float *varyings_in, const float *uni
     c.functions = &p->fs_functions;
     c.sample = sample;
     c.sample_user = sample_user;
-    init_globals(c, p->fs_stage, false);
-    if(!init_consts(c, p->fs_stage)) return 0;
-    if(!exec_stmt(p->fs_body, c)) return 0;
+    c.sample_cube = sample_cube;
+    c.sample_cube_user = sample_cube_user;
+    if(!init_globals(c, p->fs_stage, false))
+    {
+        p->runtime_error = c.error;
+        if(std::getenv("GLSL_DBG_RT"))
+            std::fprintf(stderr, "[glsl-dbg] fs init fail '%s'\n", c.error.c_str());
+        return 0;
+    }
+    if(!exec_stmt(p->fs_body, c))
+    {
+        p->runtime_error = c.error;
+        if(std::getenv("GLSL_DBG_RT"))
+            std::fprintf(stderr, "[glsl-dbg] fs exec fail failed=%d '%s'\n",
+                         c.failed, c.error.c_str());
+        return 0;
+    }
 
     Value col = make_vec(4);
-    auto it = c.vars.find("gl_FragColor");
-    if(it != c.vars.end()) col = coerce(it->second, VType::Vec4);
+    if(Value *cv = slot_at(c, p->fs_stage.slot_value_out)) col = coerce(*cv, VType::Vec4);
     if(out_color)
     {
         out_color[0] = col.f[0];
@@ -2679,6 +3354,491 @@ int glsl_run_fragment(GlslProgram *p, const float *varyings_in, const float *uni
         return 0;
     }
     return 1;
+}
+
+/* ==================================================== ES 3.x 源码规范化 */
+
+static bool word_char(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+static void replace_word(std::string &s, const std::string &from, const std::string &to)
+{
+    if(from.empty()) return;
+    size_t p = 0;
+    while((p = s.find(from, p)) != std::string::npos)
+    {
+        bool lb = (p == 0) || !word_char(s[p - 1]);
+        size_t e = p + from.size();
+        bool rb = (e >= s.size()) || !word_char(s[e]);
+        if(lb && rb)
+        {
+            s.replace(p, from.size(), to);
+            p += to.size();
+        }
+        else
+        {
+            p = e;
+        }
+    }
+}
+
+/*
+ * 把 ES 3.20 源码压回解释器认识的 ES 1.00 形状：
+ *   去掉 #version/#extension/#pragma/#define 与 precision 行、layout(...) 前缀
+ *   in/out -> attribute/varying；片元 out 变量 -> gl_FragColor
+ *   texture()/textureLod() -> texture2D()（cube 走 textureCube）
+ *   uint -> int，ivecN -> vecN（按浮点近似，精度够用）
+ * 注意：没有预处理器，用户自定义宏会被丢掉，调用处会解析失败并报错。
+ */
+/* ---------------- minimal GLSL preprocessor ----------------
+ * The interpreter used to drop every '#' line, so #ifdef blocks were parsed as
+ * live code. Library shaders (tdl / three.js era) wrap whole blocks in
+ * #ifdef FEATURE, which is exactly what broke electroShock: inactive branches
+ * still contained `uniform vec4 arr[SIZE];` declarations and the parser
+ * tripped over them. This handles object-like #define, #undef,
+ * #ifdef/#ifndef/#if/#elif/#else/#endif and drops
+ * #version/#extension/#pragma/#line. Function-like macros are only recorded as
+ * defined, never expanded: the call site then fails loudly instead of silently
+ * producing wrong code. */
+struct PpCond
+{
+    bool parent = true;
+    bool active = true;
+    bool taken  = true;
+};
+
+struct PpFunc
+{
+    std::vector<std::string> params;
+    std::string              body;
+};
+
+struct PpTable
+{
+    std::unordered_map<std::string, std::string> object;  /* name -> replacement text */
+    std::unordered_map<std::string, PpFunc>      func;    /* name -> function-like macro */
+    std::unordered_map<std::string, bool>        defined; /* name -> declared by any #define */
+};
+
+static std::string pp_trim(const std::string &s)
+{
+    size_t b = s.find_first_not_of(" \t");
+    if(b == std::string::npos) return std::string();
+    size_t e = s.find_last_not_of(" \t");
+    return s.substr(b, e - b + 1);
+}
+
+static std::string pp_expand_funcs(const std::string &s, const PpTable &pp, int depth);
+
+static void pp_expand_objects(std::string &line, const PpTable &pp)
+{
+    for(int pass = 0; pass < 2; ++pass)
+    {
+        for(const auto &kv : pp.object)
+        {
+            if(kv.first.empty() || kv.second.empty()) continue;
+            if(kv.first == "GL_ES") continue; /* platform constant, leave verbatim */
+            replace_word(line, kv.first, kv.second);
+        }
+    }
+}
+
+/* 展开对象式与函数式宏；函数宏按实参文本替换形参，嵌套深度上限 8。 */
+static std::string pp_expand_funcs(const std::string &s, const PpTable &pp, int depth)
+{
+    if(depth > 8) return s;
+    std::string out;
+    size_t i = 0;
+    while(i < s.size())
+    {
+        char ch = s[i];
+        if(!(std::isalpha((unsigned char) ch) || ch == '_'))
+        {
+            out += ch;
+            ++i;
+            continue;
+        }
+        size_t st = i;
+        while(i < s.size() && word_char(s[i])) ++i;
+        std::string name = s.substr(st, i - st);
+        auto fi = pp.func.find(name);
+        size_t j = i;
+        while(j < s.size() && (s[j] == ' ' || s[j] == '\t')) ++j;
+        if(fi == pp.func.end() || j >= s.size() || s[j] != '(')
+        {
+            out += name;
+            continue;
+        }
+        /* 收集实参：按括号层级切逗号 */
+        std::vector<std::string> args;
+        std::string cur;
+        int d = 1;
+        size_t k = j + 1;
+        bool closed = false;
+        for(; k < s.size(); ++k)
+        {
+            char c2 = s[k];
+            if(c2 == '(') { ++d; cur += c2; }
+            else if(c2 == ')')
+            {
+                --d;
+                if(d == 0) { closed = true; break; }
+                cur += c2;
+            }
+            else if(c2 == ',' && d == 1) { args.push_back(pp_trim(cur)); cur.clear(); }
+            else cur += c2;
+        }
+        if(!closed)
+        {
+            out += name; /* 括号不闭合，原样保留，交给后续解析报错 */
+            continue;
+        }
+        args.push_back(pp_trim(cur));
+        if(args.size() == 1 && args[0].empty() && fi->second.params.empty()) args.clear();
+        std::string body = fi->second.body;
+        for(size_t a = 0; a < fi->second.params.size(); ++a)
+        {
+            std::string av = a < args.size() ? pp_expand_funcs(args[a], pp, depth + 1) : std::string();
+            replace_word(body, fi->second.params[a], av);
+        }
+        out += pp_expand_funcs(body, pp, depth + 1);
+        i = k + 1;
+    }
+    return out;
+}
+
+static void pp_expand_line(std::string &line, const PpTable &pp)
+{
+    pp_expand_objects(line, pp);
+    line = pp_expand_funcs(line, pp, 0);
+    pp_expand_objects(line, pp);   /* 函数宏体内可能再含对象宏 */
+    line = pp_expand_funcs(line, pp, 0);
+}
+
+static bool pp_eval_if(const std::string &expr, const PpTable &pp);
+
+static void pp_process(const std::string &src, std::string &out)
+{
+    PpTable pp;
+    pp.defined["GL_ES"] = true;
+    pp.defined["GL_FRAGMENT_PRECISION_HIGH"] = true;
+    std::vector<PpCond> cond;
+    std::istringstream in(src);
+    std::string line;
+    while(std::getline(in, line))
+    {
+        if(!line.empty() && line[line.size() - 1] == '\r') line.erase(line.size() - 1);
+        size_t b = line.find_first_not_of(" \t");
+        if(b == std::string::npos)
+        {
+            if(cond.empty() || cond.back().active) out += line + "\n";
+            continue;
+        }
+        const bool active = cond.empty() || cond.back().active;
+        if(line[b] != '#')
+        {
+            if(active) { std::string l = line; pp_expand_line(l, pp); out += l + "\n"; }
+            else out += "\n"; /* keep line numbering stable for error messages */
+            continue;
+        }
+        std::string d = pp_trim(line.substr(b + 1));
+        std::string word;
+        size_t w = 0;
+        while(w < d.size() && word_char(d[w])) { word += d[w]; ++w; }
+        std::string rest = pp_trim(d.substr(w));
+        if(word == "ifdef" || word == "ifndef")
+        {
+            std::string name;
+            for(char c : rest) { if(word_char(c)) name += c; else break; }
+            PpCond nc;
+            nc.parent = active;
+            bool has = pp.defined.count(name) != 0;
+            nc.active = nc.parent && (word == "ifdef" ? has : !has);
+            nc.taken = nc.active;
+            cond.push_back(nc);
+            out += "\n";
+            continue;
+        }
+        if(word == "if")
+        {
+            PpCond nc;
+            nc.parent = active;
+            nc.active = nc.parent && pp_eval_if(rest, pp);
+            nc.taken = nc.active;
+            cond.push_back(nc);
+            out += "\n";
+            continue;
+        }
+        if(word == "elif")
+        {
+            if(!cond.empty())
+            {
+                PpCond &c = cond.back();
+                if(c.taken) c.active = false;
+                else
+                {
+                    c.active = c.parent && pp_eval_if(rest, pp);
+                    c.taken = c.active;
+                }
+            }
+            out += "\n";
+            continue;
+        }
+        if(word == "else")
+        {
+            if(!cond.empty())
+            {
+                PpCond &c = cond.back();
+                c.active = c.parent && !c.taken;
+                c.taken = true;
+            }
+            out += "\n";
+            continue;
+        }
+        if(word == "endif")
+        {
+            if(!cond.empty()) cond.pop_back();
+            out += "\n";
+            continue;
+        }
+        if(!active) { out += "\n"; continue; }
+        if(word == "define")
+        {
+            std::string name;
+            size_t k = 0;
+            while(k < rest.size() && word_char(rest[k])) { name += rest[k]; ++k; }
+            bool function_like = (k < rest.size() && rest[k] == '(');
+            pp.defined[name] = true;
+            if(!function_like)
+            {
+                std::string val = pp_trim(rest.substr(k));
+                /* drop trailing comments */
+                size_t sl = val.find("//");
+                if(sl != std::string::npos) val = pp_trim(val.substr(0, sl));
+                size_t bl = val.find("/*");
+                if(bl != std::string::npos) val = pp_trim(val.substr(0, bl));
+                pp.object[name] = val;
+            }
+            else
+            {
+                size_t close = rest.find(')', k);
+                PpFunc f;
+                if(close != std::string::npos)
+                {
+                    std::string plist = rest.substr(k + 1, close - k - 1);
+                    std::string pcur;
+                    for(char c : plist)
+                    {
+                        if(c == ',') { f.params.push_back(pp_trim(pcur)); pcur.clear(); }
+                        else pcur += c;
+                    }
+                    std::string plast = pp_trim(pcur);
+                    if(!plast.empty() || !f.params.empty()) f.params.push_back(plast);
+                    std::string val = pp_trim(rest.substr(close + 1));
+                    size_t sl = val.find("//");
+                    if(sl != std::string::npos) val = pp_trim(val.substr(0, sl));
+                    size_t bl = val.find("/*");
+                    if(bl != std::string::npos) val = pp_trim(val.substr(0, bl));
+                    f.body = val;
+                    pp.func[name] = f;
+                }
+            }
+            out += "\n";
+            continue;
+        }
+        if(word == "undef")
+        {
+            std::string name;
+            for(char c : rest) { if(word_char(c)) name += c; else break; }
+            pp.defined.erase(name);
+            pp.object.erase(name);
+            pp.func.erase(name);
+            out += "\n";
+            continue;
+        }
+        /* #version / #extension / #pragma / #line / #error: drop */
+        out += "\n";
+    }
+}
+
+static bool pp_eval_if(const std::string &expr, const PpTable &pp)
+{
+    std::string s = expr;
+    size_t p = 0;
+    while((p = s.find("defined", p)) != std::string::npos)
+    {
+        bool lb = (p == 0) || !word_char(s[p - 1]);
+        size_t e = p + 7;
+        bool rb = (e >= s.size()) || !word_char(s[e]);
+        if(!lb || !rb) { p = e; continue; }
+        size_t q = e;
+        while(q < s.size() && (s[q] == ' ' || s[q] == '\t')) ++q;
+        std::string name;
+        if(q < s.size() && s[q] == '(')
+        {
+            ++q;
+            while(q < s.size() && (s[q] == ' ' || s[q] == '\t')) ++q;
+            size_t st = q;
+            while(q < s.size() && word_char(s[q])) ++q;
+            name = s.substr(st, q - st);
+            while(q < s.size() && s[q] != ')') ++q;
+            if(q < s.size()) ++q;
+        }
+        else
+        {
+            size_t st = q;
+            while(q < s.size() && word_char(s[q])) ++q;
+            name = s.substr(st, q - st);
+        }
+        bool has = pp.defined.count(name) != 0;
+        s.replace(p, q - p, has ? " 1 " : " 0 ");
+        p += 3;
+    }
+    for(const auto &kv : pp.object)
+    {
+        if(kv.first.empty() || kv.second.empty()) continue;
+        bool numeric = true;
+        for(char c : kv.second)
+            if(!(c == ' ' || c == '?' || (c >= '0' && c <= '9') || c == '-' || c == '+')) numeric = false;
+        if(numeric) replace_word(s, kv.first, kv.second);
+    }
+    {
+        std::string out2;
+        for(size_t i = 0; i < s.size(); ++i)
+        {
+            if(word_char(s[i]))
+            {
+                size_t j = i;
+                while(j < s.size() && word_char(s[j])) ++j;
+                out2 += "0";
+                i = j - 1;
+            }
+            else out2 += s[i];
+        }
+        s = out2;
+    }
+    struct Ev
+    {
+        const std::string &s;
+        size_t i;
+        explicit Ev(const std::string &str) : s(str), i(0) {}
+        void skip() { while(i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i; }
+        long long parse_or()
+        {
+            long long v = parse_and();
+            for(;;)
+            {
+                skip();
+                if(i + 1 < s.size() && s[i] == '|' && s[i + 1] == '|')
+                {
+                    i += 2;
+                    long long r = parse_and();
+                    v = (v || r) ? 1 : 0;
+                }
+                else return v;
+            }
+        }
+        long long parse_and()
+        {
+            long long v = parse_unary();
+            for(;;)
+            {
+                skip();
+                if(i + 1 < s.size() && s[i] == '&' && s[i + 1] == '&')
+                {
+                    i += 2;
+                    long long r = parse_unary();
+                    v = (v && r) ? 1 : 0;
+                }
+                else return v;
+            }
+        }
+        long long parse_unary()
+        {
+            skip();
+            if(i < s.size() && s[i] == '!') { ++i; return parse_unary() ? 0 : 1; }
+            if(i < s.size() && s[i] == '(')
+            {
+                ++i;
+                long long v = parse_or();
+                skip();
+                if(i < s.size() && s[i] == ')') ++i;
+                return v;
+            }
+            long long v = 0;
+            bool neg = false;
+            skip();
+            if(i < s.size() && (s[i] == '-' || s[i] == '+')) { neg = (s[i] == '-'); ++i; skip(); }
+            while(i < s.size() && s[i] >= '0' && s[i] <= '9') { v = v * 10 + (s[i] - '0'); ++i; }
+            return neg ? -v : v;
+        }
+    } ev(s);
+    return ev.parse_or() != 0;
+}
+
+std::string glsl_es3_normalize(const std::string &src, bool is_vertex)
+{
+    std::string pre;
+    pp_process(src, pre);
+    std::ostringstream body;
+    std::istringstream in(pre);
+    std::string line;
+    std::string frag_name;
+    while(std::getline(in, line))
+    {
+        if(!line.empty() && line[line.size() - 1] == '\r') line.erase(line.size() - 1);
+        size_t b = line.find_first_not_of(" \t");
+        if(b == std::string::npos)
+        {
+            body << line << "\n";
+            continue;
+        }
+        if(line[b] == '#') continue;
+        if(line.compare(b, 9, "precision") == 0) continue;
+        while(true)
+        {
+            size_t L = line.find("layout");
+            if(L == std::string::npos) break;
+            size_t R = line.find(')', L);
+            if(R == std::string::npos) break;
+            line.erase(L, R - L + 1);
+        }
+        if(!is_vertex && line.compare(b, 3, "out") == 0 &&
+           (line.size() <= b + 3 || !word_char(line[b + 3])))
+        {
+            std::istringstream ls(line);
+            std::string q, ty, nm;
+            ls >> q >> ty >> nm;
+            if(!nm.empty() && nm[0] != ';')
+            {
+                size_t semi = nm.find(';');
+                if(semi != std::string::npos) nm = nm.substr(0, semi);
+                frag_name = nm;
+                continue;
+            }
+        }
+        body << line << "\n";
+    }
+    std::string s = body.str();
+    replace_word(s, "uint", "int");
+    replace_word(s, "ivec2", "vec2");
+    replace_word(s, "ivec3", "vec3");
+    replace_word(s, "ivec4", "vec4");
+    replace_word(s, "textureLod", "texture2D");
+    if(is_vertex)
+    {
+        replace_word(s, "in", "attribute");
+        replace_word(s, "out", "varying");
+    }
+    else
+    {
+        replace_word(s, "in", "varying");
+        if(!frag_name.empty()) replace_word(s, frag_name, "gl_FragColor");
+    }
+    return s;
 }
 
 } /* namespace mini_ele */

@@ -2082,7 +2082,10 @@ static texture_obj *zcat_bound_texture(webgl_ctx *gl)
 static void zcat_texture_store2d(webgl_ctx *gl, unsigned target, int level, int w, int h,
                                  unsigned format, unsigned type, const void *data)
 {
-    if(!gl || target != 0x0DE1u || level < 0 || w <= 0 || h <= 0) return;
+    if(!gl || level < 0 || w <= 0 || h <= 0) return;
+    /* 接受 TEXTURE_2D 与 TEXTURE_CUBE_MAP 的六个面。ZCat 没有真正的 cube 采样器，
+     * 先保留最后上传的一面作为 2D fallback，至少让 skybox 可见而不是整块空白。 */
+    if(!(target == 0x0DE1u || (target >= 0x8515u && target <= 0x851Au))) return;
     texture_obj *t = zcat_bound_texture(gl);
     if(!t) return;
     size_t bpp = zcat_texture_bpp(format, type);
@@ -2180,7 +2183,7 @@ void webgl_bind_texture(webgl_ctx *gl, unsigned target, unsigned texture)
     if(!gl) return;
     if(gl->zcat)
     {
-        if(target == 0x0DE1u) /* TEXTURE_2D */
+        if(target == 0x0DE1u || target == 0x8513u) /* TEXTURE_2D / TEXTURE_CUBE_MAP */
         {
             gl->bound_textures[gl->active_unit] = texture;
             gl->bound_texture_keys[gl->active_unit] = texture;
@@ -3449,6 +3452,7 @@ int webgl_get_parameter_int(webgl_ctx *gl, unsigned pname, int fallback)
         case 0x0D33: return gl->max_texture_size;      /* MAX_TEXTURE_SIZE */
         case 0x8869: return gl->max_vertex_attribs;    /* MAX_VERTEX_ATTRIBS */
         case 0x8872: return gl->max_texture_units;     /* MAX_TEXTURE_IMAGE_UNITS */
+        case 0x8B4C: return 4;                          /* MAX_VERTEX_TEXTURE_IMAGE_UNITS：Lite 声明 4 个槽位 */
         case 0x8B4D: return gl->max_texture_units;     /* MAX_COMBINED_TEXTURE_IMAGE_UNITS */
         case 0x8DFC: return 8;
         case 0x8DFB: return 64;

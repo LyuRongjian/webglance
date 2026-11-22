@@ -1,0 +1,32 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>canvas blit probe</title>
+<style>
+html,body{margin:0;padding:0;background:#202020;color:#fff;font:14px sans-serif}
+canvas{display:block;width:320px;height:240px;margin:8px;border:2px solid #fff}
+</style></head>
+<body>
+<div id="out">start</div>
+<canvas id="c2d" width="320" height="240"></canvas>
+<canvas id="cgl" width="320" height="240"></canvas>
+<script>
+var msg = [];
+var a = document.getElementById('c2d');
+var b = document.getElementById('cgl');
+try {
+  var ctx = a.getContext('2d');
+  ctx.fillStyle = '#ff0000';
+  ctx.fillRect(0, 0, 320, 240);
+  msg.push('2d=' + (ctx ? 'ok' : 'null'));
+} catch (e) { msg.push('2d_err=' + e); }
+try {
+  var gl = b.getContext('webgl');
+  if (gl) {
+    gl.clearColor(0, 1, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    msg.push('gl=ok err=' + gl.getError());
+  } else { msg.push('gl=null'); }
+} catch (e2) { msg.push('gl_err=' + e2); }
+msg.push('geom=' + a.offsetWidth + 'x' + a.offsetHeight + '/' + b.offsetWidth + 'x' + b.offsetHeight);
+document.getElementById('out').textContent = msg.join(' | ');
+</script>
+</body></html>

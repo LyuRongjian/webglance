@@ -48,6 +48,12 @@ struct GlslProgram;
 /* 采样回调：unit 是纹理单元，u/v 是纹理坐标，out 返回 RGBA。 */
 using GlslSampleFn = void (*)(void *user, int unit, float u, float v, float out[4]);
 
+/* cube 采样回调：dir 是三维方向，宿主自己选面并算 uv。 */
+using GlslSampleCubeFn = void (*)(void *user, int unit, const float dir[3], float out[4]);
+
+/* 把 ES 3.x 源码压成解释器认识的形状（见实现注释）。 */
+std::string glsl_es3_normalize(const std::string &src, bool is_vertex);
+
 /*
  * 编译 vertex + fragment。成功返回非空，并填 out_varyings。
  * 失败返回 nullptr，info 写原因。
@@ -76,6 +82,12 @@ int glsl_run_fragment(GlslProgram *p, const float *varyings_in, const float *uni
                       const float frag_coord[4], int front_facing,
                       GlslSampleFn sample, void *sample_user, int *out_discarded,
                       float out_color[4]);
+
+int glsl_run_fragment_cube(GlslProgram *p, const float *varyings_in, const float *uniform_data,
+                           const float frag_coord[4], int front_facing,
+                           GlslSampleFn sample, void *sample_user,
+                           GlslSampleCubeFn sample_cube, void *sample_cube_user,
+                           int *out_discarded, float out_color[4]);
 
 const char *glsl_last_error(const GlslProgram *p);
 

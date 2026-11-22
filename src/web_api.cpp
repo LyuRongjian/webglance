@@ -953,20 +953,86 @@ static void worker_enqueue(Worker* w, const std::string& message)
     w->out.push_back(message);
 }
 
+/* Worker 消息的结构化克隆：浏览器 postMessage 走结构化克隆，ArrayBuffer / TypedArray
+ * 原样过桥。过去这里只做 JSON.stringify，ArrayBuffer 直接变成 {}，Worker 收到的整包
+ * 输入全是空对象（electroShock 的 RaycasterWorker 因此一条消息都不回、页面停在
+ * “Initializing workers.”）。QuickJS 自带的对象序列化支持 TypedArray / ArrayBuffer /
+ * Date / RegExp / Map / Set，可以直接拿来当结构化克隆；序列化失败（例如带 DOM 引用的
+ * 对象）再退回 JSON 文本模式。消息首字节标记编码方式：1=序列化二进制，0=JSON 文本。 */
+static std::string worker_encode(JSContext* ctx, JSValueConst v)
+{
+    std::string out;
+    size_t  len  = 0;
+    uint8_t* blob = JS_WriteObject(ctx, &len, v, JS_WRITE_OBJ_REFERENCE);
+    if(blob)
+    {
+        out.push_back('\x01');
+        out.append((const char*) blob, len);
+        js_free(ctx, blob);
+        return out;
+    }
+    JS_FreeValue(ctx, JS_GetException(ctx));
+
+    std::string text = "null";
+    JSValue     json = JS_JSONStringify(ctx, v, JS_UNDEFINED, JS_UNDEFINED);
+    if(JS_IsException(json))
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    else
+    {
+        const char* s = JS_ToCString(ctx, json);
+        if(s) { text = s; JS_FreeCString(ctx, s); }
+        JS_FreeValue(ctx, json);
+    }
+    out.push_back('\x00');
+    out += text;
+    return out;
+}
+
+static JSValue worker_decode(JSContext* ctx, const std::string& payload)
+{
+    if(payload.empty()) return JS_NULL;
+    if(payload[0] == '\x01')
+    {
+        JSValue v = JS_ReadObject(ctx, (const uint8_t*) payload.data() + 1, payload.size() - 1,
+                                  JS_READ_OBJ_REFERENCE);
+        if(!JS_IsException(v)) return v;
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return JS_NULL;
+    }
+    JSValue v = JS_ParseJSON(ctx, payload.c_str() + 1, payload.size() - 1, "<worker-message>");
+    if(!JS_IsException(v)) return v;
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    return JS_NULL;
+}
+
 static JSValue worker_post_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     Worker* w = worker_of(ctx);
     if(!w || argc < 1) return JS_UNDEFINED;
-    JSValue json = JS_JSONStringify(ctx, argv[0], JS_UNDEFINED, JS_UNDEFINED);
-    if(JS_IsException(json))
+    std::string msg = worker_encode(ctx, argv[0]);
+    if(std::getenv("ZCAT_DEBUG_WK"))
     {
-        JS_FreeValue(ctx, JS_GetException(ctx));
-        return JS_UNDEFINED;
+        static int s_wkpost = 0;
+        if(s_wkpost++ < 40)
+            std::fprintf(stderr, "[wk-post] worker=%d mode=%d size=%zu\n", w->id,
+                         msg.empty() ? -1 : (int) msg[0], msg.size());
     }
-    const char* s = JS_ToCString(ctx, json);
-    if(s) worker_enqueue(w, s);
-    if(s) JS_FreeCString(ctx, s);
-    JS_FreeValue(ctx, json);
+    worker_enqueue(w, msg);
+    return JS_UNDEFINED;
+}
+
+/* Worker 里的 console.log 过去也接到 postMessage，会把日志当成一条 message 派发给主页。
+ * 单独开一个只写 stderr 的实现。 */
+static JSValue worker_console_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    std::fprintf(stderr, "[wk-log]");
+    for(int i = 0; i < argc; ++i)
+    {
+        const char* s = JS_ToCString(ctx, argv[i]);
+        std::fprintf(stderr, " %s", s ? s : "?");
+        if(s) JS_FreeCString(ctx, s);
+    }
+    std::fprintf(stderr, "\n");
     return JS_UNDEFINED;
 }
 
@@ -996,10 +1062,25 @@ static void worker_dispatch(Worker* w, const char* type, const char* message)
 
 static void worker_error(Worker* w, const char* message)
 {
-    std::string msg = "{\"__workerError\":";
-    msg += json_quote(message ? message : "worker error");
-    msg += "}";
-    worker_enqueue(w, msg);
+    std::string body;
+    if(w && w->ctx)
+    {
+        JSValue o = JS_NewObject(w->ctx);
+        JS_SetPropertyStr(w->ctx, o, "__workerError", JS_NewString(w->ctx, message ? message : "worker error"));
+        body = worker_encode(w->ctx, o);
+        JS_FreeValue(w->ctx, o);
+    }
+    else
+    {
+        std::string msg = "{\"__workerError\":";
+        msg += json_quote(message ? message : "worker error");
+        msg += "}";
+        body.push_back('\x00');
+        body += msg;
+    }
+    worker_enqueue(w, body);
+    if(std::getenv("ZCAT_DEBUG_WK"))
+        std::fprintf(stderr, "[wk-err] worker=%d %s\n", w ? w->id : -1, message ? message : "worker error");
     worker_dispatch(w, "error", message ? message : "worker error");
 }
 
@@ -1132,21 +1213,30 @@ static void worker_main(Worker* w, std::string code)
                       JS_NewCFunction(w->ctx, worker_import_scripts_c, "importScripts", 1));
     JS_SetPropertyStr(w->ctx, global, "close", JS_NewCFunction(w->ctx, worker_close_c, "close", 0));
 
-    JSValue self = JS_NewObject(w->ctx);
-    JS_SetPropertyStr(w->ctx, self, "postMessage", JS_DupValue(w->ctx, post));
-    JS_SetPropertyStr(w->ctx, self, "importScripts",
-                      JS_NewCFunction(w->ctx, worker_import_scripts_c, "importScripts", 1));
-    JS_SetPropertyStr(w->ctx, self, "close", JS_NewCFunction(w->ctx, worker_close_c, "close", 0));
-    JS_SetPropertyStr(w->ctx, self, "onmessage", JS_NULL);
-    JS_SetPropertyStr(w->ctx, global, "self", self);
+    /* self 必须就是全局对象本身：真实 Worker 里 self === globalThis，
+     * 大量 UMD 包（cannon.js 等）走 `f = self; f.CANNON = factory()` 这条分支，
+     * 以前 self 是个独立普通对象，CANNON 就挂到了那个对象上，全局永远看不见
+     * （WorkerImport.js 里 THREE 有、CANNON 没，PhysicsWorker/RaycasterWorker 全挂）。 */
+    JS_SetPropertyStr(w->ctx, global, "self", JS_DupValue(w->ctx, global));
     JS_SetPropertyStr(w->ctx, global, "onmessage", JS_NULL);
     JS_FreeValue(w->ctx, post);
 
     /* 极小的 console，避免 worker 脚本因为 console 未定义直接抛错。 */
     JSValue console = JS_NewObject(w->ctx);
-    JS_SetPropertyStr(w->ctx, console, "log", JS_NewCFunction(w->ctx, worker_post_c, "log", 1));
-    JS_SetPropertyStr(w->ctx, console, "error", JS_NewCFunction(w->ctx, worker_post_c, "error", 1));
+    JS_SetPropertyStr(w->ctx, console, "log", JS_NewCFunction(w->ctx, worker_console_c, "log", 1));
+    JS_SetPropertyStr(w->ctx, console, "error", JS_NewCFunction(w->ctx, worker_console_c, "error", 1));
+    JS_SetPropertyStr(w->ctx, console, "warn", JS_NewCFunction(w->ctx, worker_console_c, "warn", 1));
     JS_SetPropertyStr(w->ctx, global, "console", console);
+
+    /* worker 里也常常读 navigator（cannon/three 的兼容分支），给个最小壳。 */
+    JSValue nav = JS_NewObject(w->ctx);
+    JS_SetPropertyStr(w->ctx, nav, "userAgent",
+                      JS_NewString(w->ctx, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) webglance"));
+    JS_SetPropertyStr(w->ctx, nav, "platform", JS_NewString(w->ctx, "Win32"));
+    JS_SetPropertyStr(w->ctx, nav, "language", JS_NewString(w->ctx, "zh-CN"));
+    JS_SetPropertyStr(w->ctx, nav, "hardwareConcurrency", JS_NewInt32(w->ctx, 8));
+    JS_SetPropertyStr(w->ctx, nav, "onLine", JS_TRUE);
+    JS_SetPropertyStr(w->ctx, global, "navigator", nav);
 
     static const char* kBootstrap =
         "var __miniWorkerListeners = { message: [], error: [], messageerror: [] };\n"
@@ -1195,10 +1285,9 @@ static void worker_main(Worker* w, std::string code)
         }
 
         JSContext* ctx = w->ctx;
-        JSValue     parsed = JS_ParseJSON(ctx, message.c_str(), message.size(), "<message>");
-        if(JS_IsException(parsed))
+        JSValue    parsed = worker_decode(ctx, message);
+        if(JS_IsNull(parsed) && message.size() > 1 && message[0] == '\x00')
         {
-            JS_FreeValue(ctx, JS_GetException(ctx));
             worker_error(w, "worker 收到的消息不是合法 JSON");
             continue;
         }
@@ -1312,7 +1401,14 @@ static JSValue worker_post_message_c(JSContext* ctx, JSValueConst, int argc, JSV
     int id = js_to_int(ctx, argv[0], -1);
     Worker* w = worker_find(st, id);
     if(!w) return JS_UNDEFINED;
-    std::string msg = js_to_string(ctx, argv[1]);
+    std::string msg = worker_encode(ctx, argv[1]);
+    if(std::getenv("ZCAT_DEBUG_WK"))
+    {
+        static int s_wkin = 0;
+        if(s_wkin++ < 40)
+            std::fprintf(stderr, "[wk-in] worker=%d mode=%d size=%zu\n", id,
+                         msg.empty() ? -1 : (int) msg[0], msg.size());
+    }
     {
         std::lock_guard<std::mutex> lock(w->mutex);
         if(w->stop) return JS_UNDEFINED;
@@ -1322,20 +1418,31 @@ static JSValue worker_post_message_c(JSContext* ctx, JSValueConst, int argc, JSV
     return JS_UNDEFINED;
 }
 
+/* 没有待取消息时返回 undefined（不是 null），因为 null 本身是合法消息体。 */
 static JSValue worker_poll_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     WebApiImpl* st = state_of(ctx);
-    if(!st || argc < 1) return JS_NULL;
+    if(!st || argc < 1) return JS_UNDEFINED;
     Worker* w = worker_find(st, js_to_int(ctx, argv[0], -1));
-    if(!w) return JS_NULL;
+    if(!w) return JS_UNDEFINED;
     std::string msg;
     {
         std::lock_guard<std::mutex> lock(w->mutex);
-        if(w->out.empty()) return JS_NULL;
+        if(w->out.empty()) return JS_UNDEFINED;
         msg = std::move(w->out.front());
         w->out.pop_front();
     }
-    return JS_NewString(ctx, msg.c_str());
+    if(std::getenv("ZCAT_DEBUG_WK"))
+        std::fprintf(stderr, "[wk-poll] id=%d mode=%d size=%zu\n", w->id,
+                     msg.empty() ? -1 : (int) msg[0], msg.size());
+    JSValue v = worker_decode(ctx, msg);
+    if(std::getenv("ZCAT_DEBUG_WK"))
+    {
+        std::string s = js_to_string(ctx, v);
+        if(s.size() > 200) s.resize(200);
+        std::fprintf(stderr, "[wk-poll] decoded=%s\n", s.c_str());
+    }
+    return v;
 }
 
 static JSValue worker_terminate_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
@@ -2104,10 +2211,8 @@ static const char* kWebApiJs = R"WEBGLANCE(
     }
     postMessage(data) {
       if (this._id < 0) return;
-      let text;
-      try { text = JSON.stringify(data === undefined ? null : data); }
-      catch (e) { dispatchWorker(this, 'messageerror', { message: String(e), error: e }); return; }
-      __miniWorkerPost(this._id, text);
+      try { __miniWorkerPost(this._id, data === undefined ? null : data); }
+      catch (e) { dispatchWorker(this, 'messageerror', { message: String(e), error: e }); }
     }
     terminate() {
       if (this._id < 0) return;
@@ -2120,14 +2225,8 @@ static const char* kWebApiJs = R"WEBGLANCE(
   G.__miniWebApiTick = function () {
     for (const w of workerSlots) {
       if (w._id < 0) continue;
-      let msg;
-      while ((msg = __miniWorkerPoll(w._id)) !== null) {
-        let data;
-        try { data = JSON.parse(msg); }
-        catch (e) {
-          dispatchWorker(w, 'messageerror', { message: String(e), error: e });
-          continue;
-        }
+      let data;
+      while ((data = __miniWorkerPoll(w._id)) !== undefined) {
         if (data && data.__workerError) {
           dispatchWorker(w, 'error', { message: data.__workerError, error: new Error(data.__workerError) });
         } else {

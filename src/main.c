@@ -931,6 +931,10 @@ static void console_to_ui(page_t *p, int open)
 int main(int argc, char **argv)
 {
     log_init_console();
+    /* 默认走原始纹理光栅（逐像素采样贴图 + 深度测试）。
+     * Zdog 形状化那套只作实验分支：要它得显式 ZCAT_ZDOG=1。
+     * 注意这里**不能**再自动 _putenv_s 打开它——默认开着时所有"光栅"截图
+     * 其实都还是色块版，和示例页原貌完全对不上。 */
     /* 阶段27：崩溃诊断最先装——参数解析期的崩溃也得留下报告。 */
     crash_install();
     /* 阶段28：紧随其后开日志文件，这样连崩溃前的 console 也有落盘历史。 */
@@ -3826,7 +3830,8 @@ int main(int argc, char **argv)
                 {
                     if(getenv("WEBGLANCE_DIAG")) fprintf(stderr, "[diag] LDN %d,%d 外壳吃掉\n", mx, my);
                     dirty = 1;
-                } else if(page_mouse_down_clicks(page, mx, my, (int) e.button.button, (int) e.button.clicks))
+                } else if(page_mouse_down_clicks(page, mx, my - (ui_ready ? ui_bar_height() : 0),
+                                                 (int) e.button.button, (int) e.button.clicks))
                 {
                     if(getenv("WEBGLANCE_DIAG")) fprintf(stderr, "[diag] LDN %d,%d 页面接住\n", mx, my);
                     dirty = 1;
@@ -3841,7 +3846,7 @@ int main(int argc, char **argv)
                 if(ui_ready && ui_pointer_up(mx, my))
                 {
                     dirty = 1;
-                } else if(page_mouse_up(page, mx, my, (int) e.button.button))
+                } else if(page_mouse_up(page, mx, my - (ui_ready ? ui_bar_height() : 0), (int) e.button.button))
                 {
                     dirty = 1;
                 }
@@ -4034,10 +4039,11 @@ int main(int argc, char **argv)
             } else
             {
                 over_ui = 0;
-                if(page_mouse_move(page, mx, my)) dirty = 1;
+                int page_y_dy = ui_ready ? ui_bar_height() : 0;
+                if(page_mouse_move(page, mx, my - page_y_dy)) dirty = 1;
                 /* 阶段16 第二片：左键压着在页面上拖动 = 拉选区（锚点不动、活动端跟手）。
                  * 只在"按下那一下就是页面吃掉的"时候拖，免得在顶栏里划一下也改选区。 */
-                if(mouse_left_down && page_mouse_drag(page, mx, my)) dirty = 1;
+                if(mouse_left_down && page_mouse_drag(page, mx, my - page_y_dy)) dirty = 1;
             }
         }
 
@@ -4049,7 +4055,7 @@ int main(int argc, char **argv)
             {
                 /* 抽屉里滚动：一个刻度一行。正数 = 往回翻看更旧的行。 */
                 if(ui_console_scroll(-wheel_dy / 60)) dirty = 1;
-            } else if(!over && page_wheel(page, wheel_x, wheel_y, wheel_dy))
+            } else if(!over && page_wheel(page, wheel_x, wheel_y - (ui_ready ? ui_bar_height() : 0), wheel_dy))
             {
                 /* 阶段7：滚轮先投 wheel 事件给 JS（preventDefault 就不滚），再落到页面滚动 */
                 dirty = 1;
@@ -4413,7 +4419,7 @@ int main(int argc, char **argv)
             }
             int dx = (int) (drop_x * dsx);
             int dy = (int) (drop_y * dsy);
-            if(page_drop_file(page, drop_path, dx, dy))
+            if(page_drop_file(page, drop_path, dx, dy - (ui_ready ? ui_bar_height() : 0)))
             {
                 fprintf(stderr, "[main] 拖入的文件已交给上传控件：%s\n", drop_path);
                 dirty = 1;
@@ -4562,7 +4568,9 @@ int main(int argc, char **argv)
 
         /* 阶段7：每帧推一次 JS 定时器（setTimeout / requestAnimationFrame）。
          * 引擎自己不开线程也不循环（R12），时间由主循环给。 */
+        Uint64 perf_loop0 = SDL_GetTicks();
         if(page_tick(page, (double) SDL_GetTicks())) dirty = 1;
+        Uint64 perf_tick = SDL_GetTicks();
 
         /* 阶段5：外壳脏区 = 页面要重画的范围（页面先垫底，外壳再叠上去） */
         int ui_need = 0;
@@ -4584,6 +4592,7 @@ int main(int argc, char **argv)
             if(ui_ready) page_set_top_inset(page, ui_is_open() ? buf_h : ui_bar_height());
             /* 阶段4.5：只重绘脏区。返回 0 表示缓冲区里已经有新像素，需要上屏 */
             int rc = page_render_dirty(page, pixels, buf_w, buf_h, buf_w);
+            Uint64 perf_after_repaint = SDL_GetTicks();
             /* 页面重画 = 缓冲区里顶栏与面板那几块像素也被页面盖掉了，
              * 外壳必须跟着重画一遍。阶段7 实测：js_gap.html 每 250ms 改一次 DOM
              * → 页面整屏重绘 → 开着面板会被页面当场涂掉（面板再也不出现） */
@@ -4599,6 +4608,17 @@ int main(int argc, char **argv)
                 SDL_RenderClear(ren);
                 SDL_RenderTexture(ren, tex, NULL, NULL);
                 SDL_RenderPresent(ren);
+            }
+            if(getenv("ZCAT_FRAME_STATS"))
+            {
+                static Uint64 last_fs = 0;
+                Uint64 now_fs = SDL_GetTicks();
+                fprintf(stderr, "[main-split] gap=%llums tick=%llums repaint=%llums total=%llums\n",
+                        (unsigned long long)(last_fs ? now_fs - last_fs : 0),
+                        (unsigned long long)(perf_tick - perf_loop0),
+                        (unsigned long long)(perf_after_repaint - perf_tick),
+                        (unsigned long long)(now_fs - perf_loop0));
+                last_fs = now_fs;
             }
             dirty = 0;
         }

@@ -1,0 +1,15 @@
+<!doctype html>
+<html><body style="background:#fff">
+<canvas id="c" width="200" height="100"></canvas>
+<div id="out" style="font:16px sans-serif;color:#000"></div>
+<script>
+var gl = document.getElementById('c').getContext('webgl');
+var out = document.getElementById('out');
+if (!gl) { out.textContent = 'NO_GL'; }
+else {
+  out.textContent = 'MAXTEX=' + gl.getParameter(gl.MAX_TEXTURE_SIZE) +
+    ' MAXATTR=' + gl.getParameter(gl.MAX_VERTEX_ATTRIBS) +
+    ' MAXUNITS=' + gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS);
+}
+</script>
+</body></html>

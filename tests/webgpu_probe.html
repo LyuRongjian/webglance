@@ -1,0 +1,69 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>WebGPU capability probe</title>
+<style>html,body{margin:0;background:#15171c;color:#d8dee9;font:14px/1.5 monospace}canvas{width:64px;height:64px;border:1px solid #555}</style>
+</head><body>
+<div id="out">running</div>
+<canvas id="c" width="64" height="64"></canvas>
+<script>
+(async function () {
+  var out = document.getElementById('out');
+  var canvas = document.getElementById('c');
+  var r = {
+    navigator_gpu: (typeof navigator !== 'undefined' && navigator.gpu) ? 'object' : 'undefined',
+    request_adapter: !!(navigator && navigator.gpu && navigator.gpu.requestAdapter),
+    webgl2: false,
+    webgl1: false
+  };
+  try {
+    var c2 = document.createElement('canvas');
+    var gl2 = c2.getContext('webgl2');
+    r.webgl2 = !!gl2;
+    if (gl2) {
+      r.gl2_renderer = gl2.getParameter(gl2.RENDERER);
+      r.gl2_vendor = gl2.getParameter(gl2.VENDOR);
+      r.gl2_version = gl2.getParameter(gl2.VERSION);
+      r.gl2_max_texture = gl2.getParameter(gl2.MAX_TEXTURE_SIZE);
+      r.gl2_max_vertex_attribs = gl2.getParameter(gl2.MAX_VERTEX_ATTRIBS);
+      r.gl2_max_draw_buffers = gl2.getParameter(gl2.MAX_DRAW_BUFFERS);
+      var ex = gl2.getSupportedExtensions();
+      r.gl2_extensions = ex ? ex.length : 0;
+    }
+  } catch (e) { r.webgl2_error = String(e); }
+  try { r.webgl1 = !!(document.createElement('canvas').getContext('webgl') || document.createElement('canvas').getContext('experimental-webgl')); } catch (e) { r.webgl1_error = String(e); }
+  if (!navigator.gpu) {
+    out.textContent = 'FAIL ' + JSON.stringify(r);
+    return;
+  }
+  try {
+    var adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) {
+      out.textContent = 'FAIL webgpu=no-adapter webgl2=' + r.webgl2 + ' webgl1=' + r.webgl1;
+      return;
+    }
+    r.adapter = 'ok';
+    var device = await adapter.requestDevice();
+    r.device = device ? 'ok' : 'null';
+    r.preferred_format = navigator.gpu.getPreferredCanvasFormat ? navigator.gpu.getPreferredCanvasFormat() : 'missing';
+    var ctx = canvas.getContext('webgpu');
+    r.canvas_context = ctx ? 'ok' : 'null';
+    if (!ctx) throw new Error('canvas.getContext(webgpu) returned null');
+    ctx.configure({ device: device, format: r.preferred_format, alphaMode: 'opaque' });
+    var encoder = device.createCommandEncoder();
+    var pass = encoder.beginRenderPass({
+      colorAttachments: [{
+        view: ctx.getCurrentTexture().createView(),
+        clearValue: { r: 0, g: 1, b: 0, a: 1 },
+        loadOp: 'clear', storeOp: 'store'
+      }]
+    });
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+    r.submit = 'ok';
+    out.textContent = 'PASS ' + JSON.stringify(r);
+  } catch (e) {
+    r.error = String(e && e.message ? e.message : e);
+    out.textContent = 'FAIL ' + JSON.stringify(r);
+  }
+})();
+</script>
+</body></html>

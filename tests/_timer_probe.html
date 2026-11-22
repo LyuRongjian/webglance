@@ -1,0 +1,7 @@
+﻿<!doctype html><html><head><meta charset="utf-8"><title>timer probe</title></head>
+<body><div id="out">running</div>
+<script>
+setTimeout(function(){ document.getElementById('out').textContent='TIMER_OK'; }, 100);
+document.addEventListener('DOMContentLoaded', function(){ document.getElementById('out').textContent='DOMREADY_OK'; });
+</script>
+</body></html>

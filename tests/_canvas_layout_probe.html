@@ -1,0 +1,23 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>canvas layout probe</title></head>
+<body>
+<div id="out">running</div>
+<canvas id="c" width="500" height="400" style="border:1px solid #000"></canvas>
+<script>
+window.onload = function () {
+  var out = document.getElementById('out');
+  var c = document.getElementById('c');
+  var d = document.createElement('canvas');
+  d.width = 320; d.height = 240;
+  document.body.appendChild(d);
+  out.textContent = 'found=' + !!c +
+    ' attr=' + (c ? (c.width + 'x' + c.height) : 'none') +
+    ' offset=' + (c ? (c.offsetWidth + 'x' + c.offsetHeight) : 'none') +
+    ' client=' + (c ? (c.clientWidth + 'x' + c.clientHeight) : 'none') +
+    ' css=' + (c ? (c.style.width + '/' + c.style.height) : 'none') +
+    ' bodyH=' + document.body.offsetHeight +
+    ' docH=' + (document.documentElement ? document.documentElement.offsetHeight : -1) +
+    ' dynamic=' + d.offsetWidth + 'x' + d.offsetHeight;
+};
+</script>
+</body></html>

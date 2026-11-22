@@ -26,6 +26,15 @@ int  zglCreateContext(int width, int height);
 void zglDestroyContext(void);
 int  zglContextReady(void);
 
+/* 多上下文句柄：WebGL 宿主每个 canvas 持有一个，不共享全局 GL 状态。
+ * 句柄创建后不会自动成为 current，调用 zglMakeCurrent 切换。 */
+typedef struct zgl_context zgl_context;
+zgl_context *zglCreateContextHandle(int width, int height);
+void         zglDestroyContextHandle(zgl_context *ctx);
+void         zglMakeCurrent(zgl_context *ctx);
+zgl_context *zglGetCurrentContext(void);
+int          zglResizeContext(zgl_context *ctx, int width, int height);
+
 int  zglGetWidth(void);
 int  zglGetHeight(void);
 /* 返回默认帧缓冲的 RGBA8 像素（自上而下），由库内持有。 */

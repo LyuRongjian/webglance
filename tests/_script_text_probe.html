@@ -1,0 +1,8 @@
+﻿<!doctype html><html><head><meta charset="utf-8"><title>script text probe</title></head>
+<body><div id="out">running</div>
+<script id="s" type="text/plain">//SHADER_TEXT_123</script>
+<script>
+var s = document.getElementById('s');
+document.getElementById('out').textContent = 'type=' + s.type + ' text=[' + s.text + '] textContent=[' + s.textContent + ']';
+</script>
+</body></html>
