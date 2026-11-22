@@ -800,7 +800,9 @@ static void flush()
 /* Coarse raster for boards without a 3D GPU: shade one fragment per
    s_rscale x s_rscale block on the default framebuffer and expand the block when
    the frame is read back. Default 1 keeps the exact full-resolution behaviour. */
-static bool g_rs_dirty = true;
+static bool  g_rs_dirty = true;
+static double g_rs_resolve_ms = 0.0;
+static int g_rs_step_frame = 0;        /* step actually used by the current frame */
 static int g_rs_auto = 3;              /* current step used by ZCAT_RSCALE=0 */
 static double g_rs_draw_ms = 0.0;      /* shaded+raster time since the last adapt */
 static int g_rs_frame = 0;
@@ -920,9 +922,19 @@ static void rscale_adapt()
 
 static void rscale_resolve(Target &t)
 {
-    const int s = rscale_factor(t);
+    /* Expand with the step the frame was actually shaded at: the controller may
+       have changed the step since the last draw, and a mismatched grid would
+       mix stale texels into the output. */
+    int s = g_rs_step_frame;
+    if(s <= 1) s = rscale_factor(t);
     if(s <= 1 || !t.pixels || t.pixels != g_ctx.default_fb.pixels.data()) return;
     if(!g_rs_dirty) return;
+    const auto rs_t0 = std::chrono::high_resolution_clock::now();
+    struct RsScope { std::chrono::high_resolution_clock::time_point t0; ~RsScope() {
+        g_rs_resolve_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - t0).count(); } } rs_scope{rs_t0};
+    g_rs_dirty = false;
+    g_rs_step_frame = 0;
     if(rscale_bilinear())
     {
         rscale_resolve_bilinear(t, s);
@@ -6494,7 +6506,11 @@ static void draw_generic(const ZProgram &p, const std::vector<GLuint> &indices, 
 
         const int rs = rscale_factor(t);
         const bool coarse = rs > 1 && rscale_target(t);
-        if(coarse) g_rs_dirty = true;
+        if(coarse)
+        {
+            g_rs_dirty = true;
+            g_rs_step_frame = rs;
+        }
         for(int py = miny; py <= maxy; ++py)
         {
             if(coarse && (py % rs)) continue;
@@ -9602,9 +9618,11 @@ GL_APICALL void GL_APIENTRY glClear(GLbitfield mask)
     }
     if(std::getenv("ZCAT_PROFILE2"))
     {
-        std::fprintf(stderr, "[zcat-prof2] draws=%lld tris=%lld tex=%.1fms lit=%.1fms pre=%.1fms draw=%.1fms px=%lld kept=%lld box=%lld iter=%lld cover=%lld blend=%lld\n",
+        std::fprintf(stderr, "[zcat-prof2] draws=%lld tris=%lld tex=%.1fms lit=%.1fms pre=%.1fms draw=%.1fms px=%lld kept=%lld box=%lld iter=%lld cover=%lld blend=%lld resolve=%.1fms\n",
                      g_prof_draws, g_prof_tris, g_prof_tex_ms, g_prof_lit_ms, g_prof_pre_ms, g_prof_draw_ms,
-                     g_prof_pixels, g_prof_passed, g_prof_box_px, g_prof_iter_px, g_stat_cover_px, g_stat_blend_px);
+                     g_prof_pixels, g_prof_passed, g_prof_box_px, g_prof_iter_px, g_stat_cover_px, g_stat_blend_px,
+                     g_rs_resolve_ms);
+        g_rs_resolve_ms = 0.0;
         std::fprintf(stderr, "[zcat-prof2b] covrej=%lld iterations=%lld px=%lld\n",
                      g_prof_cov_rej, g_prof_iter_px, g_prof_pixels);
         g_prof_draws = 0; g_prof_tris = 0; g_prof_tex_ms = 0.0; g_prof_lit_ms = 0.0;
