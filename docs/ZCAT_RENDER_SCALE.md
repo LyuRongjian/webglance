@@ -1,4 +1,4 @@
-﻿# zcat 渲染分辨率缩放（ZCAT_RSCALE）
+# zcat 渲染分辨率缩放（ZCAT_RSCALE）
 
 目标板 RV1106G3 没有 3D GPU，720p 每帧的瓶颈全是片元着色（解释执行，约 2.1–2.9µs/样本）。
 本机制跳过大部分片元、只按 s×s 网格着色，再在读回/合成前把粗糙网格插值铺满整帧。
@@ -71,3 +71,16 @@ fishtank 是 `draw≈85ms / resolve≈1.2ms / vs≈1.4ms`——铺满几乎不�
 - 片元解释执行仍是主成本，若要再上一个量级需 GLSL → 原生代码（见 `docs/JIT.md`）。
 - 饱和保护目前只在"升档"方向生效；顶点主导的页面还没有对应的降成本手段。
 - `columns` 首帧 40s、`field` 1.7s 的成本都在 `draw` 之外，需要另开一路 profile。
+
+## 近似与查表（`ZCAT_FASTMATH`，默认开）
+
+精度可以舍，数学函数就不必按 libm 逐位算：`sin/cos/tan/atan` 走 256 项周期表 + 线性插值，
+`exp2/log2` 用尾数/指数拆分 + 256 项表（`exp/log/pow` 都归结到几次查表，`pow` 对 0/1/0.5/2 仍有精确快路径），
+`inversesqrt` 与 `normalize` 用位技巧倒数开方 + 两次牛顿迭代，`mod` 按 GLSL 规则取除数符号。
+
+实测误差（`build/_fm_check3`）：`sin/cos` 绝对 ≤7.5e-5，`atan` ≤1.4e-6，`exp2` 相对 ≤1e-6，
+`pow` 相对 ≤5.7e-6，`log2` 在 1.0 附近相对 ≤1.4e-3，`rsqrt` 相对 ≤4.7e-6。
+
+720p A/B（关/开）：`blob` 129→102ms（`pow`+`normalize` 密集），`fishtank` 103→105ms，
+`aquarium` 759→750ms。桌面收益有限是因为解释器的节点分发才是主成本、x86 上 libm 本身很便宜；
+这项主要是给 Cortex-A7 用的——那里 `sinf/expf` 走软浮点，一次调用比查一次表贵一个数量级。
