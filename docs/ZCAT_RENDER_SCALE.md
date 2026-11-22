@@ -16,12 +16,20 @@
 
 ## 语义边界
 
-- 只作用于默认帧缓冲；离屏 FBO（阴影贴图、bloom 等）保持全分辨率，避免深度/纹理坐标错位。
+- 默认帧缓冲和**离屏颜色目标**都参与缩放：场景先渲进 FBO 再 blit 的页面（后处理、bloom、
+  electricflower 这类）若只缩主画布，等于完全没缩。
+- 每个 `ZFramebuffer` 自带 `rs_step` / `rs_dirty`，记录"这个目标是以多大格子着色的"。
+  铺满发生在 `sync_framebuffer_texture()` 之前和 FBO 解绑前，贴图拿到的永远是全分辨率内容。
+- 离屏目标的倍率按自身面积设上限（≥1.2M→4、≥300k→3、≥120k→2、其余 1），
+  256×256 的立方体面和阴影图不会被 720p 的自适应倍率糊掉。
 - 三角形走粗采样；线和点仍逐像素，避免细线被打断。
-- 采样发生在 `draw_generic` 内部：`py % s`、`px % s` 的样本被着色，其余样本沿用原值。
+- 倍率在帧内锁定：`draw_generic` 记下本帧实际用的 s，铺满用它，用完清零，
+  控制器的新倍率只从下一帧生效（否则采样网格和着色网格错位，整块内容会塌成纯色）。
 - 读回（`glReadPixels` / `zglGetPixels` / `flush()`）时用 `rscale_resolve` 铺满；先取整张采样网格再分离式插值，避免原地写坏采样行。
-- `g_rs_dirty` 保证只在有粗着色发生时补洞，重复 `flush()` 不会反复模糊。
+- `rs_dirty` 保证只在有粗着色发生时补洞，重复 `flush()` 不会反复模糊。
 - 控制器以宿主读回为帧边界：前 3 帧跳过（避开着色器编译），之后若帧内着色+光栅时间 > 目标 ×1.2 升一档，< 目标 ×0.55 降一档。
+- **饱和保护**：升一档后面积变成 4 倍，但帧时间没降 25% 以上，说明这页的瓶颈不是片元
+  （顶点、三角装配、宿主 JS 都算），此时回退到上一档并停止继续爬升，避免白糊一屏。
 
 ## 实测（1280×720 窗口 / canvas 1024×576）
 
@@ -35,12 +43,31 @@
 - 倍率 8：51ms
 - 倍率 12（`ZCAT_RS_TARGET=30` 逼出来的档）：43ms，页面 fps 13，画面明显发软
 
-默认配置（自适应、目标 120ms）稳定在 146–148ms/帧、页面 fps 6；把目标压到 30ms 可到 43–45ms/帧、fps 13。
+`ZCAT_PROFILE2` 现在给出 `draw=` 与 `resolve=`、`vs=` 三个分解：720p 默认配置下
+fishtank 是 `draw≈85ms / resolve≈1.2ms / vs≈1.4ms`——铺满几乎不收钱，样本数才是成本。
 
-其他页（720p，默认配置）：`multiple-views` 106ms、`blob` 81ms、`toon-shading` 119ms、`columns` 稳态 212ms；
-`aquarium` 620ms，但瓶颈在页面 JS/场景更新，缩放对它收益有限。
+## 全页采样（720p，默认配置，取稳态最后 3 帧平均 tick）
+
+| 页面 | tick |
+| --- | --- |
+| toon-shading | 117ms |
+| spacerocks | 120ms |
+| modern-skybox | 136ms |
+| fishtank | 146ms |
+| blob | 148ms |
+| multiple-views | 151ms |
+| imagesphere | 162ms |
+| vertexcompression | 183ms |
+| city | 200ms |
+| dynamic-cubemap | 263ms → 292ms（离屏缩放后单次测量波动） |
+| columns | 稳态 212ms；首帧 41s 属加载一次性成本 |
+| aquarium | 606ms（页面 JS 绑定，缩放无收益） |
+| field | 1678ms（绘制只占 19ms，成本在宿主侧） |
+| electricflower | 2516ms → **587ms**（44k 三角形，离屏 FBO 缩放生效，触发饱和保护） |
+| hdr / caves | 页面本身跑不起来（浮点纹理 / 页面空场景），与缩放无关 |
 
 ## 后续
 
-- 阴影/离屏 FBO 的降采样尚未接入；实测 `columns` 的深度 pass 只占 9ms，优先级低。
 - 片元解释执行仍是主成本，若要再上一个量级需 GLSL → 原生代码（见 `docs/JIT.md`）。
+- 饱和保护目前只在"升档"方向生效；顶点主导的页面还没有对应的降成本手段。
+- `columns` 首帧 40s、`field` 1.7s 的成本都在 `draw` 之外，需要另开一路 profile。
