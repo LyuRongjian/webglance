@@ -801,6 +801,21 @@ static void flush()
    s_rscale x s_rscale block on the default framebuffer and expand the block when
    the frame is read back. Default 1 keeps the exact full-resolution behaviour. */
 static bool g_rs_dirty = true;
+static int g_rs_auto = 2;              /* current step used by ZCAT_RSCALE=0 */
+static double g_rs_draw_ms = 0.0;      /* shaded+raster time since the last adapt */
+static int g_rs_frame = 0;
+
+static double rs_target_ms()
+{
+    static double v = -1.0;
+    if(v < 0.0)
+    {
+        const char *e = std::getenv("ZCAT_RS_TARGET");
+        v = e ? std::atof(e) : 120.0;   /* 0 disables the adaptive controller */
+        if(v < 0.0) v = 0.0;
+    }
+    return v;
+}
 
 static int rscale_value()
 {
@@ -819,6 +834,7 @@ static int rscale_factor(const Target &t)
 {
     const int v = rscale_value();
     if(v > 0) return v;
+    if(rs_target_ms() > 0.0) return g_rs_auto;
     const double px = (double) t.width * (double) t.height;
     if(px >= 1200000.0) return 4;
     if(px >= 300000.0) return 3;
@@ -881,6 +897,24 @@ static void rscale_resolve_bilinear(Target &t, int s)
             const int kx = c1 == c0 ? 0 : ((px - c0 * s) * 16) / s;
             dst[px] = rs_blend(tmp[c0], tmp[c1], (uint32_t) (16 - kx), (uint32_t) kx);
         }
+    }
+}
+
+static void rscale_adapt()
+{
+    const double target = rs_target_ms();
+    if(target <= 0.0 || rscale_value() > 0) return;
+    ++g_rs_frame;
+    if(g_rs_frame < 3) return;                  /* ignore load-time frames */
+    if(g_rs_draw_ms > target * 1.2)
+    {
+        if(g_rs_auto < 8) ++g_rs_auto;
+        g_rs_frame = 0;
+    }
+    else if(g_rs_draw_ms < target * 0.55)
+    {
+        if(g_rs_auto > 1) --g_rs_auto;
+        g_rs_frame = 0;
     }
 }
 
@@ -6040,6 +6074,10 @@ static void scissor_clamp_px(int width, int height, int *minx, int *maxx, int *m
 static void draw_generic_prims(const ZProgram &p, const std::vector<GLuint> &indices,
                                Target &t, bool points)
 {
+    const auto rs_t0 = std::chrono::steady_clock::now();
+    struct RsTimer { std::chrono::steady_clock::time_point t0;
+                     ~RsTimer() { g_rs_draw_ms += std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - t0).count(); } } rs_tm{rs_t0};
     ProfAcc pa(g_prof_lit_ms);
     mini_ele::GlslProgram *g = p.glsl;
     if(!g) return;
@@ -6298,6 +6336,10 @@ static void draw_generic_prims(const ZProgram &p, const std::vector<GLuint> &ind
 
 static void draw_generic(const ZProgram &p, const std::vector<GLuint> &indices, Target &t)
 {
+    const auto rs_t0 = std::chrono::steady_clock::now();
+    struct RsTimer { std::chrono::steady_clock::time_point t0;
+                     ~RsTimer() { g_rs_draw_ms += std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - t0).count(); } } rs_tm{rs_t0};
     ProfAcc pa(g_prof_lit_ms);
     mini_ele::GlslProgram *g = p.glsl;
     if(!g) return;
@@ -10874,6 +10916,8 @@ GL_APICALL void GL_APIENTRY glReadPixels(GLint x, GLint y, GLsizei width, GLsize
     Target t = target();
     if(!t.pixels) return;
     rscale_resolve(t);
+    rscale_adapt();
+    g_rs_draw_ms = 0.0;
 
     /* -------- 闈欐€佸眰锛氬抚鏈敹灏?--------
      * 閲嶅缓甯у彧钀戒簡闈欐€佸唴瀹癸紝杩欓噷鎶婂畠瀛樻垚搴曞浘锛涗负浜嗕笉璁╄繖涓€甯х己楸硷紝鍐嶆妸
