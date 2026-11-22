@@ -160,3 +160,33 @@ fishtank 是 `draw≈85ms / resolve≈1.2ms / vs≈1.4ms`——铺满几乎不�
 `ZCAT_GENERIC_DEBUG` 的 `draw done` 行现在带 `tgt=WxH rs= auto= box=x0,y0..x1,y1 coarse=`，
 用来确认某个 draw 到底有没有走粗着色：`field` 的两趟模糊本来就已经是 1/4 着色，
 剩下 110ms 全是"每片元多少钱"，不是样本数问题。
+## 每片元的固定开销：按 draw 初始化一次
+
+片元着色器进来时，`init_globals` 要把所有 uniform、attribute、const 全局槽逐个填一遍。
+这些值在一次 draw 里是常量，但以前每个样本都重填一次——一个带 16 个 uniform、9 个 varying
+的着色器，光这一步就 234ns/片元（解释器侧实测，见 `build\_gbench5.cpp`）。
+
+现在 `GlslProgram` 带一个 draw 边界计数（`glsl_fs_begin_draw`，`draw_generic` /
+`draw_generic_prims` 各调一次，`ZCAT_GLSL_PFDBG` 打开时打 `[glsl-pf] on/off`）。
+每个 draw 的第一个样本走完整初始化，同 draw 的其余样本只刷新 varying 依赖的部分
+（`pf_vary_ops`），并且直接写进槽位，不再经过 `Value` 临时对象。
+
+安全性：只有当函数体**完全编译到 IR** 时才知道它到底写哪些槽位（每条 store 的
+`k[0]` 就是槽号）。若写入集合碰上 uniform/attribute/const 槽，或者 const 没有链接期
+缓存，就整段退回旧的每样本初始化——`[glsl-pf] off` 会说明原因。
+`ZCAT_GLSL_PF=0` 可强制关闭。
+
+实测（`build\_gbench5.cpp`，ns/片元，u=uniform 数、v=varying 数）：
+
+| 配置 | 旧 | 新 |
+| --- | --- | --- |
+| u0 v0 | 51 | 45 |
+| u8 v1 | 109 | 37 |
+| u16 v9 | 235 | 63 |
+
+`build\_gbench6.cpp`（带 `if`、因此走树回落的着色器）u16v9 308 → 289，说明树路径没有被牺牲。
+
+页面（720p，固定档位 4，两个二进制同一台机器）：`field` 97～106 → 90～96ms、
+`dynamic-cubemap` 110 → 105～108ms、`fishtank` 91 → 89ms、`blob` 105 → 101ms。
+默认自适应配置下 `fishtank` 反而读到 141ms，因为省下的时间被控制器换成了更细的渲染档位：
+`ZCAT_RS_TARGET` 定在 120ms 时，省下的预算优先买画质，不是买帧率。比帧率请用固定档位。

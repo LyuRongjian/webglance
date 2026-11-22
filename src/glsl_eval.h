@@ -85,6 +85,14 @@ int glsl_last_point_size(const GlslProgram *p, float *out);
 int glsl_run_vertex(GlslProgram *p, const float *attribs, const float *uniform_data,
                     float *varyings_out, float out_position[4]);
 
+/*
+ * Draw boundary. Call once before the first fragment of a draw: uniform-fed
+ * globals are then initialised once per draw instead of once per sample, and
+ * only the varying-fed ones are refreshed per sample. A caller that never
+ * calls this keeps the older per-sample behaviour.
+ */
+void glsl_fs_begin_draw(GlslProgram *p);
+
 int glsl_run_fragment(GlslProgram *p, const float *varyings_in, const float *uniform_data,
                       const float frag_coord[4], int front_facing,
                       GlslSampleFn sample, void *sample_user, int *out_discarded,

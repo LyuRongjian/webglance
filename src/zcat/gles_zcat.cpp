@@ -6220,6 +6220,7 @@ static void draw_generic_prims(const ZProgram &p, const std::vector<GLuint> &ind
     ProfAcc pa(g_prof_lit_ms);
     mini_ele::GlslProgram *g = p.glsl;
     if(!g) return;
+    mini_ele::glsl_fs_begin_draw(g);
     int nvary = mini_ele::glsl_varying_floats(g);
     if(nvary < 0) nvary = 0;
     int nmax = 1;
@@ -6482,6 +6483,7 @@ static void draw_generic(const ZProgram &p, const std::vector<GLuint> &indices, 
     ProfAcc pa(g_prof_lit_ms);
     mini_ele::GlslProgram *g = p.glsl;
     if(!g) return;
+    mini_ele::glsl_fs_begin_draw(g);
     int nvary = mini_ele::glsl_varying_floats(g);
     if(nvary < 0) nvary = 0;
     int nmax = 1;

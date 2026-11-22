@@ -1303,6 +1303,12 @@ struct StageInfo
     bool                                 const_cache_ok = false;
     std::vector<ArrayView>               dummy_arrays;
 
+    /* Per-fragment setup: uniform/attribute/constant slots are identical for
+       every sample of a draw, so they are filled once and only the varying-fed
+       ones are refreshed. pf_state: 0 = undecided, 1 = enabled, -1 = plain path. */
+    int                                  pf_state = 0;
+    std::vector<InitOp>                  pf_vary_ops;
+
     /* Builtin slots. */
     int slot_value_out  = -1; /* gl_Position (VS) / gl_FragColor (FS) */
     int slot_pointsize  = -1;
@@ -1338,6 +1344,10 @@ struct GlslProgram
     float point_coord[2] = { 0.5f, 0.5f };
     std::vector<Value> vs_args;
     std::vector<Value> fs_args;
+    /* Draw boundary bookkeeping for the reduced per-fragment setup. Both start
+       equal so that a caller which never announces draws keeps the plain path. */
+    long long fs_draw_epoch = -1;
+    long long fs_init_epoch = -1;
 };
 
 namespace
@@ -2088,10 +2098,11 @@ static bool exec_stmt(const StmtPtr &s, RunCtx &c);
 static bool ir_eval_into(const ExprPtr &e, RunCtx &c, Value *out);
 static Value call_user_function(const FunctionDef &fn, const ExprPtr &call, RunCtx &c);
 
-static bool init_globals(RunCtx &c, StageInfo &st, bool is_vertex)
+static bool init_globals(RunCtx &c, StageInfo &st, bool is_vertex, bool lite = false)
 {
     std::vector<ArrayView> *avs = c.arrays ? c.arrays : &st.dummy_arrays;
 
+    if (!lite)
     for (const InitOp &op : st.init_ops)
     {
         if (op.kind == InitOp::UniformArray)
@@ -2123,9 +2134,26 @@ static bool init_globals(RunCtx &c, StageInfo &st, bool is_vertex)
         }
         *dst = v;
     }
+    else
+    {
+        /* Reduced path: only the varyings change from one sample to the next.
+           Written straight into the slot: copying a whole Value through a
+           temporary costs more than the four lanes that actually get filled. */
+        for (const InitOp &op : st.pf_vary_ops)
+        {
+            Value *dst = slot_at(c, op.slot);
+            if (!dst || !c.varyings_in || op.offset < 0) continue;
+            dst->type = op.type;
+            for (int i = 0; i < op.count && i < 16; ++i) dst->f[i] = c.varyings_in[op.offset + i];
+        }
+    }
 
     /* const is loop invariant: evaluated once at link, copied here. */
-    if (st.const_cache_ok)
+    if (lite)
+    {
+        /* nothing: const slots are filled on the full pass of the same draw */
+    }
+    else if (st.const_cache_ok)
     {
         for (const ConstVal &cv : st.const_vals)
         {
@@ -2176,7 +2204,12 @@ static bool init_globals(RunCtx &c, StageInfo &st, bool is_vertex)
         Value frag = make_vec(4);
         if (c.frag_coord)
             for (int i = 0; i < 4; ++i) frag.f[i] = c.frag_coord[i];
-        if (Value *dst = slot_at(c, st.slot_fragcoord)) *dst = frag;
+        if (Value *dst = slot_at(c, st.slot_fragcoord))
+        {
+            /* Same lanes, without staging a whole Value through a temporary. */
+            dst->type = VType::Vec4;
+            for (int i = 0; i < 4; ++i) dst->f[i] = frag.f[i];
+        }
         if (Value *dst = slot_at(c, st.slot_fragdepth)) *dst = make_float(frag.f[2]);
         if (Value *dst = slot_at(c, st.slot_frontfacing)) *dst = make_bool(c.front_facing);
         if (Value *dst = slot_at(c, st.slot_pointcoord))
@@ -2188,9 +2221,8 @@ static bool init_globals(RunCtx &c, StageInfo &st, bool is_vertex)
         }
         if (Value *dst = slot_at(c, st.slot_value_out))
         {
-            Value col = make_vec(4);
-            col.f[3] = 1.0f;
-            *dst = col;
+            dst->type = VType::Vec4;
+            dst->f[0] = 0.0f; dst->f[1] = 0.0f; dst->f[2] = 0.0f; dst->f[3] = 1.0f;
         }
     }
     return !c.failed;
@@ -3726,6 +3758,63 @@ int glsl_run_vertex(GlslProgram *p, const float *attribs, const float *uniform_d
     return 1;
 }
 
+/* Can the per-fragment setup be reduced to the varying-fed slots?
+ *
+ * Everything init_globals fills from uniforms, attributes and constants is the
+ * same for every sample of a draw, so it is written once and left alone. That
+ * is only safe if the body provably never writes one of those slots, and the
+ * only way to know the body's write set is to have compiled it: the IR
+ * compiler resolves every store target to a slot index. So this runs on the
+ * first sample whose body is fully on the IR, and a body that fell back to
+ * the tree walks keeps the plain per-sample setup. */
+static bool glsl_pf_on()
+{
+    static const bool v = [](){
+        const char *e = std::getenv("ZCAT_GLSL_PF");
+        return !(e && e[0] == '0');
+    }();
+    return v;
+}
+
+static bool glsl_pf_analyze(GlslProgram *p)
+{
+    StageInfo &st = p->fs_stage;
+    if(!p->fs_body || p->fs_body->ir_state != 1 || !p->fs_body->ir) return false;
+    if(!st.const_cache_ok && !st.const_slots.empty()) return false;
+
+    std::vector<char> is_static((size_t) st.slot_count, 0);
+    for(const InitOp &op : st.init_ops)
+        if(op.kind != InitOp::Varying && op.slot >= 0 && op.slot < st.slot_count)
+            is_static[(size_t) op.slot] = 1;
+    for(size_t i = 0; i < st.const_slots.size(); ++i)
+    {
+        int s = st.const_slots[i];
+        if(s >= 0 && s < st.slot_count) is_static[(size_t) s] = 1;
+    }
+
+    const IrProg *pr = (const IrProg *) p->fs_body->ir;
+    for(size_t i = 0; i < pr->code.size(); ++i)
+    {
+        const IrInst &in = pr->code[i];
+        if(in.op != IR_STST && in.op != IR_STSW && in.op != IR_STCLR) continue;
+        int slot = (int) in.k[0];
+        if(slot >= 0 && slot < st.slot_count && is_static[(size_t) slot]) return false;
+    }
+
+    st.pf_vary_ops.clear();
+    for(const InitOp &op : st.init_ops)
+        if(op.kind == InitOp::Varying) st.pf_vary_ops.push_back(op);
+    if(std::getenv("ZCAT_GLSL_PFDBG"))
+        std::fprintf(stderr, "[glsl-pf] on: init=%zu vary=%zu slots=%d\n",
+                     st.init_ops.size(), st.pf_vary_ops.size(), st.slot_count);
+    return true;
+}
+
+void glsl_fs_begin_draw(GlslProgram *p)
+{
+    if(p) ++p->fs_draw_epoch;
+}
+
 int glsl_run_fragment(GlslProgram *p, const float *varyings_in, const float *uniform_data,
                       const float frag_coord[4], int front_facing,
                       GlslSampleFn sample, void *sample_user, int *out_discarded,
@@ -3734,7 +3823,6 @@ int glsl_run_fragment(GlslProgram *p, const float *varyings_in, const float *uni
     return glsl_run_fragment_cube(p, varyings_in, uniform_data, frag_coord, front_facing,
                                   sample, sample_user, nullptr, nullptr, out_discarded, out_color);
 }
-
 int glsl_run_fragment_cube(GlslProgram *p, const float *varyings_in, const float *uniform_data,
                            const float frag_coord[4], int front_facing,
                            GlslSampleFn sample, void *sample_user,
@@ -3759,11 +3847,33 @@ int glsl_run_fragment_cube(GlslProgram *p, const float *varyings_in, const float
     c.sample_user = sample_user;
     c.sample_cube = sample_cube;
     c.sample_cube_user = sample_cube_user;
-    if(!init_globals(c, p->fs_stage, false))
+    /* One full setup per draw, the rest of the samples only refresh what the
+       varyings actually feed. Decided once per program; see glsl_pf_analyze. */
+    if(p->fs_stage.pf_state == 0 && p->fs_body->ir_state == 1)
+    {
+        const bool pf_ok = glsl_pf_on() && glsl_pf_analyze(p);
+        p->fs_stage.pf_state = pf_ok ? 1 : -1;
+        if(!pf_ok && std::getenv("ZCAT_GLSL_PFDBG"))
+            std::fprintf(stderr, "[glsl-pf] off: body_ir=%d const_ok=%d consts=%zu\n",
+                         p->fs_body->ir_state, p->fs_stage.const_cache_ok ? 1 : 0,
+                         p->fs_stage.const_slots.size());
+    }
+    const bool lite = p->fs_stage.pf_state == 1 && p->fs_draw_epoch >= 0 &&
+                      p->fs_init_epoch == p->fs_draw_epoch;
+    if(!lite)
+    {
+        if(!init_globals(c, p->fs_stage, false))
+        {
+            p->runtime_error = c.error;
+            if(std::getenv("GLSL_DBG_RT"))
+                std::fprintf(stderr, "[glsl-dbg] fs init fail '%s'\n", c.error.c_str());
+            return 0;
+        }
+        p->fs_init_epoch = p->fs_draw_epoch;
+    }
+    else if(!init_globals(c, p->fs_stage, false, true))
     {
         p->runtime_error = c.error;
-        if(std::getenv("GLSL_DBG_RT"))
-            std::fprintf(stderr, "[glsl-dbg] fs init fail '%s'\n", c.error.c_str());
         return 0;
     }
     if(!ir_run_body(p->fs_body, c) && !exec_stmt(p->fs_body, c))
