@@ -787,11 +787,56 @@ static void sync_framebuffer_texture(ZFramebuffer &f)
     }
 }
 
+static void rscale_resolve(Target &t);
+
 static void flush()
 {
     if(!g_ctx.ready) return;
     Target t = target();
     if(t.pixels) g_ctx.painter.flush(t);
+    rscale_resolve(t);
+}
+
+/* Coarse raster for boards without a 3D GPU: shade one fragment per
+   s_rscale x s_rscale block on the default framebuffer and expand the block when
+   the frame is read back. Default 1 keeps the exact full-resolution behaviour. */
+static int rscale_value()
+{
+    static int v = -1;
+    if(v < 0)
+    {
+        const char *e = std::getenv("ZCAT_RSCALE");
+        v = e ? std::atoi(e) : 1;
+        if(v < 1) v = 1;
+        if(v > 4) v = 4;
+    }
+    return v;
+}
+
+static bool rscale_target(const Target &t)
+{
+    return rscale_value() > 1 && t.pixels && t.pixels == g_ctx.default_fb.pixels.data();
+}
+
+static void rscale_resolve(Target &t)
+{
+    const int s = rscale_value();
+    if(s <= 1 || !t.pixels || t.pixels != g_ctx.default_fb.pixels.data()) return;
+    const int w = t.width, h = t.height;
+    if(w <= 0 || h <= 0) return;
+    for(int py = 0; py < h; ++py)
+    {
+        const int sy = (py / s) * s;
+        const uint32_t *src = t.pixels + (size_t) sy * (size_t) w;
+        uint32_t *dst = t.pixels + (size_t) py * (size_t) w;
+        if(dst != src) std::memcpy(dst, src, (size_t) w * sizeof(uint32_t));
+        for(int px = 0; px < w; px += s)
+        {
+            const uint32_t c = dst[px];
+            const int e = px + s < w ? px + s : w;
+            for(int k = px + 1; k < e; ++k) dst[k] = c;
+        }
+    }
 }
 
 static ZVao &vao()
@@ -6289,13 +6334,18 @@ static void draw_generic(const ZProgram &p, const std::vector<GLuint> &indices, 
         const float s0_base = -e0y * x[2] - e0x * y[2];
         const float s1_base = -e1y * x[2] - e1x * y[2];
 
+        const int rs = rscale_value();
+        const bool coarse = rs > 1 && rscale_target(t);
         for(int py = miny; py <= maxy; ++py)
         {
+            if(coarse && (py % rs)) continue;
             const float fy = (float) py + 0.5f;
             unsigned short *drow = &g_ctx.lit_depth[0] + (size_t) py * (size_t) t.width;
             const float s0_row = s0_base + e0x * fy;
             const float s1_row = s1_base + e1x * fy;
-            for(int px = minx; px <= maxx; ++px)
+            const int px0 = coarse ? ((minx + rs - 1) / rs) * rs : minx;
+            const int pxstep = coarse ? rs : 1;
+            for(int px = px0; px <= maxx; px += pxstep)
             {
                 const float fx = (float) px + 0.5f;
                 float w0 = (s0_row + e0y * fx) * inv_d;
@@ -9033,6 +9083,10 @@ const unsigned char *zglGetPixels(int *width, int *height)
 {
     ensure_init();
     flush();
+    {
+        Target fbt = make_target(g_ctx.width, g_ctx.height, g_ctx.default_fb.pixels.data());
+        rscale_resolve(fbt);
+    }
     size_t need = (size_t) g_ctx.width * (size_t) g_ctx.height * 4;
     if(g_ctx.rgba.size() != need) g_ctx.rgba.resize(need);
     for(int y = 0; y < g_ctx.height; ++y)
@@ -10702,6 +10756,7 @@ GL_APICALL void GL_APIENTRY glReadPixels(GLint x, GLint y, GLsizei width, GLsize
     flush();
     Target t = target();
     if(!t.pixels) return;
+    rscale_resolve(t);
 
     /* -------- 闈欐€佸眰锛氬抚鏈敹灏?--------
      * 閲嶅缓甯у彧钀戒簡闈欐€佸唴瀹癸紝杩欓噷鎶婂畠瀛樻垚搴曞浘锛涗负浜嗕笉璁╄繖涓€甯х己楸硷紝鍐嶆妸
