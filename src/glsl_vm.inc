@@ -35,9 +35,12 @@ enum IrOp
     IR_ABS, IR_MIN, IR_MAX, IR_CLAMP, IR_MIX, IR_SQRT, IR_RSQRT,
     IR_POW, IR_SIN, IR_COS, IR_EXP2, IR_LOG2, IR_FLOOR, IR_CEIL,
     IR_STEP, IR_SMOOTH, IR_TEX2D, IR_TEXCUBE,
+    IR_MULK, IR_TEXW,
     /* matrix class: dst/a carry IR_MATBIT | matrix register index */
     IR_MATLOAD, IR_MATCTOR, IR_MATVEC, IR_VECMAT, IR_MATMAT, IR_MATCOL,
-    IR_REFRACT, IR_REFLECT, IR_CROSS, IR_DIST, IR_MOD
+    IR_REFRACT, IR_REFLECT, IR_CROSS, IR_DIST, IR_MOD,
+    /* statement-level: straight-line bodies */
+    IR_STLD, IR_STST, IR_STSW, IR_STCLR
 };
 
 enum { IR_MAXREG = 128, IR_MAXMAT = 32 };
@@ -56,7 +59,7 @@ struct IrProg
 
 static float g_ir_mregs[IR_MAXMAT][16];
 
-struct IrStat { long long ok = 0, miss = 0, run = 0, bail = 0; };
+struct IrStat { long long ok = 0, miss = 0, run = 0, bail = 0, body_run = 0, body_miss = 0; };
 static IrStat g_ir_stat;
 static void ir_report_stats();
 
@@ -90,6 +93,11 @@ static int ir_new_mat(IrProg &pr)
     if(pr.nmat >= IR_MAXMAT) return -1;
     return pr.nmat++;
 }
+
+/* Local variable types known at compile time: runtime slot types are stale before the
+   first store, so the statement compiler records declared lanes here. */
+typedef std::vector<std::pair<int, int> > IrLocals;
+static const IrLocals *g_ir_cur_locals = nullptr;
 
 static bool ir_compile(const ExprPtr &e, RunCtx &c, IrProg &pr, int *out_reg, int *out_lanes);
 static bool ir_compile_mat(const ExprPtr &e, RunCtx &c, IrProg &pr, int *out_reg, int *out_dim);
@@ -151,6 +159,18 @@ static bool ir_compile_call(const ExprPtr &e, RunCtx &c, IrProg &pr,
         if(nargs > 1 && !ir_arg(e, 1, c, pr, &r1, &l1)) return false;
         if(nargs > 2 && !ir_arg(e, 2, c, pr, &r2, &l2)) return false;
         if(nargs > 3 && !ir_arg(e, 3, c, pr, &r3, &l3)) return false;
+        if(nargs == 1 && l0 == 1)
+        {
+            /* vecN(scalar) splats in eval_construct. */
+            const int dst = ir_new_reg(pr);
+            if(dst < 0) return false;
+            ir_push(pr, IR_CTOR, dst, r0, -1, -1, 1, 0, 0);
+            pr.code.back().k[2] = (float) want;
+            pr.code.back().k[3] = 1.0f;
+            *out_reg = dst;
+            *out_lanes = want;
+            return true;
+        }
         if(l0 + l1 + l2 + l3 < want) return false;
         const int dst = ir_new_reg(pr);
         if(dst < 0) return false;
@@ -437,9 +457,19 @@ static bool ir_compile(const ExprPtr &e, RunCtx &c, IrProg &pr, int *out_reg, in
         {
             if(e->slot < 0 || !c.slots) return false;
             if(e->slot >= (int) c.slots->size()) return false;
-            const VType t = (*c.slots)[(size_t) e->slot].type;
-            if(t != VType::Float && !type_is_vector(t)) return false;
-            const int n = type_components(t);
+            int n = 0;
+            if(g_ir_cur_locals)
+            {
+                const IrLocals &L = *g_ir_cur_locals;
+                for(size_t li = 0; li < L.size(); ++li)
+                    if(L[li].first == e->slot) { n = L[li].second; break; }
+            }
+            if(n < 1 || n > 4)
+            {
+                const VType t = (*c.slots)[(size_t) e->slot].type;
+                if(t != VType::Float && !type_is_vector(t)) return false;
+                n = type_components(t);
+            }
             if(n < 1 || n > 4) return false;
             const int dst = ir_new_reg(pr);
             if(dst < 0) return false;
@@ -530,6 +560,46 @@ static bool ir_compile(const ExprPtr &e, RunCtx &c, IrProg &pr, int *out_reg, in
                     return true;
                 }
             }
+            if(bop == GB_MUL)
+            {
+                /* Literal scaling: keep the constant inside the instruction
+                 * rather than spending a register and an IR_CONST on it, and
+                 * fold a weighted texture fetch into one IR_TEXW.  Blur and DOF
+                 * taps are exactly this shape (offset times a constant, fetch
+                 * times a weight). */
+                const ExprPtr &A = e->args[0], &B = e->args[1];
+                const bool litA = A && A->kind == Expr::Number;
+                const bool litB = B && B->kind == Expr::Number;
+                if(litA != litB)
+                {
+                    const ExprPtr &val = litA ? B : A;
+                    const float k = (float) (litA ? A->number : B->number);
+                    int r = 0, l = 0;
+                    if(!ir_compile(val, c, pr, &r, &l)) return false;
+                    if(l < 1 || l > 4) return false;
+                    if(!pr.code.empty() && l == 4)
+                    {
+                        IrInst &last = pr.code.back();
+                        if((last.op == IR_TEX2D || last.op == IR_TEXCUBE) && last.dst == r)
+                        {
+                            const bool cube = last.op == IR_TEXCUBE;
+                            last.op = IR_TEXW;
+                            last.k[1] = k;
+                            last.k[2] = cube ? 1.0f : 0.0f;
+                            *out_reg = r;
+                            *out_lanes = 4;
+                            return true;
+                        }
+                    }
+                    const int dst = ir_new_reg(pr);
+                    if(dst < 0) return false;
+                    ir_push(pr, IR_MULK, dst, r, 0, 0, l, 0, 0);
+                    pr.code.back().k[0] = k;
+                    *out_reg = dst;
+                    *out_lanes = l;
+                    return true;
+                }
+            }
             if(bop != GB_ADD && bop != GB_SUB && bop != GB_MUL && bop != GB_DIV) return false;
             int ar = 0, al = 0, br = 0, bl = 0;
             if(!ir_arg(e, 0, c, pr, &ar, &al)) return false;
@@ -585,6 +655,7 @@ static bool ir_compile(const ExprPtr &e, RunCtx &c, IrProg &pr, int *out_reg, in
 
 /* Runs a compiled expression into `regs`.  Returns false when an operand type
  * no longer matches the compiled lane count. */
+#define IRFAIL() do { return false; } while(0)
 static bool ir_exec(const IrProg &pr, RunCtx &c, float (*__restrict regs)[4])
 {
     const IrInst *__restrict code = pr.code.data();
@@ -592,7 +663,9 @@ static bool ir_exec(const IrProg &pr, RunCtx &c, float (*__restrict regs)[4])
     for(int i = 0; i < n; ++i)
     {
         const IrInst &in = code[i];
-        float *d = regs[in.dst];
+        /* Statement instructions address a register through `a` and carry
+           dst = -1; only the expression form has a destination. */
+        float *d = in.dst >= 0 ? regs[in.dst] : regs[0];
         switch(in.op)
         {
             case IR_CONST:
@@ -607,11 +680,11 @@ static bool ir_exec(const IrProg &pr, RunCtx &c, float (*__restrict regs)[4])
             case IR_LOAD:
             {
                 const int slot = (int) in.k[0];
-                if(!c.slots || slot < 0 || slot >= (int) c.slots->size()) return false;
+                if(!c.slots || slot < 0 || slot >= (int) c.slots->size()) IRFAIL();
                 const Value &v = (*c.slots)[(size_t) slot];
-                if(!type_is_vector(v.type) && v.type != VType::Float) return false;
+                if(!type_is_vector(v.type) && v.type != VType::Float) IRFAIL();
                 const int have = type_components(v.type);
-                if(have != in.la || have > 4) return false;
+                if(have != in.la || have > 4) IRFAIL();
                 for(int j = 0; j < have; ++j) d[j] = v.f[j];
                 break;
             }
@@ -646,6 +719,12 @@ static bool ir_exec(const IrProg &pr, RunCtx &c, float (*__restrict regs)[4])
             case IR_CTOR:
             {
                 const int want = (int) in.k[2];
+                if(in.k[3] != 0.0f)
+                {
+                    const float x = regs[in.a][0];
+                    for(int j = 0; j < want; ++j) d[j] = x;
+                    break;
+                }
                 const int r3 = (int) in.k[0], l3 = (int) in.k[1];
                 int at = 0;
                 const int src[4] = { in.a, in.b, in.c, r3 };
@@ -656,7 +735,7 @@ static bool ir_exec(const IrProg &pr, RunCtx &c, float (*__restrict regs)[4])
                     const float *a = regs[src[s]];
                     for(int j = 0; j < lsrc[s] && at < want; ++j) d[at++] = a[j];
                 }
-                if(at < want) return false;
+                if(at < want) IRFAIL();
                 break;
             }
             case IR_DOT:
@@ -672,7 +751,7 @@ static bool ir_exec(const IrProg &pr, RunCtx &c, float (*__restrict regs)[4])
                 const float *a = regs[in.a];
                 float s = 0.0f;
                 for(int j = 0; j < in.la; ++j) s += a[j] * a[j];
-                if(s <= 0.0f) { d[0] = 0.0f; if(in.op == IR_NORM) return false; break; }
+                if(s <= 0.0f) { d[0] = 0.0f; if(in.op == IR_NORM) IRFAIL(); break; }
                 const float r = fm::rsqrt_t(s);
                 if(in.op == IR_LEN) { d[0] = s * r; break; }
                 for(int j = 0; j < in.la; ++j) d[j] = a[j] * r;
@@ -751,7 +830,7 @@ static bool ir_exec(const IrProg &pr, RunCtx &c, float (*__restrict regs)[4])
             {
                 const float *e0 = regs[in.a], *e1 = regs[in.b], *x = regs[in.c];
                 const float lo = e0[0], hi = e1[0], span = hi - lo;
-                if(span == 0.0f) return false;
+                if(span == 0.0f) IRFAIL();
                 for(int j = 0; j < in.lc; ++j)
                 {
                     float t = (x[j] - lo) / span;
@@ -760,23 +839,37 @@ static bool ir_exec(const IrProg &pr, RunCtx &c, float (*__restrict regs)[4])
                 }
                 break;
             }
-            case IR_TEX2D: case IR_TEXCUBE:
+            case IR_MULK:
+            {
+                const float *a = regs[in.a];
+                const float k = in.k[0];
+                for(int j = 0; j < in.la; ++j) d[j] = a[j] * k;
+                break;
+            }
+            case IR_TEX2D: case IR_TEXCUBE: case IR_TEXW:
             {
                 const int slot = (int) in.k[0];
-                if(!c.slots || slot < 0 || slot >= (int) c.slots->size()) return false;
+                if(!c.slots || slot < 0 || slot >= (int) c.slots->size()) IRFAIL();
                 const int unit = (int) (*c.slots)[(size_t) slot].f[0];
                 const float *uv = regs[in.a];
                 float rgba[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                if(in.op == IR_TEX2D)
+                const bool cube = in.op == IR_TEXCUBE || (in.op == IR_TEXW && in.k[2] != 0.0f);
+                if(!cube)
                 {
-                    if(!c.sample) return false;
+                    if(!c.sample) IRFAIL();
                     c.sample(c.sample_user, unit, uv[0], uv[1], rgba);
                 }
                 else
                 {
-                    if(!c.sample_cube) return false;
+                    if(!c.sample_cube) IRFAIL();
                     float dir[3] = {uv[0], uv[1], uv[2]};
                     c.sample_cube(c.sample_cube_user, unit, dir, rgba);
+                }
+                if(in.op == IR_TEXW)
+                {
+                    const float w = in.k[1];
+                    for(int j = 0; j < 4; ++j) d[j] = rgba[j] * w;
+                    break;
                 }
                 for(int j = 0; j < 4; ++j) d[j] = rgba[j];
                 break;
@@ -832,11 +925,11 @@ static bool ir_exec(const IrProg &pr, RunCtx &c, float (*__restrict regs)[4])
             case IR_MATLOAD:
             {
                 const int slot = (int) in.k[0];
-                if(!c.slots || slot < 0 || slot >= (int) c.slots->size()) return false;
+                if(!c.slots || slot < 0 || slot >= (int) c.slots->size()) IRFAIL();
                 const Value &v = (*c.slots)[(size_t) slot];
-                if(!type_is_matrix(v.type)) return false;
+                if(!type_is_matrix(v.type)) IRFAIL();
                 const int dim = v.type == VType::Mat2 ? 2 : v.type == VType::Mat3 ? 3 : 4;
-                if(dim != in.la) return false;
+                if(dim != in.la) IRFAIL();
                 float *m = g_ir_mregs[in.dst & IR_MATIDX];
                 for(int j = 0; j < dim * dim; ++j) m[j] = v.f[j];
                 break;
@@ -861,7 +954,7 @@ static bool ir_exec(const IrProg &pr, RunCtx &c, float (*__restrict regs)[4])
                     const float *a = regs[src[s]];
                     for(int j = 0; j < len[s] && at < nn; ++j) m[at++] = a[j];
                 }
-                if(at < nn) return false;
+                if(at < nn) IRFAIL();
                 break;
             }
             case IR_MATVEC:
@@ -913,14 +1006,281 @@ static bool ir_exec(const IrProg &pr, RunCtx &c, float (*__restrict regs)[4])
                 for(int j = 0; j < dim; ++j) d[j] = m[col * dim + j];
                 break;
             }
+            case IR_STLD:
+            {
+                const int slot = (int) in.k[0];
+                if(!c.slots || slot < 0 || slot >= (int) c.slots->size()) IRFAIL();
+                const Value &v = (*c.slots)[(size_t) slot];
+                if(!type_is_vector(v.type) && v.type != VType::Float) IRFAIL();
+                if(type_components(v.type) != in.la) IRFAIL();
+                for(int j = 0; j < in.la; ++j) d[j] = v.f[j];
+                break;
+            }
+            case IR_STST:
+            {
+                const int slot = (int) in.k[0];
+                if(!c.slots || slot < 0 || slot >= (int) c.slots->size()) IRFAIL();
+                Value &v = (*c.slots)[(size_t) slot];
+                /* Slot types for locals are whatever the previous store left
+                   there, so this writes the shape from the instruction rather
+                   than trusting the slot - matching what Assign does. */
+                const float *a = regs[in.a];
+                for(int j = 0; j < in.la; ++j) v.f[j] = a[j];
+                v.type = in.la == 1 ? VType::Float : in.la == 2 ? VType::Vec2 :
+                         in.la == 3 ? VType::Vec3 : VType::Vec4;
+                break;
+            }
+            case IR_STSW:
+            {
+                const int slot = (int) in.k[0];
+                if(!c.slots || slot < 0 || slot >= (int) c.slots->size()) IRFAIL();
+                Value &v = (*c.slots)[(size_t) slot];
+                if(!type_is_vector(v.type)) IRFAIL();
+                const int base = type_components(v.type);
+                const float *a = regs[in.a];
+                for(int j = 0; j < in.la; ++j)
+                {
+                    const int p = (int) in.k[1 + j];
+                    if(p < 0 || p >= base) IRFAIL();
+                    v.f[p] = a[j];
+                }
+                break;
+            }
+            case IR_STCLR:
+            {
+                const int slot = (int) in.k[0];
+                if(!c.slots || slot < 0 || slot >= (int) c.slots->size()) IRFAIL();
+                (*c.slots)[(size_t) slot] = make_default((VType) (int) in.k[1]);
+                break;
+            }
             default:
-                return false;
+                IRFAIL();
         }
     }
     return true;
 }
 
-/* Fast path hook, called at the top of eval_expr. */
+/* ---- straight-line function bodies ------------------------------------------
+ * A body whose statements are only declarations, assignments and expression
+ * statements compiles into the same instruction list as the expressions it
+ * contains, plus explicit load/store instructions.  Anything else (if/for/
+ * while/discard/return, matrix or int locals, non-literal lvalues) makes the
+ * whole body fall back to exec_stmt, so the win is limited to shaders that are
+ * literally straight line code - which is exactly the tap-accumulation shape
+ * that dominates blur and DOF passes. */
+
+/* Local slots are not yet written when the body is compiled for the first
+ * fragment, so their type cannot be read from the slot; the declaration is the
+ * source of truth and it is recorded in `locals` as the body is walked. */
+
+static int ir_slot_lanes(int slot, RunCtx &c, const IrLocals &locals)
+{
+    for(size_t i = 0; i < locals.size(); ++i)
+        if(locals[i].first == slot) return locals[i].second;
+    if(!c.slots || slot < 0 || slot >= (int) c.slots->size()) return -1;
+    const VType t = (*c.slots)[(size_t) slot].type;
+    if(!type_is_vector(t) && t != VType::Float) return -1;
+    return type_components(t);
+}
+
+static bool ir_store_lvalue(const ExprPtr &lhs, IrProg &pr, RunCtx &c, const IrLocals &locals,
+                            int reg, int lanes)
+{
+    if(!lhs || reg < 0) return false;
+    if(lhs->kind == Expr::Ident)
+    {
+        if(lhs->slot < 0 || !c.slots || lhs->slot >= (int) c.slots->size()) return false;
+        if(ir_slot_lanes(lhs->slot, c, locals) != lanes) return false;
+        ir_push(pr, IR_STST, -1, reg, 0, 0, lanes, 0, 0);
+        pr.code.back().k[0] = (float) lhs->slot;
+        return true;
+    }
+    if(lhs->kind == Expr::Field && lhs->args[0] && lhs->args[0]->kind == Expr::Ident)
+    {
+        if(lhs->swz[0] < 0) return false;
+        int n = 0;
+        for(int i = 0; i < 4; ++i)
+        {
+            if(lhs->swz[i] < 0) break;
+            ++n;
+        }
+        const int slot = lhs->args[0]->slot;
+        if(slot < 0 || !c.slots || slot >= (int) c.slots->size()) return false;
+        const int base = ir_slot_lanes(slot, c, locals);
+        if(base < 1 || base > 4) return false;
+        if(n < 1 || n > 4 || n != lanes) return false;
+        for(int i = 0; i < n; ++i)
+            if(lhs->swz[i] >= base) return false;
+        ir_push(pr, IR_STSW, -1, reg, 0, 0, n, 0, 0);
+        pr.code.back().k[0] = (float) slot;
+        for(int i = 0; i < n; ++i) pr.code.back().k[1 + i] = (float) lhs->swz[i];
+        return true;
+    }
+    return false;
+}
+
+static bool ir_load_lvalue(const ExprPtr &lhs, IrProg &pr, RunCtx &c, const IrLocals &locals,
+                           int *out_reg, int *out_lanes)
+{
+    if(!lhs) return false;
+    int sr = 0, sl = 0;
+    if(lhs->kind == Expr::Ident)
+    {
+        if(lhs->slot < 0 || !c.slots || lhs->slot >= (int) c.slots->size()) return false;
+        const int n = ir_slot_lanes(lhs->slot, c, locals);
+        if(n < 1 || n > 4) return false;
+        const int dst = ir_new_reg(pr);
+        if(dst < 0) return false;
+        ir_push(pr, IR_STLD, dst, 0, 0, 0, n, 0, 0);
+        pr.code.back().k[0] = (float) lhs->slot;
+        *out_reg = dst;
+        *out_lanes = n;
+        return true;
+    }
+    if(!ir_compile(lhs, c, pr, &sr, &sl)) return false;
+    if(sl < 1 || sl > 4) return false;
+    *out_reg = sr;
+    *out_lanes = sl;
+    return true;
+}
+
+static bool ir_body_warn_on()
+{
+    static const bool v = [](){ return std::getenv("ZCAT_GLSL_IR_BODYWARN") != nullptr; }();
+    return v;
+}
+
+#define IRB(x, ln) do { if(ir_body_warn_on()) std::fprintf(stderr, "[ir-body] %s line=%d\n", x, ln); return false; } while(0)
+
+static bool ir_compile_body(const StmtPtr &body, RunCtx &c, IrProg &pr, IrLocals &locals)
+{
+    if(!body || body->kind != Stmt::Block) return false;
+    for(size_t si = 0; si < body->stmts.size(); ++si)
+    {
+        const StmtPtr &s = body->stmts[si];
+        if(!s) continue;
+        switch(s->kind)
+        {
+            case Stmt::Empty:
+                continue;
+            case Stmt::Block:
+                /* A nested block adds no runtime scope (slots are link-time),
+                   so it can be flattened into the same instruction list. */
+                if(!ir_compile_body(s, c, pr, locals)) return false;
+                break;
+            case Stmt::Decl:
+            {
+                const VType t = type_from_name(s->type);
+                if(type_is_matrix(t) || t == VType::Int || t == VType::Bool ||
+                   t == VType::Sampler) return false;
+                const int want = type_components(t);
+                for(size_t i = 0; i < s->vars.size(); ++i)
+                {
+                    const int slot = i < s->var_slots.size() ? s->var_slots[i] : -1;
+                    if(slot < 0 || !c.slots || slot >= (int) c.slots->size()) return false;
+                    if(!s->vars[i].second)
+                    {
+                        /* make_default: without this a slot left over from the
+                           previous fragment would carry over. */
+                        locals.push_back(std::make_pair(slot, want));
+                        ir_push(pr, IR_STCLR, -1, 0, 0, 0, 0, 0, 0);
+                        pr.code.back().k[0] = (float) slot;
+                        pr.code.back().k[1] = (float) (int) t;
+                        continue;
+                    }
+                    int r = 0, l = 0;
+                    if(!ir_compile(s->vars[i].second, c, pr, &r, &l)) IRB("decl-rhs", s->line);
+                    if(l != want) IRB("decl-lanes", s->line);
+                    locals.push_back(std::make_pair(slot, want));
+                    
+                    ir_push(pr, IR_STST, -1, r, 0, 0, l, 0, 0);
+                    pr.code.back().k[0] = (float) slot;
+                }
+                break;
+            }
+            case Stmt::ExprStmt:
+            {
+                if(!s->expr) IRB("exprstmt-null", s->line);
+                int r = 0, l = 0;
+                if(!ir_compile(s->expr, c, pr, &r, &l)) IRB("exprstmt-compile", s->line);
+                break;
+            }
+            case Stmt::Assign:
+            {
+                if(!s->lhs || !s->expr) IRB("assign-null", s->line);
+                int rr = 0, rl = 0;
+                if(!ir_compile(s->expr, c, pr, &rr, &rl)) IRB("assign-rhs", s->line);
+                if(s->op_id == 0)
+                {
+                    if(!ir_store_lvalue(s->lhs, pr, c, locals, rr, rl)) IRB("assign-store", s->line);
+                    break;
+                }
+                const int bop = s->op_id - 1;
+                const int irop = bop == GB_ADD ? IR_ADD : bop == GB_SUB ? IR_SUB :
+                                 bop == GB_MUL ? IR_MUL : bop == GB_DIV ? IR_DIV :
+                                 bop == GB_MOD ? IR_MOD : -1;
+                if(irop < 0) return false;
+                int lr = 0, ll = 0;
+                if(!ir_load_lvalue(s->lhs, pr, c, locals, &lr, &ll)) IRB("assign-loadlhs", s->line);
+                int n = 0;
+                if(!ir_binary_lanes(ll, rl, &n) || n > 4) IRB("assign-lanes", s->line);
+                const int dst = ir_new_reg(pr);
+                if(dst < 0) return false;
+                ir_push(pr, irop, dst, lr, rr, 0, ll, rl, 0);
+                if(!ir_store_lvalue(s->lhs, pr, c, locals, dst, n)) IRB("assign-storecmp", s->line);
+                break;
+            }
+            default:
+                return false;
+        }
+    }
+    return !pr.code.empty();
+}
+
+static bool ir_body_program(const StmtPtr &body, RunCtx &c, IrProg &pr)
+{
+    IrLocals locals;
+    const IrLocals *prev = g_ir_cur_locals;
+    g_ir_cur_locals = &locals;
+    const bool ok = ir_compile_body(body, c, pr, locals);
+    g_ir_cur_locals = prev;
+    return ok;
+}
+
+static bool ir_run_body(const StmtPtr &body, RunCtx &c)
+{
+    if(!ir_on() || !body) return false;
+    if(body->ir_state < 0) return false;
+    if(body->ir_state == 0)
+    {
+        IrProg *pr = new IrProg();
+        if(ir_body_program(body, c, *pr))
+        {
+            body->ir = (void *) pr;
+            body->ir_state = 1;
+        }
+        else
+        {
+            delete pr;
+            body->ir_state = -1;
+            ++g_ir_stat.body_miss;
+            return false;
+        }
+    }
+    IrProg *pr = (IrProg *) body->ir;
+    if(!pr) return false;
+    static float regs[IR_MAXREG][4];
+    if(!ir_exec(*pr, c, regs))
+    {
+        /* A partial run is harmless: the caller replays the whole body through
+           exec_stmt, which recomputes every slot it may have touched. */
+        ++g_ir_stat.bail;
+        return false;
+    }
+    ++g_ir_stat.body_run;
+    return true;
+}
+
 static bool ir_eval_into(const ExprPtr &e, RunCtx &c, Value *out)
 {
     if(!ir_on() || !e) return false;
@@ -976,8 +1336,10 @@ static bool ir_eval_into(const ExprPtr &e, RunCtx &c, Value *out)
 static void ir_report_stats()
 {
     if(!std::getenv("ZCAT_GLSL_IR_STATS")) return;
-    std::fprintf(stderr, "[glsl-ir] compiled=%lld fastpath=%lld miss=%lld bail=%lld\n",
-                 g_ir_stat.ok, g_ir_stat.run, g_ir_stat.miss, g_ir_stat.bail);
+    std::fprintf(stderr, "[glsl-ir] compiled=%lld fastpath=%lld miss=%lld bail=%lld"
+                         " body=%lld body_miss=%lld\n",
+                 g_ir_stat.ok, g_ir_stat.run, g_ir_stat.miss, g_ir_stat.bail,
+                 g_ir_stat.body_run, g_ir_stat.body_miss);
 }
 
 /* Prints coverage once at exit, so a single page run reports how much of its

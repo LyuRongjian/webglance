@@ -193,6 +193,8 @@ struct Stmt
     StmtPtr else_stmt;
     int line = 1;
     int op_id = 0;   /* 0 = plain assign, >0 = GlslBinOp id + 1, -1 = unresolved */
+    void *ir = nullptr; /* compiled straight-line body, see glsl_vm.inc */
+    int ir_state = 0;
 };
 
 struct Param
@@ -3764,7 +3766,7 @@ int glsl_run_fragment_cube(GlslProgram *p, const float *varyings_in, const float
             std::fprintf(stderr, "[glsl-dbg] fs init fail '%s'\n", c.error.c_str());
         return 0;
     }
-    if(!exec_stmt(p->fs_body, c))
+    if(!ir_run_body(p->fs_body, c) && !exec_stmt(p->fs_body, c))
     {
         p->runtime_error = c.error;
         if(std::getenv("GLSL_DBG_RT"))
