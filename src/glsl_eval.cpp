@@ -170,6 +170,8 @@ struct Expr
     int bin = -1;        /* GlslBinOp id for Binary nodes, resolved at link time */
     int un = -1;         /* GlslUnOp id for Unary nodes, resolved at link time */
     int swz[4] = {-1, -1, -1, -1}; /* Field component indices, -1 = needs the slow path */
+    void *ir = nullptr;  /* flat IR program for this expression, built lazily */
+    int   ir_state = 0;  /* 0 = not tried, 1 = compiled, -1 = no program */
 };
 
 struct Stmt;
@@ -2080,6 +2082,8 @@ static inline VType slot_type_of(const StageInfo &st, int slot)
 static Value eval_expr(const ExprPtr &e, RunCtx &c);
 static bool set_lvalue(const ExprPtr &lhs, const Value &rhs, RunCtx &c);
 static bool exec_stmt(const StmtPtr &s, RunCtx &c);
+/* Flat IR fast path for expression evaluation (see glsl_vm.inc). */
+static bool ir_eval_into(const ExprPtr &e, RunCtx &c, Value *out);
 static Value call_user_function(const FunctionDef &fn, const ExprPtr &call, RunCtx &c);
 
 static bool init_globals(RunCtx &c, StageInfo &st, bool is_vertex)
@@ -3187,6 +3191,10 @@ static bool set_lvalue(const ExprPtr &lhs, const Value &rhs, RunCtx &c)
 static Value eval_expr(const ExprPtr &e, RunCtx &c)
 {
     if(!e) return make_float(0);
+    {
+        Value irv;
+        if(ir_eval_into(e, c, &irv)) return irv;
+    }
     switch(e->kind)
     {
         case Expr::Number: return make_float((float) e->number);
@@ -3473,6 +3481,8 @@ static void write_varyings(GlslProgram *p, RunCtx &c, float *out)
         for(int i = 0; i < v.floats && i < n; ++i) out[v.offset + i] = val.f[i];
     }
 }
+
+#include "glsl_vm.inc"
 
 } /* namespace */
 
