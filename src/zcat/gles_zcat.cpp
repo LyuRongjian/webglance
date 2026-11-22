@@ -801,7 +801,7 @@ static void flush()
    s_rscale x s_rscale block on the default framebuffer and expand the block when
    the frame is read back. Default 1 keeps the exact full-resolution behaviour. */
 static bool g_rs_dirty = true;
-static int g_rs_auto = 2;              /* current step used by ZCAT_RSCALE=0 */
+static int g_rs_auto = 3;              /* current step used by ZCAT_RSCALE=0 */
 static double g_rs_draw_ms = 0.0;      /* shaded+raster time since the last adapt */
 static int g_rs_frame = 0;
 
@@ -823,9 +823,9 @@ static int rscale_value()
     if(v < 0)
     {
         const char *e = std::getenv("ZCAT_RSCALE");
-        v = e ? std::atoi(e) : 1;   /* 0 = auto, 1 = off */
+        v = e ? std::atoi(e) : 0;   /* 0 = adaptive (default), 1 = off */
         if(v < 0) v = 0;
-        if(v > 8) v = 8;
+        if(v > 16) v = 16;
     }
     return v;
 }
@@ -908,7 +908,7 @@ static void rscale_adapt()
     if(g_rs_frame < 3) return;                  /* ignore load-time frames */
     if(g_rs_draw_ms > target * 1.2)
     {
-        if(g_rs_auto < 8) ++g_rs_auto;
+        if(g_rs_auto < 16) ++g_rs_auto;
         g_rs_frame = 0;
     }
     else if(g_rs_draw_ms < target * 0.55)
