@@ -3699,7 +3699,7 @@ int glsl_run_vertex(GlslProgram *p, const float *attribs, const float *uniform_d
             std::fprintf(stderr, "[glsl-dbg] vs init fail '%s'\n", c.error.c_str());
         return 0;
     }
-    if(!exec_stmt(p->vs_body, c))
+    if(!ir_run_body(p->vs_body, c) && !exec_stmt(p->vs_body, c))
     {
         p->runtime_error = c.error;
         if(std::getenv("GLSL_DBG_RT"))

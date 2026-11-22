@@ -19,6 +19,19 @@
 
 struct IrProg;
 
+/* Subexpression cache row: an expression already compiled into a register, plus
+ * the slots it read so a store can drop the reuse. */
+struct IrCseEnt
+{
+    unsigned hash = 0;
+    ExprPtr e;
+    int reg = -1;
+    int lanes = 1;
+    int nslot = 0;
+    int slots[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    bool dead = false;
+};
+
 struct IrInst
 {
     int op;
@@ -55,6 +68,7 @@ struct IrProg
     int nmat = 0;
     int root = -1;
     int lanes = 1;      /* >0 vector lane count, <0 matrix dimension (negated) */
+    std::vector<IrCseEnt> cse;
 };
 
 static float g_ir_mregs[IR_MAXMAT][16];
@@ -626,7 +640,155 @@ static bool ir_compile_mat(const ExprPtr &e, RunCtx &c, IrProg &pr, int *out_reg
     return true;
 }
 
+/* ---- subexpression reuse -------------------------------------------------
+ *
+ * Instruction lists repeat themselves: every blur tap swizzles the same varying
+ * and reads the same uniform, and a body re-reads the same matrices in several
+ * statements.  A repeated pure expression reuses the register it was first
+ * compiled into instead of being emitted again.
+ *
+ * Two rules keep the reuse honest: an expression that reads a body local is
+ * never cached (a local gets written between statements), and a store to any
+ * slot an entry read retires that entry, so reuse never crosses a write. */
+static unsigned ir_hash_u(unsigned h, unsigned v)
+{
+    h ^= v + 0x9e3779b9u + (h << 6) + (h >> 2);
+    return h;
+}
+
+static unsigned ir_expr_hash(const ExprPtr &e, int depth)
+{
+    if(!e || depth > 6) return 0x51ed270bu;
+    unsigned h = ir_hash_u(0x51ed270bu, (unsigned) e->kind);
+    switch(e->kind)
+    {
+        case Expr::Number: h = ir_hash_u(h, (unsigned) (long long) (e->number * 1024.0)); break;
+        case Expr::Ident:  h = ir_hash_u(h, (unsigned) e->slot); break;
+        case Expr::Binary: h = ir_hash_u(h, (unsigned) e->bin); break;
+        case Expr::Unary:  h = ir_hash_u(h, (unsigned) e->un); break;
+        case Expr::Call:   h = ir_hash_u(h, (unsigned) e->builtin); break;
+        case Expr::Field:
+            for(int i = 0; i < 4; ++i) h = ir_hash_u(h, (unsigned) (e->swz[i] + 1));
+            break;
+        default: break;
+    }
+    for(size_t i = 0; i < e->args.size(); ++i)
+        h = ir_hash_u(h, ir_expr_hash(e->args[i], depth + 1));
+    return h;
+}
+
+static bool ir_expr_same(const ExprPtr &a, const ExprPtr &b, int depth)
+{
+    if(a == b) return true;
+    if(!a || !b || depth > 6) return false;
+    if(a->kind != b->kind || a->bin != b->bin || a->un != b->un ||
+       a->builtin != b->builtin) return false;
+    if(a->kind == Expr::Ident && a->slot != b->slot) return false;
+    if(a->kind == Expr::Number && a->number != b->number) return false;
+    if(a->kind == Expr::Field)
+        for(int i = 0; i < 4; ++i) if(a->swz[i] != b->swz[i]) return false;
+    if(a->args.size() != b->args.size()) return false;
+    for(size_t i = 0; i < a->args.size(); ++i)
+        if(!ir_expr_same(a->args[i], b->args[i], depth + 1)) return false;
+    return true;
+}
+
+/* Slots read by an expression; false when there are too many to track. */
+static bool ir_expr_slots(const ExprPtr &e, int depth, int *slots, int *n)
+{
+    if(!e || depth > 6) return false;
+    if(e->kind == Expr::Ident)
+    {
+        if(e->slot < 0) return false;
+        for(int i = 0; i < *n; ++i) if(slots[i] == e->slot) return true;
+        if(*n >= 8) return false;
+        slots[(*n)++] = e->slot;
+        return true;
+    }
+    for(size_t i = 0; i < e->args.size(); ++i)
+        if(!ir_expr_slots(e->args[i], depth + 1, slots, n)) return false;
+    return true;
+}
+
+static bool ir_slot_is_local(int slot)
+{
+    if(!g_ir_cur_locals) return false;
+    const IrLocals &L = *g_ir_cur_locals;
+    for(size_t i = 0; i < L.size(); ++i) if(L[i].first == slot) return true;
+    return false;
+}
+
+static bool ir_cse_try(const ExprPtr &e, IrProg &pr, int *reg, int *lanes)
+{
+    if(pr.cse.empty()) return false;
+    const unsigned h = ir_expr_hash(e, 0);
+    for(size_t i = 0; i < pr.cse.size(); ++i)
+    {
+        const IrCseEnt &en = pr.cse[i];
+        if(en.dead || en.hash != h) continue;
+        if(!ir_expr_same(en.e, e, 0)) continue;
+        *reg = en.reg;
+        *lanes = en.lanes;
+        return true;
+    }
+    return false;
+}
+
+static void ir_cse_insert(const ExprPtr &e, IrProg &pr, int reg, int lanes)
+{
+    if(reg < 0 || (reg & IR_MATBIT) != 0) return;
+    if(reg >= IR_MAXREG || lanes < 1 || lanes > 4) return;
+    if(pr.cse.size() >= 96) return;
+    int slots[8];
+    int n = 0;
+    if(!ir_expr_slots(e, 0, slots, &n)) return;
+    for(int i = 0; i < n; ++i) if(ir_slot_is_local(slots[i])) return;
+    IrCseEnt en;
+    en.hash = ir_expr_hash(e, 0);
+    en.e = e;
+    en.reg = reg;
+    en.lanes = lanes;
+    en.nslot = n;
+    for(int i = 0; i < n; ++i) en.slots[i] = slots[i];
+    for(size_t i = 0; i < pr.cse.size(); ++i)
+        if(pr.cse[i].dead) { pr.cse[i] = en; return; }
+    pr.cse.push_back(en);
+}
+
+/* A store invalidates every entry that read the slot. */
+static void ir_cse_drop_slot(IrProg &pr, int slot)
+{
+    if(pr.cse.empty()) return;
+    for(size_t i = 0; i < pr.cse.size(); ++i)
+    {
+        IrCseEnt &en = pr.cse[i];
+        if(en.dead) continue;
+        for(int j = 0; j < en.nslot; ++j)
+            if(en.slots[j] == slot) { en.dead = true; break; }
+    }
+}
+
+static bool ir_compile_raw(const ExprPtr &e, RunCtx &c, IrProg &pr, int *out_reg, int *out_lanes);
+
+static bool ir_cse_on()
+{
+    static const bool v = []() {
+        const char *e = std::getenv("ZCAT_GLSL_CSE");
+        return !(e && e[0] == '0');
+    }();
+    return v;
+}
+
 static bool ir_compile(const ExprPtr &e, RunCtx &c, IrProg &pr, int *out_reg, int *out_lanes)
+{
+    if(!e) return false;
+    if(ir_cse_on() && ir_cse_try(e, pr, out_reg, out_lanes)) return true;
+    if(!ir_compile_raw(e, c, pr, out_reg, out_lanes)) return false;
+    if(ir_cse_on()) ir_cse_insert(e, pr, *out_reg, *out_lanes);
+    return true;
+}
+
+static bool ir_compile_raw(const ExprPtr &e, RunCtx &c, IrProg &pr, int *out_reg, int *out_lanes)
 {
     if(!e) return false;
     switch(e->kind)
@@ -1341,6 +1503,7 @@ static bool ir_store_lvalue(const ExprPtr &lhs, IrProg &pr, RunCtx &c, const IrL
         if(ir_slot_lanes(lhs->slot, c, locals) != lanes) return false;
         ir_push(pr, IR_STST, -1, reg, 0, 0, lanes, 0, 0);
         pr.code.back().k[0] = (float) lhs->slot;
+        ir_cse_drop_slot(pr, lhs->slot);
         return true;
     }
     if(lhs->kind == Expr::Field && lhs->args[0] && lhs->args[0]->kind == Expr::Ident)
@@ -1443,6 +1606,7 @@ static bool ir_compile_body(const StmtPtr &body, RunCtx &c, IrProg &pr, IrLocals
                     
                     ir_push(pr, IR_STST, -1, r, 0, 0, l, 0, 0);
                     pr.code.back().k[0] = (float) slot;
+                    ir_cse_drop_slot(pr, slot);
                 }
                 break;
             }
