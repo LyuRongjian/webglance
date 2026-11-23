@@ -311,6 +311,11 @@ size_t js_memory_bytes(js_engine *engine);
  * 而不是整进程挂死等外部杀。产品路径不调用（默认一直是 0 = 不限制）。 */
 void js_diag_arm(double budget_ms);
 
+/* Diagnostic: per-method WebGL call timing (ZCAT_JS_SPLIT). js_ms is the
+ * js_tick total for this tick, used to show what share crossing into the host
+ * takes; the top methods are listed too. Not called on the product path. */
+void webgl_api_stats_report(double js_ms);
+
 /* 阶段24：在页面全局作用域里求值一段源码（DevTools 注入 eruda.js 用）。
  * 返回 true = 求值成功（异常已经打日志并进控制台环形缓冲）。
  * 为什么需要它：页面层只能拿到 js_engine，而 JS_Eval 原本只在 js_dom.cpp 内部用。 */

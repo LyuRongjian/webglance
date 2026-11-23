@@ -7938,6 +7938,34 @@ void define_canvas_class(JSContext* ctx)
     JS_SetClassProto(ctx, g_canvas_class, proto);
 }
 
+/* ---- WebGL API call timing (ZCAT_JS_SPLIT) ----------
+ * Where the first-frame seconds actually go has to be split by method: every
+ * js_webgl_* here is registered from the table below, so the registration
+ * installs a timing shim and keeps calls/ms per method. */
+enum { kWebglApiMax = 512 };
+static JSCFunction *g_webgl_fns[kWebglApiMax];
+static const char *g_webgl_names[kWebglApiMax];
+static long long g_webgl_calls[kWebglApiMax];
+static double g_webgl_ms[kWebglApiMax];
+static int g_webgl_api_n = 0;
+
+static bool webgl_api_timing_on()
+{
+    static int v = -1;
+    if(v < 0) v = std::getenv("ZCAT_JS_SPLIT") ? 1 : 0;
+    return v != 0;
+}
+
+static JSValue js_webgl_api_timed(JSContext *ctx, JSValueConst this_val, int argc,
+                                  JSValueConst *argv, int magic)
+{
+    const auto t0 = std::chrono::steady_clock::now();
+    JSValue v = g_webgl_fns[magic](ctx, this_val, argc, argv);
+    const auto t1 = std::chrono::steady_clock::now();
+    ++g_webgl_calls[magic];
+    g_webgl_ms[magic] += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return v;
+}
 void define_webgl_class(JSContext* ctx)
 {
     JSRuntime* rt = JS_GetRuntime(ctx);
@@ -8073,9 +8101,20 @@ void define_webgl_class(JSContext* ctx)
         {"isContextLost", js_webgl_false, 0},
         {"getContextAttributes", js_webgl_get_context_attributes, 0},
     };
-    for(const auto& m : kMethods)
-        JS_SetPropertyStr(ctx, proto, m.name,
-                          JS_NewCFunction(ctx, m.fn, m.name, m.length));
+    g_webgl_api_n = (int) (sizeof(kMethods) / sizeof(kMethods[0]));
+    if(g_webgl_api_n > kWebglApiMax) g_webgl_api_n = kWebglApiMax;
+    for(int i = 0; i < g_webgl_api_n; ++i)
+    {
+        g_webgl_fns[i] = kMethods[i].fn;
+        g_webgl_names[i] = kMethods[i].name;
+        if(webgl_api_timing_on())
+            JS_SetPropertyStr(ctx, proto, kMethods[i].name,
+                              JS_NewCFunctionMagic(ctx, js_webgl_api_timed, kMethods[i].name,
+                                                   kMethods[i].length, JS_CFUNC_generic_magic, i));
+        else
+            JS_SetPropertyStr(ctx, proto, kMethods[i].name,
+                              JS_NewCFunction(ctx, kMethods[i].fn, kMethods[i].name, kMethods[i].length));
+    }
 
     struct
     {
@@ -12463,6 +12502,35 @@ void define_observer_class(JSContext* ctx)
 }
 
 } // namespace
+/* Cumulative WebGL API timing (ZCAT_JS_SPLIT). Defined outside the anonymous
+ * namespace so the page layer can reach the symbol; the counters themselves
+ * stay inside (visible to this translation unit through the implicit using). */
+void webgl_api_stats_report(double js_ms)
+{
+    double total = 0.0;
+    long long calls = 0;
+    for(int i = 0; i < g_webgl_api_n; ++i) { total += g_webgl_ms[i]; calls += g_webgl_calls[i]; }
+    const double pct = js_ms > 0.0 ? total * 100.0 / js_ms : 0.0;
+    std::fprintf(stderr, "[js-split] js=%.1fms api_calls=%lld api_ms=%.1fms api=%.1f%%\n",
+                 js_ms, calls, total, pct);
+    int idx[8];
+    double best[8];
+    for(int k = 0; k < 8; ++k) { idx[k] = -1; best[k] = -1.0; }
+    for(int i = 0; i < g_webgl_api_n; ++i)
+    {
+        const double v = g_webgl_ms[i];
+        if(v <= best[7] || v < 0.05) continue;
+        int pos = 7;
+        while(pos > 0 && v > best[pos - 1]) { best[pos] = best[pos - 1]; idx[pos] = idx[pos - 1]; --pos; }
+        best[pos] = v;
+        idx[pos] = i;
+    }
+    for(int k = 0; k < 8 && idx[k] >= 0; ++k)
+        std::fprintf(stderr, "[js-split]   %-24s calls=%lld ms=%.1f\n",
+                     g_webgl_names[idx[k]] ? g_webgl_names[idx[k]] : "?",
+                     g_webgl_calls[idx[k]], best[k]);
+}
+
 
 /* document.write：定义在文件后段（脚本执行器旁边），这里先给 js_engine_create 一个声明。 */
 JSValue document_write(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);

@@ -5697,6 +5697,9 @@ int page_tick(page_t *p, double now_ms)
             std::fprintf(stderr, "[tick-split] js=%.1fms rebuild=%.1fms\n",
                          std::chrono::duration<double, std::milli>(tick_t1 - tick_t0).count(),
                          std::chrono::duration<double, std::milli>(tick_t2 - tick_t1).count());
+            if(std::getenv("ZCAT_JS_SPLIT"))
+                mini_ele::webgl_api_stats_report(
+                    std::chrono::duration<double, std::milli>(tick_t1 - tick_t0).count());
         }
         else
         {
