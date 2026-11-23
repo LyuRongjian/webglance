@@ -1,59 +1,88 @@
-# 首帧时间到底花在哪：columns 的分解
+# 首帧时间到底花在哪：columns 的分解（已定案）
 
-`columns` 的 40～75 秒首帧一直记在 `[tick-split] js=` 这一个桶里，看起来像"QuickJS 执行慢"。
-把它按"跨语言边界"和"脚本自身"拆开之后，结论不是这样。
+`columns` 的首帧一度是 40～75 秒，全都记在 `[tick-split] js=` 这一个桶里，看起来像
+"QuickJS 执行太慢"。逐层拆开之后结论相反：
 
-## 怎么测
+**其中 40～46 秒花在 `console.log` 往 stderr 写**。stderr 是被外部接走的管道（或板子上的
+串口控制台）时，一次写就是 5～10ms，一行 60KB 的日志能卡 8 秒。真正的脚本 + DOM 搭建只有
+**0.50 秒**。
 
-`ZCAT_FRAME_STATS=1` 给出现有的 `[tick-split] js=/rebuild=`；
-`ZCAT_JS_SPLIT=1` 再加一份 WebGL 方法级统计（每个方法调用次数 + 累计毫秒 + 耗时最高的八个）：
+## 怎么测（三个开关，全部 env 门控、关掉零成本）
 
-```
-[js-split] js=62021.6ms api_calls=825 api_ms=136.3ms api=0.2%
-[js-split]   drawElements             calls=5 ms=105.6
-[js-split]   generateMipmap           calls=6 ms=11.8
-```
-
-实现方式：`js_dom.cpp` 里所有 `js_webgl_*` 都由一张表注册，注册时套一层计时壳
-（`JS_NewCFunctionMagic` + `js_webgl_api_timed`），统计数组在匿名命名空间里，
-`webgl_api_stats_report` 定义在命名空间外供页面层调用。不开 `ZCAT_JS_SPLIT` 时
-注册的是原始函数指针，产品路径零成本。
+- `ZCAT_FRAME_STATS=1`：现有 `[tick-split] js=/rebuild=` 与 `[zcat-frame] dt=`。
+- `ZCAT_JS_SPLIT=1`：WebGL 方法级统计（调用次数 + 累计毫秒 + 耗时前八）。统计是累计的，
+  而 `js=` 是当帧的，所以报告里打印的是**两次报告之间的增量**，百分比才有意义。
+  `ZCAT_JS_SPLIT=2` 时每帧都打印 profile/slowc 明细表，平时只在第一帧打印一次。
+- `ZCAT_JS_SLOWC=1`：**跨语言边界**的计时。`deps/quickjs/quickjs.c` 把 `js_call_c_function`
+  包了一层，记录每个 C 入口的调用次数与累计毫秒（按函数对象指针归并，名字取 `name` 属性），
+  单次超过 150ms 还会打一行 `[slowc-call]`。这是定位"JS 时间里其实全是 C"的关键工具。
+- `ZCAT_JS_PROF=1`：QuickJS 栈采样。`quickjs.c` 暴露 `wg_js_prof_capture()`（遍历
+  `current_stack_frame`，跳过 C 帧，取出 bytecode 对象与函数名 atom），宿主在中断回调里采样。
+  中断计数器是 `JS_INTERRUPT_COUNTER_INIT=10000`，所以只适合看"哪个函数占大头"，
+  不适合数指令。匿名函数没有 `func_name`，报告里显示 `?`。
 
 ## 实测（columns，720p，同一台机器）
 
-| 运行 | 首帧 js | WebGL 调用 | WebGL 毫秒 | 占比 |
-| --- | --- | --- | --- | --- |
-| JIT 开 #1 | 75038ms | 825 | 136.1 | 0.2% |
-| JIT 开 #2 | 51680ms | 825 | 136.5 | 0.3% |
-| JIT 关 #1 | 44870ms | 825 | 135.4 | 0.3% |
-| JIT 关 #2 | 42889ms | 825 | 132.7 | 0.3% |
+`ZCAT_JS_SLOWC=1` 的边界表（修复前）：
 
-两个结论：
+```
+[js-slowc] log      calls=368   ms=46471.0     <- console.log
+[js-slowc] write    calls=12    ms=265.0       <- document.write
+[js-slowc] apply    calls=412   ms=125.0
+[js-slowc] generateMipmap calls=6 ms=16.0
+```
 
-1. **首帧几乎没有图形工作**：825 次 WebGL 调用、136 毫秒，其中 `drawElements` 只占 5 次。
-   columns 的首帧是纯 JS/DOM 的场景搭建（几何生成、矩阵、DOM 操作），不是光栅。
-   （真正的 425 次 draw、9 秒光栅发生在后面的帧里。）
-2. **JS JIT 在首帧是净亏的**：开 51.7～75.0s，关 42.9～44.9s，慢 7～30s。原因是这一阶段
-   几乎每个函数只执行一两次，编译出来的机器码没有再被用到，只有编译开销。
+`console_emit` 内部再细分（`[console-t]`，fmt=拼参数、echo=写 stderr、sink=环形缓冲+日志文件）：
 
-## JIT 为什么在冷代码上这么贵
+```
+len=54    echo=5.1~6.0ms     <- 54 字节也要 6 毫秒
+len=62977 echo=8646.2ms      <- 一行 60KB 就是 8.6 秒
+```
 
-`src/jit/jit_js.cpp` 的入口 `jit_js_try_call` 在**每一次 JS 函数调用**都要：
+也就是说瓶颈是 **stderr 这个 sink 本身**（这台机器上约 100KB/s），不是字符串拼接、不是日志文件
+（sink 那一步稳定 0.1ms）。页面侧 `LogGLCall` 会把整个顶点缓冲拼成一行 `gl.bufferData(...)`，
+几条这样的日志就把首帧拖到分钟级。
 
-- 拿一把全局互斥锁 `g_cache_mu`；
-- 用 bytecode 指针做一次 `unordered_map` 查找；
-- 命中后为了防"指针被复用"，把**整段 bytecode** `memcmp` 一遍；
-- 没到 `kHotCalls=3` 就返回解释器；到 3 次才尝试编译。
+同一份代码、同一台机器，只改 echo 策略：
 
-也就是说：一次调用 = 锁 + 哈希 + 全字节码比较。函数越大、调用越多，这个钩子越贵，
-而它在"函数只跑一两次"的初始化阶段没有任何回报。
+| 运行 | 首帧 js |
+| --- | --- |
+| 修复前（原样 echo） | 47050ms / 66429ms |
+| 只截断到 4KB | 12505ms |
+| echo 完全关掉 | **500～542ms** |
+| 强制 echo（`ZCAT_CONSOLE_STDERR=1`） | 8523ms |
 
-## 下一步（按收益排序）
+## 修法
 
-1. 钩子热路径去锁、去 map：缓存"上次命中的 bytecode 指针 + 条目"，指针相同且长度相同
-   时直接走条目，只在指针变化时才进 map（仍保留前缀比较防复用）。
-2. `kHotCalls` 提到 8～16，并对"整个脚本生命周期内只调用一次的入口函数"完全跳过编译尝试。
-3. 编译失败（`e->failed`）已经缓存，但"数值档拒绝"（`[jsjit] numeric try`）也要缓存，
-   避免每次调用都重跑一遍数值分析。
+`src/js_dom.cpp` 的 `console_emit`：
 
-做完再用同一组 A/B 复测：目标是 JIT 开 ≈ JIT 关（甚至更快），而不是现在的慢 7～30 秒。
+1. **默认只在 stderr 是终端时 echo**（`_isatty(_fileno(stderr))`）。被重定向到文件/管道时默认
+   不写，因为环形缓冲（600 行）和 `logs/webglance.log` 已经留了完整历史。
+2. `ZCAT_CONSOLE_STDERR=0/1` 强制关/开；`ZCAT_CONSOLE_QUIET=1` 只关 echo。
+3. 单条 echo **硬截断 4KB**，尾巴补 `[... N bytes truncated]`。这一条与 sink 快慢无关，
+   是防止一条日志把帧卡死的下限保护（板子上 stderr 是 115200 的串口时更明显）。
+
+## JIT 的结论要撤回
+
+老版本的这张表（JIT 开 51.7～75.0s、关 42.9～44.9s，"JIT 净亏 7～30 秒"）**是上面那个 stderr
+卡顿的噪声**：所有运行都在往同一个慢 sink 写 368 行日志，抖动远大于 JIT 的差异。
+
+修掉 console 之后重测（`src/jit/jit_js.cpp`：`kHotCalls` 3→8 + thread-local 命中缓存 +
+前缀比较）：
+
+```
+columns_jit_on_a   frames=108 avg_dt=93.6ms
+columns_jit_off_a  frames=106 avg_dt=94.9ms
+columns_jit_on_b   frames=114 avg_dt=88.7ms
+columns_jit_off_b  frames=124 avg_dt=83.0ms
+```
+
+开/关在噪声内。`[jit-stats] js=3/14/75` 说明这一页只有 3 个函数被编译、命中 14 次、75 次
+回落——本来就是"冷代码占绝大多数"，JIT 在这页既帮不上也拖不累。改动保留的理由是常规动画页
+上仍要去掉那次锁 + map + 全字节码 memcmp（`kHotCalls=8` 让编译只发生在真的热的函数上）。
+
+## 还没做的
+
+- `ZCAT_JS_PROF` 只能给函数名，匿名函数是 `?`；要行号得再把 `pc2line` 暴露出来。
+- `[js-slowc]` 的名字来自函数对象的 `name` 属性，同名方法（比如多个类的 `src`）会分到不同槽，
+  但报告里看起来一样，需要时按调用次数区分。

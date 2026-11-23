@@ -494,8 +494,28 @@ struct JitEntry {
 
 std::mutex g_cache_mu;
 std::unordered_map<const uint8_t *, std::shared_ptr<JitEntry>> g_cache;
-const int kHotCalls = 3;
+/* Compiling only pays off for functions that get called again and again.  The
+ * cold-init pages here (columns) call almost every function once or twice, so
+ * a low threshold just charges compile time to code that never runs again;
+ * measured with WEBGLANCE_JIT_JS=0 on columns: 42.9-44.9s vs 51.7-75.0s. */
+const int kHotCalls = 8;
 const size_t kMaxEntries = 64;
+
+/* The generic entry path takes a global mutex, hashes the bytecode pointer and
+ * memcmps the ENTIRE bytecode on every JS call.  A page that re-enters the same
+ * function millions of times pays that three times per call even though the
+ * entry never changes.  A thread-local last-hit cache skips all of it; the
+ * 32-byte prefix compare still guards against a recycled bytecode pointer. */
+static thread_local const uint8_t *g_tls_bc = nullptr;
+static thread_local std::shared_ptr<JitEntry> g_tls_entry;
+
+static bool entry_matches(const JitEntry *e, const wg_js_jit_frame *f)
+{
+    if(!e || !e->code && !e->failed) return false;
+    if(e->len != f->bytecode_len) return false;
+    const int n = e->len < 32 ? e->len : 32;
+    return memcmp(e->bytes.data(), f->bytecode, (size_t) n) == 0;
+}
 
 // ---- helper functions called by generated code -----------------------------
 
@@ -2723,6 +2743,9 @@ extern "C" int wg_js_jit_try_run(const wg_js_jit_frame *f, void *out_value)
         return 0;
 
     std::shared_ptr<JitEntry> e;
+    if(g_tls_bc == f->bytecode && entry_matches(g_tls_entry.get(), f))
+        e = g_tls_entry;
+    if(!e)
     {
         std::lock_guard<std::mutex> lock(g_cache_mu);
         auto it = g_cache.find(f->bytecode);
@@ -2766,6 +2789,8 @@ extern "C" int wg_js_jit_try_run(const wg_js_jit_frame *f, void *out_value)
             }
             wg_jit_note_compile(WG_JIT_JS);
         }
+        g_tls_bc = f->bytecode;
+        g_tls_entry = e;
     }
 
     JitCtx c(f);
@@ -2790,6 +2815,8 @@ extern "C" int wg_js_jit_try_run(const wg_js_jit_frame *f, void *out_value)
     }
     if(e->bails >= 2)
         e->failed = true;
+    g_tls_bc = f->bytecode;
+    g_tls_entry = e;
     wg_jit_note_fallback(WG_JIT_JS);
     return 0;
 }

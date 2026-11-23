@@ -36,7 +36,8 @@ extern "C" unsigned char* stbi_write_png_to_mem(const unsigned char* pixels, ptr
 #include "wasm_host.h"     /* 阶段19 第一片：WAMR + WebAssembly 全局 */
 #include "web_api.h"       /* 阶段57：IndexedDB / WebAudio / Worker 轻量后端 */
 #include "webgl_host.h"    /* 阶段62：WebGL 1 最小宿主 */
-#include "jit/jit_selector.h" /* 阶段51：简单选择器的 SLJIT 匹配器 */
+#include "jit/jit_selector.h" /* stage 51: SLJIT selector matcher */
+#include "jit/jit_common.h"   /* wg_jit_stats for the ZCAT_JS_SPLIT report */
 
 extern "C"
 {
@@ -54,8 +55,17 @@ extern "C"
 #include <cstdlib>
 #include <cstdlib>
 #include <cstring>
+#ifdef _WIN32
+#include <io.h>
+#endif
 #include <string>
 #include <unordered_map>
+
+/* Stage: first-frame analysis.  Implemented in deps/quickjs/quickjs.c, which is
+ * the only place that can see the interpreter's stack frames. */
+extern "C" int wg_js_prof_capture(JSRuntime *rt, void **out_key, int *out_atom);
+extern "C" int wg_js_slowc_count(void);
+extern "C" const char *wg_js_slowc_name(int i, unsigned long long *n, double *ms);
 #include <utility>
 #include <vector>
 
@@ -71,8 +81,75 @@ static double diag_monotonic_ms()
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
 }
 
-static int diag_interrupt_handler(JSContext*, void*)
+/* Sampling profiler for the JS side (ZCAT_JS_PROF).  QuickJS polls its
+ * interrupt handler every JS_INTERRUPT_COUNTER_INIT opcodes, which is fine
+ * enough to point at the function that owns the time. */
+struct ProfSlot
 {
+    const void        *key;
+    int                atom;
+    unsigned long long n;
+};
+static const int          kProfSlots = 128;
+static ProfSlot           g_prof_slots[kProfSlots];
+static int                g_prof_slot_n = 0;
+static unsigned long long g_prof_total  = 0;
+static JSContext         *g_prof_ctx    = nullptr;
+static int                g_prof_on     = -1;
+
+static void js_prof_sample(JSContext *ctx)
+{
+    void *key = nullptr;
+    int atom = -1;
+    if(!wg_js_prof_capture(JS_GetRuntime(ctx), &key, &atom) || !key) return;
+    g_prof_ctx = ctx;
+    g_prof_total++;
+    for(int i = 0; i < g_prof_slot_n; ++i)
+        if(g_prof_slots[i].key == key) { g_prof_slots[i].n++; return; }
+    if(g_prof_slot_n >= kProfSlots) return;
+    g_prof_slots[g_prof_slot_n].key = key;
+    g_prof_slots[g_prof_slot_n].atom = atom;
+    g_prof_slots[g_prof_slot_n].n = 1;
+    g_prof_slot_n++;
+}
+
+static void js_prof_report(void)
+{
+    if(g_prof_total == 0) { std::fprintf(stderr, "[js-prof] no samples\n"); return; }
+    std::fprintf(stderr, "[js-prof] total=%llu distinct=%d\n",
+                 (unsigned long long) g_prof_total, g_prof_slot_n);
+    int order[kProfSlots];
+    for(int i = 0; i < g_prof_slot_n; ++i) order[i] = i;
+    for(int i = 0; i < g_prof_slot_n; ++i)
+        for(int j = i + 1; j < g_prof_slot_n; ++j)
+            if(g_prof_slots[order[j]].n > g_prof_slots[order[i]].n)
+            {
+                const int tmp = order[i];
+                order[i] = order[j];
+                order[j] = tmp;
+            }
+    for(int k = 0; k < g_prof_slot_n && k < 16; ++k)
+    {
+        const ProfSlot &s = g_prof_slots[order[k]];
+        const char *name = nullptr;
+        char buf[96];
+        if(s.atom >= 0 && g_prof_ctx) name = JS_AtomToCString(g_prof_ctx, (JSAtom) s.atom);
+        std::snprintf(buf, sizeof(buf), "%s", name ? name : "?");
+        std::fprintf(stderr, "[js-prof]   %5.1f%%  n=%-8llu %s\n",
+                     100.0 * (double) s.n / (double) g_prof_total,
+                     (unsigned long long) s.n, buf);
+        if(name) JS_FreeCString(g_prof_ctx, name);
+    }
+}
+
+static int diag_interrupt_handler(JSContext *ctx, void*)
+{
+    if(g_prof_on < 0)
+    {
+        const char *s = std::getenv("ZCAT_JS_PROF");
+        g_prof_on = (s && s[0] != '0') ? 1 : 0;
+    }
+    if(g_prof_on) js_prof_sample(ctx);
     if(!g_diag_on) return 0;
     return diag_monotonic_ms() > g_diag_deadline_ms ? 1 : 0;
 }
@@ -2193,7 +2270,8 @@ JSValue element_add_event_listener(JSContext* ctx, JSValueConst this_val, int ar
     if(!node || !g_engine) return JS_UNDEFINED;
     if(argc < 2 || !JS_IsFunction(ctx, argv[1]))
     {
-        std::fprintf(stderr, "[js] addEventListener 需要 (type, function)，参数被忽略\n");
+        if(g_diag_on)
+            std::fprintf(stderr, "[js] script timeout hook armed (WEBGLANCE_DIAG)\n");
         return JS_UNDEFINED;
     }
 
@@ -5260,6 +5338,30 @@ JSValue element_get_metric(JSContext* ctx, JSValueConst this_val, int, JSValueCo
 /* ---------------------------------------------------------------- console */
 /* 阶段23 第一片：DevTools 控制台的宿主环形缓冲。**所有** console.* 与未捕获异常都从这里过，
  * 主循环以后面 F12 面板的形式读它；stderr 保留原样，命令行调试不受影响。 */
+/* Console echo policy.  stderr may be a pipe drained by whoever started us, or
+ * a UART console on the device; either way a large write blocks the frame for
+ * seconds (measured: 54 bytes ~= 6ms, 60 KB ~= 8s).  The ring buffer and the
+ * log file already keep every message, so the tty echo is only a convenience:
+ * on by default when stderr is a terminal, off when it is redirected, and
+ * overridable with ZCAT_CONSOLE_STDERR=0/1. */
+static bool console_echo_enabled()
+{
+    static int cached = -1;
+    if(cached < 0)
+    {
+        const char *s = std::getenv("ZCAT_CONSOLE_STDERR");
+        if(s && s[0] == '0') cached = 0;
+        else if(s) cached = 1;
+        else
+#ifdef _WIN32
+            cached = _isatty(_fileno(stderr)) ? 1 : 0;
+#else
+            cached = isatty(fileno(stderr)) ? 1 : 0;
+#endif
+    }
+    return cached != 0;
+}
+
 static void console_push(js_engine* e, int level, const std::string& line)
 {
     if(!e) return;
@@ -5274,19 +5376,34 @@ static void console_push(js_engine* e, int level, const std::string& line)
 
 static JSValue console_emit(JSContext* ctx, int level, int argc, JSValueConst* argv)
 {
+    const bool t_on = std::getenv("ZCAT_JS_SLOWC") != nullptr;
+    const double t0 = t_on ? diag_monotonic_ms() : 0.0;
     std::string line = "[js]";
     for(int i = 0; i < argc; i++)
     {
         if(JS_IsObject(argv[i]))
-        {
-            std::string text = js_exception_text(ctx, argv[i]);
-            line += " " + text;
-        }
+            line += " " + js_exception_text(ctx, argv[i]);
         else
             line += " " + js_to_string(ctx, argv[i]);
     }
-    std::fprintf(stderr, "%s\n", line.c_str());
+    const double t1 = t_on ? diag_monotonic_ms() : 0.0;
+    if(!std::getenv("ZCAT_CONSOLE_QUIET") && console_echo_enabled())
+    {
+        /* A debug page can log a whole vertex buffer.  Never hand megabytes to
+         * the terminal: it is a blocking sink here and one such line can stall
+         * the frame for seconds, so keep only the head of the message. */
+        if(line.size() > 4096)
+            std::fprintf(stderr, "%.4090s\n[... %d bytes truncated]\n",
+                         line.c_str(), (int) (line.size() - 4090));
+        else
+            std::fprintf(stderr, "%s\n", line.c_str());
+    }
+    const double t2 = t_on ? diag_monotonic_ms() : 0.0;
     console_push(g_engine, level, line);
+    const double t3 = t_on ? diag_monotonic_ms() : 0.0;
+    if(t_on && t3 - t0 > 5.0)
+        std::fprintf(stderr, "[console-t] argc=%d len=%d fmt=%.1f echo=%.1f sink=%.1f\n",
+                     argc, (int) line.size(), t1 - t0, t2 - t1, t3 - t2);
     return JS_UNDEFINED;
 }
 
@@ -12510,9 +12627,55 @@ void webgl_api_stats_report(double js_ms)
     double total = 0.0;
     long long calls = 0;
     for(int i = 0; i < g_webgl_api_n; ++i) { total += g_webgl_ms[i]; calls += g_webgl_calls[i]; }
-    const double pct = js_ms > 0.0 ? total * 100.0 / js_ms : 0.0;
+    /* The counters are cumulative; js_ms is this frame only, so report the
+     * increment since the previous call or the percentage is nonsense. */
+    static double last_total = 0.0;
+    static long long last_calls = 0;
+    const double delta = total - last_total;
+    const long long dcalls = calls - last_calls;
+    last_total = total;
+    last_calls = calls;
+    {
+        char jbuf[128];
+        wg_jit_stats(jbuf, sizeof(jbuf));
+        std::fprintf(stderr, "[jit-stats] %s\n", jbuf);
+    }
+    /* The tables are cumulative; reprinting them every frame is noise, so show
+     * them on the first report and again only when ZCAT_JS_SPLIT=2. */
+    static bool first_report = true;
+    const char *split_env = std::getenv("ZCAT_JS_SPLIT");
+    const bool detail = first_report || (split_env && split_env[0] == '2');
+    first_report = false;
+    if(detail && g_prof_on > 0) js_prof_report();    if(detail && std::getenv("ZCAT_JS_SLOWC"))
+    {
+        const int n = wg_js_slowc_count();
+        if(n > 0)
+        {
+            int order[96];
+            for(int i = 0; i < n; ++i) order[i] = i;
+            for(int i = 0; i < n; ++i)
+                for(int j = i + 1; j < n; ++j)
+                {
+                    unsigned long long na = 0, nb = 0;
+                    double ma = 0.0, mb = 0.0;
+                    wg_js_slowc_name(order[i], &na, &ma);
+                    wg_js_slowc_name(order[j], &nb, &mb);
+                    if(mb > ma) { const int tmp = order[i]; order[i] = order[j]; order[j] = tmp; }
+                }
+            std::fprintf(stderr, "[js-slowc] distinct=%d\n", n);
+            for(int k = 0; k < n && k < 14; ++k)
+            {
+                unsigned long long calls = 0;
+                double ms = 0.0;
+                const char *name = wg_js_slowc_name(order[k], &calls, &ms);
+                std::fprintf(stderr, "[js-slowc]   %-28s calls=%-7llu ms=%.1f\n",
+                             name ? name : "?", calls, ms);
+            }
+        }
+        else std::fprintf(stderr, "[js-slowc] no data\n");
+    }
     std::fprintf(stderr, "[js-split] js=%.1fms api_calls=%lld api_ms=%.1fms api=%.1f%%\n",
-                 js_ms, calls, total, pct);
+                 js_ms, dcalls, delta, (js_ms > 0.0 ? delta * 100.0 / js_ms : 0.0));
     int idx[8];
     double best[8];
     for(int k = 0; k < 8; ++k) { idx[k] = -1; best[k] = -1.0; }
@@ -14805,9 +14968,9 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
     }
     /* 阶段24 诊断：WEBGLANCE_DIAG=1 时装上中断钩子，给"脚本挂死"兜一条看得见的出路。
      * 正常运行时 g_diag_on=false，钩子从不返回 1，与没有它等价。 */
-    if(getenv("WEBGLANCE_DIAG") != NULL)
+    if(getenv("WEBGLANCE_DIAG") != NULL || getenv("ZCAT_JS_PROF") != NULL)
     {
-        g_diag_on           = true;
+        g_diag_on           = getenv("WEBGLANCE_DIAG") != NULL;
         g_diag_deadline_ms  = diag_monotonic_ms() + 1e9; /* 没 arm 之前等于不限制 */
         JS_SetInterruptHandler(engine->rt, diag_interrupt_handler, nullptr);
         std::fprintf(stderr, "[js] 已启用脚本超时中断钩子（WEBGLANCE_DIAG）\n");

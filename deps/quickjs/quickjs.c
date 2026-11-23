@@ -17863,7 +17863,90 @@ static void close_lexical_var(JSContext *ctx, JSFunctionBytecode *b,
 #define JS_CALL_FLAG_COPY_ARGV   (1 << 1)
 #define JS_CALL_FLAG_GENERATOR   (1 << 2)
 
+/* --- WebGlance slow host call logger ------------------------------------
+ * A cold page's JS wall time is usually spent inside C entry points called by
+ * the script (texture upload, image decode, layout, string building).  This
+ * times every C function call and keeps a per-function total, so the report
+ * names the entry points that actually eat the seconds.  ZCAT_JS_SLOWC=1. */
+#define WG_SLOWC_SLOTS 96
+typedef struct {
+    const void *key;
+    double ms;
+    unsigned long long n;
+    char name[48];
+} WGSlowC;
+static WGSlowC g_wgslowc[WG_SLOWC_SLOTS];
+static int g_wgslowc_n = 0;
+static int g_wgslowc_on = -1;
+
+static double wg_slowc_now(void)
+{
+#ifdef _WIN32
+    return (double) GetTickCount64();
+#else
+    return (double) clock() * 1000.0 / (double) CLOCKS_PER_SEC;
+#endif
+}
+
+static void wg_slowc_record(JSContext *ctx, JSValueConst func_obj, double ms)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(func_obj);
+    int i;
+    for(i = 0; i < g_wgslowc_n; i++)
+        if(g_wgslowc[i].key == (const void *) p) break;
+    if(i == g_wgslowc_n) {
+        JSValue nm;
+        const char *s;
+        if(g_wgslowc_n >= WG_SLOWC_SLOTS) return;
+        g_wgslowc[i].key = (const void *) p;
+        g_wgslowc[i].ms = 0.0;
+        g_wgslowc[i].n = 0;
+        nm = JS_GetPropertyStr(ctx, func_obj, "name");
+        s = JS_ToCString(ctx, nm);
+        snprintf(g_wgslowc[i].name, sizeof(g_wgslowc[i].name), "%s", s ? s : "?");
+        if(s) JS_FreeCString(ctx, s);
+        JS_FreeValue(ctx, nm);
+        g_wgslowc_n++;
+    }
+    g_wgslowc[i].ms += ms;
+    g_wgslowc[i].n++;
+    if(ms >= 150.0)
+        fprintf(stderr, "[slowc-call] %s ms=%.1f total=%.1f\n",
+                g_wgslowc[i].name, ms, g_wgslowc[i].ms);
+}
+
+int wg_js_slowc_count(void) { return g_wgslowc_n; }
+const char *wg_js_slowc_name(int i, unsigned long long *n, double *ms)
+{
+    if(i < 0 || i >= g_wgslowc_n) return NULL;
+    if(n) *n = g_wgslowc[i].n;
+    if(ms) *ms = g_wgslowc[i].ms;
+    return g_wgslowc[i].name;
+}
+
+static JSValue js_call_c_function_raw(JSContext *ctx, JSValueConst func_obj,
+                                      JSValueConst this_obj,
+                                      int argc, JSValueConst *argv, int flags);
+
 static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
+                                  JSValueConst this_obj,
+                                  int argc, JSValueConst *argv, int flags)
+{
+    double t0;
+    JSValue rv;
+    if(g_wgslowc_on < 0) {
+        const char *ev = getenv("ZCAT_JS_SLOWC");
+        g_wgslowc_on = (ev && ev[0] != '0') ? 1 : 0;
+    }
+    if(!g_wgslowc_on)
+        return js_call_c_function_raw(ctx, func_obj, this_obj, argc, argv, flags);
+    t0 = wg_slowc_now();
+    rv = js_call_c_function_raw(ctx, func_obj, this_obj, argc, argv, flags);
+    wg_slowc_record(ctx, func_obj, wg_slowc_now() - t0);
+    return rv;
+}
+
+static JSValue js_call_c_function_raw(JSContext *ctx, JSValueConst func_obj,
                                   JSValueConst this_obj,
                                   int argc, JSValueConst *argv, int flags)
 {
@@ -65067,3 +65150,28 @@ uintptr_t js_std_cmd(int cmd, ...) {
 #undef malloc
 #undef free
 #undef realloc
+
+/* --- WebGlance sampling profiler support ----------------------------------
+ * The public API has no stack introspection, so the host gets just enough to
+ * attribute an interrupt sample to a JS function: walk current_stack_frame,
+ * skip C frames, and report the bytecode object pointer plus its name atom.
+ * A NULL out_key means the top JS frame was not a bytecode function. */
+int wg_js_prof_capture(JSRuntime *rt, void **out_key, int *out_atom)
+{
+    JSStackFrame *sf = rt->current_stack_frame;
+    while (sf) {
+        if (JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT) {
+            JSObject *p = JS_VALUE_GET_OBJ(sf->cur_func);
+            if (p->class_id == JS_CLASS_BYTECODE_FUNCTION) {
+                JSFunctionBytecode *b = p->u.func.function_bytecode;
+                *out_key = (void *)b;
+                *out_atom = (b->func_name == JS_ATOM_NULL) ? -1 : (int)b->func_name;
+                return 1;
+            }
+        }
+        sf = sf->prev_frame;
+    }
+    *out_key = NULL;
+    *out_atom = -1;
+    return 0;
+}
