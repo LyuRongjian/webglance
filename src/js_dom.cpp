@@ -17755,6 +17755,15 @@ static void install_web_api_shim(JSContext* ctx)
           configurable: true, enumerable: true,
           get: function () {
             var spec = wgReflectSpec(this, prop);
+            /* `img.width/height` 在没写属性时要给布局/固有尺寸，不是空字符串。
+             * 反射表按 HTML 规范给了它们 `n`，但原生 getter 已处理“游离图片取
+             * naturalWidth”的时序；属性缺失时回落到原生。 */
+            if (spec && (prop === 'width' || prop === 'height') &&
+                wgAsciiLower(String(this.tagName || '')) === 'img' &&
+                wgReflectGetAttr.call(this, prop) === null) {
+              var id = wgNativeReflectDesc[prop];
+              return (id && id.get) ? id.get.call(this) : undefined;
+            }
             if (!spec) {
               var nd = wgNativeReflectDesc[prop];
               return (nd && nd.get) ? nd.get.call(this) : undefined;

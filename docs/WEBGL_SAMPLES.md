@@ -45,7 +45,7 @@ Three.js（electroshock）在纹理路径里做 `instanceof HTMLImageElement` �
 与 `Image` 共用真实元素原型。补完后该错误消失，剩余问题是另一处
 `TypeError: not a function`，仍在 `requestAnimationFrame` 内。
 
-### 1.4 `Image` 的 `onload` 先于尺寸回填
+### 1.4 `img.width/height` 在属性缺失时回落到原生 getter
 
 `sprites` 的 atlas 用 `new Image()` 加载 `ship_fbmark.png`。最小页日志：
 
@@ -54,8 +54,12 @@ IMG:onload 0x0
 IMG:later complete=true w=0 nat=1024
 ```
 
-`onload` 时 `naturalWidth` 已是 1024，但 `width/height` 仍是 0。纹理上传若按
-`width/height` 取尺寸会得到 0×0，这是 `sprites` 黑屏的候选原因，尚未修。
+`onload` 时 `naturalWidth` 已是 1024，`width/height` 却是 0。原因不是解码时序，
+而是 `wgDefineReflectProps` 在 `HTMLElement.prototype` 上给 `width/height` 装了
+数值反射 getter，属性缺失时返回空字符串，盖掉了 `element_get_dimension` 里
+“游离图片取固有尺寸”的原生路径。修法：在反射 getter 里，`img` 且属性缺失时
+回落到 `Element.prototype` 的原生 `width/height` getter。最小页随之为
+`IMG:onload 1024x384 nat=1024`，`sprites` 从全黑变为 1,505,294 字节的粒子画面。
 
 ## 2. 19 个入口结果
 
@@ -70,19 +74,20 @@ IMG:later complete=true w=0 nat=1024
 | multiple-views | 262,106 | 通过：多视图彩色模型 |
 | caves | 1,262,483 | 通过：沙地洞穴、蓝色能量线 |
 | city | 955,887 | 通过：夜间城市楼群与窗光 |
-| fishtank | 1,002,415 | 部分：鱼缸/沙底可见，背景反射有纵向拉伸伪影 |
+| fishtank | 1,002,592 | 部分：鱼缸/沙底可见，背景反射有纵向拉伸伪影 |
 | dynamic-cubemap | 752,039 | 通过：室内反射球 |
 | electricflower | 715,699 | 通过：粉紫花瓣与辉光 |
 | spacerocks | 1,129,449 | 通过：地球、星空与蓝色线框球（`gl.LINES` 路径） |
-| sprites | 22,034 | 未通过：黑屏，仅 UI/日志；`Image.onload` 时 `width/height=0` |
+| sprites | 1,505,294 | 通过：asteroid/爆炸/星星/飞船 atlas 粒子满屏（修复前黑屏） |
 | toon-shading | 156,691 | 通过：彩色卡通茶壶与调参面板 |
 | book | 24,145 | 部分：书页几何可见，封面/内容纹理未出 |
-| video | 82,804 | 部分：场景与播放按钮可见，视频纹理未播放 |
+| video | 41,349 | 部分：场景与播放按钮可见，视频纹理未播放 |
 | electroshock | 19,598 | 未通过：`HTMLImageElement` 已补，rAF 内仍有 `TypeError: not a function` |
 | halo | 19,598 | 未通过：黑屏；FBO + 双纹理过渡路径待查 |
 
-统计：13 个通过 + 1 个部分（`fishtank`，有反射伪影）+ 2 个部分（`book`/`video`）
-+ 3 个未通过，共 19 个。`spacerocks` 的蓝色线框球验证了新加入的 `GL_LINES` 光栅路径。
+统计：14 个通过 + 1 个部分（`fishtank`，有反射伪影）+ 2 个部分（`book`/`video`）
++ 2 个未通过（`electroshock`/`halo`），共 19 个。`spacerocks` 的蓝色线框球验证了
+新加入的 `GL_LINES` 光栅路径，`sprites` 验证了 `img` 纹理上传与点精灵路径。
 
 ## 3. 复跑单页
 
@@ -98,9 +103,6 @@ python -m http.server 8123 --directory build\_webgl_samples\WebGLSamples.github.
 
 ## 4. 未收口
 
-- `sprites`：初始化日志完整（属性 stride=13、fragment shader 加载），但画面全黑。
-  最小页已确认 `Image.onload` 时 `width/height=0`、`naturalWidth=1024`，先查纹理上传
-  取尺寸的路径，再查 `drawArrays(POINTS)` / 点精灵。
 - `electroshock`：`HTMLImageElement` 的 `ReferenceError` 已消除，但 rAF 回调持续抛
   `TypeError: not a function`，错误对象无可用 stack，需继续定位缺失 API。
 - `halo`：FBO 离屏渲染链路。`gl.drawElements` 前后清错后返回 0，但 FBO 内容不可见；
@@ -110,8 +112,9 @@ python -m http.server 8123 --directory build\_webgl_samples\WebGLSamples.github.
 
 ## 5. WPT 回归
 
-最终二进制 `564080CDFC11C440`（含 ownerDocument、`document.write` 队列、
-`HTMLImageElement`）跑满 143 文件 / 70,763 断言：
+最终二进制 `701084E0E93A67B5`（含 ownerDocument、`document.write` 队列、
+`HTMLImageElement`、`img.width/height` 回落）跑满 143 文件 / 70,763 断言，
+结果 `build\_suites\wpt_accept_v1_webgl_width.json`：
 
 | 指标 | 上一轮 `wpt_accept_v1_owner.json` | 本轮 `wpt_accept_v1_webgl_owner.json` |
 | --- | ---: | ---: |
@@ -123,4 +126,5 @@ python -m http.server 8123 --directory build\_webgl_samples\WebGLSamples.github.
 
 逐文件比较只有 `html/dom/idlharness.https.html` 变化：1,782/2,026 →
 1,783/2,025，即新增 `HTMLImageElement` 多通过 1 条接口断言，无任何回退。
+`img.width/height` 的回落与上一轮二进制逐文件完全一致（`DIFF_FILES=0`）。
 `--selftest-js` 在本轮二进制上全部通过。
