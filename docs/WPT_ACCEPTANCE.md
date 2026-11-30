@@ -162,6 +162,14 @@ G3 三项硬指标（M/F/S）均有明显裕量；下一步继续在 v1 上抬 M
     为依赖收口（17 submodule + 7 文件入库）后的单跑复核，143/70763、PASS 68636、FAIL 2127、M 90.59%、F127、
     `no_result=3`、`timeout=0`、`crash=0`；与 `final50f` 逐文件比较 **`DIFF_FILES=0`**，127 个全过文件集合一致。
     结果存 `build/_suites/wpt_accept_v1_deps_migration.json`，`scope_sha256` 仍为 `4818EF69…E674A`。
+12. 第三十一轮 `wpt_accept_v1_selector_reset`（binary `822DBFC6CF050622EF5C2C3D97433254F76405E7B20434B04E9D07E39D70D82E`）
+    为 `input.value` 反射回落修复与跨页选择器索引清理后的单跑复核，143/70763、PASS 68636、FAIL 2127、M 90.59%、F127、
+    `no_result=3`、`timeout=0`、`crash=0`；与 `wpt_accept_v1_deps_migration` 逐文件比较 **`DIFF_FILES=0`**，127 个全过文件集合一致。
+    `--selftest-js` 连续 8 次全过（修复前 JIT 页约 3/5 次失败，`#r` 停在 `r`；加打印/GDB 会改变栈与堆布局而偶然通过）。
+    结果存 `build/_suites/wpt_accept_v1_selector_reset.json`，`scope_sha256` 仍为 `4818EF69…E674A`。
+    根因与修复：选择器 JIT 的全局 `g_indexes`/`g_results` 以 Lexbor 根节点地址为键，页面销毁后未清理；新页面复用同一地址时
+    会命中旧页索引，`querySelector('li.x.y')` 偶发返回 null。现在 `js_engine_destroy` 调用 `wg_jit_selector_reset()`，在文档释放前
+    清空这两份账本；选择器编译代码缓存不持有文档指针，继续跨页复用。
 
 ## 8. 配套护栏（WPT 之外，防止"为过 WPT 把别处搞坏"）
 
