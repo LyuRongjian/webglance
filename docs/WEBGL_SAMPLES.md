@@ -81,6 +81,15 @@ location** 上，GL 报 `GL_INVALID_OPERATION`，uniform 保持全零，所有�
 9,429 条断言全过；`book` 的页面纹理也从 24,145 字节增加到 220,272 字节，
 右页 Google 搜索页正常出现。
 
+### 1.7 `uniform1fv` / `uniform1iv` 缺失
+
+`electroshock` 的附加文字材质有 `float[6]` uniform 数组，Three 对数组走
+`gl.uniform1fv`，而绑定表里只有 `uniform1f` / `uniform1i`，调用直接抛
+`TypeError: not a function`，rAF 每帧中断。修复：补 `uniform1fv` / `uniform1iv`
+的 JS 绑定与宿主 `glUniform1fv` / `glUniform1iv`；`getActiveUniform` 的 `size`
+也从硬编码 1 改为回传 GL 实际数组长度。修完后 `electroshock` 的 rAF
+`TypeError` 消失，但页面仍停在加载态黑屏，需继续查 worker/资源加载。
+
 ## 2. 19 个入口结果
 
 | 入口 | PNG 字节 | 结果 |
@@ -102,7 +111,7 @@ location** 上，GL 报 `GL_INVALID_OPERATION`，uniform 保持全零，所有�
 | toon-shading | 156,691 | 通过：彩色卡通茶壶与调参面板 |
 | book | 220,272 | 部分：右页已出现 Google 搜索页纹理（canvas 缓冲区修复后），左页与封面仍空 |
 | video | 81,791 | 部分：场景与播放按钮可见，视频纹理未播放 |
-| electroshock | 19,598 | 未通过：`HTMLImageElement` 已补，rAF 内仍有 `TypeError: not a function` |
+| electroshock | 25,241 | 未通过：rAF `TypeError: not a function` 已消除（补 `uniform1fv/1iv`），但仍停在加载态黑屏 |
 | halo | 551,479 | 通过：双环光晕（修复前黑屏；mat2 uniform + canvas 绘制缓冲区） |
 
 统计：15 个通过 + 1 个部分（`fishtank`，有反射伪影）+ 2 个部分（`book`/`video`）
@@ -124,19 +133,19 @@ python -m http.server 8123 --directory build\_webgl_samples\WebGLSamples.github.
 
 ## 4. 未收口
 
-- `electroshock`：`HTMLImageElement` 的 `ReferenceError` 已消除，但 rAF 回调持续抛
-  `TypeError: not a function`，错误对象无可用 stack，需继续定位缺失 API。
+- `electroshock`：rAF `TypeError` 已由 `uniform1fv/1iv` 修复，但仍停在加载态
+  黑屏，下一步查 worker 与资源加载链路。
 - `book` / `video`：纹理与 `<video>` 播放未接上。
 - `fishtank`：反射纹理纵向拉伸，查 cubemap / 纹理坐标。
 
 ## 5. WPT 回归
 
-最终二进制 `267EA813262B69CC`（含 ownerDocument、`document.write` 队列、
+最终二进制 `BF556672B196A0F7`（含 ownerDocument、`document.write` 队列、
 `HTMLImageElement`、`img.width/height` 回落、`uniformMatrix2/3`、canvas 反射
-setter）跑满 143 文件 / 70,763 断言，结果
-`build\_suites\wpt_accept_v1_webgl_final.json`：
+setter、`uniform1fv/1iv`）跑满 143 文件 / 70,763 断言，结果
+`build\_suites\wpt_accept_v1_webgl_final2.json`：
 
-| 指标 | 上一轮 `wpt_accept_v1_owner.json` | 本轮 `wpt_accept_v1_webgl_final.json` |
+| 指标 | 上一轮 `wpt_accept_v1_owner.json` | 本轮 `wpt_accept_v1_webgl_final2.json` |
 | --- | ---: | ---: |
 | PASS | 68,636 | 68,637 |
 | FAIL | 2,127 | 2,126 |
