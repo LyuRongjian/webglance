@@ -2435,8 +2435,7 @@ void webgl_vertex_attrib_pointer(webgl_ctx *gl, unsigned index, int size, unsign
 }
 
 void webgl_uniform_matrix4(webgl_ctx *gl, unsigned program, int location, int transpose, const float *v)
-{
-    (void) transpose;
+{    (void) transpose;
     program_obj *p = uniform_program(gl, program);
     size_t off = 0;
     if(!v || !uniform_offset(p, location, 16, &off)) return;
@@ -2458,6 +2457,24 @@ void webgl_uniform_matrix4(webgl_ctx *gl, unsigned program, int location, int tr
             std::memcpy(dst, v, 16 * sizeof(float));
         }
     }
+}
+
+void webgl_uniform_matrix3(webgl_ctx *gl, unsigned program, int location, int transpose, const float *v)
+{
+    (void) transpose;
+    program_obj *p = uniform_program(gl, program);
+    size_t off = 0;
+    if(!v || !uniform_offset(p, location, 9, &off)) return;
+    std::memcpy(p->uni.data + off, v, 9 * sizeof(float));
+}
+
+void webgl_uniform_matrix2(webgl_ctx *gl, unsigned program, int location, int transpose, const float *v)
+{
+    (void) transpose;
+    program_obj *p = uniform_program(gl, program);
+    size_t off = 0;
+    if(!v || !uniform_offset(p, location, 4, &off)) return;
+    std::memcpy(p->uni.data + off, v, 4 * sizeof(float));
 }
 
 void webgl_uniform4(webgl_ctx *gl, unsigned program, int location, const float *v)

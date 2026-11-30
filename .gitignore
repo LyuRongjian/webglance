@@ -24,6 +24,8 @@ CMakeFiles/
 # 杂项
 *.tmp
 Thumbs.db
+/_http_pid.txt
+/visual-out/
 
 # 调试构建（无 strip，约 500 MB）
 /build_dbg/

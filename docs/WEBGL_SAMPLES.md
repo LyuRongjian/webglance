@@ -61,6 +61,26 @@ IMG:later complete=true w=0 nat=1024
 回落到 `Element.prototype` 的原生 `width/height` getter。最小页随之为
 `IMG:onload 1024x384 nat=1024`，`sprites` 从全黑变为 1,505,294 字节的粒子画面。
 
+### 1.5 `uniformMatrix2fv` / `3fv` 被错误扩成 4×4
+
+`halo` 的 `view_transform` 是 `mat2`。JS 包装层把 4 个 float 补成 4×4 后仍调
+`webgl_uniform_matrix4`，宿主再用 `glUniformMatrix4fv` 写到一个 **mat2 uniform
+location** 上，GL 报 `GL_INVALID_OPERATION`，uniform 保持全零，所有顶点被压到
+原点，整页只剩黑屏。修复：宿主新增 `webgl_uniform_matrix2/3`，分别调用
+`glUniformMatrix2fv` / `glUniformMatrix3fv`；软件后端同步保存 4/9 个 float。
+`halo` 从 19,598 字节黑屏变为 551,479 字节的双环光晕画面。
+
+### 1.6 `canvas.width/height` 反射 setter 不重设绘制缓冲区
+
+`halo` 的 canvas 是 CSS 100% 尺寸，页面写 `canvas.width=800` 后
+`drawingBufferWidth` 仍是默认 300×150。原因是通用数值反射 setter 只写属性，
+盖掉了 `element_set_dimension` 里的 `canvas_resize`。修复：反射 setter 遇到
+`canvas` 的 `width/height` 时先按 `u:300:0:2147483647` 归一，再调原生 setter；
+原生 setter 负责重设绘制缓冲区，实际尺寸封顶 16384，避免 WPT 的 2^31 边界值
+直接分配整块内存。修复后 `drawingBufferWidth=800×600`，`reflection-embedded`
+9,429 条断言全过；`book` 的页面纹理也从 24,145 字节增加到 220,272 字节，
+右页 Google 搜索页正常出现。
+
 ## 2. 19 个入口结果
 
 | 入口 | PNG 字节 | 结果 |
@@ -68,7 +88,7 @@ IMG:later complete=true w=0 nat=1024
 | hello-webgl | 40,361 | 通过：黑底 RGB 渐变三角形 |
 | sv-clear | 19,730 | 通过：整屏品红 |
 | blob | 127,725 | 通过：多个 blob 与地面 |
-| field | 175,374 | 通过：草地、天空、UI 滑块（修复前 RangeError，空白） |
+| field | 176,354 | 通过：草地、天空、UI 滑块（修复前 RangeError，空白） |
 | imagesphere | 82,045 | 通过：球面图片墙与滑块（修复前整屏红） |
 | persistence | 211,369 | 通过：彩色立方体阵列与 settings 面板（修复前仅面板） |
 | multiple-views | 262,106 | 通过：多视图彩色模型 |
@@ -78,16 +98,17 @@ IMG:later complete=true w=0 nat=1024
 | dynamic-cubemap | 752,039 | 通过：室内反射球 |
 | electricflower | 715,699 | 通过：粉紫花瓣与辉光 |
 | spacerocks | 1,129,449 | 通过：地球、星空与蓝色线框球（`gl.LINES` 路径） |
-| sprites | 1,505,294 | 通过：asteroid/爆炸/星星/飞船 atlas 粒子满屏（修复前黑屏） |
+| sprites | 1,480,421 | 通过：asteroid/爆炸/星星/飞船 atlas 粒子满屏（修复前黑屏） |
 | toon-shading | 156,691 | 通过：彩色卡通茶壶与调参面板 |
-| book | 24,145 | 部分：书页几何可见，封面/内容纹理未出 |
-| video | 41,349 | 部分：场景与播放按钮可见，视频纹理未播放 |
+| book | 220,272 | 部分：右页已出现 Google 搜索页纹理（canvas 缓冲区修复后），左页与封面仍空 |
+| video | 81,791 | 部分：场景与播放按钮可见，视频纹理未播放 |
 | electroshock | 19,598 | 未通过：`HTMLImageElement` 已补，rAF 内仍有 `TypeError: not a function` |
-| halo | 19,598 | 未通过：黑屏；FBO + 双纹理过渡路径待查 |
+| halo | 551,479 | 通过：双环光晕（修复前黑屏；mat2 uniform + canvas 绘制缓冲区） |
 
-统计：14 个通过 + 1 个部分（`fishtank`，有反射伪影）+ 2 个部分（`book`/`video`）
-+ 2 个未通过（`electroshock`/`halo`），共 19 个。`spacerocks` 的蓝色线框球验证了
-新加入的 `GL_LINES` 光栅路径，`sprites` 验证了 `img` 纹理上传与点精灵路径。
+统计：15 个通过 + 1 个部分（`fishtank`，有反射伪影）+ 2 个部分（`book`/`video`）
++ 1 个未通过（`electroshock`），共 19 个。`spacerocks` 的蓝色线框球验证了
+新加入的 `GL_LINES` 光栅路径，`sprites` 验证了 `img` 纹理上传与点精灵路径，
+`halo` 验证了 `mat2` uniform 与 FBO 双纹理路径。
 
 ## 3. 复跑单页
 
@@ -105,18 +126,17 @@ python -m http.server 8123 --directory build\_webgl_samples\WebGLSamples.github.
 
 - `electroshock`：`HTMLImageElement` 的 `ReferenceError` 已消除，但 rAF 回调持续抛
   `TypeError: not a function`，错误对象无可用 stack，需继续定位缺失 API。
-- `halo`：FBO 离屏渲染链路。`gl.drawElements` 前后清错后返回 0，但 FBO 内容不可见；
-  双纹理 `TEXTURE1` / 过渡 shader 待查。
 - `book` / `video`：纹理与 `<video>` 播放未接上。
 - `fishtank`：反射纹理纵向拉伸，查 cubemap / 纹理坐标。
 
 ## 5. WPT 回归
 
-最终二进制 `701084E0E93A67B5`（含 ownerDocument、`document.write` 队列、
-`HTMLImageElement`、`img.width/height` 回落）跑满 143 文件 / 70,763 断言，
-结果 `build\_suites\wpt_accept_v1_webgl_width.json`：
+最终二进制 `267EA813262B69CC`（含 ownerDocument、`document.write` 队列、
+`HTMLImageElement`、`img.width/height` 回落、`uniformMatrix2/3`、canvas 反射
+setter）跑满 143 文件 / 70,763 断言，结果
+`build\_suites\wpt_accept_v1_webgl_final.json`：
 
-| 指标 | 上一轮 `wpt_accept_v1_owner.json` | 本轮 `wpt_accept_v1_webgl_owner.json` |
+| 指标 | 上一轮 `wpt_accept_v1_owner.json` | 本轮 `wpt_accept_v1_webgl_final.json` |
 | --- | ---: | ---: |
 | PASS | 68,636 | 68,637 |
 | FAIL | 2,127 | 2,126 |
@@ -124,7 +144,9 @@ python -m http.server 8123 --directory build\_webgl_samples\WebGLSamples.github.
 | 全过文件 | 127 | 127 |
 | `no_result` / `timeout` / `crash` | 3 / 0 / 0 | 3 / 0 / 0 |
 
-逐文件比较只有 `html/dom/idlharness.https.html` 变化：1,782/2,026 →
-1,783/2,025，即新增 `HTMLImageElement` 多通过 1 条接口断言，无任何回退。
-`img.width/height` 的回落与上一轮二进制逐文件完全一致（`DIFF_FILES=0`）。
-`--selftest-js` 在本轮二进制上全部通过。
+逐文件与最优基线 `wpt_accept_v1_webgl_width.json` 比较 `DIFF_FILES=0`：
+`html/dom/reflection-embedded.html` 从 9,423/6 恢复为 9,429/0，`idlharness`
+新增的 `HTMLImageElement` 1 条通过也保持。canvas 反射 setter 先按 WebIDL
+`ToUint32` 归一，再交给原生 setter 重设绘制缓冲区；实际缓冲区封顶 16384，
+所以 WPT 的 2^31 边界值不会触发真实分配，也不会超时。
+`--selftest-js` 在同一二进制上全部通过。

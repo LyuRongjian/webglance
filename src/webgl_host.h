@@ -100,6 +100,8 @@ void webgl_vertex_attrib_pointer(webgl_ctx *gl, unsigned index, int size, unsign
                                  int stride, size_t offset);
 
 void webgl_uniform_matrix4(webgl_ctx *gl, unsigned program, int location, int transpose, const float *v);
+void webgl_uniform_matrix3(webgl_ctx *gl, unsigned program, int location, int transpose, const float *v);
+void webgl_uniform_matrix2(webgl_ctx *gl, unsigned program, int location, int transpose, const float *v);
 void webgl_uniform4(webgl_ctx *gl, unsigned program, int location, const float *v);
 void webgl_uniform3(webgl_ctx *gl, unsigned program, int location, const float *v);
 void webgl_uniform2(webgl_ctx *gl, unsigned program, int location, const float *v);

@@ -1962,9 +1962,30 @@ JSValue element_set_dimension(JSContext* ctx, JSValueConst this_val, int argc, J
 
     std::string value = js_to_string(ctx, argv[0]);
     if(value.empty()) value = "0";
-    set_attr_string(element, magic == 0 ? "width" : "height", value.c_str());
+
+    /* 标签判断不依赖 canvas_entry：canvas.width 常在 getContext 之前就写，
+     * 此时 canvas_for() 还是 null。 */
+    size_t tag_len = 0;
+    const lxb_char_t* tag = lxb_dom_element_qualified_name(element, &tag_len);
+    bool is_canvas = tag && tag_len == 6 && (tag[0] == 'c' || tag[0] == 'C') &&
+                     (tag[1] == 'a' || tag[1] == 'A') && (tag[2] == 'n' || tag[2] == 'N') &&
+                     (tag[3] == 'v' || tag[3] == 'V') && (tag[4] == 'a' || tag[4] == 'A') &&
+                     (tag[5] == 's' || tag[5] == 'S');
 
     canvas_entry* canvas = canvas_for(node);
+    /* canvas.width/height 是 WebIDL unsigned long：-0 / 负数 / 超出 32 位的值
+     * 要先按 ToUint32 归一，再写属性。否则反射测试会读到原始字符串。 */
+    if(is_canvas)
+    {
+        double d = 0.0;
+        JS_ToFloat64(ctx, &d, argv[0]);
+        if(!std::isfinite(d)) d = 0.0;
+        double m = std::fmod(std::trunc(d), 4294967296.0);
+        if(m < 0.0) m += 4294967296.0;
+        value = std::to_string((unsigned long long) m);
+    }
+    set_attr_string(element, magic == 0 ? "width" : "height", value.c_str());
+
     if(canvas)
     {
         char* end = nullptr;
@@ -1975,6 +1996,10 @@ JSValue element_set_dimension(JSContext* ctx, JSValueConst this_val, int argc, J
             int h = magic == 1 ? (int) v : canvas_height(canvas);
             if(w < 1) w = 1;
             if(h < 1) h = 1;
+            /* 反射测试会把 width 设到 2^31 边界；真按这个尺寸分配会直接卡死。
+             * 属性值仍保留 WebIDL 归一后的数字，只把实际绘制缓冲区封顶。 */
+            if(w > 16384) w = 16384;
+            if(h > 16384) h = 16384;
             canvas_resize(canvas, w, h);
             auto wit = g_engine->webgl_ctxs.find(node);
             if(wit != g_engine->webgl_ctxs.end())
@@ -7864,9 +7889,8 @@ static JSValue js_webgl_uniform_matrix2(JSContext* ctx, JSValueConst this_val, i
     if(!gl || argc < 3 || JS_IsNull(argv[0])) return JS_UNDEFINED;
     std::vector<float> v;
     if(!js_webgl_floats(ctx, argv[2], &v) || v.size() < 4) return JS_UNDEFINED;
-    float m[16] = {v[0],v[1],0,0, v[2],v[3],0,0, 0,0,1,0, 0,0,0,1};
-    webgl_uniform_matrix4(gl, 0, js_webgl_arg_int(ctx, argc, argv, 0),
-                          js_webgl_arg_int(ctx, argc, argv, 1), m);
+    webgl_uniform_matrix2(gl, 0, js_webgl_arg_int(ctx, argc, argv, 0),
+                          js_webgl_arg_int(ctx, argc, argv, 1), v.data());
     return JS_UNDEFINED;
 }
 
@@ -7876,9 +7900,8 @@ static JSValue js_webgl_uniform_matrix3(JSContext* ctx, JSValueConst this_val, i
     if(!gl || argc < 3 || JS_IsNull(argv[0])) return JS_UNDEFINED;
     std::vector<float> v;
     if(!js_webgl_floats(ctx, argv[2], &v) || v.size() < 9) return JS_UNDEFINED;
-    float m[16] = {v[0],v[1],v[2],0, v[3],v[4],v[5],0, v[6],v[7],v[8],0, 0,0,0,1};
-    webgl_uniform_matrix4(gl, 0, js_webgl_arg_int(ctx, argc, argv, 0),
-                          js_webgl_arg_int(ctx, argc, argv, 1), m);
+    webgl_uniform_matrix3(gl, 0, js_webgl_arg_int(ctx, argc, argv, 0),
+                          js_webgl_arg_int(ctx, argc, argv, 1), v.data());
     return JS_UNDEFINED;
 }
 
@@ -17893,6 +17916,24 @@ static void install_web_api_shim(JSContext* ctx)
           },
           set: function (v) {
             var spec = wgReflectSpec(this, prop);
+            /* canvas.width/height 不只是反射属性：写入要同步重设绘制缓冲区。
+             * 反射 setter 只写属性会让 canvas 保持默认 300×150，WebGL 视口
+             * 和 FBO 全按旧尺寸走。 */
+            if ((prop === 'width' || prop === 'height') &&
+                wgAsciiLower(String(this.tagName || '')) === 'canvas') {
+              var cd = wgNativeReflectDesc[prop];
+              if (cd && cd.set) {
+                /* 反射值先按 CANVAS 的 `u:300:0:2147483647` 归一，再交给
+                 * 原生 setter；原生 setter 负责重设绘制缓冲区，但不能再把
+                 * 原始字符串写回属性（会破坏 setAttribute 语义）。 */
+                var cs = String(spec || '').slice(2).split(':');
+                var cv = Number(v);
+                if (!isFinite(cv) || cv > 2147483647 || cv < -2147483648) cv = Number(cs[0]);
+                if (cv === 0) cv = 0;
+                cd.set.call(this, cv);
+                return;
+              }
+            }
             if (!spec) {
               var nd = wgNativeReflectDesc[prop];
               if (nd && nd.set) nd.set.call(this, v);

@@ -948,6 +948,24 @@ void webgl_uniform_matrix4(webgl_ctx *gl, unsigned program, int location, int tr
     glUniformMatrix4fv(location, 1, transpose ? GL_TRUE : GL_FALSE, v);
 }
 
+/* mat2/mat3 必须用对应的 glUniformMatrix2fv/3fv。把它们扩成 4×4 再调
+ * glUniformMatrix4fv 会作用在 mat2/mat3 的 location 上，GL 直接给
+ * INVALID_OPERATION，uniform 保持全零（halo 的 view_transform 就是这样
+ * 把顶点全压到原点，整页只剩黑屏）。 */
+void webgl_uniform_matrix3(webgl_ctx *gl, unsigned program, int location, int transpose, const float *v)
+{
+    if(!gl || location < 0 || !v) return;
+    bind_program(gl, program);
+    glUniformMatrix3fv(location, 1, transpose ? GL_TRUE : GL_FALSE, v);
+}
+
+void webgl_uniform_matrix2(webgl_ctx *gl, unsigned program, int location, int transpose, const float *v)
+{
+    if(!gl || location < 0 || !v) return;
+    bind_program(gl, program);
+    glUniformMatrix2fv(location, 1, transpose ? GL_TRUE : GL_FALSE, v);
+}
+
 void webgl_uniform4(webgl_ctx *gl, unsigned program, int location, const float *v)
 {
     if(!gl || location < 0 || !v) return;
