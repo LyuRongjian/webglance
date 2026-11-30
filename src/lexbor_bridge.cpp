@@ -50,7 +50,8 @@ namespace mini_ele
 static void collect_text(lxb_dom_node_t* node, std::string& out)
 {
     if(!node) return;
-    if(node->type == LXB_DOM_NODE_TYPE_TEXT || node->type == LXB_DOM_NODE_TYPE_CDATA_SECTION)
+    if(node->type == LXB_DOM_NODE_TYPE_TEXT || node->type == LXB_DOM_NODE_TYPE_CDATA_SECTION ||
+       node->type == LXB_DOM_NODE_TYPE_COMMENT)
     {
         lxb_dom_character_data_t* d = lxb_dom_interface_character_data(node);
         if(d && d->data.data && d->data.length) out.append(reinterpret_cast<const char*>(d->data.data), d->data.length);

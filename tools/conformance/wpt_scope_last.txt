@@ -1,0 +1,3 @@
+html/dom/reflection-text.html
+html/dom/reflection-obsolete.html
+html/dom/reflection-embedded.html

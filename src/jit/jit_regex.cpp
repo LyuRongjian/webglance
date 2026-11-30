@@ -47,6 +47,19 @@ const char kDigitClass[] = "[0-9]";
 const char kWordClass[] = "[A-Za-z0-9_]";
 const char kSpaceClass[] = "[ \t\r\n\f\v]";
 
+struct alt_branch
+{
+    std::string pattern;       /* 改写后的分支，已去掉首 ^、尾 $ */
+    std::string prefix;        /* 该分支 >=2 字节字面量起点 */
+    uint64_t mask[4] = {0, 0, 0, 0};
+    bool has_mask = false;
+    bool begin_only = false;   /* 分支以 ^ 开头：只能在输入绝对起点命中 */
+    bool end_anchor = false;   /* 分支以 $ 结尾：用 MATCH_END 强制到末尾 */
+    bool empty_match = false;
+    regex_machine *machine = nullptr;
+    regex_match *match = nullptr;
+};
+
 struct regex_entry
 {
     const uint8_t *bc = nullptr;
@@ -62,10 +75,14 @@ struct regex_entry
     bool jit_compatible = false;
     bool has_begin_anchor = false;
     bool has_end_anchor = false;
+    bool has_alt = false;
+    bool alt_safe = false;
+    bool anchor_only = false;  /* 去掉首尾锚点后 pattern 为空：/^/、/$/、/^$/ */
     bool space_sensitive = false;
     bool machine_failed = false;
     regex_machine *machine = nullptr;
     regex_match *match = nullptr;
+    std::vector<alt_branch> branches; /* has_alt && !alt_safe 时逐分支编译 */
 };
 
 std::mutex g_mu;
@@ -353,6 +370,7 @@ struct build_info
     bool has_begin = false;
     bool has_end = false;
     bool has_alt = false;
+    bool alt_safe = false;
     bool space_sensitive = false;
 };
 
@@ -595,6 +613,49 @@ std::vector<std::string> split_top_level_alts(const std::string &p)
     return alts;
 }
 
+bool starts_with_caret(const std::string &s)
+{
+    return !s.empty() && s[0] == '^';
+}
+
+bool ends_with_unescaped_dollar(const std::string &s)
+{
+    if(s.empty() || s.back() != '$') return false;
+    size_t bs = 0;
+    for(size_t i = s.size() - 1; i > 0 && s[i - 1] == '\\'; --i) ++bs;
+    return (bs % 2) == 0;
+}
+
+/* 顶层分支全是纯字面量、且长度非递增时，regexJIT 的“最长优先”与 JS 的
+   “最左分支优先”结果一致（Octane 的 qqqq|qqq|qq|q 就是这种形状）。
+   其余分支形状（class/量词/分组/i flag）一律不让 JIT 接手。 */
+bool literal_alts_descending(const std::string &p)
+{
+    std::vector<std::string> alts = split_top_level_alts(p);
+    if(alts.size() < 2) return false;
+    size_t prev = (size_t) -1;
+    for(const std::string &b : alts)
+    {
+        if(b.empty()) return false;
+        size_t n = 0;
+        for(size_t i = 0; i < b.size(); ++i)
+        {
+            unsigned char c = (unsigned char) b[i];
+            if(c == '\\')
+            {
+                if(i + 1 >= b.size() || !escaped_literal((unsigned char) b[i + 1])) return false;
+                ++i;
+                ++n;
+            }
+            else if(is_literal_meta(c)) return false;
+            else ++n;
+        }
+        if(n > prev) return false;
+        prev = n;
+    }
+    return true;
+}
+
 void mask_set(uint64_t mask[4], unsigned char c)
 {
     mask[c >> 6] |= (uint64_t) 1 << (c & 63);
@@ -811,10 +872,51 @@ void collect_start_filter(const std::string &p, start_filter &f)
 }
 
 
+/* 把一个顶层分支整理成可独立编译的 pattern：剥掉首 ^ / 尾 $，记下锚点语义，
+   并预计算该分支的起点过滤（>=2 字节字面量前缀，或首字节集合）。 */
+void prepare_branch(alt_branch &b, const std::string &src)
+{
+    std::string p = src;
+    if(starts_with_caret(p))
+    {
+        b.begin_only = true;
+        p.erase(0, 1);
+    }
+    if(ends_with_unescaped_dollar(p))
+    {
+        b.end_anchor = true;
+        p.pop_back();
+    }
+    b.empty_match = p.empty();
+    b.pattern = std::move(p);
+    if(b.empty_match) return;
+
+    start_filter f;
+    collect_start_filter(b.pattern, f);
+    if(!f.single.empty()) b.prefix = std::move(f.single);
+    else if(!f.alts.empty())
+    {
+        /* 分支内部不应再有顶层 |（split 已切开）；保守起见只取首字节集合。 */
+        std::string lit = f.alts.front();
+        b.prefix = std::move(lit);
+    }
+    else if(f.has_mask)
+    {
+        for(int k = 0; k < 4; ++k) b.mask[k] = f.mask[k];
+        b.has_mask = true;
+    }
+}
+
 void free_entry(regex_entry &e)
 {
     if(e.match) { regex_free_match(e.match); e.match = nullptr; }
     if(e.machine) { regex_free_machine(e.machine); e.machine = nullptr; }
+    for(alt_branch &b : e.branches)
+    {
+        if(b.match) { regex_free_match(b.match); b.match = nullptr; }
+        if(b.machine) { regex_free_machine(b.machine); b.machine = nullptr; }
+    }
+    e.branches.clear();
 }
 
 void clear_all_locked()
@@ -847,7 +949,16 @@ void note_compile_locked(const uint8_t *bc, size_t total_len, const std::string 
         e->pattern = std::move(info.pattern);
         e->has_begin_anchor = info.has_begin;
         e->has_end_anchor = info.has_end;
+        e->has_alt = info.has_alt;
+        e->alt_safe = info.has_alt && !(flags & LRE_FLAG_IGNORECASE) &&
+                      literal_alts_descending(pattern);
         e->space_sensitive = info.space_sensitive;
+        {
+            std::string body = e->pattern;
+            if(info.has_begin && !body.empty() && body[0] == '^') body.erase(0, 1);
+            if(info.has_end && !body.empty() && body.back() == '$') body.pop_back();
+            e->anchor_only = body.empty();
+        }
         if(!info.has_alt)
         {
             start_filter filter;
@@ -888,30 +999,67 @@ regex_entry *find_current_locked(const uint8_t *bc)
     return e;
 }
 
-bool ensure_machine(regex_entry &e)
+bool compile_one(regex_machine **machine, regex_match **match, const std::string &p,
+                 int flags)
 {
-    if(e.machine) return true;
-    if(e.machine_failed) return false;
-
     int error = 0;
-    e.machine = regex_compile(e.pattern.c_str(), (int) e.pattern.size(),
-                              (e.flags & LRE_FLAG_STICKY) ? REGEX_MATCH_BEGIN : 0,
-                              &error);
-    if(!e.machine || error != REGEX_NO_ERROR)
+    *machine = regex_compile(p.c_str(), (int) p.size(), flags, &error);
+    if(!*machine || error != REGEX_NO_ERROR)
     {
-        if(e.machine) { regex_free_machine(e.machine); e.machine = nullptr; }
-        e.machine_failed = true;
+        if(*machine) { regex_free_machine(*machine); *machine = nullptr; }
         return false;
     }
-    e.match = regex_begin_match(e.machine);
-    if(!e.match)
+    *match = regex_begin_match(*machine);
+    if(!*match)
     {
-        regex_free_machine(e.machine);
-        e.machine = nullptr;
-        e.machine_failed = true;
+        regex_free_machine(*machine);
+        *machine = nullptr;
         return false;
     }
     wg_jit_note_compile(WG_JIT_REGEX);
+    return true;
+}
+
+bool ensure_machine(regex_entry &e)
+{
+    if(e.machine_failed) return false;
+    if(e.has_alt && !e.alt_safe)
+    {
+        if(!e.branches.empty()) return true;
+        std::vector<std::string> alts = split_top_level_alts(e.pattern);
+        e.branches.reserve(alts.size());
+        for(const std::string &src : alts)
+        {
+            e.branches.emplace_back();
+            alt_branch &b = e.branches.back();
+            prepare_branch(b, src);
+            if(b.empty_match) continue;
+            int flags = REGEX_MATCH_BEGIN;
+            if(b.end_anchor) flags |= REGEX_MATCH_END;
+            if(!compile_one(&b.machine, &b.match, b.pattern, flags))
+            {
+                free_entry(e);
+                e.machine_failed = true;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if(e.machine) return true;
+    /* regexJIT 在 pattern 里同时出现 ^ 与 $ 时会丢掉末尾约束（/^a$/ 能在 "ab" 上命中）。
+       锚点一律不写进 pattern，只由编译标志表达，命中后再校验终点。 */
+    std::string p = e.pattern;
+    if(e.has_begin_anchor && !p.empty() && p[0] == '^') p.erase(0, 1);
+    if(e.has_end_anchor && !p.empty() && p.back() == '$') p.pop_back();
+    int flags = 0;
+    if(e.has_begin_anchor || (e.flags & LRE_FLAG_STICKY)) flags |= REGEX_MATCH_BEGIN;
+    if(e.has_end_anchor) flags |= REGEX_MATCH_END;
+    if(!compile_one(&e.machine, &e.match, p, flags))
+    {
+        e.machine_failed = true;
+        return false;
+    }
     return true;
 }
 
@@ -1006,6 +1154,87 @@ const uint8_t *find_any_prefix(const uint8_t *start, const uint8_t *end,
     return nullptr;
 }
 
+/* 顶层分支的左优先执行：先找“最早可能有分支命中”的起点，再在该点按
+   分支书写顺序逐个试。JS 正是这个语义，regexJIT 的“最长优先”不再参与。 */
+int exec_branches(regex_entry &e, uint8_t **capture, const uint8_t *cbuf, int cindex,
+                  int clen)
+{
+    const uint8_t *end = cbuf + clen;
+    const uint8_t *pos = cbuf + cindex;
+    bool sticky = (e.flags & LRE_FLAG_STICKY) != 0;
+
+    while(pos <= end)
+    {
+        const uint8_t *best = nullptr;
+        for(const alt_branch &b : e.branches)
+        {
+            if(b.empty_match)
+            {
+                if(b.begin_only && cindex != 0) continue;
+                const uint8_t *cand = b.end_anchor ? end : pos;
+                if(cand < pos) continue;
+                if(!best || cand < best) best = cand;
+                continue;
+            }
+            if(b.begin_only)
+            {
+                if(cindex == 0 && pos == cbuf) best = pos;
+                continue;
+            }
+            const uint8_t *cand = nullptr;
+            if(!b.prefix.empty()) cand = find_prefix_bmh(pos, end, b.prefix);
+            else if(b.has_mask) cand = find_mask(pos, end, b.mask);
+            else cand = pos;
+            if(cand && (!best || cand < best)) best = cand;
+        }
+        if(!best) return no_match(capture);
+
+        for(alt_branch &b : e.branches)
+        {
+            if(b.begin_only && best != cbuf) continue;
+            if(b.empty_match)
+            {
+                if(b.begin_only && best != cbuf) continue;
+                if(b.end_anchor && best != end) continue;
+                if(capture)
+                {
+                    capture[0] = (uint8_t *) best;
+                    capture[1] = (uint8_t *) best;
+                }
+                wg_jit_note_hit(WG_JIT_REGEX);
+                return 1;
+            }
+            if(!b.prefix.empty())
+            {
+                if((size_t) (end - best) < b.prefix.size() ||
+                   std::memcmp(best, b.prefix.data(), b.prefix.size()) != 0)
+                    continue;
+            }
+            else if(b.has_mask && (best >= end || !mask_test(b.mask, *best)))
+                continue;
+
+            regex_reset_match(b.match);
+            regex_continue_match(b.match, (const regex_char_t *) best, (int) (end - best));
+            int result_end = -1;
+            int id = 0;
+            int begin = regex_get_result(b.match, &result_end, &id);
+            if(begin == 0 && (!b.end_anchor || best + result_end == end))
+            {
+                wg_jit_note_hit(WG_JIT_REGEX);
+                if(capture)
+                {
+                    capture[0] = (uint8_t *) best;
+                    capture[1] = (uint8_t *) best + result_end;
+                }
+                return 1;
+            }
+        }
+        if(sticky) return no_match(capture);
+        pos = best + 1;
+    }
+    return no_match(capture);
+}
+
 } // namespace
 
 extern "C" uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
@@ -1050,21 +1279,43 @@ extern "C" int lre_exec(uint8_t **capture,
         return fallback_exec(capture, bc_buf, cbuf, cindex, clen, cbuf_type, opaque);
     }
 
+    /* JS 的 $ 允许命中末尾换行符之前；MATCH_END 只认绝对末尾，这种输入回退。 */
+    if(e->has_end_anchor && clen > cindex &&
+       (cbuf[clen - 1] == '\n' || cbuf[clen - 1] == '\r'))
+    {
+        wg_jit_note_fallback(WG_JIT_REGEX);
+        return fallback_exec(capture, bc_buf, cbuf, cindex, clen, cbuf_type, opaque);
+    }
+    /* 顶层 | 由逐分支 machine 模拟 JS 的左优先语义。 */
+    if(e->has_alt && !e->alt_safe)
+    {
+        if(!ensure_machine(*e))
+        {
+            wg_jit_note_fallback(WG_JIT_REGEX);
+            return fallback_exec(capture, bc_buf, cbuf, cindex, clen, cbuf_type, opaque);
+        }
+        return exec_branches(*e, capture, cbuf, cindex, clen);
+    }
+    /* 纯锚点 pattern（/^/、/$/、/^$/）：空 machine 的结果不可靠，直接按语义给空匹配。 */
+    if(e->anchor_only)
+    {
+        const uint8_t *target = e->has_end_anchor ? cbuf + clen : cbuf + cindex;
+        if(e->has_begin_anchor && target != cbuf) return no_match(capture);
+        if(target < cbuf + cindex) return no_match(capture);
+        if(e->has_begin_anchor && e->has_end_anchor && clen != 0) return no_match(capture);
+        wg_jit_note_hit(WG_JIT_REGEX);
+        if(capture)
+        {
+            capture[0] = (uint8_t *) target;
+            capture[1] = (uint8_t *) target;
+        }
+        return 1;
+    }
     /* ^ 在 QuickJS 里只认整个输入开头，子串起点不能冒充 ^ 的锚点。 */
     if(e->has_begin_anchor && cindex > 0)
     {
         wg_jit_note_fallback(WG_JIT_REGEX);
         return fallback_exec(capture, bc_buf, cbuf, cindex, clen, cbuf_type, opaque);
-    }
-    /* QuickJS 的 $ 还能匹配末尾换行之前；regexJIT 只认绝对末尾。 */
-    if(e->has_end_anchor && clen > cindex)
-    {
-        unsigned char last = cbuf[clen - 1];
-        if(last == '\n' || last == '\r')
-        {
-            wg_jit_note_fallback(WG_JIT_REGEX);
-            return fallback_exec(capture, bc_buf, cbuf, cindex, clen, cbuf_type, opaque);
-        }
     }
     /* \s 在 JS 里还包括 U+00A0；regexJIT 的 8-bit class 对高位字节按有符号处理，
        这里直接用 NBSP 探测回退，保证语义。 */
@@ -1126,6 +1377,8 @@ extern "C" int lre_exec(uint8_t **capture,
     int begin = regex_get_result(e->match, &result_end, &id);
     (void) id;
     if(begin < 0) return no_match(capture);
+    /* 防御：MATCH_END 之外再核一次终点，regexJIT 对 ^...$ 组合并不可靠。 */
+    if(e->has_end_anchor && start + result_end != end) return no_match(capture);
 
     wg_jit_note_hit(WG_JIT_REGEX);
     if(capture)

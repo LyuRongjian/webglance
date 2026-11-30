@@ -1,0 +1,5 @@
+html/dom/reflection-forms.html
+html/dom/reflection-forms-weekmonth.html
+dom/nodes/Document-characterSet-normalization-1.html
+dom/nodes/Document-URL.html
+dom/nodes/DocumentFragment-getElementById.html

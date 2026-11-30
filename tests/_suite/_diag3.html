@@ -1,0 +1,15 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+.v { --c: rgb(9,9,9); color: var(--c); }
+.r { width: 100px; aspect-ratio: 2 / 1; background:#c00; }
+.b { border-radius: 8px; background:#00c; width:60px; height:20px; }
+</style></head><body>
+<div class="v" id="v">x</div><div class="r" id="r"></div><div class="b" id="b"></div>
+<script>
+function L(k,v){ console.log('D3\t'+k+'\t'+v); }
+L('varColor', getComputedStyle(document.getElementById('v')).color);
+L('aspectH', document.getElementById('r').offsetHeight);
+L('radius', getComputedStyle(document.getElementById('b')).borderTopLeftRadius);
+L('radiusShorthand', getComputedStyle(document.getElementById('b')).borderRadius);
+try{ L('mq500', matchMedia('(max-width: 500px)').matches); }catch(e){ L('mqErr', e.message); }
+try{ L('mqMinW', matchMedia('(min-width: 100px)').matches); }catch(e){ L('mqErr2', e.message); }
+</script></body></html>

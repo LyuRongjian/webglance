@@ -1,0 +1,5 @@
+html/dom/reflection-sections.html
+html/dom/reflection-grouping.html
+html/dom/reflection-misc.html
+dom/nodes/Document-characterSet-normalization-1.html
+dom/nodes/Document-URL.html

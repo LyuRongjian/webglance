@@ -1,0 +1,3 @@
+html/dom/aria-element-reflection-labelledby.html
+html/dom/aria-attribute-reflection.html
+html/dom/aria-attribute-reflection.tentative.html

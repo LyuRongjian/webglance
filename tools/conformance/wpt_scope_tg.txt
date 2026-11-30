@@ -1,0 +1,2 @@
+html/dom/reflection-tabular.html
+html/dom/reflection-grouping.html

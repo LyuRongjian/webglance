@@ -7,7 +7,7 @@
  *   glsl_eval_probe <vs.glsl> <fs.glsl>
  *   glsl_eval_probe <dir>            // 跑目录下所有 p####_vs.glsl / p####_fs.glsl 配对
  *
- * 源码先过 glsl_es3_normalize 再交给解释器，和 zcat 里的接入方式一致。
+ * 源码先过 glsl_es3_normalize 再交给解释器，和软件画家后端里的接入方式一致。
  * attribute / uniform 布局由源码声明自动推导（location 按声明顺序，uniform
  * offset 按分量数紧排），只为了验证解析与求值，不代表宿主真实布局。
  */

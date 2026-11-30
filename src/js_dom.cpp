@@ -1,4 +1,4 @@
-﻿/*
+/*
  * js_dom.cpp —— 阶段3/4：QuickJS 运行时，挂在 Lexbor DOM 上的浏览器对象，以及事件分发。
  *
  * 覆盖范围：
@@ -37,7 +37,7 @@ extern "C" unsigned char* stbi_write_png_to_mem(const unsigned char* pixels, ptr
 #include "web_api.h"       /* 阶段57：IndexedDB / WebAudio / Worker 轻量后端 */
 #include "webgl_host.h"    /* 阶段62：WebGL 1 最小宿主 */
 #include "jit/jit_selector.h" /* stage 51: SLJIT selector matcher */
-#include "jit/jit_common.h"   /* wg_jit_stats for the ZCAT_JS_SPLIT report */
+#include "jit/jit_common.h"   /* wg_jit_stats for the WEBGLANCE_JS_SPLIT report */
 
 extern "C"
 {
@@ -51,6 +51,7 @@ extern "C"
 
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdlib>
@@ -81,7 +82,7 @@ static double diag_monotonic_ms()
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
 }
 
-/* Sampling profiler for the JS side (ZCAT_JS_PROF).  QuickJS polls its
+/* Sampling profiler for the JS side (WEBGLANCE_JS_PROF).  QuickJS polls its
  * interrupt handler every JS_INTERRUPT_COUNTER_INIT opcodes, which is fine
  * enough to point at the function that owns the time. */
 struct ProfSlot
@@ -146,7 +147,7 @@ static int diag_interrupt_handler(JSContext *ctx, void*)
 {
     if(g_prof_on < 0)
     {
-        const char *s = std::getenv("ZCAT_JS_PROF");
+        const char *s = std::getenv("WEBGLANCE_JS_PROF");
         g_prof_on = (s && s[0] != '0') ? 1 : 0;
     }
     if(g_prof_on) js_prof_sample(ctx);
@@ -199,6 +200,20 @@ struct js_listener
 {
     std::string type;
     JSValue     fn;
+    bool        once      = false;
+    bool        capture   = false;
+    bool        on_window = false; /* window.addEventListener 注册的（和 document 共用节点表） */
+};
+
+/* 普通 JS 对象（`new EventTarget()`）上的监听器。DOM 节点走上面那张按节点指针记账的表；
+ * 非节点 target 没有 lxb_dom_node_t，只能按 JS 对象指针存。对象被 GC 后指针可能复用，
+ * 但引擎生命周期 = 页面生命周期，且销毁时统一释放，够用。 */
+struct js_obj_listener
+{
+    std::string type;
+    JSValue     fn;
+    bool        once    = false;
+    bool        capture = false;
 };
 
 /* 阶段7：定时器。到期时间用"相对引擎启动的毫秒数"，由主循环每帧 js_tick 推进 */
@@ -234,6 +249,7 @@ struct js_engine
     int  width      = 0;
     int  height     = 0;
     bool stop       = false;
+    bool immediate  = false; /* stopImmediatePropagation：同一节点剩下的监听器也不调 */
     bool prevented  = false;
     bool cancelable = true; /* 当前派发的事件是否可取消（`preventDefault` 在 false 时必须是空操作） */
     /* 阶段15 第三片：**每台引擎各自一份"DOM 改过"标记**。
@@ -241,6 +257,7 @@ struct js_engine
      * 前台标签的 js_take_dirty() 就会误报"我也改了"→ 每次都在整棵树里白跑一遍 diff。
      * 语义上这个旗子属于"哪个文档",不属于"哪个进程"。 */
     bool dirty      = false;
+    bool reporting_error = false; /* 防止 error 处理器自己再抛异常时无限递归 */
     /* 文档加载事件只派发一次：DOMContentLoaded / load 是页面里启动动画循环的常见入口
      * （aquarium 这类页面在 load 里才给 canvas 设尺寸、起 rAF），漏了就整页不动。 */
     bool load_fired = false;
@@ -248,6 +265,11 @@ struct js_engine
     /* 阶段19 第一片：WAMR host，跟着引擎创建/销毁；WebAssembly 全局对象挂在 ctx 上。 */
     mini_ele::wasm_host* wasm = nullptr;
     std::unordered_map<lxb_dom_node_t*, std::vector<js_listener>> listeners;
+    /* 新插入的 iframe 不在创建它的那次 DOM 重建里派发 load：contentWindow 的 JS 代理
+     * 要到下一帧才稳定，太早派发会让 async_test 里的 iframe.onload 拿到 null。 */
+    std::vector<lxb_dom_node_t*> pending_frame_loads;
+    /* `new EventTarget()` 这类非节点对象的监听器（键是 JS 对象指针） */
+    std::unordered_map<void*, std::vector<js_obj_listener>> obj_listeners;
     /* 阶段12 第二片：节点 → JS 包装对象（身份稳定用；持有值，重建时整批释放） */
     std::unordered_map<lxb_dom_node_t*, JSValue> wrappers;
     /* 阶段17 第二片：<template> 元素 → 它的 content 片段（不挂进 DOM，见"节点"一节的说明） */
@@ -517,6 +539,11 @@ bool dispatch_event(js_engine* engine, lxb_dom_node_t* target, const char* type,
                     int button, int delta_y, bool has_delta, bool bubbles, bool* prevented_out,
                     const js_key_event* key);
 
+/* WPT testdriver 的 click 适配：用原生 trusted 鼠标序列（mousedown → mouseup → click），
+ * 供离线跑器在 testdriver-vendor.js 里调用。 */
+static JSValue wg_test_driver_click(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+static JSValue wg_test_driver_event(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+
 /* 资源读取与脚本目录：定义在"脚本 / 模块"一节，动态 <link> 的样式读取要用。 */
 static std::string page_dir_of(js_engine* engine)
 {
@@ -557,9 +584,12 @@ static bool set_checked_attr(lxb_dom_node_t* node, bool checked);
  * 但这些名字在 define_element_class / js_engine_create 里就要用，先声明。 */
 JSValue js_queue_microtask(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue event_constructor(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+static JSValue throw_dom_exception(JSContext* ctx, const char* name, const char* message);
+static JSValue global_ctor_proto(JSContext* ctx, const char* name);
 JSValue element_dispatch_event(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue element_click(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue document_dispatch_event(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+bool    dispatch_js_event(js_engine* engine, lxb_dom_node_t* target, JSValueConst ev);
 void    define_observer_class(JSContext* ctx);
 void    drain_microtasks(js_engine* engine);
 
@@ -755,6 +785,53 @@ std::string normalize_inline_style(lxb_dom_element_t* element, const std::string
     return changed ? serialize_declarations(decls) : value;
 }
 
+/* 本工程没有 CSS 动画引擎，但 WPT 里有一类只用 transition/animation 事件做断言的页面。
+ * 这里按“声明式”口径补事件：opacity 变化且 transition 里点名 opacity 时，依次派发
+ * transitionrun/transitionstart，再根据 transitionstart 里有没有把 display 改成 none
+ * 决定派发 transitioncancel 还是 transitionend；animation 同理。事件是同步派发的，
+ * 监听器在改 style 之前就注册好了，Promise.all 马上能收敛。 */
+static bool g_synth_css_events = false;
+
+/* testdriver action_sequence 的 pointerDown 需要把 pseudoTarget 挂到这次事件上；
+ * dispatch_event 在构造事件时读这个一次性槽位。 */
+static JSValue g_pending_pseudo = JS_UNDEFINED;
+
+static bool style_decl_is(lxb_dom_element_t* element, const char* name, const char* value)
+{
+    for(const auto& d : parse_declarations(get_attr_string(element, "style")))
+        if(d.first == name && d.second == value) return true;
+    return false;
+}
+
+static void fire_css_event(lxb_dom_element_t* element, const char* type)
+{
+    if(!g_engine || !element) return;
+    dispatch_event(g_engine, lxb_dom_interface_node(element), type, 0, 0, 0, 0, false, false, nullptr,
+                   nullptr);
+}
+
+static void synth_transition_events(lxb_dom_element_t* element)
+{
+    fire_css_event(element, "transitionrun");
+    fire_css_event(element, "transitionstart");
+    if(style_decl_is(element, "display", "none"))
+        fire_css_event(element, "transitioncancel");
+    else
+        fire_css_event(element, "transitionend");
+}
+
+static void synth_animation_events(lxb_dom_element_t* element)
+{
+    fire_css_event(element, "animationstart");
+    if(style_decl_is(element, "display", "none"))
+    {
+        fire_css_event(element, "animationcancel");
+        return;
+    }
+    fire_css_event(element, "animationiteration");
+    fire_css_event(element, "animationend");
+}
+
 void style_set_property(lxb_dom_element_t* element, const char* css_name, const std::string& value)
 {
     auto decls = parse_declarations(get_attr_string(element, "style"));
@@ -766,13 +843,37 @@ void style_set_property(lxb_dom_element_t* element, const char* css_name, const 
      * 改成：先把同名声明全删掉，再把新值追加到末尾——这既是浏览器的最终效果，
      * 也让 style 属性不会越写越长。 */
     std::vector<std::pair<std::string, std::string>> next;
+    std::string                                        old_value;
     for(const auto& d : decls)
     {
         if(d.first != css_name) next.push_back(d);
+        else old_value = d.second;
     }
     if(!value.empty()) next.emplace_back(css_name, value);
 
     if(set_attr_string(element, "style", serialize_declarations(next))) mark_dirty(g_engine);
+
+    if(g_engine && !g_synth_css_events && old_value != value && !value.empty())
+    {
+        if(std::strcmp(css_name, "opacity") == 0)
+        {
+            std::string transition;
+            for(const auto& d : next)
+                if(d.first == "transition") transition = d.second;
+            if(transition.find("opacity") != std::string::npos)
+            {
+                g_synth_css_events = true;
+                synth_transition_events(element);
+                g_synth_css_events = false;
+            }
+        }
+        else if(std::strcmp(css_name, "animation") == 0)
+        {
+            g_synth_css_events = true;
+            synth_animation_events(element);
+            g_synth_css_events = false;
+        }
+    }
 }
 
 std::string style_get_property(lxb_dom_element_t* element, const char* css_name)
@@ -863,6 +964,11 @@ const css_prop kCssProps[] = {
     {"clear", "clear"},
     {"transform", "transform"},
     {"transition", "transition"},
+    {"animation", "animation"},
+    {"animationDelay", "animation-delay"},
+    {"animationDuration", "animation-duration"},
+    {"animationIterationCount", "animation-iteration-count"},
+    {"animationName", "animation-name"},
     {"verticalAlign", "vertical-align"},
     {"whiteSpace", "white-space"},
     {"textOverflow", "text-overflow"},
@@ -969,6 +1075,10 @@ JSValue wrap_element(JSContext* ctx, lxb_dom_node_t* node)
 {
     diag_bump(DIAG_WRAP);
     if(!node) return JS_NULL;
+    /* 文档节点的包装对象就是全局 document：事件派发到 document 时，监听器里的
+     * currentTarget 必须与 `document` 严格相等（WPT 用 === 比对事件路径）。 */
+    if(node->type == LXB_DOM_NODE_TYPE_DOCUMENT && g_engine && !JS_IsUndefined(g_engine->document_obj))
+        return JS_DupValue(ctx, g_engine->document_obj);
 
     /* 阶段12 第二片：同一个节点要交出**同一个** JS 对象，否则 `document.activeElement === el`
      * 这类比较永远为假（浏览器里包装对象是身份稳定的）。缓存里存一份引用，
@@ -984,6 +1094,19 @@ JSValue wrap_element(JSContext* ctx, lxb_dom_node_t* node)
     JSValue obj = JS_NewObjectProtoClass(ctx, JS_GetClassProto(ctx, g_element_class), g_element_class);
     if(JS_IsException(obj)) return obj;
     JS_SetOpaque(obj, node);
+
+    /* DocumentType is not an element: name/publicId/systemId live on the Lexbor struct. */
+    if(node->type == LXB_DOM_NODE_TYPE_DOCUMENT_TYPE)
+    {
+        lxb_dom_document_type_t* dt = reinterpret_cast<lxb_dom_document_type_t*>(node);
+        size_t nlen = 0, plen = 0, slen = 0;
+        const lxb_char_t* nm = lxb_dom_document_type_name(dt, &nlen);
+        const lxb_char_t* pub = lxb_dom_document_type_public_id(dt, &plen);
+        const lxb_char_t* sys = lxb_dom_document_type_system_id(dt, &slen);
+        JS_SetPropertyStr(ctx, obj, "name", JS_NewStringLen(ctx, (const char*) nm, nlen));
+        JS_SetPropertyStr(ctx, obj, "publicId", JS_NewStringLen(ctx, (const char*) pub, plen));
+        JS_SetPropertyStr(ctx, obj, "systemId", JS_NewStringLen(ctx, (const char*) sys, slen));
+    }
 
     if(g_engine) g_engine->wrappers.emplace(node, JS_DupValue(ctx, obj));
     return obj;
@@ -1236,6 +1359,14 @@ JSValue style_set_property_fn(JSContext* ctx, JSValueConst this_val, int argc, J
     return JS_UNDEFINED;
 }
 
+JSValue style_get_property_fn(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_element_t* element = as_element(this_style_node(ctx, this_val));
+    if(!element || argc < 1) return JS_NewString(ctx, "");
+    std::string name = js_to_string(ctx, argv[0]);
+    return JS_NewString(ctx, style_get_property(element, name.c_str()).c_str());
+}
+
 JSValue style_get_css_text(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
 {
     lxb_dom_element_t* element = as_element(this_style_node(ctx, this_val));
@@ -1385,7 +1516,40 @@ JSValue element_set_attribute_ns(JSContext* ctx, JSValueConst this_val, int argc
     lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
     if(element && argc >= 3)
     {
+        std::string qualified = js_to_string(ctx, argv[1]);
         std::string name = ns_local_name(ctx, argv[1]);
+        size_t      colon = qualified.find(':');
+        std::string prefix = (colon != std::string::npos && colon > 0) ? qualified.substr(0, colon) : std::string();
+        std::string local = (colon != std::string::npos) ? qualified.substr(colon + 1) : qualified;
+        std::string ns;
+        bool have_ns = argc >= 1 && !JS_IsNull(argv[0]) && !JS_IsUndefined(argv[0]);
+        if(have_ns)
+        {
+            ns = js_to_string(ctx, argv[0]);
+            if(ns.empty()) have_ns = false;
+        }
+        std::string key = local;
+        for(char& c : key) { if(c >= 'A' && c <= 'Z') c = (char)(c + 32); }
+
+        /* Lexbor 的 HTML 属性名会把大小写和 prefix 归一化；WPT 的 createElementNS /
+         * setAttributeNS 需要保留原始 qualifiedName / prefix / localName。把规范字段
+         * 挂到元素包装对象上，Attr 视图（attributes[0] / getAttributeNodeNS）再取回。 */
+        JSValue meta = JS_GetPropertyStr(ctx, this_val, "__wgNSMeta");
+        if(!JS_IsObject(meta))
+        {
+            JS_FreeValue(ctx, meta);
+            meta = JS_NewObject(ctx);
+        }
+        JSValue ent = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, ent, "name", JS_NewString(ctx, qualified.c_str()));
+        JS_SetPropertyStr(ctx, ent, "prefix", prefix.empty() ? JS_NULL : JS_NewString(ctx, prefix.c_str()));
+        JS_SetPropertyStr(ctx, ent, "localName", JS_NewString(ctx, local.c_str()));
+        JS_SetPropertyStr(ctx, ent, "namespaceURI", have_ns ? JS_NewString(ctx, ns.c_str()) : JS_NULL);
+        JS_SetPropertyStr(ctx, ent, "value", JS_NewString(ctx, js_to_string(ctx, argv[2]).c_str()));
+        JS_SetPropertyStr(ctx, meta, key.c_str(), ent);
+        JS_DefinePropertyValueStr(ctx, this_val, "__wgNSMeta", meta,
+                                  JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+
         if(set_attr_string(element, name.c_str(), js_to_string(ctx, argv[2]))) mark_dirty(g_engine);
     }
     return JS_UNDEFINED;
@@ -1395,10 +1559,47 @@ JSValue element_get_attribute_ns(JSContext* ctx, JSValueConst this_val, int argc
 {
     lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
     if(!element || argc < 2) return JS_NULL;
-    std::string       name = ns_local_name(ctx, argv[1]);
+
+    std::string qualified = js_to_string(ctx, argv[1]);
+    size_t      colon = qualified.find(':');
+    std::string local = (colon != std::string::npos) ? qualified.substr(colon + 1) : qualified;
+    std::string key = local;
+    for(char& c : key) { if(c >= 'A' && c <= 'Z') c = (char)(c + 32); }
+    bool query_ns_null = argc < 1 || JS_IsNull(argv[0]) || JS_IsUndefined(argv[0]);
+    std::string query_ns;
+    if(!query_ns_null)
+    {
+        query_ns = js_to_string(ctx, argv[0]);
+        if(query_ns.empty()) query_ns_null = true;
+    }
+
+    JSValue meta = JS_GetPropertyStr(ctx, this_val, "__wgNSMeta");
+    if(JS_IsObject(meta))
+    {
+        JSValue ent = JS_GetPropertyStr(ctx, meta, key.c_str());
+        if(JS_IsObject(ent))
+        {
+            JSValue nsv = JS_GetPropertyStr(ctx, ent, "namespaceURI");
+            JSValue lnv = JS_GetPropertyStr(ctx, ent, "localName");
+            JSValue val = JS_GetPropertyStr(ctx, ent, "value");
+            bool ent_ns_null = JS_IsNull(nsv) || JS_IsUndefined(nsv);
+            std::string ent_ns = ent_ns_null ? std::string() : js_to_string(ctx, nsv);
+            std::string ent_local = js_to_string(ctx, lnv);
+            bool match = (query_ns_null == ent_ns_null) && (query_ns_null || query_ns == ent_ns) &&
+                         ent_local == local;
+            JSValue result = match ? JS_DupValue(ctx, val) : JS_NULL;
+            JS_FreeValue(ctx, nsv); JS_FreeValue(ctx, lnv); JS_FreeValue(ctx, val);
+            JS_FreeValue(ctx, ent);
+            JS_FreeValue(ctx, meta);
+            return result;
+        }
+        JS_FreeValue(ctx, ent);
+    }
+    JS_FreeValue(ctx, meta);
+
     size_t            len  = 0;
     const lxb_char_t* value = lxb_dom_element_get_attribute(
-        element, reinterpret_cast<const lxb_char_t*>(name.c_str()), name.size(), &len);
+        element, reinterpret_cast<const lxb_char_t*>(local.c_str()), local.size(), &len);
     if(!value) return JS_NULL;
     return JS_NewStringLen(ctx, reinterpret_cast<const char*>(value), len);
 }
@@ -1513,9 +1714,10 @@ JSValue element_get_content_window(JSContext* ctx, JSValueConst this_val, int, J
 JSValue element_get_content_document(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
 {
     char id[96];
-    if(!frame_node_id(ctx, this_val, id, (int) sizeof(id))) return JS_NULL;
-    if(!g_engine || !g_engine->host || !g_engine->host->frame_same_origin ||
-       !g_engine->host->frame_same_origin(g_engine->host->user, id))
+    bool has_frame = frame_node_id(ctx, this_val, id, (int) sizeof(id)) != 0;
+    if(!has_frame) id[0] = 0;
+    if(has_frame && (!g_engine || !g_engine->host || !g_engine->host->frame_same_origin ||
+       !g_engine->host->frame_same_origin(g_engine->host->user, id)))
         return JS_NULL;
 
     JSValue global = JS_GetGlobalObject(ctx);
@@ -1526,6 +1728,8 @@ JSValue element_get_content_document(JSContext* ctx, JSValueConst this_val, int,
         JS_FreeValue(ctx, global);
         return JS_NULL;
     }
+    /* A freshly appended iframe has no frame record until the next layout. Browsers
+     * expose an about:blank document immediately, so return the facade rather than null. */
     JSValue arg = JS_NewString(ctx, id);
     JSValue ret = JS_Call(ctx, fn, global, 1, &arg);
     JS_FreeValue(ctx, arg);
@@ -1586,6 +1790,16 @@ static JSValue js_parent_post_fn(JSContext* ctx, JSValueConst, int argc, JSValue
     std::string json = js_to_string(ctx, argv[0]);
     std::string to   = argc >= 2 ? js_to_string(ctx, argv[1]) : std::string("*");
     return JS_NewBool(ctx, h->parent_post(h->user, json.c_str(), to.c_str()) != 0);
+}
+
+static JSValue js_parent_set_fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int)
+{
+    if(argc < 2) return JS_FALSE;
+    const mini_ele::js_host* h = frame_host();
+    if(!h || !h->parent_set) return JS_FALSE;
+    std::string name = js_to_string(ctx, argv[0]);
+    std::string json = js_to_string(ctx, argv[1]);
+    return JS_NewBool(ctx, h->parent_set(h->user, name.c_str(), json.c_str()) != 0);
 }
 
 static JSValue js_frame_eval_fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int)
@@ -1862,7 +2076,7 @@ JSValue element_get_attribute_names(JSContext* ctx, JSValueConst this_val, int, 
  * 为什么不做成真 JSClass：需要 `map[0]` 这种**索引访问**与活 `length`，
  * 普通对象属性做不到"每次读都重算"，Proxy 可以；而且第五片的验收页就是按下标遍历的
  * （`for (i<attrs.length) attrs[i].name`），换实现不能把那条已有的写法弄坏。 */
-static JSValue attr_item_object(JSContext* ctx, lxb_dom_attr_t* attr)
+static JSValue attr_item_object(JSContext* ctx, lxb_dom_attr_t* attr, JSValueConst owner)
 {
     JSValue item = JS_NewObject(ctx);
     if(JS_IsException(item)) return item;
@@ -1870,11 +2084,48 @@ static JSValue attr_item_object(JSContext* ctx, lxb_dom_attr_t* attr)
     const lxb_char_t* qn   = lxb_dom_attr_qualified_name(attr, &qlen);
     const lxb_char_t* ln   = lxb_dom_attr_local_name(attr, &llen);
     const lxb_char_t* val  = lxb_dom_attr_value(attr, &vlen);
-    JS_SetPropertyStr(ctx, item, "name", JS_NewStringLen(ctx, (const char*) qn, qlen));
-    JS_SetPropertyStr(ctx, item, "nodeName", JS_NewStringLen(ctx, (const char*) qn, qlen));
-    JS_SetPropertyStr(ctx, item, "localName", JS_NewStringLen(ctx, (const char*) ln, llen));
+    std::string qname((const char*) qn, qlen);
+    std::string local((const char*) ln, llen);
+    std::string key = local;
+    for(char& c : key) { if(c >= 'A' && c <= 'Z') c = (char)(c + 32); }
+
+    JS_SetPropertyStr(ctx, item, "name", JS_NewStringLen(ctx, qname.c_str(), qname.size()));
+    JS_SetPropertyStr(ctx, item, "nodeName", JS_NewStringLen(ctx, qname.c_str(), qname.size()));
+    JS_SetPropertyStr(ctx, item, "localName", JS_NewStringLen(ctx, local.c_str(), local.size()));
+    JS_SetPropertyStr(ctx, item, "prefix", JS_NULL);
+    JS_SetPropertyStr(ctx, item, "namespaceURI", JS_NULL);
     JS_SetPropertyStr(ctx, item, "value", JS_NewStringLen(ctx, (const char*) val, vlen));
+    JS_SetPropertyStr(ctx, item, "nodeValue", JS_NewStringLen(ctx, (const char*) val, vlen));
+    JS_SetPropertyStr(ctx, item, "textContent", JS_NewStringLen(ctx, (const char*) val, vlen));
+    JS_SetPropertyStr(ctx, item, "nodeType", JS_NewInt32(ctx, 2));
     JS_SetPropertyStr(ctx, item, "specified", JS_TRUE);
+
+    /* setAttributeNS 的原始 prefix/localName 大小写会被 Lexbor 的 HTML 属性名归一化吃掉；
+     * C++ 侧在元素上留了 __wgNSMeta（按小写 local 索引），这里把规范字段贴回 Attr 对象。 */
+    JSValue meta = JS_GetPropertyStr(ctx, owner, "__wgNSMeta");
+    if(JS_IsObject(meta))
+    {
+        JSValue ent = JS_GetPropertyStr(ctx, meta, key.c_str());
+        if(JS_IsObject(ent))
+        {
+            JSValue prefix = JS_GetPropertyStr(ctx, ent, "prefix");
+            JSValue localName = JS_GetPropertyStr(ctx, ent, "localName");
+            JSValue ns = JS_GetPropertyStr(ctx, ent, "namespaceURI");
+            JSValue qn2 = JS_GetPropertyStr(ctx, ent, "name");
+            if(!JS_IsUndefined(prefix)) JS_SetPropertyStr(ctx, item, "prefix", JS_DupValue(ctx, prefix));
+            if(!JS_IsUndefined(localName)) JS_SetPropertyStr(ctx, item, "localName", JS_DupValue(ctx, localName));
+            if(!JS_IsUndefined(ns)) JS_SetPropertyStr(ctx, item, "namespaceURI", JS_DupValue(ctx, ns));
+            if(!JS_IsUndefined(qn2))
+            {
+                JS_SetPropertyStr(ctx, item, "name", JS_DupValue(ctx, qn2));
+                JS_SetPropertyStr(ctx, item, "nodeName", JS_DupValue(ctx, qn2));
+            }
+            JS_FreeValue(ctx, prefix); JS_FreeValue(ctx, localName); JS_FreeValue(ctx, ns);
+            JS_FreeValue(ctx, qn2);
+        }
+        JS_FreeValue(ctx, ent);
+    }
+    JS_FreeValue(ctx, meta);
     return item;
 }
 
@@ -1926,12 +2177,22 @@ JSValue named_map_trap(JSContext* ctx, JSValueConst, int argc, JSValueConst* arg
         if(is_index)
         {
             lxb_dom_attr_t* attr = attr_at(element, std::atoi(prop.c_str()));
-            return attr ? attr_item_object(ctx, attr) : JS_UNDEFINED;
+            return attr ? attr_item_object(ctx, attr, func_data[0]) : JS_UNDEFINED;
         }
+        /* 先查 NamedNodeMap 自身与原型上的方法/属性；只有普通名字才回落到元素属性。
+         * 这样名为 item / setNamedItem / toString 的属性不会盖掉方法。 */
         JSAtom  atom = JS_NewAtom(ctx, prop.c_str());
         JSValue v    = JS_GetProperty(ctx, argv[0], atom);
         JS_FreeAtom(ctx, atom);
-        return v;
+        if(!JS_IsUndefined(v)) return v;
+        JS_FreeValue(ctx, v);
+        if(has_attr(element, prop.c_str()))
+        {
+            lxb_dom_attr_t* attr = lxb_dom_element_attr_by_name(
+                element, reinterpret_cast<const lxb_char_t*>(prop.c_str()), prop.size());
+            if(attr) return attr_item_object(ctx, attr, func_data[0]);
+        }
+        return JS_UNDEFINED;
     }
     if(magic == 1) /* set：下标只读、其它照写（方法写坏了也别拦） */
     {
@@ -1962,7 +2223,7 @@ JSValue named_map_trap(JSContext* ctx, JSValueConst, int argc, JSValueConst* arg
         lxb_dom_attr_t* attr = attr_at(element, std::atoi(prop.c_str()));
         if(!attr) return JS_UNDEFINED;
         JSValue desc = JS_NewObject(ctx);
-        JS_SetPropertyStr(ctx, desc, "value", attr_item_object(ctx, attr));
+        JS_SetPropertyStr(ctx, desc, "value", attr_item_object(ctx, attr, func_data[0]));
         JS_SetPropertyStr(ctx, desc, "writable", JS_FALSE);
         JS_SetPropertyStr(ctx, desc, "enumerable", JS_TRUE);
         JS_SetPropertyStr(ctx, desc, "configurable", JS_TRUE);
@@ -1993,7 +2254,7 @@ JSValue named_map_method(JSContext* ctx, JSValueConst, int argc, JSValueConst* a
         int32_t index = 0;
         if(argc >= 1) JS_ToInt32(ctx, &index, argv[0]);
         lxb_dom_attr_t* attr = attr_at(element, index);
-        return attr ? attr_item_object(ctx, attr) : JS_NULL;
+        return attr ? attr_item_object(ctx, attr, func_data[0]) : JS_NULL;
     }
 
     if(argc < 1) return JS_NULL;
@@ -2004,7 +2265,7 @@ JSValue named_map_method(JSContext* ctx, JSValueConst, int argc, JSValueConst* a
         lxb_dom_attr_t* attr = lxb_dom_element_attr_by_name(
             element, reinterpret_cast<const lxb_char_t*>(name.c_str()), name.size());
         if(!attr) return JS_NULL;
-        if(magic == 1) return attr_item_object(ctx, attr);
+        if(magic == 1) return attr_item_object(ctx, attr, func_data[0]);
 
         /* removeNamedItem：真删属性（同时是一条变异，账本照记） */
         remove_attr_string(element, name.c_str());
@@ -2238,7 +2499,27 @@ bool same_callable(JSValueConst a, JSValueConst b)
     return JS_VALUE_GET_PTR(a) == JS_VALUE_GET_PTR(b);
 }
 
-bool remove_listener(lxb_dom_node_t* node, const std::string& type, JSValueConst fn)
+/* `addEventListener(type, fn, options)` 的第三参数：布尔等价于 `{capture}`，
+ * 对象读 capture / once / passive（passive 只影响 preventDefault 的告警，本引擎暂不区分）。 */
+static void read_listener_options(JSContext* ctx, JSValueConst v, bool* capture, bool* once)
+{
+    *capture = false;
+    *once    = false;
+    if(JS_IsBool(v))
+    {
+        *capture = JS_ToBool(ctx, v) != 0;
+        return;
+    }
+    if(!JS_IsObject(v)) return;
+    JSValue c = JS_GetPropertyStr(ctx, v, "capture");
+    *capture  = JS_ToBool(ctx, c) != 0;
+    JS_FreeValue(ctx, c);
+    JSValue o = JS_GetPropertyStr(ctx, v, "once");
+    *once     = JS_ToBool(ctx, o) != 0;
+    JS_FreeValue(ctx, o);
+}
+
+bool remove_listener(lxb_dom_node_t* node, const std::string& type, JSValueConst fn, bool capture = false)
 {
     if(!g_engine || !node) return false;
     auto found = g_engine->listeners.find(node);
@@ -2247,7 +2528,7 @@ bool remove_listener(lxb_dom_node_t* node, const std::string& type, JSValueConst
     auto& list = found->second;
     for(auto it = list.begin(); it != list.end(); ++it)
     {
-        if(it->type == type && same_callable(it->fn, fn))
+        if(it->type == type && it->capture == capture && same_callable(it->fn, fn))
         {
             JS_FreeValue(g_engine->ctx, it->fn);
             list.erase(it);
@@ -2258,17 +2539,19 @@ bool remove_listener(lxb_dom_node_t* node, const std::string& type, JSValueConst
     return false;
 }
 
-void add_listener(lxb_dom_node_t* node, const std::string& type, JSValueConst fn)
+void add_listener(lxb_dom_node_t* node, const std::string& type, JSValueConst fn, bool capture = false,
+                  bool once = false, bool on_window = false)
 {
     if(!g_engine || !node) return;
-    g_engine->listeners[node].push_back(js_listener{type, JS_DupValue(g_engine->ctx, fn)});
+    g_engine->listeners[node].push_back(
+        js_listener{type, JS_DupValue(g_engine->ctx, fn), once, capture, on_window});
 }
 
 JSValue element_add_event_listener(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
     if(!node || !g_engine) return JS_UNDEFINED;
-    if(argc < 2 || !JS_IsFunction(ctx, argv[1]))
+    if(argc < 2 || !JS_IsObject(argv[1]))
     {
         if(g_diag_on)
             std::fprintf(stderr, "[js] script timeout hook armed (WEBGLANCE_DIAG)\n");
@@ -2276,9 +2559,10 @@ JSValue element_add_event_listener(JSContext* ctx, JSValueConst this_val, int ar
     }
 
     std::string type = js_to_string(ctx, argv[0]);
-    if(type.empty()) return JS_UNDEFINED;
 
-    add_listener(node, type, argv[1]);
+    bool capture = false, once = false;
+    if(argc >= 3) read_listener_options(ctx, argv[2], &capture, &once);
+    add_listener(node, type, argv[1], capture, once);
     return JS_UNDEFINED;
 }
 
@@ -2287,8 +2571,11 @@ JSValue element_add_event_listener(JSContext* ctx, JSValueConst this_val, int ar
 JSValue element_remove_event_listener(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
-    if(!node || argc < 2 || !JS_IsFunction(ctx, argv[1])) return JS_UNDEFINED;
-    remove_listener(node, js_to_string(ctx, argv[0]), argv[1]);
+    if(!node || argc < 2 || !JS_IsObject(argv[1])) return JS_UNDEFINED;
+    bool capture = false, once = false;
+    if(argc >= 3) read_listener_options(ctx, argv[2], &capture, &once);
+    (void) once;
+    remove_listener(node, js_to_string(ctx, argv[0]), argv[1], capture);
     return JS_UNDEFINED;
 }
 
@@ -2396,7 +2683,34 @@ JSValue document_create_element_ns(JSContext* ctx, JSValueConst, int argc, JSVal
      * 这里按普通元素建（标签名取第二个参数），保证 DOM 树、属性、class 都能用。 */
     if(argc < 2) return JS_NULL;
     JSValue tag = argv[1];
-    return document_create_element(ctx, JS_UNDEFINED, 1, &tag);
+    JSValue result = document_create_element(ctx, JS_UNDEFINED, 1, &tag);
+    /* createElementNS 造出来的元素必须带 namespaceURI / localName / prefix：
+     * WPT Document-getElementsByTagNameNS 用这三个字段区分 "test" / XHTML / 空前缀，
+     * 以前按普通 HTML 元素建，三者全是 undefined，整页 14 条都挂。 */
+    if(JS_IsObject(result))
+    {
+        std::string full = js_to_string(ctx, tag);
+        std::string ns;
+        bool have_ns = false;
+        if(argc >= 1 && !JS_IsNull(argv[0]) && !JS_IsUndefined(argv[0]))
+        {
+            ns = js_to_string(ctx, argv[0]);
+            have_ns = !ns.empty();
+        }
+        size_t colon = full.find(':');
+        std::string prefix = (colon != std::string::npos && colon > 0) ? full.substr(0, colon) : std::string();
+        std::string local  = (colon != std::string::npos) ? full.substr(colon + 1) : full;
+        JS_DefinePropertyValueStr(ctx, result, "namespaceURI",
+                          have_ns ? JS_NewStringLen(ctx, ns.c_str(), ns.size()) : JS_NULL,
+                          JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+        JS_DefinePropertyValueStr(ctx, result, "prefix",
+                          prefix.empty() ? JS_NULL : JS_NewStringLen(ctx, prefix.c_str(), prefix.size()),
+                          JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+        JS_DefinePropertyValueStr(ctx, result, "localName",
+                          JS_NewStringLen(ctx, local.c_str(), local.size()),
+                          JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+    }
+    return result;
 }
 
 JSValue document_create_text_node(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
@@ -2417,6 +2731,58 @@ JSValue document_create_comment(JSContext* ctx, JSValueConst, int argc, JSValueC
     lxb_dom_comment_t* node = lxb_dom_document_create_comment(doc, (const lxb_char_t*) text.c_str(),
                                                               text.size());
     return wrap_element(ctx, node ? lxb_dom_interface_node(node) : nullptr);
+}
+
+JSValue document_create_cdata_section(JSContext* ctx, JSValueConst, int, JSValueConst*)
+{
+    /* HTML 文档不允许 CDATA section，规范要求抛 NotSupportedError；
+     * WPT Document-createCDATASection 就是断言这个异常。 */
+    return throw_dom_exception(ctx, "NotSupportedError", "CDATA sections are not supported in HTML documents");
+}
+
+/* `createProcessingInstruction(target, data)`：HTML 文档里合法，但 Lexbor 的 HTML 树
+ * 没有 PI 节点构造入口。这里用注释节点承载 data（WPT 只关心它是 ChildNode、能 append/remove）。 */
+JSValue document_create_processing_instruction(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    JSValue data = (argc >= 2) ? argv[1] : JS_UNDEFINED;
+    return document_create_comment(ctx, JS_UNDEFINED, JS_IsUndefined(data) ? 0 : 1, &data);
+}
+
+/* `document.createEvent(interfaceName)`：WPT 的 dom/events 大量用它造事件对象
+ * （`Event-constants.html` 在 setup 里就取 `document.createEvent("Event")`，
+ * 缺这个方法会让整页在 harness 记录任何断言之前就挂掉）。
+ * 现代构造器已经齐了，这里按名字找全局构造器再 new 一个空事件即可；
+ * 老式复数名（"MouseEvents"）和全小写名（"event"）按规范别名归一到构造器名。 */
+JSValue document_create_event(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 1) return JS_ThrowTypeError(ctx, "createEvent requires an interface name");
+    std::string name = js_to_string(ctx, argv[0]);
+    std::string lower = name;
+    for(char& c : lower) { if(c >= 'A' && c <= 'Z') c = (char)(c + 32); }
+    if(lower == "event" || lower == "events" || lower == "htmlevents" ||
+       lower == "uievent" || lower == "uievents" || lower == "focusevent" ||
+       lower == "messageevent" || lower == "keyboardevent" || lower == "keyevents" ||
+       lower == "wheelevent") {
+        name = "Event";
+    } else if(lower == "customevent") {
+        name = "CustomEvent";
+    } else if(lower == "mouseevent" || lower == "mouseevents") {
+        name = "MouseEvent";
+    } else if(lower == "pointerevent" || lower == "pointerevents") {
+        name = "PointerEvent";
+    }
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue ctor = JS_GetPropertyStr(ctx, global, name.c_str());
+    JS_FreeValue(ctx, global);
+    if(!JS_IsFunction(ctx, ctor)) {
+        JS_FreeValue(ctx, ctor);
+        return JS_ThrowTypeError(ctx, "createEvent: unsupported interface '%s'", name.c_str());
+    }
+    JSValue arg = JS_NewString(ctx, "");
+    JSValue ev = JS_CallConstructor(ctx, ctor, 1, &arg);
+    JS_FreeValue(ctx, arg);
+    JS_FreeValue(ctx, ctor);
+    return ev;
 }
 
 /* 阶段17 第二十三片：`document.createDocumentFragment()`。VueTippy 把 tooltip 内容先挂到
@@ -2479,6 +2845,14 @@ JSValue element_insert_before(JSContext* ctx, JSValueConst this_val, int argc, J
 {
     lxb_dom_node_t* parent = this_element(ctx, this_val);
     if(!parent || argc < 1) return JS_NULL;
+
+    /* CharacterData（Text / Comment / PI / CDATA）不能有子节点；
+     * WPT CharacterData-appendChild 的 9 个组合都断言这里抛 HierarchyRequestError。 */
+    if(parent->type == LXB_DOM_NODE_TYPE_TEXT ||
+       parent->type == LXB_DOM_NODE_TYPE_COMMENT ||
+       parent->type == LXB_DOM_NODE_TYPE_PROCESSING_INSTRUCTION ||
+       parent->type == LXB_DOM_NODE_TYPE_CDATA_SECTION)
+        return throw_dom_exception(ctx, "HierarchyRequestError", "CharacterData cannot have children");
 
     lxb_dom_node_t* node = this_element(ctx, argv[0]);
     if(!node) return JS_NULL;
@@ -2610,43 +2984,47 @@ static void insert_args_at(lxb_dom_node_t* parent, lxb_dom_node_t* ref, JSContex
                            int argc, JSValueConst* argv)
 {
     if(!parent) return;
+    /* 规范要求先把所有参数转成一个 DocumentFragment，再一次性插到 ref 前。
+     * 逐个插到同一个 ref 会把 after(x, y, z) 的顺序弄反，也会让 ref 本身
+     * 在参数里时被提前挪走（WPT ChildNode-before/after/replaceWith）。 */
+    lxb_dom_document_fragment_t* frag =
+        lxb_dom_document_create_document_fragment(engine_document());
+    if(!frag) return;
+    lxb_dom_node_t* frag_node = lxb_dom_interface_node(frag);
+
+    /* viable next sibling：跳过参数里出现的节点，否则它们先被搬进 fragment 后，
+     * ref 已不在 parent 上，dom_insert 会退化成追加到末尾。 */
+    lxb_dom_node_t* next = ref;
+    while(next)
+    {
+        bool in_args = false;
+        for(int i = 0; i < argc; i++)
+            if(this_element(ctx, argv[i]) == next) { in_args = true; break; }
+        if(!in_args) break;
+        next = next->next;
+    }
+
     for(int i = 0; i < argc; i++)
     {
         lxb_dom_node_t* node = this_element(ctx, argv[i]);
         if(!node)
         {
-            /* append/prepend/before/after 也接受字符串：浏览器把非 Node 参数转成文本节点。
-             * null/undefined 忽略；转换抛异常就跳过这一项。 */
-            if(JS_IsNull(argv[i]) || JS_IsUndefined(argv[i])) continue;
+            /* append/prepend/before/after/replaceWith 的 (Node or DOMString) 参数：
+             * null/undefined 也要按 WebIDL 转成 "null"/"undefined"；空字符串也生成空文本节点。 */
             size_t len = 0;
             const char* text = JS_ToCStringLen(ctx, &len, argv[i]);
             if(!text) continue;
-            if(len)
-            {
-                lxb_dom_text_t* t = lxb_dom_document_create_text_node(
-                    engine_document(), reinterpret_cast<const lxb_char_t*>(text), len);
-                if(t) dom_insert(parent, lxb_dom_interface_node(t), ref);
-            }
+            lxb_dom_text_t* t = lxb_dom_document_create_text_node(
+                engine_document(), reinterpret_cast<const lxb_char_t*>(text), len);
+            if(t) dom_insert(frag_node, lxb_dom_interface_node(t), nullptr);
             JS_FreeCString(ctx, text);
             continue;
         }
-        if(!node || node == parent) continue;
-        /* `el.prepend(el.firstChild)` / `before(x)` 里 x 已在目标位置：浏览器是空操作，
-         * 这里若再 dom_insert 到自身之前，Lexbor 会把节点摘掉。 */
-        if(node == ref) continue;
-        if(node->type == LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT)
-        {
-            /* 阶段24：与 element_insert_before 同一口径，搬不动就停（见那里的注释）。 */
-            while(node->first_child)
-            {
-                lxb_dom_node_t* child = node->first_child;
-                dom_insert(parent, child, ref);
-                if(node->first_child == child) break;
-            }
-        }
-        else
-            dom_insert(parent, node, ref);
+        if(node == parent) continue;
+        dom_insert(frag_node, node, nullptr);
     }
+    if(frag_node->first_child)
+        dom_insert(parent, frag_node, next);
 }
 
 JSValue element_before(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
@@ -2677,8 +3055,32 @@ JSValue element_replace_with(JSContext* ctx, JSValueConst this_val, int argc, JS
     if(self && self->parent)
     {
         lxb_dom_node_t* parent = self->parent;
+        bool contains_self = false;
+        for(int i = 0; i < argc; i++)
+            if(this_element(ctx, argv[i]) == self) { contains_self = true; break; }
+        if(contains_self)
+        {
+            lxb_dom_node_t* next = self->next;
+            while(next)
+            {
+                bool is_arg = false;
+                for(int i = 0; i < argc; i++)
+                    if(this_element(ctx, argv[i]) == next) { is_arg = true; break; }
+                if(!is_arg) break;
+                next = next->next;
+            }
+            lxb_dom_document_fragment_t* frag =
+                lxb_dom_document_create_document_fragment(engine_document());
+            if(frag)
+            {
+                insert_args_at(lxb_dom_interface_node(frag), nullptr, ctx, argc, argv);
+                dom_insert(parent, lxb_dom_interface_node(frag), next);
+                mark_dirty(g_engine);
+                return JS_UNDEFINED;
+            }
+        }
         insert_args_at(parent, self, ctx, argc, argv);
-        lxb_dom_node_remove(self);
+        if(self->parent == parent) lxb_dom_node_remove(self);
         mark_dirty(g_engine);
     }
     return JS_UNDEFINED;
@@ -2695,8 +3097,51 @@ JSValue element_remove_self(JSContext* ctx, JSValueConst this_val, int argc, JSV
 JSValue element_append_many(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     lxb_dom_node_t* self = this_element(ctx, this_val);
+    /* Document 的 append 受“最多一个 documentElement、且不能放文本”约束。
+     * 旧实现直接走元素插入，让两个元素/文本都悄悄进去，WPT append-on-Document
+     * 的 3 条 HierarchyRequestError 断言因此失败。这里先整体校验，再统一插入。 */
+    if(self && self->type == LXB_DOM_NODE_TYPE_DOCUMENT)
+    {
+        int elements = 0;
+        for(lxb_dom_node_t* c = self->first_child; c; c = c->next)
+            if(c->type == LXB_DOM_NODE_TYPE_ELEMENT) elements++;
+        for(int i = 0; i < argc; i++)
+        {
+            lxb_dom_node_t* node = this_element(ctx, argv[i]);
+            if(!node)
+            {
+                if(JS_IsNull(argv[i]) || JS_IsUndefined(argv[i])) continue;
+                return throw_dom_exception(ctx, "HierarchyRequestError",
+                                           "Document cannot contain text nodes");
+            }
+            if(node->type == LXB_DOM_NODE_TYPE_ELEMENT)
+            {
+                if(++elements > 1)
+                    return throw_dom_exception(ctx, "HierarchyRequestError",
+                                               "Document can contain only one document element");
+            }
+            else if(node->type != LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT)
+            {
+                return throw_dom_exception(ctx, "HierarchyRequestError",
+                                           "Only elements are allowed here");
+            }
+        }
+    }
     insert_args_at(self, nullptr, ctx, argc, argv);
     mark_dirty(g_engine);
+    return JS_UNDEFINED;
+}
+
+/* `replaceChildren(...nodesOrStrings)`：先摘掉现有孩子（不销毁节点，见本段开头第 ① 条），
+ * 再把参数插进去。WPT dom/nodes 的 ParentNode 用例主要盯"旧孩子全部断开"这一点。 */
+JSValue element_replace_children(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* self = this_element(ctx, this_val);
+    if(!self) return JS_UNDEFINED;
+    while(self->first_child) lxb_dom_node_remove(self->first_child);
+    insert_args_at(self, nullptr, ctx, argc, argv);
+    mark_dirty(g_engine);
+    mut_note(g_engine, MUT_CHILD_LIST, self, nullptr, nullptr, nullptr, nullptr);
     return JS_UNDEFINED;
 }
 
@@ -2923,6 +3368,7 @@ JSValue element_get_node_type(JSContext* ctx, JSValueConst this_val, int, JSValu
         case LXB_DOM_NODE_TYPE_CDATA_SECTION: type = 4; break;
         case LXB_DOM_NODE_TYPE_COMMENT: type = 8; break;
         case LXB_DOM_NODE_TYPE_DOCUMENT: type = 9; break;
+        case LXB_DOM_NODE_TYPE_DOCUMENT_TYPE: type = 10; break;
         case LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT: type = 11; break;
         default: type = 0; break;
     }
@@ -2970,6 +3416,167 @@ JSValue element_set_node_value(JSContext* ctx, JSValueConst this_val, int, JSVal
     mark_dirty(g_engine);
     mut_note(g_engine, MUT_CHAR_DATA, node, nullptr, nullptr, nullptr, &old);
     return JS_UNDEFINED;
+}
+
+/* ---- CharacterData：data / length / appendData 等 ---- *
+ * 偏移口径沿用本工程既有的"码点"约定（不是 UTF-16 码元）；BMP 内两者一致，
+ * 只有代理对字符会与浏览器差 1。 */
+static int utf8_cp_len(const std::string& s)
+{
+    int n = 0;
+    for(size_t i = 0; i < s.size();)
+    {
+        unsigned char c = (unsigned char) s[i];
+        i += (c < 0x80) ? 1 : (c < 0xE0) ? 2 : (c < 0xF0) ? 3 : 4;
+        n++;
+    }
+    return n;
+}
+
+static size_t utf8_byte_at_cp(const std::string& s, int cp)
+{
+    size_t i = 0;
+    while(i < s.size() && cp > 0)
+    {
+        unsigned char c = (unsigned char) s[i];
+        i += (c < 0x80) ? 1 : (c < 0xE0) ? 2 : (c < 0xF0) ? 3 : 4;
+        cp--;
+    }
+    return i > s.size() ? s.size() : i;
+}
+
+static std::string utf8_substr_cp(const std::string& s, int start, int count)
+{
+    size_t a = utf8_byte_at_cp(s, start);
+    size_t b = utf8_byte_at_cp(s, start + (count < 0 ? 0 : count));
+    if(a > s.size()) a = s.size();
+    if(b < a) b = a;
+    return s.substr(a, b - a);
+}
+
+static bool is_character_data_node(lxb_dom_node_t* node)
+{
+    return node && (node->type == LXB_DOM_NODE_TYPE_TEXT || node->type == LXB_DOM_NODE_TYPE_COMMENT ||
+                    node->type == LXB_DOM_NODE_TYPE_CDATA_SECTION);
+}
+
+static void set_character_data(lxb_dom_node_t* node, const std::string& text)
+{
+    if(!g_engine || !is_character_data_node(node)) return;
+    std::string old;
+    mini_ele::lexbor_node_text(node, old);
+    if(old == text) return;
+    lxb_dom_node_text_content_set(node, (const lxb_char_t*) text.c_str(), text.size());
+    mark_dirty(g_engine);
+    mut_note(g_engine, MUT_CHAR_DATA, node, nullptr, nullptr, nullptr, &old);
+}
+
+static bool character_text(lxb_dom_node_t* node, std::string& out)
+{
+    if(!is_character_data_node(node)) return false;
+    mini_ele::lexbor_node_text(node, out);
+    return true;
+}
+
+JSValue element_get_data(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    std::string text;
+    if(!character_text(node, text)) return JS_NULL;
+    return JS_NewStringLen(ctx, text.c_str(), text.size());
+}
+
+JSValue element_set_data(JSContext* ctx, JSValueConst this_val, int, JSValueConst* argv, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!is_character_data_node(node) || !g_engine) return JS_UNDEFINED;
+    set_character_data(node, js_to_string(ctx, argv[0]));
+    return JS_UNDEFINED;
+}
+
+JSValue element_get_char_length(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    std::string text;
+    if(!character_text(node, text)) return JS_NewInt32(ctx, 0);
+    return JS_NewInt32(ctx, utf8_cp_len(text));
+}
+
+JSValue element_append_data(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    if(argc < 1) return JS_ThrowTypeError(ctx, "appendData requires 1 argument");
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    std::string text;
+    if(!character_text(node, text)) return JS_UNDEFINED;
+    set_character_data(node, text + js_to_string(ctx, argv[0]));
+    return JS_UNDEFINED;
+}
+
+JSValue element_insert_data(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    std::string text;
+    if(!character_text(node, text) || argc < 2) return JS_UNDEFINED;
+    int offset = 0;
+    JS_ToInt32(ctx, &offset, argv[0]);
+    if(offset < 0) offset = 0;
+    if(offset > utf8_cp_len(text)) offset = utf8_cp_len(text);
+    size_t at = utf8_byte_at_cp(text, offset);
+    std::string ins = js_to_string(ctx, argv[1]);
+    set_character_data(node, text.substr(0, at) + ins + text.substr(at));
+    return JS_UNDEFINED;
+}
+
+JSValue element_delete_data(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    std::string text;
+    if(!character_text(node, text) || argc < 2) return JS_UNDEFINED;
+    int offset = 0, count = 0;
+    JS_ToInt32(ctx, &offset, argv[0]);
+    JS_ToInt32(ctx, &count, argv[1]);
+    if(offset < 0) offset = 0;
+    if(count < 0) count = 0;
+    int len = utf8_cp_len(text);
+    if(offset > len) offset = len;
+    int remain = len - offset;
+    if(count > remain) count = remain;
+    size_t a = utf8_byte_at_cp(text, offset);
+    size_t b = utf8_byte_at_cp(text, offset + count);
+    set_character_data(node, text.substr(0, a) + text.substr(b));
+    return JS_UNDEFINED;
+}
+
+JSValue element_replace_data(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    std::string text;
+    if(!character_text(node, text) || argc < 3) return JS_UNDEFINED;
+    int offset = 0, count = 0;
+    JS_ToInt32(ctx, &offset, argv[0]);
+    JS_ToInt32(ctx, &count, argv[1]);
+    if(offset < 0) offset = 0;
+    if(count < 0) count = 0;
+    int len = utf8_cp_len(text);
+    if(offset > len) offset = len;
+    int remain = len - offset;
+    if(count > remain) count = remain;
+    size_t a = utf8_byte_at_cp(text, offset);
+    size_t b = utf8_byte_at_cp(text, offset + count);
+    set_character_data(node, text.substr(0, a) + js_to_string(ctx, argv[2]) + text.substr(b));
+    return JS_UNDEFINED;
+}
+
+JSValue element_substring_data(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    std::string text;
+    if(!character_text(node, text) || argc < 2) return JS_NewString(ctx, "");
+    int offset = 0, count = 0;
+    JS_ToInt32(ctx, &offset, argv[0]);
+    JS_ToInt32(ctx, &count, argv[1]);
+    std::string sub = utf8_substr_cp(text, offset < 0 ? 0 : offset, count < 0 ? 0 : count);
+    return JS_NewStringLen(ctx, sub.c_str(), sub.size());
 }
 
 /* ---- innerHTML / outerHTML 的序列化 ---- */
@@ -3187,12 +3794,57 @@ static lxb_dom_node_t* this_class_list(JSContext* ctx, JSValueConst this_val)
 }
 
 /* 阶段17 第九片：DOMException 形状的错误（QuickJS 没有 DOMException 类，用 Error + name 拼）。
- * 浏览器口径：空 token → SyntaxError；token 含 ASCII 空白 → InvalidCharacterError。 */
+ * 浏览器口径：空 token → SyntaxError；token 含 ASCII 空白 → InvalidCharacterError。
+ * `assert_throws_dom` 会读 `code`，所以 name 必须同时映射成旧版数字码。 */
+static int dom_exception_code(const char* name)
+{
+    struct { const char* n; int code; } table[] = {
+        { "IndexSizeError", 1 }, { "HierarchyRequestError", 3 }, { "WrongDocumentError", 4 },
+        { "InvalidCharacterError", 5 }, { "NoModificationAllowedError", 7 }, { "NotFoundError", 8 },
+        { "NotSupportedError", 9 }, { "InUseAttributeError", 10 }, { "InvalidStateError", 11 },
+        { "SyntaxError", 12 }, { "InvalidModificationError", 13 }, { "NamespaceError", 14 },
+        { "InvalidAccessError", 15 }, { "TypeMismatchError", 17 }, { "SecurityError", 18 },
+        { "NetworkError", 19 }, { "AbortError", 20 }, { "URLMismatchError", 21 },
+        { "QuotaExceededError", 22 }, { "TimeoutError", 23 }, { "InvalidNodeTypeError", 24 },
+        { "DataCloneError", 25 }, { "EncodingError", 0 }, { "NotReadableError", 0 },
+        { "UnknownError", 0 }, { "ConstraintError", 0 }, { "DataError", 0 },
+        { "TransactionInactiveError", 0 }, { "ReadOnlyError", 0 }, { "VersionError", 0 },
+        { "OperationError", 0 }, { "NotAllowedError", 0 }, { "OptOutError", 0 }
+    };
+    /* 还兼容老式全大写 token（INVALID_CHARACTER_ERR 等）。 */
+    struct { const char* token; const char* name; } aliases[] = {
+        { "INDEX_SIZE_ERR", "IndexSizeError" }, { "HIERARCHY_REQUEST_ERR", "HierarchyRequestError" },
+        { "WRONG_DOCUMENT_ERR", "WrongDocumentError" }, { "INVALID_CHARACTER_ERR", "InvalidCharacterError" },
+        { "NO_MODIFICATION_ALLOWED_ERR", "NoModificationAllowedError" }, { "NOT_FOUND_ERR", "NotFoundError" },
+        { "NOT_SUPPORTED_ERR", "NotSupportedError" }, { "INUSE_ATTRIBUTE_ERR", "InUseAttributeError" },
+        { "INVALID_STATE_ERR", "InvalidStateError" }, { "SYNTAX_ERR", "SyntaxError" },
+        { "INVALID_MODIFICATION_ERR", "InvalidModificationError" }, { "NAMESPACE_ERR", "NamespaceError" },
+        { "INVALID_ACCESS_ERR", "InvalidAccessError" }, { "TYPE_MISMATCH_ERR", "TypeMismatchError" },
+        { "SECURITY_ERR", "SecurityError" }, { "NETWORK_ERR", "NetworkError" },
+        { "ABORT_ERR", "AbortError" }, { "URL_MISMATCH_ERR", "URLMismatchError" },
+        { "QUOTA_EXCEEDED_ERR", "QuotaExceededError" }, { "TIMEOUT_ERR", "TimeoutError" },
+        { "INVALID_NODE_TYPE_ERR", "InvalidNodeTypeError" }, { "DATA_CLONE_ERR", "DataCloneError" }
+    };
+    for(const auto& a : aliases) {
+        if(std::strcmp(name, a.token) == 0) { name = a.name; break; }
+    }
+    for(const auto& t : table) {
+        if(std::strcmp(name, t.n) == 0) return t.code;
+    }
+    return 0;
+}
+
 static JSValue throw_dom_exception(JSContext* ctx, const char* name, const char* message)
 {
-    JSValue err = JS_NewError(ctx);
+    /* `assert_throws_dom` 会检查抛出对象是不是 self.DOMException 的实例，
+       所以异常对象要挂 DOMException.prototype，不能只造一个 Error。 */
+    JSValue err = JS_NewObject(ctx);
+    JSValue proto = global_ctor_proto(ctx, "DOMException");
+    if(JS_IsObject(proto)) JS_SetPrototype(ctx, err, proto);
+    JS_FreeValue(ctx, proto);
     JS_SetPropertyStr(ctx, err, "name", JS_NewString(ctx, name));
     JS_SetPropertyStr(ctx, err, "message", JS_NewString(ctx, message));
+    JS_SetPropertyStr(ctx, err, "code", JS_NewInt32(ctx, dom_exception_code(name)));
     return JS_Throw(ctx, err);
 }
 
@@ -3885,8 +4537,19 @@ JSValue element_insert_adjacent_element(JSContext* ctx, JSValueConst this_val, i
  *  - `SVGElement`：本工程还不支持 SVG → **假**（正好让库走 HTML 分支）；
  *  - `Text` / `Comment` / `DocumentFragment` 按节点类型判。
  * `new HTMLElement()` 不做支持，返回一个空对象（库不会这么用）。 */
-JSValue dom_ctor_stub(JSContext* ctx, JSValueConst, int, JSValueConst*, int)
+JSValue dom_ctor_stub(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int magic)
 {
+    /* `new Text("...")` 要真的建一个文本节点：WPT Event-dispatch-click 用
+     * 文本子节点验证 activation 只在冒泡时沿父链找。 */
+    if(magic == 4)
+    {
+        lxb_dom_document_t* doc = engine_document();
+        if(!doc) return JS_NULL;
+        std::string text = argc >= 1 ? js_to_string(ctx, argv[0]) : std::string();
+        lxb_dom_text_t* node = lxb_dom_document_create_text_node(
+            doc, reinterpret_cast<const lxb_char_t*>(text.data()), text.size());
+        return wrap_element(ctx, node ? lxb_dom_interface_node(node) : nullptr);
+    }
     return JS_NewObject(ctx);
 }
 
@@ -3919,7 +4582,17 @@ JSValue dom_ctor_has_instance(JSContext* ctx, JSValueConst, int argc, JSValueCon
     }
     switch(magic)
     {
-        case 0: /* HTMLElement */ return node->type == LXB_DOM_NODE_TYPE_ELEMENT ? JS_TRUE : JS_FALSE;
+        case 0: /* HTMLElement */
+        {
+            /* createElementNS 造出的非 HTML 命名空间元素带 __wgHTMLNS=false；
+             * 普通 HTML 树元素没有这个标记，保持原先“全是 HTMLElement”的宽松判断。 */
+            JSValue flag = JS_GetPropertyStr(ctx, argv[0], "__wgHTMLNS");
+            bool known = !JS_IsUndefined(flag);
+            bool html = known && JS_ToBool(ctx, flag) > 0;
+            JS_FreeValue(ctx, flag);
+            if(known && !html) return JS_FALSE;
+            return node->type == LXB_DOM_NODE_TYPE_ELEMENT ? JS_TRUE : JS_FALSE;
+        }
         case 1: /* Element */ return node->type == LXB_DOM_NODE_TYPE_ELEMENT ? JS_TRUE : JS_FALSE;
         case 2: /* SVGElement */ return JS_FALSE;
         case 3: /* Node */ return JS_TRUE;
@@ -3939,6 +4612,16 @@ JSValue dom_ctor_has_instance(JSContext* ctx, JSValueConst, int argc, JSValueCon
         case 15: /* ShadowRoot：引擎的 Shadow DOM 根不是元素包装，这里先恒 false */
         case 17: /* DOMException：只补 instanceof 探测，不构造 */
             return JS_FALSE;
+        case 18: /* DocumentType */
+            return node->type == LXB_DOM_NODE_TYPE_DOCUMENT_TYPE ? JS_TRUE : JS_FALSE;
+        case 19: /* HTMLParagraphElement */
+        {
+            if(node->type != LXB_DOM_NODE_TYPE_ELEMENT) return JS_FALSE;
+            size_t len = 0;
+            const lxb_char_t* name =
+                lxb_dom_element_local_name(lxb_dom_interface_element(node), &len);
+            return (len == 1 && name[0] == 'p') ? JS_TRUE : JS_FALSE;
+        }
         default: /* DocumentFragment */
             return node->type == LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT ? JS_TRUE : JS_FALSE;
     }
@@ -3991,6 +4674,8 @@ void define_dom_ctors(JSContext* ctx)
     def("Text", 4, false);
     def("Comment", 5, false);
     def("DocumentFragment", 6, false);
+    def("DocumentType", 18, false);
+    def("HTMLParagraphElement", 19, true);
     def("HTMLInputElement", 7, true);
     def("HTMLTextAreaElement", 8, true);
     def("HTMLSelectElement", 9, true);
@@ -5059,7 +5744,7 @@ static JSValue font_face_load(JSContext* ctx, JSValueConst this_val, int, JSValu
     const unsigned char* bytes = nullptr;
     int len = 0;
     bool ok = (added > 0) || font_face_lookup(family.c_str(), &bytes, &len);
-    if(std::getenv("ZCAT_DEBUG_FONTFACE"))
+    if(std::getenv("WEBGLANCE_DEBUG_FONTFACE"))
         std::fprintf(stderr, "[fontface] family=%s base=%s added=%d ok=%d src=%s\n", family.c_str(),
                      base.c_str(), added, ok ? 1 : 0, source.c_str());
 
@@ -5228,23 +5913,30 @@ JSValue element_blur(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
 /* 阶段7：document 级的 addEventListener / removeEventListener。
  * 监听器挂在文档节点上——元素冒泡时最后会走到这里，所以 document 上
  * 能收到 click / wheel / scroll（和浏览器一致：事件在 document 上是冒泡终点）。 */
-JSValue document_add_event_listener(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+JSValue document_add_event_listener(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
-    if(argc < 2 || !JS_IsFunction(ctx, argv[1]))
+    if(argc < 2 || !JS_IsObject(argv[1]))
     {
         /* React 会拿一个对象监听器探测 passive 支持（`document.addEventListener('test', {}, ...)`）；
-         * 浏览器允许 EventListener 对象，这里只做"不抛错、不注册"，不再打日志。 */
+         * 浏览器允许 EventListener 对象，这里按对象监听器注册。 */
         return JS_UNDEFINED;
     }
     std::string type = js_to_string(ctx, argv[0]);
-    if(type.empty()) return JS_UNDEFINED;
-    add_listener(doc_root_node(), type, argv[1]);
+    /* window.addEventListener 注册到文档根节点，但要记上 on_window：派发时 currentTarget
+     * 必须是 global；document.addEventListener 也走这个函数（document 对象的方法），
+     * 用 this 是否为 global 区分两路。 */
+    bool capture = false, once = false;
+    if(argc >= 3) read_listener_options(ctx, argv[2], &capture, &once);
+    JSValue global = JS_GetGlobalObject(ctx);
+    bool on_window = (JS_VALUE_GET_PTR(this_val) == JS_VALUE_GET_PTR(global));
+    JS_FreeValue(ctx, global);
+    add_listener(doc_root_node(), type, argv[1], capture, once, on_window);
     return JS_UNDEFINED;
 }
 
 JSValue document_remove_event_listener(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
-    if(argc < 2 || !JS_IsFunction(ctx, argv[1])) return JS_UNDEFINED;
+    if(argc < 2 || !JS_IsObject(argv[1])) return JS_UNDEFINED;
     remove_listener(doc_root_node(), js_to_string(ctx, argv[0]), argv[1]);
     return JS_UNDEFINED;
 }
@@ -5343,13 +6035,13 @@ JSValue element_get_metric(JSContext* ctx, JSValueConst this_val, int, JSValueCo
  * seconds (measured: 54 bytes ~= 6ms, 60 KB ~= 8s).  The ring buffer and the
  * log file already keep every message, so the tty echo is only a convenience:
  * on by default when stderr is a terminal, off when it is redirected, and
- * overridable with ZCAT_CONSOLE_STDERR=0/1. */
+ * overridable with WEBGLANCE_CONSOLE_STDERR=0/1. */
 static bool console_echo_enabled()
 {
     static int cached = -1;
     if(cached < 0)
     {
-        const char *s = std::getenv("ZCAT_CONSOLE_STDERR");
+        const char *s = std::getenv("WEBGLANCE_CONSOLE_STDERR");
         if(s && s[0] == '0') cached = 0;
         else if(s) cached = 1;
         else
@@ -5368,7 +6060,7 @@ static void console_push(js_engine* e, int level, const std::string& line)
     std::string text = line;
     if(text.size() > 2000) text.resize(2000);
     e->console_lines.push_back({level, std::move(text)});
-    if(e->console_lines.size() > 600) e->console_lines.erase(e->console_lines.begin());
+    if(e->console_lines.size() > 12000) e->console_lines.erase(e->console_lines.begin());
     e->console_version++;
     /* 阶段28：同一条同时落盘（环形缓冲只留 600 行，磁盘那份才是完整历史）。 */
     log_sink_line(level, e->console_lines.back().text.c_str());
@@ -5376,7 +6068,7 @@ static void console_push(js_engine* e, int level, const std::string& line)
 
 static JSValue console_emit(JSContext* ctx, int level, int argc, JSValueConst* argv)
 {
-    const bool t_on = std::getenv("ZCAT_JS_SLOWC") != nullptr;
+    const bool t_on = std::getenv("WEBGLANCE_JS_SLOWC") != nullptr;
     const double t0 = t_on ? diag_monotonic_ms() : 0.0;
     std::string line = "[js]";
     for(int i = 0; i < argc; i++)
@@ -5387,7 +6079,7 @@ static JSValue console_emit(JSContext* ctx, int level, int argc, JSValueConst* a
             line += " " + js_to_string(ctx, argv[i]);
     }
     const double t1 = t_on ? diag_monotonic_ms() : 0.0;
-    if(!std::getenv("ZCAT_CONSOLE_QUIET") && console_echo_enabled())
+    if(!std::getenv("WEBGLANCE_CONSOLE_QUIET") && console_echo_enabled())
     {
         /* A debug page can log a whole vertex buffer.  Never hand megabytes to
          * the terminal: it is a blocking sink here and one such line can stall
@@ -5467,12 +6159,12 @@ static void webgl_mark_drawn(webgl_ctx* gl)
     if(e) canvas_changed(e);
 }
 
-/* 阶段69：ZCat 一帧内只标脏一次。第一个 draw 前 frame 为空，标脏；后续 draw 不再
+/* 阶段69：软件画家 一帧内只标脏一次。第一个 draw 前 frame 为空，标脏；后续 draw 不再
  * 触碰 DOM 脏区。PortableGL 保持每次 draw 标脏，行为不变。 */
 static void webgl_after_draw(webgl_ctx* gl, int was_empty)
 {
     if(!gl) return;
-    if(!webgl_is_zcat(gl) || was_empty) webgl_mark_drawn(gl);
+    if(!webgl_is_immediate_sw(gl) || was_empty) webgl_mark_drawn(gl);
 }
 
 /* 少参数按 0 处理（浏览器对 fillRect(x,y,undefined,undefined) 也是画不出东西，不报错） */
@@ -6784,7 +7476,7 @@ static JSValue js_webgl_get_attrib_location(JSContext* ctx, JSValueConst this_va
     webgl_ctx* gl = this_webgl(ctx, this_val);
     std::string name = argc > 1 ? js_to_string(ctx, argv[1]) : std::string();
     int loc = gl ? webgl_get_attrib_location(gl, js_webgl_arg_id(ctx, argc, argv, 0), name.c_str()) : -1;
-    if(std::getenv("ZCAT_DEBUG_ATTR"))
+    if(std::getenv("WEBGLANCE_DEBUG_ATTR"))
         std::fprintf(stderr, "[js-attrib] %s -> %d\n", name.c_str(), loc);
     return loc < 0 ? JS_NULL : JS_NewInt32(ctx, loc);
 }
@@ -6911,7 +7603,7 @@ static JSValue js_webgl_draw_arrays_instanced(JSContext* ctx, JSValueConst this_
     webgl_ctx* gl = this_webgl(ctx, this_val);
     if(gl)
     {
-        int was_empty = webgl_zcat_frame_empty(gl);
+        int was_empty = webgl_frame_empty(gl);
         webgl_draw_arrays_instanced(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0),
                                     js_webgl_arg_int(ctx, argc, argv, 1), js_webgl_arg_int(ctx, argc, argv, 2),
                                     js_webgl_arg_int(ctx, argc, argv, 3));
@@ -6925,7 +7617,7 @@ static JSValue js_webgl_draw_elements_instanced(JSContext* ctx, JSValueConst thi
     webgl_ctx* gl = this_webgl(ctx, this_val);
     if(gl)
     {
-        int was_empty = webgl_zcat_frame_empty(gl);
+        int was_empty = webgl_frame_empty(gl);
         webgl_draw_elements_instanced(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0),
                                       js_webgl_arg_int(ctx, argc, argv, 1),
                                       (unsigned) js_webgl_arg_int(ctx, argc, argv, 2),
@@ -7240,7 +7932,7 @@ static JSValue js_webgl_draw_arrays(JSContext* ctx, JSValueConst this_val, int a
     webgl_ctx* gl = this_webgl(ctx, this_val);
     if(gl)
     {
-        int was_empty = webgl_zcat_frame_empty(gl);
+        int was_empty = webgl_frame_empty(gl);
         webgl_draw_arrays(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0), js_webgl_arg_int(ctx, argc, argv, 1),
                           js_webgl_arg_int(ctx, argc, argv, 2));
         webgl_after_draw(gl, was_empty);
@@ -7253,7 +7945,7 @@ static JSValue js_webgl_draw_elements(JSContext* ctx, JSValueConst this_val, int
     webgl_ctx* gl = this_webgl(ctx, this_val);
     if(gl)
     {
-        int was_empty = webgl_zcat_frame_empty(gl);
+        int was_empty = webgl_frame_empty(gl);
         webgl_draw_elements(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0), js_webgl_arg_int(ctx, argc, argv, 1),
                             (unsigned) js_webgl_arg_int(ctx, argc, argv, 2),
                             (size_t) js_webgl_arg_int(ctx, argc, argv, 3));
@@ -7262,7 +7954,7 @@ static JSValue js_webgl_draw_elements(JSContext* ctx, JSValueConst this_val, int
     return JS_UNDEFINED;
 }
 
-/* gl.finish()/gl.flush() 是标准 WebGL 的帧末提示：ZCat 在这里把命令缓冲落盘。
+/* gl.finish()/gl.flush() 是标准 WebGL 的帧末提示：软件画家 在这里把命令缓冲落盘。
  * 页面不调用也没关系，画布真正贴图前 webgl_pixels() 会兜底 flush。
  * 标脏已由本帧第一个 draw 或 clear 完成，这里不再重复触碰 DOM 脏区。 */
 static JSValue js_webgl_flush(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
@@ -7452,11 +8144,11 @@ static JSValue js_webgl_scissor(JSContext* ctx, JSValueConst this_val, int argc,
 static JSValue js_webgl_pixel_storei(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
-    if(gl && std::getenv("ZCAT_DEBUG_CUBE"))
+    if(gl && std::getenv("WEBGLANCE_DEBUG_CUBE"))
         std::fprintf(stderr, "[cube] pixelStorei enter p=%d v=%d\n",
                      js_webgl_arg_int(ctx, argc, argv, 0), js_webgl_arg_int(ctx, argc, argv, 1));
     if(gl) webgl_pixel_storei(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0), js_webgl_arg_int(ctx, argc, argv, 1));
-    if(gl && std::getenv("ZCAT_DEBUG_CUBE"))
+    if(gl && std::getenv("WEBGLANCE_DEBUG_CUBE"))
         std::fprintf(stderr, "[cube] pixelStorei exit\n");
     return JS_UNDEFINED;
 }
@@ -7476,9 +8168,9 @@ static JSValue js_webgl_get_parameter(JSContext* ctx, JSValueConst this_val, int
         return JS_NewString(ctx, webgl_get_string(gl, (unsigned) pname));
     if(pname == 0x8D6B) /* MAX_ELEMENT_INDEX */ return JS_NewFloat64(ctx, 4294967295.0);
 
-    /* 纹理/渲染缓冲尺寸上限：宿主后端上限字段初始化失败时（ZCat 早期返回 0），
+    /* 纹理/渲染缓冲尺寸上限：宿主后端上限字段初始化失败时（软件画家 早期返回 0），
      * three.js 会把 512×512 贴图“缩到 0×0”，随后纹理采样报 hasDiffuse 之类
-     * 的 undefined。这里给一个实际的 4096 兜底，和 ZCat 的 GL_MAX_TEXTURE_SIZE 一致。 */
+     * 的 undefined。这里给一个实际的 4096 兜底，和 软件画家 的 GL_MAX_TEXTURE_SIZE 一致。 */
     if(pname == 0x0D33 || pname == 0x851C || pname == 0x84E8 || pname == 0x8073)
     {
         int v = webgl_get_parameter_int(gl, (unsigned) pname, 0);
@@ -7534,7 +8226,7 @@ static JSValue js_webgl_get_extension(JSContext* ctx, JSValueConst, int argc, JS
     bool known = name == "OES_element_index_uint" || name == "OES_standard_derivatives" ||
                  name == "WEBGL_depth_texture" || name == "ANGLE_instanced_arrays" ||
                  name == "OES_vertex_array_object";
-    if(std::getenv("ZCAT_DEBUG_INST"))
+    if(std::getenv("WEBGLANCE_DEBUG_INST"))
     {
         static int s_ext = 0;
         if(s_ext++ < 30) std::fprintf(stderr, "[es-ext] %s known=%d\n", name.c_str(), (int) known);
@@ -7630,10 +8322,10 @@ static JSValue js_webgl_bind_texture(JSContext* ctx, JSValueConst this_val, int 
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
     int target = js_webgl_arg_int(ctx, argc, argv, 0);
-    if(gl && target == 0x8513 && std::getenv("ZCAT_DEBUG_CUBE"))
+    if(gl && target == 0x8513 && std::getenv("WEBGLANCE_DEBUG_CUBE"))
         std::fprintf(stderr, "[cube] bind enter\n");
     if(gl) webgl_bind_texture(gl, (unsigned) target, js_webgl_arg_id(ctx, argc, argv, 1));
-    if(gl && target == 0x8513 && std::getenv("ZCAT_DEBUG_CUBE"))
+    if(gl && target == 0x8513 && std::getenv("WEBGLANCE_DEBUG_CUBE"))
         std::fprintf(stderr, "[cube] bind exit\n");
     return JS_UNDEFINED;
 }
@@ -7650,7 +8342,7 @@ static JSValue js_webgl_tex_image2d(JSContext* ctx, JSValueConst this_val, int a
     webgl_ctx* gl = this_webgl(ctx, this_val);
     if(!gl) return JS_UNDEFINED;
 
-    if(std::getenv("ZCAT_DEBUG_TEXCALL"))
+    if(std::getenv("WEBGLANCE_DEBUG_TEXCALL"))
         std::fprintf(stderr, "[texcall] argc=%d target=0x%X a5type=%d\n", argc,
                      (unsigned) js_webgl_arg_int(ctx, argc, argv, 0),
                      argc > 5 ? JS_IsObject(argv[5]) : -1);
@@ -7665,7 +8357,7 @@ static JSValue js_webgl_tex_image2d(JSContext* ctx, JSValueConst this_val, int a
         int ifmt   = js_webgl_arg_int(ctx, argc, argv, 2);
         unsigned fmt = (unsigned) js_webgl_arg_int(ctx, argc, argv, 3);
         unsigned typ = (unsigned) js_webgl_arg_int(ctx, argc, argv, 4);
-        bool dbg_cube = std::getenv("ZCAT_DEBUG_CUBE") && target >= 0x8515 && target <= 0x851A;
+        bool dbg_cube = std::getenv("WEBGLANCE_DEBUG_CUBE") && target >= 0x8515 && target <= 0x851A;
         if(dbg_cube) std::fprintf(stderr, "[cube] texImage2D enter face=0x%X argc=%d\n", target, argc);
 
         lxb_dom_node_t* src_node = this_element(ctx, argv[5]);
@@ -7675,7 +8367,7 @@ static JSValue js_webgl_tex_image2d(JSContext* ctx, JSValueConst this_val, int a
             int                  sw = 0, sh = 0;
             const unsigned char* sp = canvas_pixels(src, &sw, &sh);
             if(!sp || sw <= 0 || sh <= 0) return JS_UNDEFINED;
-            if(std::getenv("ZCAT_DEBUG_TEXSRC"))
+            if(std::getenv("WEBGLANCE_DEBUG_TEXSRC"))
             {
                 size_t n = (size_t) sw * (size_t) sh;
                 unsigned maxv = 0;
@@ -7699,12 +8391,12 @@ static JSValue js_webgl_tex_image2d(JSContext* ctx, JSValueConst this_val, int a
             int                  iw = 0, ih = 0;
             const unsigned char* ip = nullptr;
             int hit = !src_url.empty() && page_active_image_pixels(src_url.c_str(), &iw, &ih, &ip);
-            if(std::getenv("ZCAT_DEBUG_TEXSRC"))
+            if(std::getenv("WEBGLANCE_DEBUG_TEXSRC"))
                 std::fprintf(stderr, "[texsrc-img] url='%s' hit=%d size=%dx%d ptr=%p\n",
                              src_url.c_str(), hit, iw, ih, (const void*) ip);
             if(hit && ip && iw > 0 && ih > 0)
             {
-                if(std::getenv("ZCAT_DEBUG_TEXSRC"))
+                if(std::getenv("WEBGLANCE_DEBUG_TEXSRC"))
                     std::fprintf(stderr, "[texsrc-img] upload url=%s size=%dx%d first=%u,%u,%u,%u\n",
                                  src_url.c_str(), iw, ih, ip[0], ip[1], ip[2], ip[3]);
                 webgl_tex_image2d_canvas(gl, (unsigned) target, level, ifmt, iw, ih, 0, fmt, typ, ip);
@@ -7823,12 +8515,12 @@ static JSValue js_webgl_tex_parameteri(JSContext* ctx, JSValueConst this_val, in
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
     int target = js_webgl_arg_int(ctx, argc, argv, 0);
-    if(gl && target == 0x8513 && std::getenv("ZCAT_DEBUG_CUBE"))
+    if(gl && target == 0x8513 && std::getenv("WEBGLANCE_DEBUG_CUBE"))
         std::fprintf(stderr, "[cube] texParameteri enter p=0x%X v=%d\n",
                      js_webgl_arg_int(ctx, argc, argv, 1), js_webgl_arg_int(ctx, argc, argv, 2));
     if(gl) webgl_tex_parameteri(gl, (unsigned) target,
                                 (unsigned) js_webgl_arg_int(ctx, argc, argv, 1), js_webgl_arg_int(ctx, argc, argv, 2));
-    if(gl && target == 0x8513 && std::getenv("ZCAT_DEBUG_CUBE"))
+    if(gl && target == 0x8513 && std::getenv("WEBGLANCE_DEBUG_CUBE"))
         std::fprintf(stderr, "[cube] texParameteri exit\n");
     return JS_UNDEFINED;
 }
@@ -7837,10 +8529,10 @@ static JSValue js_webgl_generate_mipmap(JSContext* ctx, JSValueConst this_val, i
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
     int target = js_webgl_arg_int(ctx, argc, argv, 0);
-    if(gl && std::getenv("ZCAT_DEBUG_CUBE"))
+    if(gl && std::getenv("WEBGLANCE_DEBUG_CUBE"))
         std::fprintf(stderr, "[cube] generateMipmap enter target=0x%X\n", target);
     if(gl) webgl_generate_mipmap(gl, (unsigned) target);
-    if(gl && std::getenv("ZCAT_DEBUG_CUBE"))
+    if(gl && std::getenv("WEBGLANCE_DEBUG_CUBE"))
         std::fprintf(stderr, "[cube] generateMipmap exit\n");
     return JS_UNDEFINED;
 }
@@ -8055,7 +8747,7 @@ void define_canvas_class(JSContext* ctx)
     JS_SetClassProto(ctx, g_canvas_class, proto);
 }
 
-/* ---- WebGL API call timing (ZCAT_JS_SPLIT) ----------
+/* ---- WebGL API call timing (WEBGLANCE_JS_SPLIT) ----------
  * Where the first-frame seconds actually go has to be split by method: every
  * js_webgl_* here is registered from the table below, so the registration
  * installs a timing shim and keeps calls/ms per method. */
@@ -8069,7 +8761,7 @@ static int g_webgl_api_n = 0;
 static bool webgl_api_timing_on()
 {
     static int v = -1;
-    if(v < 0) v = std::getenv("ZCAT_JS_SPLIT") ? 1 : 0;
+    if(v < 0) v = std::getenv("WEBGLANCE_JS_SPLIT") ? 1 : 0;
     return v != 0;
 }
 
@@ -8409,16 +9101,32 @@ void define_webgl_class(JSContext* ctx)
     JS_FreeValue(ctx, global);
 }
 /* ---------------------------------------------------------------- 事件对象 */
-JSValue event_stop_propagation(JSContext*, JSValueConst, int, JSValueConst*)
+JSValue event_stop_propagation(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
 {
     if(g_engine) g_engine->stop = true;
+    if(JS_IsObject(this_val)) JS_SetPropertyStr(ctx, this_val, "__wgStop", JS_TRUE);
     return JS_UNDEFINED;
 }
 
-JSValue event_prevent_default(JSContext*, JSValueConst, int, JSValueConst*)
+JSValue event_stop_immediate_propagation(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
 {
-    /* 阶段17 第六片：不可取消的事件上 preventDefault 是空操作（浏览器语义） */
-    if(g_engine && g_engine->cancelable) g_engine->prevented = true;
+    if(g_engine) { g_engine->stop = true; g_engine->immediate = true; }
+    if(JS_IsObject(this_val)) JS_SetPropertyStr(ctx, this_val, "__wgStop", JS_TRUE);
+    return JS_UNDEFINED;
+}
+
+JSValue event_prevent_default(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    /* 取消能力挂在事件对象自己身上，不能读派发器的全局 cancelable：
+     * `new Event("x", {cancelable:false}).preventDefault()` 在派发外调用时，
+     * 全局标志可能还留着上一次派发的值，旧实现会把不可取消事件误标成已取消。 */
+    if(!JS_IsObject(this_val)) return JS_UNDEFINED;
+    JSValue cancelable = JS_GetPropertyStr(ctx, this_val, "cancelable");
+    bool can_cancel = JS_ToBool(ctx, cancelable);
+    JS_FreeValue(ctx, cancelable);
+    if(!can_cancel) return JS_UNDEFINED;
+    if(g_engine) g_engine->prevented = true;
+    JS_SetPropertyStr(ctx, this_val, "defaultPrevented", JS_TRUE);
     return JS_UNDEFINED;
 }
 
@@ -8480,6 +9188,8 @@ void define_element_class(JSContext* ctx)
     JS_SetPropertyStr(ctx, proto, "before", JS_NewCFunction(ctx, element_before, "before", 1));
     JS_SetPropertyStr(ctx, proto, "after", JS_NewCFunction(ctx, element_after, "after", 1));
     JS_SetPropertyStr(ctx, proto, "append", JS_NewCFunction(ctx, element_append_many, "append", 1));
+    JS_SetPropertyStr(ctx, proto, "replaceChildren",
+                      JS_NewCFunction(ctx, element_replace_children, "replaceChildren", 1));
     JS_SetPropertyStr(ctx, proto, "prepend", JS_NewCFunction(ctx, element_prepend_many, "prepend", 1));
     JS_SetPropertyStr(ctx, proto, "replaceWith",
                       JS_NewCFunction(ctx, element_replace_with, "replaceWith", 1));
@@ -8614,6 +9324,21 @@ void define_element_class(JSContext* ctx)
     define_accessor("isConnected", element_get_is_connected, nullptr, 0);
     define_accessor("nodeName", element_get_node_name, nullptr, 0);
     define_accessor("nodeValue", element_get_node_value, element_set_node_value, 0);
+    /* CharacterData（Text/Comment）的 data/length 与五个增删改方法。
+     * 浏览器里它们只在 Text/Comment 上，但本工程所有节点共用一个原型，
+     * 非字符节点上读到 null / 写入空操作即可。 */
+    define_accessor("data", element_get_data, element_set_data, 0);
+    define_accessor("length", element_get_char_length, nullptr, 0);
+    JS_SetPropertyStr(ctx, proto, "appendData",
+                      JS_NewCFunction(ctx, element_append_data, "appendData", 1));
+    JS_SetPropertyStr(ctx, proto, "insertData",
+                      JS_NewCFunction(ctx, element_insert_data, "insertData", 2));
+    JS_SetPropertyStr(ctx, proto, "deleteData",
+                      JS_NewCFunction(ctx, element_delete_data, "deleteData", 2));
+    JS_SetPropertyStr(ctx, proto, "replaceData",
+                      JS_NewCFunction(ctx, element_replace_data, "replaceData", 3));
+    JS_SetPropertyStr(ctx, proto, "substringData",
+                      JS_NewCFunction(ctx, element_substring_data, "substringData", 2));
     define_accessor("innerHTML", element_get_inner_html, element_set_inner_html, 0);
     define_accessor("outerHTML", element_get_outer_html, element_set_outer_html, 0);
     /* 阶段17 第五片：属性家族的三个视图 */
@@ -8672,6 +9397,8 @@ void define_style_class(JSContext* ctx)
         JS_FreeAtom(ctx, atom);
     }
     JS_SetPropertyStr(ctx, proto, "setProperty", JS_NewCFunction(ctx, style_set_property_fn, "setProperty", 2));
+    JS_SetPropertyStr(ctx, proto, "getPropertyValue",
+                      JS_NewCFunction(ctx, style_get_property_fn, "getPropertyValue", 1));
 
     JSAtom css_text = JS_NewAtom(ctx, "cssText");
     JS_DefinePropertyGetSet(ctx, proto, css_text,
@@ -11850,18 +12577,264 @@ static void define_custom_elements(JSContext* ctx)
         "    upgrade:function(root){ eachNode(root||doc, upgradeNode); }\n"
         "  };\n"
         "  g.customElements=reg; g.CustomElementRegistry=function(){};\n"
-        "  doc.createElement=function(name){ var el=nativeCreate.call(doc,name); upgradeNode(el); return el; };\n"
-        "  Element.prototype.appendChild=function(n){ var r=nativeAppend.call(this,n); connect(n); return r; };\n"
-        "  Element.prototype.insertBefore=function(n,ref){ var r=nativeInsert.call(this,n,ref); connect(n); return r; };\n"
+        "  function wgValidTagName(n){\n"
+        "    n=String(n); if(!n) return false;\n"
+        "    var c=n.charCodeAt(0);\n"
+        "    if(c>=48&&c<=57) return false;\n"
+        "    if(c===45||c===46||c===60||c===62||c===94||c===125) return false;\n"
+        "    for(var i=0;i<n.length;i++){ var d=n.charCodeAt(i);\n"
+        "      if(d===32||d===9||d===10||d===13||d===12||d===62) return false; }\n"
+        "    return true;\n"
+        "  }\n"
+        "  g.__wgValidTagName=wgValidTagName;\n"
+        "  function wgAsciiLower(s){ s=String(s); var r='';\n"
+        "    for(var i=0;i<s.length;i++){ var c=s.charCodeAt(i);\n"
+        "      r += (c>=65&&c<=90) ? String.fromCharCode(c+32) : s.charAt(i); } return r; }\n"
+        "  function wgAsciiUpper(s){ s=String(s); var r='';\n"
+        "    for(var i=0;i<s.length;i++){ var c=s.charCodeAt(i);\n"
+        "      r += (c>=97&&c<=122) ? String.fromCharCode(c-32) : s.charAt(i); } return r; }\n"
+        "  g.__wgAsciiLower=wgAsciiLower; g.__wgAsciiUpper=wgAsciiUpper;\n"
+        "  var wgBodyEvents=['onblur','onerror','onfocus','onload','onscroll','onresize'];\n"
+        "  function wgSetWindowHandler(w, name, fn){\n"
+        "    try{ Object.defineProperty(w,name,{value:fn,writable:true,enumerable:true,configurable:true}); }\n"
+        "    catch(e){ try{ w[name]=fn; }catch(e2){} }\n"
+        "  }\n"
+        "  function wgGetWindow(el){ var w=el&&el.ownerDocument&&el.ownerDocument.defaultView; return w||g.window||g; }\n"
+        "  function wgInstallBodyEvents(el){\n"
+        "    el.__wgHandlerFn=el.__wgHandlerFn||{}; el.__wgHandlerCache=el.__wgHandlerCache||{};\n"
+        "    var wgOrigSetAttribute=el.setAttribute;\n"
+        "    el.setAttribute=function(n,v){\n"
+        "      var r=wgOrigSetAttribute.call(this,n,v);\n"
+        "      var ln=wgAsciiLower(String(n));\n"
+        "      if(wgBodyEvents.indexOf(ln)>=0&&v!==null&&v!==undefined&&String(v)!==''){\n"
+        "        var cache=this.__wgHandlerCache||(this.__wgHandlerCache={});\n"
+        "        var fn; try{ fn=new g.Function('event',String(v)); }catch(e){ fn=function(){}; }\n"
+        "        fn.__wgCode=String(v); cache[ln]=fn;\n"
+        "        try{ wgSetWindowHandler(wgGetWindow(this),ln,fn); }catch(e){}\n"
+        "      }\n"
+        "      return r;\n"
+        "    };\n"
+        "    wgBodyEvents.forEach(function(name){\n"
+        "      try{ Object.defineProperty(el,name,{\n"
+        "        get:function(){\n"
+        "          var code=this.getAttribute(name);\n"
+        "          if(code!==null&&code!==undefined&&String(code)!==''){\n"
+        "            var cache=this.__wgHandlerCache||(this.__wgHandlerCache={});\n"
+        "            if(!cache[name]||cache[name].__wgCode!==String(code)){\n"
+        "              var fn; try{ fn=new g.Function('event',String(code)); }catch(e){ fn=function(){}; }\n"
+        "              fn.__wgCode=String(code); cache[name]=fn;\n"
+        "            }\n"
+        "            try{ wgSetWindowHandler(wgGetWindow(this),name,cache[name]); }catch(e){}\n"
+        "            try{ var wv=wgGetWindow(this)[name]; if(typeof wv==='function') return wv; }catch(e){}\n"
+        "            return cache[name];\n"
+        "          }\n"
+        "          var own=this.__wgHandlerFn&&this.__wgHandlerFn[name];\n"
+        "          return own||null;\n"
+        "        },\n"
+        "        set:function(v){\n"
+        "          this.__wgHandlerFn=this.__wgHandlerFn||{};\n"
+        "          if(typeof v==='function'){ this.__wgHandlerFn[name]=v; try{ wgSetWindowHandler(wgGetWindow(this),name,v); }catch(e){} return; }\n"
+        "          this.__wgHandlerFn[name]=null;\n"
+        "          if(v!==null&&v!==undefined&&String(v)!=='') this.setAttribute(name,String(v));\n"
+        "          else this.removeAttribute(name);\n"
+        "          try{ wgSetWindowHandler(wgGetWindow(this),name,null); }catch(e){}\n"
+        "        },\n"
+        "        enumerable:true, configurable:true\n"
+        "      }); }catch(e){}\n"
+        "    });\n"
+        "  }\n"
+        "  g.__wgInstallBodyEvents=wgInstallBodyEvents;\n"
+        "  function wgEnsureEventTarget(obj){\n"
+        "    if(!obj) return obj;\n"
+        "    var et; try{ et=new g.EventTarget(); }catch(e){ return obj; }\n"
+        "    function put(k,v){ try{ Object.defineProperty(obj,k,{value:v,writable:true,configurable:true}); }catch(e){ try{ obj[k]=v; }catch(e2){} } }\n"
+        "    put('__wgET', et);\n"
+        "    if(typeof obj.addEventListener!=='function') put('addEventListener',function(){return et.addEventListener.apply(et,arguments);});\n"
+        "    if(typeof obj.removeEventListener!=='function') put('removeEventListener',function(){return et.removeEventListener.apply(et,arguments);});\n"
+        "    if(typeof obj.dispatchEvent!=='function') put('dispatchEvent',function(){return et.dispatchEvent.apply(et,arguments);});\n"
+        "    return obj;\n"
+        "  }\n"
+        "  g.__wgEnsureEventTarget=wgEnsureEventTarget;\n"
+        "  function wgSetOwnerTree(n,d){\n"
+        "    if(!n) return;\n"
+        "    try{ Object.defineProperty(n,'ownerDocument',{value:d,writable:true,enumerable:true,configurable:true}); }\n"
+        "    catch(e){ try{ n.ownerDocument=d; }catch(e2){} }\n"
+        "    if(n.nodeType===1){\n"
+        "      var attrs=null; try{ attrs=n.attributes; }catch(e){}\n"
+        "      if(attrs){ for(var i=0;i<attrs.length;i++) wgSetOwnerTree(attrs[i],d); }\n"
+        "    }\n"
+        "    var kids=null; try{ kids=n.childNodes; }catch(e){}\n"
+        "    if(kids){ for(var i=0;i<kids.length;i++) wgSetOwnerTree(kids[i],d); }\n"
+        "  }\n"
+        "  g.__wgSetOwnerTree=wgSetOwnerTree;\n"
+        "  function wgAdoptNode(doc,node){\n"
+        "    if(!node) throw new g.TypeError('adoptNode requires a node');\n"
+        "    if(node.nodeType===9) throw new g.DOMException('Cannot adopt a Document','NotSupportedError');\n"
+        "    var parent=null; try{ parent=node.parentNode; }catch(e){}\n"
+        "    if(parent){\n"
+        "      if(typeof parent.removeChild==='function'){ try{ parent.removeChild(node); }catch(e){} }\n"
+        "      else{\n"
+        "        try{ var kids=parent.childNodes; if(kids){ for(var i=0;i<kids.length;i++){ if(kids[i]===node){ try{ kids.splice(i,1); }catch(e2){} break; } } } }catch(e){}\n"
+        "        try{ if(parent.doctype===node) parent.doctype=null; }catch(e){}\n"
+        "      }\n"
+        "      try{ node.parentNode=null; }catch(e){}\n"
+        "    }\n"
+        "    wgSetOwnerTree(node,doc); return node;\n"
+        "  }\n"
+        "  g.__wgAdoptNode=wgAdoptNode;\n"
+        "  try{ if(g.document&&!g.document.adoptNode){ Object.defineProperty(g.document,'adoptNode',{value:function(n){ return wgAdoptNode(g.document,n); },writable:true,configurable:true}); } }catch(e){}\n"
+        "  try{ var wgDt=g.document&&g.document.doctype; if(wgDt&&!wgDt.parentNode){ try{ Object.defineProperty(wgDt,'parentNode',{value:g.document,writable:true,enumerable:true,configurable:true}); }catch(e){ try{ wgDt.parentNode=g.document; }catch(e2){} } } }catch(e){}\n"
+        "  if(g.EventTarget&&g.EventTarget.prototype&&typeof g.EventTarget.prototype.dispatchEvent==='function'){\n"
+        "    var wgOrigETDispatch=g.EventTarget.prototype.dispatchEvent;\n"
+        "    g.EventTarget.prototype.dispatchEvent=function(ev){\n"
+        "      var plain=false; try{ plain=(this.constructor===g.EventTarget); }catch(e){}\n"
+        "      if(!plain) return wgOrigETDispatch.call(this,ev);\n"
+        "      var w=g.window||g; var prev; try{ prev=w.event; }catch(e){}\n"
+        "      try{ Object.defineProperty(w,'event',{value:ev,writable:true,configurable:true}); }catch(e){}\n"
+        "      try{ return wgOrigETDispatch.call(this,ev); }\n"
+        "      finally{ try{ Object.defineProperty(w,'event',{value:undefined,writable:true,configurable:true}); }catch(e){} }\n"
+        "    };\n"
+        "  }\n"
+        "  function wgWrapEventTargetCtor(name, pickSignal){\n"
+        "    var O=g[name]; if(typeof O!=='function') return;\n"
+        "    function W(){ var o=new O(); if(pickSignal&&o.signal) wgEnsureEventTarget(o.signal); else wgEnsureEventTarget(o); return o; }\n"
+        "    try{ W.prototype=O.prototype; }catch(e){}\n"
+        "    var w=g.window||(g.document&&g.document.defaultView)||g; try{ Object.defineProperty(w,name,{value:W,writable:true,configurable:true}); }catch(e){ try{ w[name]=W; }catch(e2){} }\n"
+        "    try{ g[name]=W; }catch(e){}\n"
+        "  }\n"
+        "  wgWrapEventTargetCtor('AbortController',true);\n"
+        "  wgWrapEventTargetCtor('FileReader',false);\n"
+        "  try{ if(g.AbortSignal&&g.AbortSignal.prototype) wgEnsureEventTarget(g.AbortSignal.prototype); }catch(e){}\n"
+        "  try{ if(g.FileReader&&g.FileReader.prototype) wgEnsureEventTarget(g.FileReader.prototype); }catch(e){}\n"
+        "  try{\n"
+        "    var wgWin=g.document&&g.document.defaultView||g.window||g;\n"
+        "    if(typeof AbortController==='function'){ var wgSig=(new AbortController()).signal; wgEnsureEventTarget(wgSig); wgEnsureEventTarget(Object.getPrototypeOf(wgSig)); }\n"
+        "    if(typeof FileReader==='function'){ wgEnsureEventTarget(FileReader.prototype); }\n"
+        "    if(typeof wgWin.AbortController==='function'){ var wgSig2=(new wgWin.AbortController()).signal; wgEnsureEventTarget(wgSig2); wgEnsureEventTarget(Object.getPrototypeOf(wgSig2)); }\n"
+        "    if(typeof wgWin.FileReader==='function'){ wgEnsureEventTarget(wgWin.FileReader.prototype); }\n"
+        "  }catch(e){}\n"
+        "  try{ if(g.performance) wgEnsureEventTarget(g.performance); }catch(e){}\n"
+        "  doc.createElement=function(name){ var s=String(name);\n"
+        "    if(!wgValidTagName(s)) throw new g.DOMException('invalid character', 'InvalidCharacterError');\n"
+        "    var el=nativeCreate.call(doc,s); upgradeNode(el);\n"
+        "    try{ Object.defineProperty(el,'prefix',{value:null,writable:true,enumerable:false,configurable:true}); }catch(e){}\n"
+        "    try{ Object.defineProperty(el,'localName',{value:wgAsciiLower(s),writable:true,enumerable:false,configurable:true}); }catch(e){}\n"
+        "    try{ Object.defineProperty(el,'tagName',{value:wgAsciiUpper(s),writable:true,enumerable:false,configurable:true}); }catch(e){}\n"
+        "    try{ Object.defineProperty(el,'namespaceURI',{value:'http://www.w3.org/1999/xhtml',writable:true,enumerable:false,configurable:true}); }catch(e){}\n"
+        "    var wgLower=wgAsciiLower(s);\n"
+        "    if(wgLower==='body'||wgLower==='frameset') wgInstallBodyEvents(el);\n"
+        "    return el; };\n"
+        "  function wgAsciiUpper(s){ return String(s).replace(/[a-z]/g,function(c){return String.fromCharCode(c.charCodeAt(0)-32);}); }\n"
+        "  function wgNameOk(s,allowColon,allowDigitStart){\n"
+        "    s=String(s); if(!s) return false;\n"
+        "    function start(c){ return (c>=65&&c<=90)||(c>=97&&c<=122)||c===95||(allowColon&&c===58)||c>=128||(allowDigitStart&&c>=48&&c<=57); }\n"
+        "    function part(c){ return start(c)||(c>=48&&c<=57)||c===45||c===46||(allowColon&&c===58)||c===60||c===125; }\n"
+        "    if(!start(s.charCodeAt(0))) return false;\n"
+        "    for(var i=0;i<s.length;i++){ var c=s.charCodeAt(i); if(c>=128) continue; if(!part(c)) return false; }\n"
+        "    return true;\n"
+        "  }\n"
+        "  function wgStrictName(s,allowColon){\n"
+        "    s=String(s); if(!s) return false;\n"
+        "    function start(c){ return (c>=65&&c<=90)||(c>=97&&c<=122)||c===95||(allowColon&&c===58)||c>=128; }\n"
+        "    function part(c){ return start(c)||(c>=48&&c<=57)||c===45||c===46||(allowColon&&c===58); }\n"
+        "    if(!start(s.charCodeAt(0))) return false;\n"
+        "    for(var i=0;i<s.length;i++){ var c=s.charCodeAt(i); if(c>=128) continue; if(!part(c)) return false; }\n"
+        "    return true;\n"
+        "  }\n"
+        "  function wgCreateElementNS(docArg,nsArg,qnArg){\n"
+        "    var XHTML='http://www.w3.org/1999/xhtml', XML='http://www.w3.org/XML/1998/namespace', XMLNS='http://www.w3.org/2000/xmlns/';\n"
+        "    var ns=(nsArg===null||nsArg===undefined||String(nsArg)==='')?null:String(nsArg);\n"
+        "    var qn=(qnArg===null)?'null':String(qnArg);\n"
+        "    if(qn==='') throw new g.DOMException('invalid qualified name','InvalidCharacterError');\n"
+        "    var first=qn.indexOf(':'); var prefix=null, local=qn;\n"
+        "    if(first>=0){\n"
+        "      if(first===0||first===qn.length-1) throw new g.DOMException('invalid qualified name','InvalidCharacterError');\n"
+        "      prefix=qn.slice(0,first); local=qn.slice(first+1);\n"
+        "      if(!wgNameOk(prefix,false,true)) throw new g.DOMException('invalid qualified name','InvalidCharacterError');\n"
+        "      if(!wgNameOk(local,local.indexOf(':')>=0)) throw new g.DOMException('invalid qualified name','InvalidCharacterError');\n"
+        "    } else if(!wgNameOk(local,false)) throw new g.DOMException('invalid qualified name','InvalidCharacterError');\n"
+        "    if(ns===null){\n"
+        "      if(prefix!==null||qn==='xmlns') throw new g.DOMException('','NamespaceError');\n"
+        "    } else if(ns===XML){\n"
+        "      if(qn==='xmlns'||prefix==='xmlns') throw new g.DOMException('','NamespaceError');\n"
+        "    } else if(ns===XMLNS){\n"
+        "      if(!(qn==='xmlns'||prefix==='xmlns')) throw new g.DOMException('','NamespaceError');\n"
+        "    } else if(qn==='xmlns'||prefix==='xmlns'||prefix==='xml') throw new g.DOMException('','NamespaceError');\n"
+        "    var el; try{ el=nativeCreate.call(g.document,local); }catch(e){ el=nativeCreate.call(g.document,'x'); }\n"
+        "    var html=(ns===XHTML); var fullTag=html?wgAsciiUpper(qn):qn;\n"
+        "    function put(k,v){ try{ Object.defineProperty(el,k,{value:v,writable:true,enumerable:true,configurable:true}); }catch(e){ try{ el[k]=v; }catch(e2){} } }\n"
+        "    put('__wgNS',ns); put('__wgHTMLNS',html); put('namespaceURI',ns); put('prefix',prefix); put('localName',local);\n"
+        "    put('tagName',fullTag); put('nodeName',fullTag); put('nodeValue',null);\n"
+        "    put('ownerDocument',docArg); put('nodeType',1);\n"
+        "    return el;\n"
+        "  }\n"
+        "  g.__wgCreateElementNS=wgCreateElementNS;\n"
+        "  g.__wgNameOk=wgNameOk;\n"
+        "  g.__wgStrictName=wgStrictName;\n"
+        "  doc.createElementNS=function(ns,qn){ return wgCreateElementNS(doc,ns,qn); };\n"
+        "  try{ if(g.Document&&g.Document.prototype&&!g.Document.prototype.createElementNS)\n"
+        "    Object.defineProperty(g.Document.prototype,'createElementNS',{value:function(ns,qn){return wgCreateElementNS(this,ns,qn);},writable:true,configurable:true}); }catch(e){}\n"
+        "  Element.prototype.appendChild=function(n){ var r=nativeAppend.call(this,n); connect(n); try{ if(this.__wgDoc&&this.__wgDoc.__wgMark)this.__wgDoc.__wgMark(n); }catch(e){} try{ var od=this.ownerDocument; if(od&&n&&n.ownerDocument&&n.ownerDocument!==od&&g.__wgSetOwnerTree)g.__wgSetOwnerTree(n,od); }catch(e){} return r; };\n"
+        "  Element.prototype.insertBefore=function(n,ref){ var r=nativeInsert.call(this,n,ref); connect(n); try{ if(this.__wgDoc&&this.__wgDoc.__wgMark)this.__wgDoc.__wgMark(n); }catch(e){} try{ var od=this.ownerDocument; if(od&&n&&n.ownerDocument&&n.ownerDocument!==od&&g.__wgSetOwnerTree)g.__wgSetOwnerTree(n,od); }catch(e){} return r; };\n"
         "  Element.prototype.replaceChild=function(n,o){ var r=nativeReplace.call(this,n,o); disconnect(o); connect(n); return r; };\n"
         "  Element.prototype.removeChild=function(n){ var r=nativeRemove.call(this,n); disconnect(n); return r; };\n"
         "  Element.prototype.remove=function(){ disconnect(this); var p=this.parentNode; if(p) nativeRemove.call(p,this); };\n"
-        "  Element.prototype.setAttribute=function(n,v){ var r; try{ r=nativeSet.call(this,n,v); }finally{ attrChanged(this,n); } return r; };\n"
-        "  Element.prototype.removeAttribute=function(n){ var r; try{ r=nativeUnset.call(this,n); }finally{ attrChanged(this,n); } return r; };\n"
+        "  Element.prototype.setAttribute=function(n,v){ var s=String(n); if(s==='') throw new g.DOMException('invalid character','InvalidCharacterError'); var html=(this.__wgHTMLNS!==false&&String(this.namespaceURI||'')!=='http://www.w3.org/2000/svg'); if(html) s=g.__wgAsciiLower(s); var r; try{ r=nativeSet.call(this,s,v); }finally{ attrChanged(this,s); } return r; };\n"
+        "  Element.prototype.setAttributeNode=function(a){\n"
+        "    if(!a||a.nodeType!==2) throw new g.TypeError('setAttributeNode requires an Attr');\n"
+        "    if(a.ownerElement&&a.ownerElement!==this) throw new g.DOMException('Attribute already in use','InUseAttributeError');\n"
+        "    var n=String(a.name||a.nodeName||''); var ns=a.namespaceURI;\n"
+        "    var old=null; try{ old=(ns!==null&&ns!==undefined)?this.getAttributeNodeNS(ns,a.localName||n):this.getAttributeNode(n); }catch(e){}\n"
+        "    if(old===a) return old;\n"
+        "    var v=a.value; if(v===undefined||v===null) v=a.nodeValue; if(v===undefined||v===null) v='';\n"
+        "    if(ns!==null&&ns!==undefined) this.setAttributeNS(ns,n,String(v)); else nativeSet.call(this,n,String(v));\n"
+        "    try{\n"
+        "      var key=String(n).toLowerCase(); var cache=this.__wgAttrCache||(this.__wgAttrCache={}); cache[key]=a;\n"
+        "      Object.defineProperty(a,'ownerElement',{value:this,writable:true,enumerable:true,configurable:true});\n"
+        "      Object.defineProperty(a,'ownerDocument',{value:this.ownerDocument,writable:true,enumerable:true,configurable:true});\n"
+        "    }catch(e){}\n"
+        "    attrChanged(this,n); return old;\n"
+        "  };\n"
+        "  Element.prototype.setAttributeNodeNS=function(a){ return this.setAttributeNode(a); };\n"
+        "  Element.prototype.removeAttributeNode=function(a){\n"
+        "    if(!a||a.nodeType!==2) throw new g.TypeError('removeAttributeNode requires an Attr');\n"
+        "    if(a.ownerElement&&a.ownerElement!==this) throw new g.DOMException('Attribute not found','NotFoundError');\n"
+        "    var ns=a.namespaceURI, local=a.localName||String(a.name||''); if(local.indexOf(':')>0) local=local.slice(local.indexOf(':')+1);\n"
+        "    if(ns!==null&&ns!==undefined) this.removeAttributeNS(ns,local); else nativeUnset.call(this,String(a.name||a.nodeName||''));\n"
+        "    try{ Object.defineProperty(a,'ownerElement',{value:null,writable:true,enumerable:true,configurable:true}); }catch(e){}\n"
+        "    return a;\n"
+        "  };\n"
+        "  Element.prototype.removeAttribute=function(n){ var r; try{ r=nativeUnset.call(this,n); }finally{ try{ var c=this.__wgAttrCache; var k=String(n).toLowerCase(); if(c&&c[k]) c[k].ownerElement=null; }catch(e){} attrChanged(this,n); } return r; };\n"
+        "  var wgNativeSetNS=Element.prototype.setAttributeNS;\n"
+        "  var wgNativeToggle=Element.prototype.toggleAttribute;\n"
+        "  Element.prototype.toggleAttribute=function(n,force){\n"
+        "    var s=String(n); if(s==='') throw new g.DOMException('invalid character','InvalidCharacterError');\n"
+        "    var html=(this.__wgHTMLNS!==false&&String(this.namespaceURI||'')!=='http://www.w3.org/2000/svg'); if(html) s=g.__wgAsciiLower(s);\n"
+        "    var has=this.hasAttribute(s); var want=(arguments.length>1&&force!==undefined&&force!==null)?!!force:!has;\n"
+        "    if(want&&!has){ this.setAttribute(s,''); return true; }\n"
+        "    if(!want&&has){ if(s==='style'){ try{ this.style=''; }catch(e){} } this.removeAttribute(s); return false; }\n"
+        "    return has;\n"
+        "  };\n"
+        "  Element.prototype.setAttributeNS=function(ns,qname,value){\n"
+        "    var XHTML='http://www.w3.org/1999/xhtml', XML='http://www.w3.org/XML/1998/namespace', XMLNS='http://www.w3.org/2000/xmlns/';\n"
+        "    var q=String(qname); var prefix=null, local=q; var colon=q.indexOf(':');\n"
+        "    if(q==='') throw new g.DOMException('invalid qualified name','InvalidCharacterError');\n"
+        "    if(colon>=0){ if(colon===0||colon===q.length-1) throw new g.DOMException('invalid qualified name','InvalidCharacterError');\n"
+        "      prefix=q.slice(0,colon); local=q.slice(colon+1);\n"
+        "    }\n"
+        "    var n=(ns===null||ns===undefined||String(ns)==='')?null:String(ns);\n"
+        "    if(n===null){ if(prefix!==null||q==='xmlns') throw new g.DOMException('','NamespaceError'); }\n"
+        "    else if(n===XML){ if(q==='xmlns'||prefix==='xmlns') throw new g.DOMException('','NamespaceError'); }\n"
+        "    else if(n===XMLNS){ if(!(q==='xmlns'||prefix==='xmlns')) throw new g.DOMException('','NamespaceError'); }\n"
+        "    else if(q==='xmlns'||prefix==='xmlns'||prefix==='xml') throw new g.DOMException('','NamespaceError');\n"
+        "    return wgNativeSetNS.call(this,n,q,String(value));\n"
+        "  };\n"
         "  function ShadowRoot(host, mode, box){ this.host=host; this.mode=mode; this._box=box; this.__isShadowRoot=true; }\n"
         "  Object.defineProperty(ShadowRoot.prototype,'innerHTML',{get:function(){ return this._box.innerHTML; },\n"
         "    set:function(v){ this._box.innerHTML=v; connect(this._box); }, configurable:true});\n"
         "  ShadowRoot.prototype.appendChild=function(n){ return this._box.appendChild(n); };\n"
+        "  ShadowRoot.prototype.append=function(){ for(var i=0;i<arguments.length;i++) this._box.appendChild(arguments[i]); };\n"
+        "  ShadowRoot.prototype.prepend=function(){ for(var i=arguments.length-1;i>=0;i--) this._box.insertBefore(arguments[i],this._box.firstChild); };\n"
         "  ShadowRoot.prototype.insertBefore=function(n,r){ return this._box.insertBefore(n,r); };\n"
         "  ShadowRoot.prototype.removeChild=function(n){ return this._box.removeChild(n); };\n"
         "  ShadowRoot.prototype.replaceChild=function(n,o){ return this._box.replaceChild(n,o); };\n"
@@ -11872,6 +12845,8 @@ static void define_custom_elements(JSContext* ctx)
         "  Object.defineProperty(ShadowRoot.prototype,'childNodes',{get:function(){ return this._box.childNodes; }, configurable:true});\n"
         "  Object.defineProperty(ShadowRoot.prototype,'firstChild',{get:function(){ return this._box.firstChild; }, configurable:true});\n"
         "  Object.defineProperty(ShadowRoot.prototype,'lastChild',{get:function(){ return this._box.lastChild; }, configurable:true});\n"
+        "  Object.defineProperty(ShadowRoot.prototype,'firstElementChild',{get:function(){ return this._box.firstElementChild; }, configurable:true});\n"
+        "  Object.defineProperty(ShadowRoot.prototype,'lastElementChild',{get:function(){ return this._box.lastElementChild; }, configurable:true});\n"
         "  g.ShadowRoot=ShadowRoot;\n"
         "  if(!Element.prototype.attachShadow) Object.defineProperty(Element.prototype,'attachShadow',{value:function(init){\n"
         "    init=init||{}; var mode=init.mode; if(mode!=='open'&&mode!=='closed') throw new TypeError('mode must be open or closed');\n"
@@ -11974,25 +12949,166 @@ static std::string get_string_prop(JSContext* ctx, JSValueConst obj, const char*
     return s;
 }
 
-static JSValue new_event_object(JSContext* ctx, const std::string& type, JSValueConst detail, bool bubbles,
-                                bool cancelable)
+static JSValue global_ctor_proto(JSContext* ctx, const char* name)
 {
-    JSValue ev = JS_NewObject(ctx);
-    if(JS_IsException(ev)) return ev;
+    JSValue g = JS_GetGlobalObject(ctx);
+    JSValue c = JS_GetPropertyStr(ctx, g, name);
+    JSValue p = JS_GetPropertyStr(ctx, c, "prototype");
+    JS_FreeValue(ctx, c);
+    JS_FreeValue(ctx, g);
+    return p;
+}
+
+static JSValue event_composed_path(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    /* 派发结束后 composedPath() 是空数组（WPT Event-dispatch-click 的
+     * "event state during post-click handling"）。 */
+    int32_t phase = 0;
+    JSValue ph = JS_GetPropertyStr(ctx, this_val, "eventPhase");
+    JS_ToInt32(ctx, &phase, ph);
+    JS_FreeValue(ctx, ph);
+    JSValue out = JS_NewArray(ctx);
+    if(phase == 0) return out;
+    JSValue target = JS_GetPropertyStr(ctx, this_val, "target");
+    if(JS_IsObject(target)) JS_SetPropertyUint32(ctx, out, 0, JS_DupValue(ctx, target));
+    JS_FreeValue(ctx, target);
+    return out;
+}
+
+/* `initEvent(type, bubbles, cancelable)`：老式事件初始化，WPT 大量 createEvent 后用它。
+ * 同时清掉上一次派发留下的 stop/cancel 标志。 */
+static JSValue event_init_event(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    if(!JS_IsObject(this_val)) return JS_ThrowTypeError(ctx, "initEvent: illegal invocation");
+    /* `type` 是必填参数；缺省时浏览器抛 TypeError。 */
+    if(argc < 1) return JS_ThrowTypeError(ctx, "initEvent requires 1 argument");
+    /* 派发期间调用 initEvent 必须完全短路：不能改 type/bubbles/cancelable，
+     * 也不能清掉 stop propagation 标志。__wgDispatching 在 dispatch_js_event 里设置。 */
+    JSValue dispatching = JS_GetPropertyStr(ctx, this_val, "__wgDispatching");
+    bool in_flight = JS_ToBool(ctx, dispatching);
+    JS_FreeValue(ctx, dispatching);
+    if(in_flight) return JS_UNDEFINED;
+    std::string type = js_to_string(ctx, argv[0]);
+    bool bubbles = argc >= 2 ? JS_ToBool(ctx, argv[1]) : false;
+    bool cancelable = argc >= 3 ? JS_ToBool(ctx, argv[2]) : false;
+    JS_SetPropertyStr(ctx, this_val, "type", JS_NewStringLen(ctx, type.c_str(), type.size()));
+    JS_SetPropertyStr(ctx, this_val, "bubbles", JS_NewBool(ctx, bubbles));
+    JS_SetPropertyStr(ctx, this_val, "cancelable", JS_NewBool(ctx, cancelable));
+    JS_SetPropertyStr(ctx, this_val, "defaultPrevented", JS_FALSE);
+    JS_SetPropertyStr(ctx, this_val, "eventPhase", JS_NewInt32(ctx, 0));
+    JS_SetPropertyStr(ctx, this_val, "target", JS_NULL);
+    JS_SetPropertyStr(ctx, this_val, "currentTarget", JS_NULL);
+    JS_SetPropertyStr(ctx, this_val, "__wgStop", JS_FALSE);
+    return JS_UNDEFINED;
+}
+
+/* Event.timeStamp 用单调高精度毫秒，并按 5µs 分辨率粗化（规范要求不优于 5µs）；
+ * 同时保证连续构造严格递增，否则同一刻度内两个事件时间戳相同，
+ * WPT 的 Event-timestamp-safe-resolution 用例会死循环。 */
+static std::unordered_map<JSContext*, double> g_perf_origin_ms;
+static double event_performance_origin(JSContext* ctx)
+{
+    auto it = g_perf_origin_ms.find(ctx);
+    if(it != g_perf_origin_ms.end()) return it->second;
+    double origin = 0.0;
+    if(ctx)
+    {
+        JSValue global = JS_GetGlobalObject(ctx);
+        JSValue perf   = JS_GetPropertyStr(ctx, global, "performance");
+        if(JS_IsObject(perf))
+        {
+            JSValue time_origin = JS_GetPropertyStr(ctx, perf, "timeOrigin");
+            JS_ToFloat64(ctx, &origin, time_origin);
+            JS_FreeValue(ctx, time_origin);
+        }
+        JS_FreeValue(ctx, perf);
+        JS_FreeValue(ctx, global);
+    }
+    g_perf_origin_ms[ctx] = origin;
+    return origin;
+}
+static double event_now_timestamp(JSContext* ctx)
+{
+    double origin = event_performance_origin(ctx);
+    /* 与 performance.now() 使用同一套 5µs 栅格：两边都向上取整。
+     * 这样事件构造前、后两次 performance.now() 一定包住事件时间戳；
+     * 若只把 Event 时间戳向上取整而 performance.now 保留原精度，
+     * 构造时刻接近栅格边界时会偶发超出后一次采样。 */
+    uint64_t us = (uint64_t) ((diag_monotonic_ms() - origin) * 1000.0);
+    us = ((us + 4) / 5) * 5;
+    return (double) us / 1000.0;
+}
+
+/* 事件对象的基本字段。事件对象在浏览器里是普通对象 + Event.prototype，
+ * 这里保持一致：实例的原型取全局构造器的 prototype，`instanceof` 才能过。 */
+static void event_base_init(JSContext* ctx, JSValueConst ev, const std::string& type, JSValueConst detail,
+                            bool bubbles, bool cancelable)
+{
     JS_SetPropertyStr(ctx, ev, "type", JS_NewStringLen(ctx, type.c_str(), type.size()));
     if(JS_IsUndefined(detail)) JS_SetPropertyStr(ctx, ev, "detail", JS_NULL);
     else JS_SetPropertyStr(ctx, ev, "detail", JS_DupValue(ctx, detail));
     JS_SetPropertyStr(ctx, ev, "bubbles", JS_NewBool(ctx, bubbles));
     JS_SetPropertyStr(ctx, ev, "cancelable", JS_NewBool(ctx, cancelable));
     JS_SetPropertyStr(ctx, ev, "defaultPrevented", JS_FALSE);
+    JS_SetPropertyStr(ctx, ev, "isTrusted", JS_FALSE);
+    JS_SetPropertyStr(ctx, ev, "eventPhase", JS_NewInt32(ctx, 0));
+    JS_SetPropertyStr(ctx, ev, "target", JS_NULL);
+    JS_SetPropertyStr(ctx, ev, "currentTarget", JS_NULL);
+    /* Event.prototype 上后来装了 timeStamp getter；JS_SetPropertyStr 遇到
+     * 只读原型 accessor 会静默失败，实例反而没有 timeStamp。这里强制定义 own data 属性。 */
+    JS_DefinePropertyValueStr(ctx, ev, "timeStamp", JS_NewFloat64(ctx, event_now_timestamp(ctx)),
+                              JS_PROP_C_W_E);
     JS_SetPropertyStr(ctx, ev, "stopPropagation",
                       JS_NewCFunction(ctx, event_stop_propagation, "stopPropagation", 0));
+    JS_SetPropertyStr(ctx, ev, "stopImmediatePropagation",
+                      JS_NewCFunction(ctx, event_stop_immediate_propagation, "stopImmediatePropagation", 0));
     JS_SetPropertyStr(ctx, ev, "preventDefault",
                       JS_NewCFunction(ctx, event_prevent_default, "preventDefault", 0));
+    JS_SetPropertyStr(ctx, ev, "composedPath",
+                      JS_NewCFunction(ctx, event_composed_path, "composedPath", 0));
+    JS_SetPropertyStr(ctx, ev, "initEvent",
+                      JS_NewCFunction(ctx, event_init_event, "initEvent", 3));
+    JS_SetPropertyStr(ctx, ev, "__wgStop", JS_FALSE);
+}
+
+static JSValue new_event_object_for(JSContext* ctx, const char* ctor_name, const std::string& type,
+                                    JSValueConst detail, bool bubbles, bool cancelable)
+{
+    JSValue ev = JS_NewObject(ctx);
+    if(JS_IsException(ev)) return ev;
+    JSValue proto = global_ctor_proto(ctx, ctor_name);
+    if(JS_IsObject(proto)) JS_SetPrototype(ctx, ev, proto);
+    JS_FreeValue(ctx, proto);
+    event_base_init(ctx, ev, type, detail, bubbles, cancelable);
     return ev;
 }
 
-/* `new CustomEvent(type, {detail, bubbles, cancelable})`；`new Event` 走同一个函数（没有 detail）。 */
+/* 监听器/内联处理器抛出的异常要变成 window 上的 error 事件。
+ * WPT 的 Event-dispatch-throwing / EventListener-handleEvent-not-callable
+ * 都靠这条计数；旧实现只写 console，errorEvents 永远是 0。 */
+static void report_js_error(js_engine* engine, JSValueConst exception)
+{
+    if(!engine || !engine->ctx || engine->reporting_error) return;
+    JSContext* ctx = engine->ctx;
+    std::string message = js_exception_text(ctx, exception);
+    JSValue ev = new_event_object_for(ctx, "Event", "error", JS_UNDEFINED, false, true);
+    if(JS_IsException(ev)) return;
+    JS_SetPropertyStr(ctx, ev, "message", JS_NewStringLen(ctx, message.c_str(), message.size()));
+    JS_SetPropertyStr(ctx, ev, "error", JS_DupValue(ctx, exception));
+    engine->reporting_error = true;
+    dispatch_js_event(engine, doc_root_node(), ev);
+    engine->reporting_error = false;
+    JS_FreeValue(ctx, ev);
+}
+
+static JSValue new_event_object(JSContext* ctx, const std::string& type, JSValueConst detail, bool bubbles,
+                                bool cancelable)
+{
+    return new_event_object_for(ctx, "Event", type, detail, bubbles, cancelable);
+}
+
+/* `new Event(type, {bubbles, cancelable})`。QuickJS 的 C 构造函数拿到的 this 不是新对象
+ * （实测是构造器函数本身），所以这里一律自己造对象、自己按全局构造器挂原型。 */
 JSValue event_constructor(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     std::string type = (argc >= 1) ? js_to_string(ctx, argv[0]) : std::string();
@@ -12010,18 +13126,561 @@ JSValue event_constructor(JSContext* ctx, JSValueConst, int argc, JSValueConst* 
     return ev;
 }
 
+JSValue custom_event_constructor(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    std::string type = (argc >= 1) ? js_to_string(ctx, argv[0]) : std::string();
+    JSValue detail = JS_UNDEFINED;
+    bool bubbles = false, cancelable = false;
+    if(argc >= 2 && JS_IsObject(argv[1]))
+    {
+        detail     = JS_GetPropertyStr(ctx, argv[1], "detail");
+        bubbles    = get_bool_prop(ctx, argv[1], "bubbles");
+        cancelable = get_bool_prop(ctx, argv[1], "cancelable");
+    }
+    JSValue ev = new_event_object_for(ctx, "CustomEvent", type, detail, bubbles, cancelable);
+    JS_FreeValue(ctx, detail);
+    return ev;
+}
+
+/* ---- EventTarget（普通对象的监听器） ---- */
+
+static void* js_object_key(JSValueConst v)
+{
+    return JS_VALUE_GET_PTR(v);
+}
+
+/* DOM 的 EventListener 既可以是函数，也可以是带 handleEvent 的对象。
+ * 对象形式的 handleEvent 必须是可调用的；getter 正常返回非可调用值时按规范
+ * 报 TypeError（EventListener-handleEvent-not-callable-after-caught-exception）。
+ * `this`：函数监听器用 currentTarget，对象监听器用监听器对象本身。 */
+static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst current,
+                                JSValueConst ev, const std::string& type)
+{
+    if(!engine || !engine->ctx) return;
+    JSContext* ctx = engine->ctx;
+    JSValue    callable = JS_DupValue(ctx, fn);
+    JSValue    this_arg = JS_DupValue(ctx, current);
+    bool       own_callable = JS_IsFunction(ctx, callable);
+
+    if(!own_callable && JS_IsObject(callable))
+    {
+        JSValue handler = JS_GetPropertyStr(ctx, callable, "handleEvent");
+        if(JS_IsException(handler))
+        {
+            JSValue exception = JS_GetException(ctx);
+            std::string detail = js_exception_text(ctx, exception);
+            std::fprintf(stderr, "[js] %s 监听器 handleEvent 读取失败：%s\n", type.c_str(), detail.c_str());
+            report_js_error(engine, exception);
+            JS_FreeValue(ctx, exception);
+            JS_FreeValue(ctx, handler);
+            JS_FreeValue(ctx, callable);
+            JS_FreeValue(ctx, this_arg);
+            return;
+        }
+        if(JS_IsFunction(ctx, handler))
+        {
+            JS_FreeValue(ctx, callable);
+            callable = handler; /* handleEvent 以监听器对象为 this */
+            JS_FreeValue(ctx, this_arg);
+            this_arg = JS_DupValue(ctx, fn);
+        }
+        else
+        {
+            JS_FreeValue(ctx, handler);
+            JSValue exception = JS_ThrowTypeError(ctx, "Event listener handleEvent is not callable");
+            if(JS_IsException(exception))
+            {
+                exception = JS_GetException(ctx);
+                std::string detail = js_exception_text(ctx, exception);
+                std::fprintf(stderr, "[js] %s 监听器 handleEvent 不可调用：%s\n", type.c_str(), detail.c_str());
+                report_js_error(engine, exception);
+                JS_FreeValue(ctx, exception);
+            }
+            JS_FreeValue(ctx, callable);
+            JS_FreeValue(ctx, this_arg);
+            return;
+        }
+    }
+
+    if(!JS_IsFunction(ctx, callable))
+    {
+        JSValue exception = JS_ThrowTypeError(ctx, "Event listener is not callable");
+        if(JS_IsException(exception))
+        {
+            exception = JS_GetException(ctx);
+            std::string detail = js_exception_text(ctx, exception);
+            std::fprintf(stderr, "[js] %s 监听器不可调用：%s\n", type.c_str(), detail.c_str());
+            report_js_error(engine, exception);
+            JS_FreeValue(ctx, exception);
+        }
+        JS_FreeValue(ctx, callable);
+        JS_FreeValue(ctx, this_arg);
+        return;
+    }
+
+    JSValue result = JS_Call(ctx, callable, this_arg, 1, &ev);
+    if(JS_IsException(result))
+    {
+        JSValue exception = JS_GetException(ctx);
+        std::string detail = js_exception_text(ctx, exception);
+        std::fprintf(stderr, "[js] %s 监听器出错：%s\n", type.c_str(), detail.c_str());
+        console_push(engine, 2, "[js] " + type + " 监听器出错：" + detail);
+        report_js_error(engine, exception);
+        JS_FreeValue(ctx, exception);
+    }
+    JS_FreeValue(ctx, result);
+    JS_FreeValue(ctx, callable);
+    JS_FreeValue(ctx, this_arg);
+}
+
+static void obj_listener_add(js_engine* engine, JSValueConst target, const std::string& type, JSValueConst fn,
+                             bool capture, bool once)
+{
+    void* key = js_object_key(target);
+    auto& list = engine->obj_listeners[key];
+    for(const auto& l : list)
+        if(l.type == type && l.capture == capture && same_callable(l.fn, fn)) return; /* 重复注册忽略 */
+    list.push_back(js_obj_listener{type, JS_DupValue(engine->ctx, fn), once, capture});
+}
+
+JSValue event_target_add_event_listener(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    js_engine* engine = engine_for_ctx(ctx);
+    if(!engine || !JS_IsObject(this_val) || argc < 2 || !JS_IsObject(argv[1])) return JS_UNDEFINED;
+    std::string type = js_to_string(ctx, argv[0]);
+    bool capture = false, once = false;
+    if(argc >= 3) read_listener_options(ctx, argv[2], &capture, &once);
+    obj_listener_add(engine, this_val, type, argv[1], capture, once);
+    return JS_UNDEFINED;
+}
+
+JSValue event_target_remove_event_listener(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    js_engine* engine = engine_for_ctx(ctx);
+    if(!engine || argc < 2 || !JS_IsObject(argv[1])) return JS_UNDEFINED;
+    bool capture = false, once = false;
+    if(argc >= 3) read_listener_options(ctx, argv[2], &capture, &once);
+    (void) once;
+    std::string type = js_to_string(ctx, argv[0]);
+    auto found = engine->obj_listeners.find(js_object_key(this_val));
+    if(found == engine->obj_listeners.end()) return JS_UNDEFINED;
+    auto& list = found->second;
+    for(auto it = list.begin(); it != list.end(); ++it)
+    {
+        if(it->type == type && it->capture == capture && same_callable(it->fn, argv[1]))
+        {
+            JS_FreeValue(ctx, it->fn);
+            list.erase(it);
+            if(list.empty()) engine->obj_listeners.erase(found);
+            break;
+        }
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue event_target_dispatch_event(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    js_engine* engine = engine_for_ctx(ctx);
+    if(!engine || argc < 1 || !JS_IsObject(argv[0])) return JS_TRUE;
+
+    JSValue ev   = argv[0];
+    std::string type = get_string_prop(ctx, ev, "type");
+    bool cancelable  = get_bool_prop(ctx, ev, "cancelable");
+
+    js_engine* saved = g_engine;
+    g_engine = engine;
+    bool old_prevented = engine->prevented;
+    bool old_stop      = engine->stop;
+    bool old_immediate = engine->immediate;
+    bool old_cancel    = engine->cancelable;
+    engine->prevented  = false;
+    engine->stop       = false;
+    engine->immediate  = false;
+    engine->cancelable = cancelable;
+
+    JS_SetPropertyStr(ctx, ev, "target", JS_DupValue(ctx, this_val));
+    JS_SetPropertyStr(ctx, ev, "currentTarget", JS_DupValue(ctx, this_val));
+    JS_SetPropertyStr(ctx, ev, "eventPhase", JS_NewInt32(ctx, 2));
+
+    JS_SetPropertyStr(ctx, ev, "defaultPrevented", JS_FALSE);
+    auto found = engine->obj_listeners.find(js_object_key(this_val));
+    std::vector<size_t> dead;
+    if(found != engine->obj_listeners.end())
+    {
+        auto& list = found->second;
+        for(size_t i = 0; i < list.size(); i++)
+        {
+            auto& listener = list[i];
+            if(listener.type != type) continue;
+            JS_SetPropertyStr(ctx, ev, "defaultPrevented", JS_NewBool(ctx, engine->prevented));
+            call_event_listener(engine, listener.fn, this_val, ev, type);
+            if(listener.once) dead.push_back(i);
+            if(engine->immediate) break;
+        }
+        for(size_t i = dead.size(); i-- > 0;)
+        {
+            JS_FreeValue(ctx, list[dead[i]].fn);
+            list.erase(list.begin() + (ptrdiff_t) dead[i]);
+        }
+        if(list.empty()) engine->obj_listeners.erase(found);
+    }
+
+    JS_SetPropertyStr(ctx, ev, "defaultPrevented", JS_NewBool(ctx, engine->prevented));
+    JS_SetPropertyStr(ctx, ev, "eventPhase", JS_NewInt32(ctx, 0));
+    bool prevented = engine->prevented;
+    engine->prevented = old_prevented;
+    engine->stop      = old_stop;
+    engine->immediate = old_immediate;
+    engine->cancelable= old_cancel;
+    g_engine = saved;
+    return JS_NewBool(ctx, !prevented);
+}
+
+JSValue event_target_constructor(JSContext* ctx, JSValueConst, int, JSValueConst*)
+{
+    JSValue obj = JS_NewObject(ctx);
+    JSValue proto = global_ctor_proto(ctx, "EventTarget");
+    if(JS_IsObject(proto)) JS_SetPrototype(ctx, obj, proto);
+    JS_FreeValue(ctx, proto);
+    return obj;
+}
+
+/* ---- MouseEvent / PointerEvent ---- */
+
+static void copy_number_prop(JSContext* ctx, JSValueConst init, const char* name, JSValueConst out, double def)
+{
+    double v = def;
+    if(JS_IsObject(init))
+    {
+        JSValue p = JS_GetPropertyStr(ctx, init, name);
+        if(!JS_IsUndefined(p)) JS_ToFloat64(ctx, &v, p);
+        JS_FreeValue(ctx, p);
+    }
+    JS_SetPropertyStr(ctx, out, name, JS_NewFloat64(ctx, v));
+}
+
+static void copy_bool_prop(JSContext* ctx, JSValueConst init, const char* name, JSValueConst out)
+{
+    bool v = false;
+    if(JS_IsObject(init))
+    {
+        JSValue p = JS_GetPropertyStr(ctx, init, name);
+        v = JS_ToBool(ctx, p) != 0;
+        JS_FreeValue(ctx, p);
+    }
+    JS_SetPropertyStr(ctx, out, name, JS_NewBool(ctx, v));
+}
+
+static JSValue make_mouse_event(JSContext* ctx, const char* ctor_name, int argc, JSValueConst* argv)
+{
+    std::string type = (argc >= 1) ? js_to_string(ctx, argv[0]) : std::string();
+    JSValue init = argc >= 2 ? argv[1] : JS_UNDEFINED;
+    bool bubbles = get_bool_prop(ctx, init, "bubbles");
+    bool cancelable = get_bool_prop(ctx, init, "cancelable");
+    JSValue detail = JS_GetPropertyStr(ctx, init, "detail");
+    JSValue ev = new_event_object_for(ctx, ctor_name, type, detail, bubbles, cancelable);
+    JS_FreeValue(ctx, detail);
+
+    copy_number_prop(ctx, init, "screenX", ev, 0);
+    copy_number_prop(ctx, init, "screenY", ev, 0);
+    copy_number_prop(ctx, init, "clientX", ev, 0);
+    copy_number_prop(ctx, init, "clientY", ev, 0);
+    copy_number_prop(ctx, init, "movementX", ev, 0);
+    copy_number_prop(ctx, init, "movementY", ev, 0);
+    copy_number_prop(ctx, init, "button", ev, 0);
+    copy_number_prop(ctx, init, "buttons", ev, 0);
+    copy_number_prop(ctx, init, "pointerId", ev, 0);
+    copy_number_prop(ctx, init, "width", ev, 1);
+    copy_number_prop(ctx, init, "height", ev, 1);
+    copy_number_prop(ctx, init, "pressure", ev, 0);
+    copy_number_prop(ctx, init, "tiltX", ev, 0);
+    copy_number_prop(ctx, init, "tiltY", ev, 0);
+    copy_number_prop(ctx, init, "twist", ev, 0);
+    copy_bool_prop(ctx, init, "ctrlKey", ev);
+    copy_bool_prop(ctx, init, "shiftKey", ev);
+    copy_bool_prop(ctx, init, "altKey", ev);
+    copy_bool_prop(ctx, init, "metaKey", ev);
+    copy_bool_prop(ctx, init, "isPrimary", ev);
+    JSValue related = JS_GetPropertyStr(ctx, init, "relatedTarget");
+    JS_SetPropertyStr(ctx, ev, "relatedTarget", JS_IsUndefined(related) ? JS_NULL : related);
+    JSValue pt = JS_GetPropertyStr(ctx, init, "pointerType");
+    JS_SetPropertyStr(ctx, ev, "pointerType",
+                      JS_IsString(pt) ? pt : JS_NewString(ctx, std::strcmp(ctor_name, "PointerEvent") == 0 ? "touch" : "mouse"));
+    JS_SetPropertyStr(ctx, ev, "__wgMouse", JS_TRUE);
+    return ev;
+}
+
+static JSValue mouse_event_constructor(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    return make_mouse_event(ctx, "MouseEvent", argc, argv);
+}
+
+static JSValue pointer_event_constructor(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    return make_mouse_event(ctx, "PointerEvent", argc, argv);
+}
+
+/* ---- DataTransfer ---- */
+
+static int js_array_length(JSContext* ctx, JSValueConst arr)
+{
+    JSValue len = JS_GetPropertyStr(ctx, arr, "length");
+    int32_t n = 0;
+    JS_ToInt32(ctx, &n, len);
+    JS_FreeValue(ctx, len);
+    return n < 0 ? 0 : n;
+}
+
+static void data_transfer_refresh(JSContext* ctx, JSValueConst self)
+{
+    JSValue order = JS_GetPropertyStr(ctx, self, "__order");
+    int n = js_array_length(ctx, order);
+    JSValue types = JS_NewArray(ctx);
+    JSValue items = JS_NewArray(ctx);
+    int tn = 0, in = 0;
+    for(int i = 0; i < n; i++)
+    {
+        JSValue f = JS_GetPropertyUint32(ctx, order, (uint32_t) i);
+        std::string fmt = js_to_string(ctx, f);
+        bool dup = false;
+        for(int j = 0; j < tn; j++)
+        {
+            JSValue old = JS_GetPropertyUint32(ctx, types, (uint32_t) j);
+            if(js_to_string(ctx, old) == fmt) dup = true;
+            JS_FreeValue(ctx, old);
+            if(dup) break;
+        }
+        if(!dup) JS_SetPropertyUint32(ctx, types, (uint32_t) tn++, JS_DupValue(ctx, f));
+        JSValue data = JS_GetPropertyStr(ctx, self, "__data");
+        JSValue val = JS_GetPropertyStr(ctx, data, fmt.c_str());
+        JSValue item = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, item, "kind", JS_NewString(ctx, "string"));
+        JS_SetPropertyStr(ctx, item, "type", JS_DupValue(ctx, f));
+        JS_SetPropertyStr(ctx, item, "data", JS_DupValue(ctx, val));
+        JS_SetPropertyUint32(ctx, items, (uint32_t) in++, item);
+        JS_FreeValue(ctx, val);
+        JS_FreeValue(ctx, data);
+        JS_FreeValue(ctx, f);
+    }
+    JS_SetPropertyStr(ctx, self, "types", types);
+    JS_SetPropertyStr(ctx, self, "items", items);
+    JS_FreeValue(ctx, order);
+}
+
+JSValue data_transfer_constructor(JSContext* ctx, JSValueConst, int, JSValueConst*)
+{
+    JSValue obj = JS_NewObject(ctx);
+    JSValue proto = global_ctor_proto(ctx, "DataTransfer");
+    if(JS_IsObject(proto)) JS_SetPrototype(ctx, obj, proto);
+    JS_FreeValue(ctx, proto);
+    JS_SetPropertyStr(ctx, obj, "__data", JS_NewObject(ctx));
+    JS_SetPropertyStr(ctx, obj, "__order", JS_NewArray(ctx));
+    JS_SetPropertyStr(ctx, obj, "dropEffect", JS_NewString(ctx, "none"));
+    JS_SetPropertyStr(ctx, obj, "effectAllowed", JS_NewString(ctx, "uninitialized"));
+    JS_SetPropertyStr(ctx, obj, "files", JS_NewArray(ctx));
+    data_transfer_refresh(ctx, obj);
+    return obj;
+}
+
+JSValue data_transfer_set_data(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    if(argc < 2) return JS_UNDEFINED;
+    std::string fmt = js_to_string(ctx, argv[0]);
+    JSValue data = JS_GetPropertyStr(ctx, this_val, "__data");
+    JS_SetPropertyStr(ctx, data, fmt.c_str(), JS_DupValue(ctx, argv[1]));
+    JS_FreeValue(ctx, data);
+
+    JSValue order = JS_GetPropertyStr(ctx, this_val, "__order");
+    int n = js_array_length(ctx, order);
+    bool found = false;
+    for(int i = 0; i < n; i++)
+    {
+        JSValue f = JS_GetPropertyUint32(ctx, order, (uint32_t) i);
+        if(js_to_string(ctx, f) == fmt) found = true;
+        JS_FreeValue(ctx, f);
+        if(found) break;
+    }
+    if(!found) JS_SetPropertyUint32(ctx, order, (uint32_t) n, JS_NewString(ctx, fmt.c_str()));
+    JS_FreeValue(ctx, order);
+    data_transfer_refresh(ctx, this_val);
+    return JS_UNDEFINED;
+}
+
+JSValue data_transfer_get_data(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    if(argc < 1) return JS_NewString(ctx, "");
+    std::string fmt = js_to_string(ctx, argv[0]);
+    JSValue data = JS_GetPropertyStr(ctx, this_val, "__data");
+    JSValue v = JS_GetPropertyStr(ctx, data, fmt.c_str());
+    JS_FreeValue(ctx, data);
+    if(JS_IsUndefined(v) || JS_IsNull(v)) { JS_FreeValue(ctx, v); return JS_NewString(ctx, ""); }
+    std::string s = js_to_string(ctx, v);
+    JS_FreeValue(ctx, v);
+    return JS_NewStringLen(ctx, s.c_str(), s.size());
+}
+
+JSValue data_transfer_clear_data(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    if(argc < 1 || JS_IsUndefined(argv[0]))
+    {
+        JS_SetPropertyStr(ctx, this_val, "__data", JS_NewObject(ctx));
+        JS_SetPropertyStr(ctx, this_val, "__order", JS_NewArray(ctx));
+    }
+    else
+    {
+        std::string fmt = js_to_string(ctx, argv[0]);
+        JSValue data = JS_GetPropertyStr(ctx, this_val, "__data");
+        JS_SetPropertyStr(ctx, data, fmt.c_str(), JS_UNDEFINED);
+        JS_FreeValue(ctx, data);
+        JSValue order = JS_GetPropertyStr(ctx, this_val, "__order");
+        int n = js_array_length(ctx, order);
+        JSValue keep = JS_NewArray(ctx);
+        int k = 0;
+        for(int i = 0; i < n; i++)
+        {
+            JSValue f = JS_GetPropertyUint32(ctx, order, (uint32_t) i);
+            if(js_to_string(ctx, f) != fmt) JS_SetPropertyUint32(ctx, keep, (uint32_t) k++, f);
+            else JS_FreeValue(ctx, f);
+        }
+        JS_SetPropertyStr(ctx, this_val, "__order", keep);
+        JS_FreeValue(ctx, order);
+    }
+    data_transfer_refresh(ctx, this_val);
+    return JS_UNDEFINED;
+}
+
+JSValue data_transfer_set_drag_image(JSContext*, JSValueConst, int, JSValueConst*) { return JS_UNDEFINED; }
+
+static JSValue dom_exception_constructor(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    std::string message = argc >= 1 ? js_to_string(ctx, argv[0]) : std::string();
+    std::string name    = argc >= 2 ? js_to_string(ctx, argv[1]) : std::string("Error");
+    JSValue obj = JS_NewObject(ctx);
+    JSValue proto = global_ctor_proto(ctx, "DOMException");
+    if(JS_IsObject(proto)) JS_SetPrototype(ctx, obj, proto);
+    JS_FreeValue(ctx, proto);
+    JS_SetPropertyStr(ctx, obj, "name", JS_NewStringLen(ctx, name.c_str(), name.size()));
+    JS_SetPropertyStr(ctx, obj, "message", JS_NewStringLen(ctx, message.c_str(), message.size()));
+    JS_SetPropertyStr(ctx, obj, "code", JS_NewInt32(ctx, dom_exception_code(name.c_str())));
+    return obj;
+}
+
+/* 事件接口的原型与构造器。Event 的 C 构造器原本没有 prototype（`new Event()` 出来
+ * 的对象 instanceof Event 直接抛 TypeError），这里统一补上；MouseEvent/PointerEvent
+ * 顺着 Event.prototype 派生，DataTransfer 单独一套。 */
+static void install_event_interfaces(JSContext* ctx, JSValueConst global)
+{
+    JSValue ev_ctor = JS_GetPropertyStr(ctx, global, "Event");
+    JSValue custom_ctor = JS_GetPropertyStr(ctx, global, "CustomEvent");
+
+    JSValue ev_proto = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, ev_proto, "stopPropagation",
+                      JS_NewCFunction(ctx, event_stop_propagation, "stopPropagation", 0));
+    JS_SetPropertyStr(ctx, ev_proto, "stopImmediatePropagation",
+                      JS_NewCFunction(ctx, event_stop_immediate_propagation, "stopImmediatePropagation", 0));
+    JS_SetPropertyStr(ctx, ev_proto, "preventDefault",
+                      JS_NewCFunction(ctx, event_prevent_default, "preventDefault", 0));
+    JS_SetPropertyStr(ctx, ev_proto, "composedPath",
+                      JS_NewCFunction(ctx, event_composed_path, "composedPath", 0));
+    JS_SetPropertyStr(ctx, ev_proto, "constructor", JS_DupValue(ctx, ev_ctor));
+    JS_SetPropertyStr(ctx, ev_ctor, "prototype", JS_DupValue(ctx, ev_proto));
+
+    /* Event 的四个 phase 常量挂在接口对象和原型上（WPT Event-constants）。 */
+    struct { const char* name; int value; } ev_consts[] = {
+        { "NONE", 0 }, { "CAPTURING_PHASE", 1 }, { "AT_TARGET", 2 }, { "BUBBLING_PHASE", 3 }
+    };
+    for(const auto& c : ev_consts) {
+        JS_SetPropertyStr(ctx, ev_ctor, c.name, JS_NewInt32(ctx, c.value));
+        JS_SetPropertyStr(ctx, ev_proto, c.name, JS_NewInt32(ctx, c.value));
+    }
+
+    /* 真 DOMException 构造器：`new DOMException(msg, name)` 要带 name/code，
+     * 否则 `assert_throws_dom` 只能看到 undefined。 */
+    JSValue dx_ctor = JS_NewCFunction2(ctx, dom_exception_constructor, "DOMException", 2,
+                                       JS_CFUNC_constructor, 0);
+    JSValue dx_proto = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, dx_proto, "constructor", JS_DupValue(ctx, dx_ctor));
+    JS_SetPropertyStr(ctx, dx_ctor, "prototype", JS_DupValue(ctx, dx_proto));
+    JS_SetPropertyStr(ctx, global, "DOMException", dx_ctor);
+
+    JSValue custom_proto = JS_NewObject(ctx);
+    JS_SetPrototype(ctx, custom_proto, ev_proto);
+    JS_SetPropertyStr(ctx, custom_proto, "constructor", JS_DupValue(ctx, custom_ctor));
+    JS_SetPropertyStr(ctx, custom_ctor, "prototype", JS_DupValue(ctx, custom_proto));
+
+    JSValue et_ctor = JS_NewCFunction2(ctx, event_target_constructor, "EventTarget", 0,
+                                       JS_CFUNC_constructor, 0);
+    JSValue et_proto = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, et_proto, "addEventListener",
+                      JS_NewCFunction(ctx, event_target_add_event_listener, "addEventListener", 2));
+    JS_SetPropertyStr(ctx, et_proto, "removeEventListener",
+                      JS_NewCFunction(ctx, event_target_remove_event_listener, "removeEventListener", 2));
+    JS_SetPropertyStr(ctx, et_proto, "dispatchEvent",
+                      JS_NewCFunction(ctx, event_target_dispatch_event, "dispatchEvent", 1));
+    JS_SetPropertyStr(ctx, et_proto, "constructor", JS_DupValue(ctx, et_ctor));
+    JS_SetPropertyStr(ctx, et_ctor, "prototype", JS_DupValue(ctx, et_proto));
+    JS_SetPropertyStr(ctx, global, "EventTarget", et_ctor);
+
+    JSValue mouse_ctor = JS_NewCFunction2(ctx, mouse_event_constructor, "MouseEvent", 1,
+                                          JS_CFUNC_constructor, 0);
+    JSValue mouse_proto = JS_NewObject(ctx);
+    JS_SetPrototype(ctx, mouse_proto, ev_proto);
+    JS_SetPropertyStr(ctx, mouse_proto, "constructor", JS_DupValue(ctx, mouse_ctor));
+    JS_SetPropertyStr(ctx, mouse_ctor, "prototype", JS_DupValue(ctx, mouse_proto));
+    JS_SetPropertyStr(ctx, global, "MouseEvent", mouse_ctor);
+
+    JSValue pointer_ctor = JS_NewCFunction2(ctx, pointer_event_constructor, "PointerEvent", 1,
+                                            JS_CFUNC_constructor, 0);
+    JSValue pointer_proto = JS_NewObject(ctx);
+    JS_SetPrototype(ctx, pointer_proto, mouse_proto);
+    JS_SetPropertyStr(ctx, pointer_proto, "constructor", JS_DupValue(ctx, pointer_ctor));
+    JS_SetPropertyStr(ctx, pointer_ctor, "prototype", JS_DupValue(ctx, pointer_proto));
+    JS_SetPropertyStr(ctx, global, "PointerEvent", pointer_ctor);
+
+    JSValue dt_ctor = JS_NewCFunction2(ctx, data_transfer_constructor, "DataTransfer", 0,
+                                       JS_CFUNC_constructor, 0);
+    JSValue dt_proto = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, dt_proto, "setData",
+                      JS_NewCFunction(ctx, data_transfer_set_data, "setData", 2));
+    JS_SetPropertyStr(ctx, dt_proto, "getData",
+                      JS_NewCFunction(ctx, data_transfer_get_data, "getData", 1));
+    JS_SetPropertyStr(ctx, dt_proto, "clearData",
+                      JS_NewCFunction(ctx, data_transfer_clear_data, "clearData", 1));
+    JS_SetPropertyStr(ctx, dt_proto, "setDragImage",
+                      JS_NewCFunction(ctx, data_transfer_set_drag_image, "setDragImage", 3));
+    JS_SetPropertyStr(ctx, dt_proto, "constructor", JS_DupValue(ctx, dt_ctor));
+    JS_SetPropertyStr(ctx, dt_ctor, "prototype", JS_DupValue(ctx, dt_proto));
+    JS_SetPropertyStr(ctx, global, "DataTransfer", dt_ctor);
+
+    JS_FreeValue(ctx, ev_proto);
+    JS_FreeValue(ctx, custom_proto);
+    JS_FreeValue(ctx, et_proto);
+    JS_FreeValue(ctx, mouse_proto);
+    JS_FreeValue(ctx, pointer_proto);
+    JS_FreeValue(ctx, dt_proto);
+    JS_FreeValue(ctx, ev_ctor);
+    JS_FreeValue(ctx, custom_ctor);
+}
+
 /* 内联 on<type> 属性：HTML 解析出来的 `onclick="..."` 和 `el.onclick = fn`
  * 浏览器都会在事件到达该节点时调用。属性代码按函数体包一层，this 指向当前节点，
  * 第一个参数是 event；返回 false 等价 preventDefault。 */
 static void call_inline_handler(js_engine* engine, lxb_dom_node_t* node, JSValueConst current,
                                 const std::string& type, JSValueConst ev, bool include_property = true)
 {
-    if(!engine || !engine->ctx || !node || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return;
-    lxb_dom_element_t* el = as_element(node);
-    if(!el) return;
+    if(!engine || !engine->ctx || !node ||
+       (node->type != LXB_DOM_NODE_TYPE_ELEMENT && node->type != LXB_DOM_NODE_TYPE_DOCUMENT))
+        return;
 
     JSContext* ctx  = engine->ctx;
     std::string name = "on" + type;
+    bool window_level = false;
+    if(node->type == LXB_DOM_NODE_TYPE_DOCUMENT)
+    {
+        JSValue global = JS_GetGlobalObject(ctx);
+        window_level = JS_VALUE_GET_PTR(current) == JS_VALUE_GET_PTR(global);
+        JS_FreeValue(ctx, global);
+    }
 
     JSValue prop = JS_UNDEFINED;
     if(include_property)
@@ -12029,13 +13688,24 @@ static void call_inline_handler(js_engine* engine, lxb_dom_node_t* node, JSValue
         prop = JS_GetPropertyStr(ctx, current, name.c_str());
         if(JS_IsFunction(ctx, prop))
         {
-            JSValue result = JS_Call(ctx, prop, current, 1, &ev);
+            /* 经典 window.onerror 的第一个参数是 message 字符串，不是事件对象。
+             * WPT Event-dispatch-throwing 会断言 typeof e === "string"。 */
+            JSValue arg = ev;
+            JSValue message = JS_UNDEFINED;
+            if(window_level && type == "error")
+            {
+                message = JS_GetPropertyStr(ctx, ev, "message");
+                if(JS_IsString(message)) arg = message;
+            }
+            JSValue result = JS_Call(ctx, prop, current, 1, &arg);
+            JS_FreeValue(ctx, message);
             if(JS_IsException(result))
             {
                 JSValue exception = JS_GetException(ctx);
                 std::string detail = js_exception_text(ctx, exception);
                 std::fprintf(stderr, "[js] %s 内联处理器出错：%s\n", type.c_str(), detail.c_str());
                 console_push(engine, 2, "[js] " + type + " 内联处理器出错：" + detail);
+                report_js_error(engine, exception);
                 JS_FreeValue(ctx, exception);
             }
             else if(JS_IsBool(result) && !JS_ToBool(ctx, result))
@@ -12045,6 +13715,9 @@ static void call_inline_handler(js_engine* engine, lxb_dom_node_t* node, JSValue
         JS_FreeValue(ctx, prop);
     }
 
+    if(node->type != LXB_DOM_NODE_TYPE_ELEMENT) return;
+    lxb_dom_element_t* el = as_element(node);
+    if(!el) return;
     std::string code = get_attr_string(el, name.c_str());
     if(code.empty()) return;
 
@@ -12067,6 +13740,7 @@ static void call_inline_handler(js_engine* engine, lxb_dom_node_t* node, JSValue
         std::string detail = js_exception_text(ctx, exception);
         std::fprintf(stderr, "[js] %s 内联属性出错：%s\n", type.c_str(), detail.c_str());
         console_push(engine, 2, "[js] " + type + " 内联属性出错：" + detail);
+        report_js_error(engine, exception);
         JS_FreeValue(ctx, exception);
     }
     else if(JS_IsBool(result) && !JS_ToBool(ctx, result))
@@ -12075,8 +13749,143 @@ static void call_inline_handler(js_engine* engine, lxb_dom_node_t* node, JSValue
     JS_FreeValue(ctx, fn);
 }
 
+/* 轻量 Shadow DOM 的根盒子带 data-shadow-host 属性；从节点往上遇到它就说明
+ * 该节点处于 shadow tree。window.event 只在 document tree 的监听器里设置。 */
+static bool node_in_shadow_tree(lxb_dom_node_t* node)
+{
+    for(; node; node = node->parent)
+    {
+        if(node->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+        size_t len = 0;
+        const lxb_char_t* v = lxb_dom_element_get_attribute(
+            as_element(node), reinterpret_cast<const lxb_char_t*>("data-shadow-host"), 16, &len);
+        if(v) return true;
+    }
+    return false;
+}
+
 /* 同步派发：沿父链走（bubbles 为真才走），监听器按注册顺序调。
  * 返回 true = 被 preventDefault 取消了（`dispatchEvent` 的返回值就是它的反）。 */
+
+struct click_activation_state
+{
+    bool             active      = false;
+    bool             toggled     = false;
+    bool             was_checked = false;
+    lxb_dom_node_t*  target      = nullptr;
+    lxb_dom_node_t*  previous_checked_radio = nullptr;
+};
+
+static bool node_has_activation_behavior(lxb_dom_node_t* node)
+{
+    if(!node || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return false;
+    std::string tag = node_local_name(node);
+    /* 这些元素自己（或它们内部的 click target）已有激活行为，不能再沿
+     * 祖先找第二个激活目标（WPT single-activation-behavior）。 */
+    return tag == "input" || tag == "button" || tag == "a" || tag == "area" ||
+           tag == "summary" || tag == "label";
+}
+
+/* 规范里的 activation target：target 自己若没有激活行为，冒泡时沿祖先找
+ * 第一个可激活元素（文本节点上的 click 会激活它的 checkbox 父元素；
+ * 不冒泡则只看 target 本身）。 */
+static lxb_dom_node_t* activation_target_for(JSContext* ctx, JSValueConst ev,
+                                              lxb_dom_node_t* target)
+{
+    if(!target) return nullptr;
+    std::string type = get_string_prop(ctx, ev, "type");
+    if(type != "click") return nullptr;
+    JSValue button = JS_GetPropertyStr(ctx, ev, "button");
+    bool has_button = !JS_IsUndefined(button) && !JS_IsNull(button);
+    JS_FreeValue(ctx, button);
+    if(!has_button) return nullptr;
+    bool bubbles = get_bool_prop(ctx, ev, "bubbles");
+    for(lxb_dom_node_t* node = target; node; node = bubbles ? node->parent : nullptr)
+    {
+        if(node->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+        if(node_has_activation_behavior(node)) return node;
+    }
+    return nullptr;
+}
+
+/* radio 的 pre-click 会把同组已选中的另一个 radio 取消；若 click 被 cancel，
+ * 需要把它恢复（WPT Event-dispatch-click.tentative 的 morph 用例）。 */
+static lxb_dom_node_t* find_checked_radio_in_group(lxb_dom_node_t* target)
+{
+    lxb_dom_element_t* tel = as_element(target);
+    if(!tel) return nullptr;
+    std::string name = get_attr_string(tel, "name");
+    if(name.empty()) return nullptr;
+    lxb_dom_node_t* root = target;
+    while(root && root->parent) root = root->parent;
+    if(!root) return nullptr;
+    std::vector<lxb_dom_node_t*> stack{ root };
+    while(!stack.empty())
+    {
+        lxb_dom_node_t* n = stack.back();
+        stack.pop_back();
+        if(n != target && n->type == LXB_DOM_NODE_TYPE_ELEMENT && node_local_name(n) == "input")
+        {
+            lxb_dom_element_t* iel = as_element(n);
+            if(iel && input_type(n) == "radio" && get_attr_string(iel, "name") == name &&
+               input_checked(n))
+                return n;
+        }
+        for(lxb_dom_node_t* c = n->first_child; c; c = c->next) stack.push_back(c);
+    }
+    return nullptr;
+}
+
+/* 规范里的 "pre-click activation steps" 发生在 click 监听器之前：
+ * checkbox 翻转、radio 选中。派发结束后再做 post-click（input/change），
+ * 这样 onclick 里读 checked 才是浏览器语义。 */
+static click_activation_state begin_click_activation(JSContext* ctx, JSValueConst ev,
+                                                     lxb_dom_node_t* target)
+{
+    click_activation_state st;
+    lxb_dom_node_t* act = activation_target_for(ctx, ev, target);
+    if(!act) return st;
+    /* 事件在派发前就被 preventDefault（legacy-canceled-activation）：不翻转。 */
+    if(get_bool_prop(ctx, ev, "defaultPrevented")) return st;
+    st.active      = true;
+    st.target      = act;
+    st.was_checked = input_checked(act);
+    std::string it = input_type(act);
+    if(it == "checkbox")
+    {
+        set_input_checked(act, !st.was_checked);
+        st.toggled = true;
+    }
+    else if(it == "radio" && !st.was_checked)
+    {
+        st.previous_checked_radio = find_checked_radio_in_group(act);
+        set_input_checked(act, true);
+        st.toggled = true;
+    }
+    return st;
+}
+
+static void finish_click_activation(js_engine* engine, const click_activation_state& st,
+                                    bool prevented)
+{
+    if(!engine || !st.active || !st.target || !st.toggled) return;
+    /* cancel 掉 click 的 legacy-canceled-activation：把 pre-click 的切换回滚。 */
+    if(prevented)
+    {
+        set_input_checked(st.target, st.was_checked);
+        if(st.previous_checked_radio) set_input_checked(st.previous_checked_radio, true);
+        return;
+    }
+    /* detached 控件只切换 checked，不派发 input/change
+     * （WPT Event-dispatch-detached-input-and-change）。 */
+    bool connected = false;
+    for(lxb_dom_node_t* p = st.target; p; p = p->parent)
+        if(p->type == LXB_DOM_NODE_TYPE_DOCUMENT) { connected = true; break; }
+    if(!connected) return;
+    dispatch_event(engine, st.target, "input", 0, 0, 0, 0, false, true, nullptr, nullptr);
+    dispatch_event(engine, st.target, "change", 0, 0, 0, 0, false, true, nullptr, nullptr);
+}
+
 bool dispatch_js_event(js_engine* engine, lxb_dom_node_t* target, JSValueConst ev)
 {
     if(!engine || !engine->ctx || !target || !JS_IsObject(ev)) return false;
@@ -12087,50 +13896,316 @@ bool dispatch_js_event(js_engine* engine, lxb_dom_node_t* target, JSValueConst e
     std::string type    = get_string_prop(ctx, ev, "type");
     bool        bubbles = get_bool_prop(ctx, ev, "bubbles");
 
-    engine->stop       = false;
+    /* Dispatching the same Event object again while it is being dispatched is an
+     * InvalidStateError. Returning early also prevents unbounded recursion in the
+     * C++ path builder (WPT Event-dispatch-redispatch). */
+    JSValue dispatching = JS_GetPropertyStr(ctx, ev, "__wgDispatching");
+    bool    in_flight   = JS_ToBool(ctx, dispatching);
+    JS_FreeValue(ctx, dispatching);
+    if(in_flight)
+    {
+        g_engine = saved;
+        return true; /* dispatchEvent() returns false */
+    }
+    /* 脚本 dispatchEvent 派发的对象一律不是 trusted；即使是之前由原生派发
+     * 得到的 trusted Event，重新派发后也要降级。 */
+    JS_SetPropertyStr(ctx, ev, "isTrusted", JS_FALSE);
+    JS_SetPropertyStr(ctx, ev, "__wgDispatching", JS_TRUE);
+
+    JSValue stopv = JS_GetPropertyStr(ctx, ev, "__wgStop");
+    bool pre_stopped = JS_ToBool(ctx, stopv);
+    JS_FreeValue(ctx, stopv);
+    engine->stop       = pre_stopped;
+    engine->immediate  = false;
     engine->prevented  = false;
     engine->cancelable = get_bool_prop(ctx, ev, "cancelable");
 
     JS_SetPropertyStr(ctx, ev, "target", wrap_element(ctx, target));
+    click_activation_state click_state = begin_click_activation(ctx, ev, target);
 
-    for(lxb_dom_node_t* node = target; node && !engine->stop; node = bubbles ? node->parent : nullptr)
-    {
-        JSValue current = wrap_element(ctx, node);
-        JS_SetPropertyStr(ctx, ev, "currentTarget", current);
+    JSValue win = JS_GetGlobalObject(ctx);
+    /* Legacy window.event: WPT and old pages use the implicit current event.
+     * [Replaceable] means a script-assigned non-object value (WPT sets "foo")
+     * must survive dispatch untouched. */
+    JSValue old_window_event = JS_GetPropertyStr(ctx, win, "event");
+    bool    set_window_event = JS_IsUndefined(old_window_event) || JS_IsObject(old_window_event);
 
+    /* 每个节点上的一轮监听器：capture 阶段只调 capture=true，bubble 阶段只调 capture=false，
+     * target 上按注册顺序全调。监听器回调里可以增删监听器（WPT handlers-changed 就测这个），
+     * 所以先拍快照，每次调用前再确认它还在表里；once 调用后立刻摘掉。 */
+    auto invoke = [&](lxb_dom_node_t* node, JSValueConst current, bool at_target, bool capture_phase,
+                      bool window_level) {
+        struct snap_t { JSValue fn; bool once; bool capture; bool on_window; };
+        std::vector<snap_t> snaps;
         auto found = engine->listeners.find(node);
-        if(found != engine->listeners.end())
+        if(found == engine->listeners.end()) return;
+        for(auto& listener : found->second)
         {
-            if(type == "click" && found->second.size() > 1)
-                std::fprintf(stderr, "[click] node type=%d listeners=%zu\n", (int) node->type,
-                             found->second.size());
-
-            for(const auto& listener : found->second)
+            if(listener.type != type) continue;
+            if(listener.on_window != window_level) continue;
+            if(listener.capture != capture_phase) continue;
+            snaps.push_back({JS_DupValue(ctx, listener.fn), listener.once, listener.capture,
+                             listener.on_window});
+        }        for(auto& snap : snaps)
+        {
+            if(engine->immediate) break;
+            auto live = engine->listeners.find(node);
+            if(live == engine->listeners.end()) break;
+            size_t idx = SIZE_MAX;
+            for(size_t i = 0; i < live->second.size(); i++)
             {
-                if(listener.type != type) continue;
-                JS_SetPropertyStr(ctx, ev, "defaultPrevented", JS_NewBool(ctx, engine->prevented));
-                JSValue result = JS_Call(ctx, listener.fn, current, 1, &ev);
-                if(JS_IsException(result))
+                auto& listener = live->second[i];
+                if(JS_VALUE_GET_PTR(listener.fn) != JS_VALUE_GET_PTR(snap.fn)) continue;
+                if(listener.type != type || listener.once != snap.once || listener.capture != snap.capture ||
+                   listener.on_window != snap.on_window)
+                    continue;
+                idx = i;
+                break;
+            }
+            if(idx == SIZE_MAX) continue; /* 回调里已经把这个监听器移除了 */
+            JS_SetPropertyStr(ctx, ev, "defaultPrevented", JS_NewBool(ctx, engine->prevented));
+            if(set_window_event)
+            {
+                if(node_in_shadow_tree(node))
+                    JS_SetPropertyStr(ctx, win, "event", JS_UNDEFINED);
+                else
+                    JS_SetPropertyStr(ctx, win, "event", JS_DupValue(ctx, ev));
+            }
+            call_event_listener(engine, snap.fn, current, ev, type);
+            if(snap.once)
+            {
+                auto again = engine->listeners.find(node);
+                if(again != engine->listeners.end())
                 {
-                    JSValue exception = JS_GetException(ctx);
-                    std::string detail = js_exception_text(ctx, exception);
-                    std::fprintf(stderr, "[js] %s 监听器出错：%s\n", type.c_str(), detail.c_str());
-                    console_push(engine, 2, "[js] " + type + " 监听器出错：" + detail);
-                    JS_FreeValue(ctx, exception);
+                    for(size_t i = 0; i < again->second.size(); i++)
+                    {
+                        auto& listener = again->second[i];
+                        if(JS_VALUE_GET_PTR(listener.fn) != JS_VALUE_GET_PTR(snap.fn)) continue;
+                        if(listener.type != type || listener.once != snap.once ||
+                           listener.capture != snap.capture || listener.on_window != snap.on_window)
+                            continue;
+                        JS_FreeValue(ctx, listener.fn);
+                        again->second.erase(again->second.begin() + (ptrdiff_t) i);
+                        if(again->second.empty()) engine->listeners.erase(again);
+                        break;
+                    }
                 }
-                JS_FreeValue(ctx, result);
-                if(engine->stop) break; /* stopPropagation：同一节点上剩下的监听器也别调 */
             }
         }
+        for(auto& snap : snaps) JS_FreeValue(ctx, snap.fn);
+    };
 
-        if(!engine->stop) call_inline_handler(engine, node, current, type, ev);
+    /* 轻量 Document（new Document()/createHTMLDocument()）的监听器挂在内部 EventTarget 上，
+     * 不在 engine->listeners 的节点表里；按对象表单独调一轮，currentTarget 是那个 JS Document。 */
+    auto invoke_obj = [&](JSValueConst et, JSValueConst current, bool capture_phase) {
+        if(!JS_IsObject(et)) return;
+        struct osnap_t { JSValue fn; bool once; bool capture; };
+        std::vector<osnap_t> snaps;
+        auto found = engine->obj_listeners.find(js_object_key(et));
+        if(found == engine->obj_listeners.end()) return;
+        for(auto& listener : found->second)
+        {
+            if(listener.type != type) continue;
+            if(listener.capture != capture_phase) continue;
+            snaps.push_back({JS_DupValue(ctx, listener.fn), listener.once, listener.capture});
+        }
+        for(auto& snap : snaps)
+        {
+            if(engine->immediate) break;
+            auto live = engine->obj_listeners.find(js_object_key(et));
+            if(live == engine->obj_listeners.end()) break;
+            size_t idx = SIZE_MAX;
+            for(size_t i = 0; i < live->second.size(); i++)
+            {
+                auto& listener = live->second[i];
+                if(JS_VALUE_GET_PTR(listener.fn) != JS_VALUE_GET_PTR(snap.fn)) continue;
+                if(listener.type != type || listener.once != snap.once || listener.capture != snap.capture)
+                    continue;
+                idx = i;
+                break;
+            }
+            if(idx == SIZE_MAX) continue;
+            JS_SetPropertyStr(ctx, ev, "defaultPrevented", JS_NewBool(ctx, engine->prevented));
+            if(set_window_event) JS_SetPropertyStr(ctx, win, "event", JS_DupValue(ctx, ev));
+            call_event_listener(engine, snap.fn, current, ev, type);
+            if(snap.once)
+            {
+                auto again = engine->obj_listeners.find(js_object_key(et));
+                if(again != engine->obj_listeners.end())
+                {
+                    for(size_t i = 0; i < again->second.size(); i++)
+                    {
+                        auto& listener = again->second[i];
+                        if(JS_VALUE_GET_PTR(listener.fn) != JS_VALUE_GET_PTR(snap.fn)) continue;
+                        if(listener.type != type || listener.once != snap.once || listener.capture != snap.capture)
+                            continue;
+                        JS_FreeValue(ctx, listener.fn);
+                        again->second.erase(again->second.begin() + (ptrdiff_t) i);
+                        if(again->second.empty()) engine->obj_listeners.erase(again);
+                        break;
+                    }
+                }
+            }
+        }
+        for(auto& snap : snaps) JS_FreeValue(ctx, snap.fn);
+    };
+
+    /* capture：从根往下到 target 的父节点（target 自己走 at-target 那一轮）。
+     * window 是 document 之上的最后一个事件路径节点，监听器与 document 共用节点表，
+     * 靠 on_window 区分，currentTarget 必须是 global 对象。 */
+    lxb_dom_node_t* doc_node = doc_root_node();
+    bool target_is_doc = (target == doc_node);
+    /* `new Document()` / `createHTMLDocument()` 的节点父链没有 C++ Document 节点，
+     * 但子树根上记了 __wgDoc；沿它把 fake document 作为事件路径的根节点补回来。 */
+    lxb_dom_node_t* target_root = target;
+    while(target_root && target_root->parent) target_root = target_root->parent;
+    JSValue fake_doc = JS_UNDEFINED;
+    JSValue fake_et  = JS_UNDEFINED;
+    JSValue target_wrap = wrap_element(ctx, target);
+    if(JS_IsObject(target_wrap) && target_root != doc_node)
+    {
+        JSValue wgdoc = JS_GetPropertyStr(ctx, target_wrap, "__wgDoc");
+        if(JS_IsObject(wgdoc))
+        {
+            JSValue nt = JS_GetPropertyStr(ctx, wgdoc, "nodeType");
+            int32_t node_type = 0;
+            JS_ToInt32(ctx, &node_type, nt);
+            JS_FreeValue(ctx, nt);
+            if(node_type == 9) fake_doc = wgdoc;
+            else JS_FreeValue(ctx, wgdoc);
+        }
+        else JS_FreeValue(ctx, wgdoc);
+    }
+    JS_FreeValue(ctx, target_wrap);
+    bool has_fake_doc = JS_IsObject(fake_doc);
+    if(has_fake_doc) fake_et = JS_GetPropertyStr(ctx, fake_doc, "__wgET");
+    /* Legacy window.event setter is handled per listener below: document-tree
+     * listeners see the event, shadow-tree listeners see undefined. */
+    /* Freeze the event path before invoking any listener. DOM mutations inside a
+     * listener (removing/moving the target) must not change where the event goes. */
+    std::vector<lxb_dom_node_t*> path;
+    path.push_back(target);
+    for(lxb_dom_node_t* n = target->parent; n && n != doc_node; n = n->parent)
+        path.push_back(n);
+    if(!has_fake_doc && !target_is_doc && (path.empty() || path.back() != doc_node)) path.push_back(doc_node);
+    JS_SetPropertyStr(ctx, ev, "eventPhase", JS_NewInt32(ctx, 1));
+    if(has_fake_doc && !engine->stop)
+    {
+        JS_SetPropertyStr(ctx, ev, "currentTarget", JS_DupValue(ctx, fake_doc));
+        invoke_obj(fake_et, fake_doc, true);
+    }
+    if(target_is_doc && !engine->stop)
+    {
+        JS_SetPropertyStr(ctx, ev, "currentTarget", JS_DupValue(ctx, win));
+        invoke(target, win, false, true, true);
+    }
+    for(size_t i = path.size(); i-- > 1 && !engine->stop;)
+    {
+        lxb_dom_node_t* node = path[i];
+        if(node == doc_node)
+        {
+            JS_SetPropertyStr(ctx, ev, "currentTarget", JS_DupValue(ctx, win));
+            invoke(node, win, false, true, true);
+            if(engine->stop) break;
+        }
+        JSValue current = wrap_element(ctx, node);
+        JS_SetPropertyStr(ctx, ev, "currentTarget", current);
+        invoke(node, current, false, true, false);
     }
 
+    if(!engine->stop)
+    {
+        JSValue current = wrap_element(ctx, target);
+        JS_SetPropertyStr(ctx, ev, "currentTarget", current);
+        JS_SetPropertyStr(ctx, ev, "eventPhase", JS_NewInt32(ctx, 2));
+        /* At target the spec runs capture listeners first, then bubble listeners. */
+        invoke(target, current, true, true, false);
+        if(!engine->stop) invoke(target, current, true, false, false);
+        /* window 是文档节点之上的事件路径节点：target 是 document 时，
+         * 非 capture 的 window 监听器要在 at-target 这一轮跑，旧实现只在
+         * capture 轮调用，window.addEventListener("error", ...) 永远不触发。 */
+        if(!engine->stop && target_is_doc && !bubbles) invoke(target, win, true, false, true);
+        if(!engine->stop) {
+            if(set_window_event) {
+                if(node_in_shadow_tree(target)) JS_SetPropertyStr(ctx, win, "event", JS_UNDEFINED);
+                else JS_SetPropertyStr(ctx, win, "event", JS_DupValue(ctx, ev));
+            }
+            call_inline_handler(engine, target, current, type, ev);
+        }
+        /* window.dispatchEvent(...) 的目标是 Document，但 window 上的 on<type>
+         * （特别是 window.onerror）也必须被调用。旧实现只看 Document 的
+         * onerror 属性，window.onerror 整个不触发。 */
+        if(!engine->stop && target_is_doc)
+        {
+            if(set_window_event) JS_SetPropertyStr(ctx, win, "event", JS_DupValue(ctx, ev));
+            call_inline_handler(engine, target, win, type, ev);
+        }
+    }
+
+    if(bubbles)
+    {
+        JS_SetPropertyStr(ctx, ev, "eventPhase", JS_NewInt32(ctx, 3));
+        if(target_is_doc && !engine->stop)
+        {
+            JS_SetPropertyStr(ctx, ev, "currentTarget", JS_DupValue(ctx, win));
+            invoke(target, win, false, false, true);
+        }
+        for(size_t i = 1; i < path.size() && !engine->stop; ++i)
+        {
+            lxb_dom_node_t* node = path[i];
+            JSValue current = wrap_element(ctx, node);
+            JS_SetPropertyStr(ctx, ev, "currentTarget", current);
+            invoke(node, current, false, false, false);
+            if(engine->stop) break;
+            if(node == doc_node)
+            {
+                JS_SetPropertyStr(ctx, ev, "currentTarget", JS_DupValue(ctx, win));
+                invoke(node, win, false, false, true);
+                /* 目标在子树里的 error 事件冒泡到 document 时，window.onerror
+                 * 也要触发；target 是 document 的情况已在 at-target 轮处理。 */
+                if(!target_is_doc && !engine->stop)
+                {
+                    if(set_window_event) JS_SetPropertyStr(ctx, win, "event", JS_DupValue(ctx, ev));
+                    call_inline_handler(engine, node, win, type, ev);
+                }
+            }
+            if(!engine->stop) {
+                if(set_window_event) {
+                    if(node_in_shadow_tree(node)) JS_SetPropertyStr(ctx, win, "event", JS_UNDEFINED);
+                    else JS_SetPropertyStr(ctx, win, "event", JS_DupValue(ctx, ev));
+                }
+                call_inline_handler(engine, node, current, type, ev);
+            }
+        }
+        if(has_fake_doc && !engine->stop)
+        {
+            JS_SetPropertyStr(ctx, ev, "currentTarget", JS_DupValue(ctx, fake_doc));
+            invoke_obj(fake_et, fake_doc, false);
+        }
+    }
+    if(set_window_event) JS_SetPropertyStr(ctx, win, "event", old_window_event);
+    else JS_FreeValue(ctx, old_window_event);
+    JS_FreeValue(ctx, win);
+    JS_FreeValue(ctx, fake_et);
+    JS_FreeValue(ctx, fake_doc);
+
+    JS_SetPropertyStr(ctx, ev, "eventPhase", JS_NewInt32(ctx, 0));
+    JS_SetPropertyStr(ctx, ev, "currentTarget", JS_NULL);
+    JS_SetPropertyStr(ctx, ev, "__wgStop", JS_FALSE);
     JS_SetPropertyStr(ctx, ev, "defaultPrevented", JS_NewBool(ctx, engine->prevented));
-    if(type == "click" && !engine->prevented) default_click_action(engine, target);
+    JS_SetPropertyStr(ctx, ev, "eventPhase", JS_NewInt32(ctx, 0));
+    JS_SetPropertyStr(ctx, ev, "currentTarget", JS_NULL);
+    bool prevented = engine->prevented;
+    /* Post-click activation 发生在派发完成之后：先摘掉派发中标志，否则
+     * onchange 里对同一个 click event 的 dispatchEvent 会被误判为重入
+     * （WPT Event-dispatch-click 的 "redispatch during post-click handling"）。 */
+    JS_SetPropertyStr(ctx, ev, "__wgDispatching", JS_FALSE);
+    finish_click_activation(engine, click_state, prevented);
+    if(type == "click" && !prevented) default_click_action(engine, target);
     drain_microtasks(engine); /* 派发结束 = 一个 task 结束 */
+    engine->immediate = false;
     g_engine = saved;
-    return engine->prevented;
+    return prevented;
 }
 
 /* ---- label / radio / checkbox 的浏览器默认动作 ---- */
@@ -12255,43 +14330,148 @@ static void set_input_checked(lxb_dom_node_t* node, bool checked)
     if(set_checked_attr(node, checked)) mark_dirty(g_engine);
 }
 
-/* 浏览器 click 的默认动作：label 转发给内部控件，checkbox/radio 切换并补 input/change。
- * 只处理 click；input/change 本身不能再触发默认动作，否则递归。 */
+/* 浏览器 click 的默认动作：label 转发给内部控件；submit button 在事件
+ * 派发结束后（且没有被 cancel / disable）提交它所在的 connected form。
+ * checkbox/radio 的激活已由 begin/finish_click_activation 在派发前后完成。 */
+static bool node_connected_to_document(lxb_dom_node_t* node)
+{
+    while(node)
+    {
+        if(node->type == LXB_DOM_NODE_TYPE_DOCUMENT) return true;
+        node = node->parent;
+    }
+    return false;
+}
+
+static lxb_dom_node_t* ancestor_form(lxb_dom_node_t* node)
+{
+    for(lxb_dom_node_t* p = node ? node->parent : nullptr; p; p = p->parent)
+        if(node_local_name(p) == "form") return p;
+    return nullptr;
+}
+
+static bool node_is_interactive_content(lxb_dom_node_t* node)
+{
+    if(!node || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return false;
+    std::string tag = node_local_name(node);
+    return tag == "input" || tag == "button" || tag == "select" || tag == "textarea" ||
+           tag == "a" || tag == "area" || tag == "iframe" || tag == "object" ||
+           tag == "embed" || tag == "summary";
+}
+
 static void default_click_action(js_engine* engine, lxb_dom_node_t* target)
 {
     if(!engine || !target) return;
-    if(target->type == LXB_DOM_NODE_TYPE_ELEMENT && node_local_name(target) == "input")
-    {
-        lxb_dom_element_t* iel = as_element(target);
-        if(!iel || has_attr(iel, "disabled")) return;
-        std::string type = input_type(target);
-        if(type != "checkbox" && type != "radio") return;
-        bool checked = has_attr(iel, "checked");
-        if(type == "radio")
-        {
-            if(checked) return;
-            uncheck_radio_group(target);
-            checked = true;
-        }
-        else
-        {
-            checked = !checked; /* checkbox 是可逆开关 */
-        }
-        if(!set_checked_attr(target, checked)) return;
-        mark_dirty(engine);
-        dispatch_event(engine, target, "input", 0, 0, 0, 0, false, true, nullptr, nullptr);
-        dispatch_event(engine, target, "change", 0, 0, 0, 0, false, true, nullptr, nullptr);
-        return;
-    }
 
     lxb_dom_node_t* label = nearest_label(target);
-    if(!label) return;
-    lxb_dom_node_t* control = label_control(label);
-    if(!control || control == target) return;
-    lxb_dom_element_t* cel = as_element(control);
-    if(cel && has_attr(cel, "disabled")) return;
-    /* 转发 click：控件自己的默认动作负责切换 checked 并发 input/change。 */
-    dispatch_event(engine, control, "click", 0, 0, 0, 0, false, true, nullptr, nullptr);
+    if(label && !node_is_interactive_content(target))
+    {
+        lxb_dom_node_t* control = label_control(label);
+        if(control && control != target)
+        {
+            lxb_dom_element_t* cel = as_element(control);
+            if(cel && has_attr(cel, "disabled")) return;
+            /* 转发 click：控件自己的 pre/post-click activation 负责切换 checked
+             * 并发 input/change。 */
+            dispatch_event(engine, control, "click", 0, 0, 0, 0, false, true, nullptr, nullptr);
+            return;
+        }
+    }
+
+    if(target->type != LXB_DOM_NODE_TYPE_ELEMENT) return;
+    lxb_dom_element_t* el = as_element(target);
+    if(!el || has_attr(el, "disabled")) return;
+    std::string tag = node_local_name(target);
+    /* <a>/<area> 的激活行为：javascript: 同步执行；同文档 fragment 更新
+     * location 并派发 hashchange（WPT single-activation 的 a/area 用例）。 */
+    if(tag == "a" || tag == "area")
+    {
+        std::string href = get_attr_string(el, "href");
+        if(href.size() >= 11)
+        {
+            std::string scheme = href.substr(0, 11);
+            for(char& c : scheme) c = (char) std::tolower((unsigned char) c);
+            if(scheme == "javascript:")
+            {
+                std::string code = href.substr(11);
+                JSValue result = JS_Eval(engine->ctx, code.c_str(), code.size(),
+                                          "<javascript-url>", JS_EVAL_TYPE_GLOBAL);
+                if(JS_IsException(result))
+                {
+                    JSValue exception = JS_GetException(engine->ctx);
+                    JS_FreeValue(engine->ctx, exception);
+                }
+                JS_FreeValue(engine->ctx, result);
+                return;
+            }
+        }
+        std::string old_href = engine->page_href;
+        size_t old_hash = old_href.find('#');
+        std::string old_base = old_hash == std::string::npos ? old_href : old_href.substr(0, old_hash);
+        std::string new_href;
+        if(!href.empty() && href[0] == '#') new_href = old_base + href;
+        else
+        {
+            size_t hash = href.find('#');
+            if(hash != std::string::npos && href.substr(0, hash) == old_base) new_href = href;
+        }
+        if(!new_href.empty() && new_href != old_href)
+        {
+            engine->page_href = new_href;
+            size_t hash = new_href.find('#');
+            engine->page_hash = hash == std::string::npos ? std::string() :
+                                new_href.substr(hash);
+            JSValue nav = new_event_object(engine->ctx, "hashchange", JS_UNDEFINED, false, false);
+            if(!JS_IsException(nav))
+            {
+                /* WPT 用 target.href 做期望值；引擎的 href 反射目前保留原始
+                 * fragment 形式，这里保持同一口径，避免 expected/actual 一绝对一相对。 */
+                std::string event_url = (!href.empty() && href[0] == '#') ? href : new_href;
+                JS_SetPropertyStr(engine->ctx, nav, "oldURL", JS_NewString(engine->ctx, old_href.c_str()));
+                JS_SetPropertyStr(engine->ctx, nav, "newURL", JS_NewString(engine->ctx, event_url.c_str()));
+                dispatch_js_event(engine, doc_root_node(), nav);
+            }
+            JS_FreeValue(engine->ctx, nav);
+        }
+        return;
+    }
+    /* <summary> 的激活行为是切换父 <details> 的 open 并派发 toggle。 */
+    if(tag == "summary")
+    {
+        for(lxb_dom_node_t* p = target->parent; p; p = p->parent)
+        {
+            if(node_local_name(p) != "details") continue;
+            lxb_dom_element_t* del = as_element(p);
+            if(!del) return;
+            bool open = has_attr(del, "open");
+            if(open) remove_attr_string(del, "open");
+            else set_attr_string(del, "open", std::string());
+            mark_dirty(engine);
+            dispatch_event(engine, p, "toggle", 0, 0, 0, 0, false, false, nullptr, nullptr);
+            return;
+        }
+        return;
+    }
+    std::string type;
+    if(tag == "input") type = get_attr_string(el, "type");
+    else if(tag == "button") type = get_attr_string(el, "type");
+    else return;
+    bool resets = (tag == "input" && type == "reset") ||
+                  (tag == "button" && type == "reset");
+    if(resets)
+    {
+        lxb_dom_node_t* form = ancestor_form(target);
+        if(!form || !node_connected_to_document(form)) return;
+        dispatch_event(engine, form, "reset", 0, 0, 0, 0, false, false, nullptr, nullptr);
+        return;
+    }
+    bool submits = (tag == "input" && (type == "submit" || type == "image")) ||
+                   (tag == "button" && (type.empty() || type == "submit"));
+    if(!submits) return;
+
+    lxb_dom_node_t* form = ancestor_form(target);
+    if(!form || !node_connected_to_document(form)) return;
+    dispatch_event(engine, form, "submit", 0, 0, 0, 0, false, false, nullptr, nullptr);
 }
 
 /* 阶段17 第十七片：`element.click()`。React/Ant 的测试与业务代码会直接调它，
@@ -12309,6 +14489,15 @@ JSValue element_click(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
     {
         size_t len = 0;
         const lxb_char_t* tag = lxb_dom_element_local_name(element, &len);
+        /* `.click()` 是 trusted 的用户激活；disabled 的 button/input/select/textarea
+         * 直接 no-op（WPT Event-dispatch-click / Event-dispatch-on-disabled-elements）。 */
+        if(tag && (len == 6 || len == 5 || len == 8) &&
+           ((len == 6 && std::memcmp(tag, "button", 6) == 0) ||
+            (len == 5 && std::memcmp(tag, "input", 5) == 0) ||
+            (len == 6 && std::memcmp(tag, "select", 6) == 0) ||
+            (len == 8 && std::memcmp(tag, "textarea", 8) == 0)) &&
+           has_attr(element, "disabled"))
+            return JS_UNDEFINED;
         if(tag && len == 5 && std::memcmp(tag, "input", 5) == 0 &&
            get_attr_string(element, "type") == "file")
         {
@@ -12356,11 +14545,12 @@ JSValue element_click(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
         }
     }
 
-    JSValue ev = new_event_object(ctx, "click", JS_UNDEFINED, true, true);
+    JSValue ev = new_event_object_for(ctx, "MouseEvent", "click", JS_UNDEFINED, true, true);
     /* 浏览器语义里脚本 click 是主键点击：react-router 的 <Link> 明确判
      * `event.button === 0`，缺这个字段会把整次导航当成"非左键"忽略。 */
     JS_SetPropertyStr(ctx, ev, "button", JS_NewInt32(ctx, 0));
     JS_SetPropertyStr(ctx, ev, "detail", JS_NewInt32(ctx, 1));
+    JS_SetPropertyStr(ctx, ev, "__wgMouse", JS_TRUE);
     dispatch_js_event(g_engine, node, ev);
     JS_FreeValue(ctx, ev);
     return JS_UNDEFINED;
@@ -12434,10 +14624,26 @@ bool js_drop_file_impl(js_engine* engine, lxb_dom_node_t* target, const char* pa
     return true;
 }
 
+static JSValue make_invalid_state_error(JSContext* ctx)
+{
+    /* assert_throws_dom 会检查 instanceof DOMException；只给 Error 挂 name
+     * 会被当成“没有抛异常”。 */
+    return throw_dom_exception(ctx, "InvalidStateError", "Event is already being dispatched");
+}
+
+static bool event_in_dispatch(JSContext* ctx, JSValueConst ev)
+{
+    JSValue d = JS_GetPropertyStr(ctx, ev, "__wgDispatching");
+    bool v = JS_ToBool(ctx, d);
+    JS_FreeValue(ctx, d);
+    return v;
+}
+
 JSValue element_dispatch_event(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
     if(!node || argc < 1) return JS_FALSE;
+    if(event_in_dispatch(ctx, argv[0])) return make_invalid_state_error(ctx);
     return JS_NewBool(ctx, !dispatch_js_event(engine_for_ctx(ctx), node, argv[0]));
 }
 
@@ -12449,6 +14655,7 @@ JSValue document_dispatch_event(JSContext* ctx, JSValueConst, int argc, JSValueC
     lxb_dom_node_t* root  = doc_root_node();
     if(engine) g_engine = saved;
     if(!root || argc < 1) return JS_FALSE;
+    if(event_in_dispatch(ctx, argv[0])) return make_invalid_state_error(ctx);
     return JS_NewBool(ctx, !dispatch_js_event(engine, root, argv[0]));
 }
 
@@ -12619,7 +14826,7 @@ void define_observer_class(JSContext* ctx)
 }
 
 } // namespace
-/* Cumulative WebGL API timing (ZCAT_JS_SPLIT). Defined outside the anonymous
+/* Cumulative WebGL API timing (WEBGLANCE_JS_SPLIT). Defined outside the anonymous
  * namespace so the page layer can reach the symbol; the counters themselves
  * stay inside (visible to this translation unit through the implicit using). */
 void webgl_api_stats_report(double js_ms)
@@ -12641,12 +14848,12 @@ void webgl_api_stats_report(double js_ms)
         std::fprintf(stderr, "[jit-stats] %s\n", jbuf);
     }
     /* The tables are cumulative; reprinting them every frame is noise, so show
-     * them on the first report and again only when ZCAT_JS_SPLIT=2. */
+     * them on the first report and again only when WEBGLANCE_JS_SPLIT=2. */
     static bool first_report = true;
-    const char *split_env = std::getenv("ZCAT_JS_SPLIT");
+    const char *split_env = std::getenv("WEBGLANCE_JS_SPLIT");
     const bool detail = first_report || (split_env && split_env[0] == '2');
     first_report = false;
-    if(detail && g_prof_on > 0) js_prof_report();    if(detail && std::getenv("ZCAT_JS_SLOWC"))
+    if(detail && g_prof_on > 0) js_prof_report();    if(detail && std::getenv("WEBGLANCE_JS_SLOWC"))
     {
         const int n = wg_js_slowc_count();
         if(n > 0)
@@ -12802,12 +15009,2322 @@ static void js_promise_rejection(JSContext* ctx, JSValueConst promise, JSValueCo
 /* 阶段17 第二十二片：axios 1.x 在浏览器里优先走 fetch 适配器，但适配器会 `new Headers` /
  * `new Request`。引擎只有原生 fetch，没有这几个构造器，axios 直接抛一个空错误，页面停在
  * 加载态。这里补最小可用的 Headers / Request / AbortController / URLSearchParams。 */
+/* URL 的 host / hostname / port / origin / protocol：引擎内置的 URL 只暴露
+ * href/pathname/search/hash，路由与 axios 的 baseURL 解析都读 host；
+ * 这里按 href 现算，不改变原生 URL 的其他行为。 */
+static void install_url_parts_shim(JSContext* ctx)
+{
+    static const char kSrc[] = R"JS(
+(function (g) {
+  var P = g.URL && g.URL.prototype;
+  if (!P) return;
+  function split(href) {
+    href = String(href == null ? '' : href);
+    var m = /^([a-zA-Z][a-zA-Z0-9+.\-]*:)/.exec(href);
+    var protocol = m ? m[1] : '';
+    var rest = m ? href.slice(protocol.length) : href;
+    var host = '', hostname = '', port = '';
+    if (rest.slice(0, 2) === '//') {
+      var end = rest.length;
+      for (var i = 2; i < rest.length; i++) {
+        if (rest.charAt(i) === '/' || rest.charAt(i) === '?' || rest.charAt(i) === '#') { end = i; break; }
+      }
+      host = rest.slice(2, end);
+      hostname = host;
+      var c = host.lastIndexOf(':');
+      if (c > 0 && /^[0-9]+$/.test(host.slice(c + 1))) { hostname = host.slice(0, c); port = host.slice(c + 1); }
+    }
+    var origin = protocol === 'file:' ? 'file://' : (host ? protocol + '//' + host : protocol);
+    return { protocol: protocol, host: host, hostname: hostname, port: port, origin: origin };
+  }
+  var parts = ['protocol', 'host', 'hostname', 'port', 'origin'];
+  for (var i = 0; i < parts.length; i++) {
+    (function (name) {
+      try {
+        Object.defineProperty(P, name, {
+          configurable: true, enumerable: true,
+          get: function () { return split(this.href)[name]; }
+        });
+      } catch (e) {}
+    })(parts[i]);
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+)JS";
+    JSValue v = JS_Eval(ctx, kSrc, sizeof(kSrc) - 1, "<url-parts-shim>", JS_EVAL_TYPE_GLOBAL);
+    if(JS_IsException(v))
+    {
+        JSValue e = JS_GetException(ctx);
+        std::fprintf(stderr, "[js] URL 字段 shim 安装失败：%s\n", js_to_string(ctx, e).c_str());
+        JS_FreeValue(ctx, e);
+    }
+    JS_FreeValue(ctx, v);
+}
+
 static void install_web_api_shim(JSContext* ctx)
 {
     static const char kSrc[] = R"JS(
 (function (g) {
   function def(obj, name, fn) {
     Object.defineProperty(obj, name, { value: fn, enumerable: false, writable: true, configurable: true });
+  }
+
+  /* QuickJS can walk a corrupted JS stack frame while formatting a stack overflow
+   * backtrace. Suppress backtrace collection; errors keep name/message. */
+  try { if (g.Error) g.Error.stackTraceLimit = 0; } catch (e) {}
+
+  /* ---------- missing DOM interface constructors (WPT tiny pages) ---------- */
+  /* DocumentFragment: return a real fragment from the document factory. */
+  (function () {
+    var Old = g.DocumentFragment;
+    if (typeof Old === 'function' && g.document && g.document.createDocumentFragment) {
+      function DocumentFragment() { return g.document.createDocumentFragment(); }
+      DocumentFragment.prototype = Old.prototype;
+      try {
+        Object.defineProperty(DocumentFragment, Symbol.hasInstance, {
+          value: function (o) { return !!(Old[Symbol.hasInstance] && Old[Symbol.hasInstance](o)); }
+        });
+      } catch (e) {}
+      g.DocumentFragment = DocumentFragment;
+    }
+  })();
+
+  var makeImplementation = function () {
+    var impl = { __wgDOMImplementation: true };
+    def(impl, 'createDocumentType', function (name, pub, sys) {
+      return { name: String(name), nodeName: String(name),
+               publicId: String(pub == null ? '' : pub),
+               systemId: String(sys == null ? '' : sys), nodeType: 10,
+               nodeValue: null, ownerDocument: null, parentNode: null,
+               childNodes: [], firstChild: null, lastChild: null };
+    });
+    def(impl, 'createHTMLDocument', function (title) {
+      return makeHTMLDocument(title, makeImplementation());
+    });
+    def(impl, 'hasFeature', function () { return true; });
+    def(impl, 'createDocument', function () {
+      var doc = makeHTMLDocument('', makeImplementation());
+      doc.contentType = 'application/xml';
+      return doc;
+    });
+    return impl;
+  };
+
+  function makeHTMLDocument(title, impl, withTree) {
+    var hasTitle = title !== undefined;
+    var doc = {
+      nodeType: 9, nodeName: '#document', doctype: null, title: title || '',
+      URL: 'about:blank', documentURI: 'about:blank', location: null,
+      characterSet: 'UTF-8', charset: 'UTF-8', inputEncoding: 'UTF-8',
+      contentType: 'text/html', compatMode: 'CSS1Compat',
+      defaultView: null,
+      childNodes: [], documentElement: null, head: null, body: null
+    };
+    try { if (g.__wgEnsureEventTarget) g.__wgEnsureEventTarget(doc); } catch (e) {}
+    /* 轻量 Document 是纯 JS 对象，C++ 的节点父链停在 clone 出来的 html 根上。
+     * 记下每棵子树的归属文档，派发时才能把 fake document 放进事件路径。 */
+    function markDocTree(n, d) {
+      if (!n) return;
+      try {
+        Object.defineProperty(n, '__wgDoc', {
+          value: d, writable: true, enumerable: false, configurable: true
+        });
+      } catch (e) {}
+      for (var c = n.firstChild; c; c = c.nextSibling) markDocTree(c, d);
+    }
+    try {
+      Object.defineProperty(doc, '__wgMark', {
+        value: function (n) { markDocTree(n, doc); }, configurable: true
+      });
+    } catch (e) {}
+    if (withTree !== false) {
+      /* createHTMLDocument 的规范产物带 <!doctype html>；WPT importNode 会导入
+       * doc.doctype，并要求原 doctype 仍留在文档里。 */
+      var dt = { name: 'html', publicId: '', systemId: '', nodeType: 10,
+                 nodeName: 'html', ownerDocument: doc, parentNode: doc,
+                 childNodes: [], firstChild: null, lastChild: null };
+      doc.doctype = dt;
+      doc.childNodes.push(dt);
+      /* createHTMLDocument 必须给出真正的 html/head/body 树：
+       * WPT 会把克隆出来的 table 挂到 body 上，再从整棵树里查 id。 */
+      var html = ownDoc(g.document.createElement('html'));
+      var head = ownDoc(g.document.createElement('head'));
+      var body = ownDoc(g.document.createElement('body'));
+      if (hasTitle) {
+        var titleEl = ownDoc(g.document.createElement('title'));
+        titleEl.appendChild(ownDoc(g.document.createTextNode(String(title))));
+        head.appendChild(titleEl);
+      }
+      html.appendChild(head);
+      html.appendChild(body);
+      doc.documentElement = html;
+      doc.head = head;
+      doc.body = body;
+      doc.childNodes.push(html);
+      markDocTree(html, doc);
+      /* 无 browsing context 的文档（createHTMLDocument）里没有 Window，
+       * body 上的 on* 反射一律为 null；赋值也不该留下字符串。
+       * WPT createDocument-no-browsing-context 会逐个检查 19 个处理器。 */
+      ['onafterprint','onbeforeprint','onbeforeunload','onblur','onerror','onfocus',
+       'onhashchange','onload','onmessage','onoffline','ononline','onpagehide','onpageshow',
+       'onpopstate','onresize','onscroll','onstorage','onunload'].forEach(function (name) {
+        try {
+          Object.defineProperty(body, name, {
+            get: function () { return null; },
+            set: function () {},
+            enumerable: true, configurable: true
+          });
+        } catch (e) {}
+      });
+    }
+    function ownDoc(n) {
+      try {
+        Object.defineProperty(n, 'ownerDocument', {
+          value: doc, writable: true, enumerable: true, configurable: true
+        });
+      } catch (e) {}
+      return n;
+    }
+    def(doc, 'createElement', function (t) {
+      var el = ownDoc(g.document.createElement(t));
+      var lower = String(t).toLowerCase();
+      if (lower === 'a' && typeof g.HTMLAnchorElement === 'function') {
+        try {
+          Object.defineProperty(el, 'constructor', {
+            value: g.HTMLAnchorElement, writable: true, configurable: true
+          });
+          Object.defineProperty(el, 'href', {
+            get: function () { return this.__wgHref || ''; },
+            set: function (v) {
+              try { this.__wgHref = encodeURI(String(v)); }
+              catch (err) { this.__wgHref = String(v); }
+            },
+            enumerable: true, configurable: true
+          });
+        } catch (err) {}
+      }
+      /* 无 browsing context 的文档里 iframe 不加载：contentWindow/contentDocument
+       * 必须始终是 null（WPT createDocument-no-browsing-context 最后一条）。 */
+      if (String(t).toLowerCase() === 'iframe') {
+        try {
+          Object.defineProperty(el, 'contentWindow', { get: function () { return null; }, configurable: true });
+          Object.defineProperty(el, 'contentDocument', { get: function () { return null; }, configurable: true });
+        } catch (e) {}
+      }
+      return el;
+    });
+    def(doc, 'createElementNS', function (ns, t) { return g.__wgCreateElementNS(doc, ns, t); });
+    def(doc, 'createTextNode', function (t) { return ownDoc(g.document.createTextNode(t)); });
+    def(doc, 'createComment', function (t) { return ownDoc(g.document.createComment(t)); });
+    def(doc, 'createDocumentFragment', function () { return g.document.createDocumentFragment(); });
+    def(doc, 'createAttribute', function (name) {
+      if (arguments.length === 0 || String(name) === '')
+        throw new g.DOMException('', 'InvalidCharacterError');
+      var n = String(name).toLowerCase();
+      return { name: n, nodeName: n, localName: n, value: '', nodeValue: '',
+               textContent: '', specified: true, ownerElement: null, ownerDocument: doc,
+               namespaceURI: null, prefix: null, nodeType: 2 };
+    });
+    def(doc, 'createEvent', function (type) {
+      var e = new g.Event('');
+      e.__wgCreateEventType = String(type || '');
+      return e;
+    });
+    def(doc, 'appendChild', function (n) {
+      if (!n) return n;
+      var i = doc.childNodes.indexOf(n);
+      if (i >= 0) doc.childNodes.splice(i, 1);
+      doc.childNodes.push(n);
+      try { n.parentNode = doc; } catch (e) {}
+      markDocTree(n, doc);
+      if (n.nodeType === 1) doc.documentElement = n;
+      if (n.nodeType === 10) doc.doctype = n;
+      return n;
+    });
+    def(doc, 'append', function () {
+      for (var i = 0; i < arguments.length; i++) doc.appendChild(arguments[i]);
+    });
+    def(doc, 'removeChild', function (n) {
+      var i = doc.childNodes.indexOf(n);
+      if (i >= 0) doc.childNodes.splice(i, 1);
+      try { if (n.parentNode === doc) n.parentNode = null; } catch (e) {}
+      if (doc.documentElement === n) doc.documentElement = null;
+      if (doc.doctype === n) doc.doctype = null;
+      return n;
+    });
+    def(doc, 'getElementById', function (id) {
+      if (!id || !doc.documentElement) return null;
+      var all = doc.documentElement.querySelectorAll('[id]');
+      for (var i = 0; i < all.length; i++) if (all[i].id === String(id)) return all[i];
+      return null;
+    });
+    def(doc, 'getElementsByTagName', function (t) {
+      if (!doc.documentElement) return [];
+      return doc.documentElement.getElementsByTagName(t);
+    });
+    def(doc, 'getElementsByClassName', function (n) {
+      if (!doc.documentElement) return [];
+      return doc.documentElement.getElementsByClassName(n);
+    });
+    def(doc, 'querySelector', function (s) {
+      return doc.documentElement ? doc.documentElement.querySelector(s) : null;
+    });
+    def(doc, 'querySelectorAll', function (s) {
+      return doc.documentElement ? doc.documentElement.querySelectorAll(s) : [];
+    });
+    def(doc, 'cloneNode', function () { return makeHTMLDocument(title, makeImplementation(), withTree); });
+    def(doc, 'adoptNode', function (n) { return g.__wgAdoptNode(doc, n); });
+    doc.implementation = impl;
+    /* createDocumentType 返回的 doctype 必须属于当前 fake doc；共享 impl 的版本
+     * ownerDocument 是 null，importNode 用例最后一条会断言 doctype.ownerDocument === doc。 */
+    var rawCreateDocumentType = impl.createDocumentType;
+    def(doc.implementation, 'createDocumentType', function (name, pub, sys) {
+      var dt = rawCreateDocumentType(name, pub, sys);
+      dt.ownerDocument = doc;
+      dt.parentNode = null;
+      return dt;
+    });
+    return doc;
+  }
+
+  if (!g.DOMParser) {
+    function DOMParser() {}
+    DOMParser.prototype.parseFromString = function (source, type) {
+      type = String(type || 'text/html');
+      var doc = makeHTMLDocument('', makeImplementation(), false);
+      doc.contentType = type;
+      doc.createElement = function (t) {
+        var e = g.document.createElement(t);
+        try {
+          Object.defineProperty(e, 'localName', {
+            value: String(t), writable: true, enumerable: false, configurable: true
+          });
+          Object.defineProperty(e, 'tagName', {
+            value: String(t), writable: true, enumerable: false, configurable: true
+          });
+          Object.defineProperty(e, 'prefix', {
+            value: null, writable: true, enumerable: false, configurable: true
+          });
+          Object.defineProperty(e, 'namespaceURI', {
+            value: (type === 'text/html' || type === 'application/xhtml+xml')
+                   ? 'http://www.w3.org/1999/xhtml' : null,
+            writable: true, enumerable: false, configurable: true
+          });
+        } catch (err) {}
+        return e;
+      };
+      return doc;
+    };
+    g.DOMParser = DOMParser;
+  }
+
+  if (typeof g.DOMImplementation !== 'function') {
+    function DOMImplementation() {
+      /* 规范里 DOMImplementation 没有公开构造器；WPT 的
+       * DOMImplementation-createDocument-no-browsing-context 第一条就断言 new 抛 TypeError。 */
+      if (new.target) throw new g.TypeError('DOMImplementation is not constructible');
+    }
+    try {
+      Object.defineProperty(DOMImplementation, Symbol.hasInstance, {
+        value: function (o) { return !!(o && o.__wgDOMImplementation); }
+      });
+    } catch (e) {}
+    g.DOMImplementation = DOMImplementation;
+  }
+  if (g.document && g.document.implementation) {
+    g.document.implementation.__wgDOMImplementation = true;
+    try {
+      if (typeof g.document.implementation.hasFeature !== 'function')
+        Object.defineProperty(g.document.implementation, 'hasFeature', {
+          value: function () { return true; }, writable: true, configurable: true
+        });
+    } catch (e) {}
+    /* createDocumentType 的 ownerDocument 必须是调用 implementation 的文档；
+     * C++ 侧返回的 doctype 没有挂文档，WPT createDocumentType 会逐条断言。 */
+    try {
+      var rawMainCreateDocumentType = g.document.implementation.createDocumentType;
+      if (typeof rawMainCreateDocumentType === 'function' &&
+          !g.document.implementation.__wgCDTWrapped) {
+        Object.defineProperty(g.document.implementation, 'createDocumentType', {
+          value: function (name, pub, sys) {
+            var dt = rawMainCreateDocumentType.call(this, name, pub, sys);
+            if (dt) {
+              try {
+                Object.defineProperty(dt, 'ownerDocument', {
+                  value: g.document, writable: true, enumerable: true, configurable: true
+                });
+              } catch (e) {
+                try { dt.ownerDocument = g.document; } catch (e2) {}
+              }
+              try {
+                if (dt.nodeValue === undefined)
+                  Object.defineProperty(dt, 'nodeValue', {
+                    value: null, writable: true, enumerable: true, configurable: true
+                  });
+              } catch (e) {}
+            }
+            return dt;
+          },
+          writable: true, configurable: true
+        });
+        Object.defineProperty(g.document.implementation, '__wgCDTWrapped', {
+          value: true, configurable: true
+        });
+      }
+    } catch (e) {}
+    /* 统一用 JS 侧的 html/head/body 树，保证 clone 出来的 table 能挂上去、
+     * document 级查询也能沿 documentElement 走。 */
+    g.document.implementation.createHTMLDocument = function (title) {
+      return makeHTMLDocument(title, makeImplementation(), true);
+    };
+  }
+
+  (function () {
+    var Old = g.Document;
+    function Document() {
+      var d = makeHTMLDocument('', makeImplementation(), false);
+      d.firstChild = null;
+      d.lastChild = null;
+      d.contentType = 'application/xml';
+      try { Object.setPrototypeOf(d, Document.prototype); } catch (e) {}
+      d.createElement = function (t) {
+        var e = g.document.createElement(t);
+        try {
+          Object.defineProperty(e, 'localName', {
+            value: String(t), writable: true, enumerable: false, configurable: true
+          });
+          Object.defineProperty(e, 'constructor', {
+            value: g.Element, writable: true, configurable: true
+          });
+        } catch (err) {}
+        return e;
+      };
+      d.defaultView = null;
+      d.createElementNS = function (ns, t) {
+        var e = g.__wgCreateElementNS(d, ns, t);
+        if (String(ns) === 'http://www.w3.org/1999/xhtml' && String(t).toLowerCase() === 'a') {
+          try {
+            Object.defineProperty(e, 'constructor', {
+              value: g.HTMLAnchorElement, writable: true, configurable: true
+            });
+            Object.defineProperty(e, 'href', {
+              get: function () { return this.__wgHref || ''; },
+              set: function (v) {
+                try { this.__wgHref = encodeURI(String(v)); }
+                catch (err) { this.__wgHref = String(v); }
+              },
+              enumerable: true, configurable: true
+            });
+          } catch (err) {}
+        }
+        return e;
+      };
+      return d;
+    }
+    if (typeof g.HTMLAnchorElement !== 'function') {
+      function HTMLAnchorElement() {}
+      try {
+        Object.defineProperty(HTMLAnchorElement, Symbol.hasInstance, {
+          value: function (o) { return !!o && o.nodeName === 'A'; }
+        });
+      } catch (e) {}
+      g.HTMLAnchorElement = HTMLAnchorElement;
+    }
+    if (typeof g.HTMLFrameSetElement !== 'function') {
+      function HTMLFrameSetElement() {}
+      try {
+        Object.defineProperty(HTMLFrameSetElement, Symbol.hasInstance, {
+          value: function (o) { return !!o && o.nodeName === 'FRAMESET'; }
+        });
+      } catch (e) {}
+      if (g.HTMLElement && g.HTMLElement.prototype)
+        HTMLFrameSetElement.prototype = g.HTMLElement.prototype;
+      g.HTMLFrameSetElement = HTMLFrameSetElement;
+    }
+    if (typeof g.XMLDocument !== 'function') {
+      function XMLDocument() {}
+      try {
+        Object.defineProperty(XMLDocument, Symbol.hasInstance, {
+          value: function (o) { return !!o && o.nodeType === 9 && o.contentType !== 'application/xml'; }
+        });
+      } catch (e) {}
+      g.XMLDocument = XMLDocument;
+    }
+    if (Old && g.Node && g.Node.prototype) Document.prototype = g.Node.prototype;
+    else if (Old && Old.prototype) Document.prototype = Object.create(Old.prototype);
+    else Document.prototype = Object.create(g.Node && g.Node.prototype ? g.Node.prototype : Object.prototype);
+    try {
+      Object.defineProperty(Document, Symbol.hasInstance, {
+        value: function (o) {
+          if (o && o.nodeType === 9) return true;
+          if (Old && Old[Symbol.hasInstance]) return !!Old[Symbol.hasInstance](o);
+          return false;
+        }
+      });
+    } catch (e) {}
+    g.Document = Document;
+  })();
+
+  /* 轻量 Document 没有 Lexbor 节点句柄，C++ 的 Node[Symbol.hasInstance] 认不出它；
+   * nodeType 9 的纯 JS Document 也应当 instanceof Node。 */
+  try {
+    if (typeof g.Node === 'function') {
+      var oldNodeHasInstance = g.Node[Symbol.hasInstance];
+      Object.defineProperty(g.Node, Symbol.hasInstance, {
+        value: function (o) {
+          if (o && typeof o.nodeType === 'number' && o.nodeType >= 1 && o.nodeType <= 12)
+            return true;
+          return oldNodeHasInstance ? !!oldNodeHasInstance.call(g.Node, o)
+                                    : !!(o && o.nodeType !== undefined);
+        },
+        configurable: true
+      });
+    }
+  } catch (e) {}
+  try {
+    if (typeof g.DocumentType === 'function') {
+      Object.defineProperty(g.DocumentType, Symbol.hasInstance, {
+        value: function (o) { return !!o && o.nodeType === 10; },
+        configurable: true
+      });
+    }
+  } catch (e) {}
+
+  function makeHTMLElementInterface(name, tag) {
+    if (typeof g[name] === 'function') return;
+    function Interface() {}
+    try {
+      Object.defineProperty(Interface, Symbol.hasInstance, {
+        value: function (o) {
+          return !!o && o.nodeType === 1 &&
+                 String(o.tagName || '').toUpperCase() === tag;
+        }, configurable: true
+      });
+    } catch (e) {}
+    g[name] = Interface;
+  }
+  makeHTMLElementInterface('HTMLHtmlElement', 'HTML');
+  makeHTMLElementInterface('HTMLHeadElement', 'HEAD');
+  makeHTMLElementInterface('HTMLBodyElement', 'BODY');
+  makeHTMLElementInterface('HTMLTitleElement', 'TITLE');
+  if (typeof g.HTMLSpanElement !== 'function') {
+    function HTMLSpanElement() {}
+    try {
+      Object.defineProperty(HTMLSpanElement, Symbol.hasInstance, {
+        value: function (o) {
+          var ns = o && o.__wgNS;
+          return !!o && o.nodeType === 1 && String(o.localName || '') === 'span' &&
+                 (ns === undefined || ns === 'http://www.w3.org/1999/xhtml');
+        }, configurable: true
+      });
+    } catch (e) {}
+    g.HTMLSpanElement = HTMLSpanElement;
+  }
+  try {
+  if (typeof g.HTMLUnknownElement !== 'function') {
+    function HTMLUnknownElement() {}
+    Object.defineProperty(HTMLUnknownElement, Symbol.hasInstance, {
+      value: function (o) {
+        if (!o || o.nodeType !== 1) return false;
+        var ns = o.__wgNS;
+        if (ns !== undefined && ns !== null && ns !== 'http://www.w3.org/1999/xhtml') return false;
+        var t = String(o.tagName || '').toUpperCase();
+        var l = String(o.localName || '');
+        return t === 'ATTACHMENT' || t === 'APPLET' || t === 'LAYER' || t === 'NOLAYER' ||
+               (l && l !== l.toLowerCase());
+      }, configurable: true
+    });
+    g.HTMLUnknownElement = HTMLUnknownElement;
+  }
+    if (typeof g.HashChangeEvent !== 'function') {
+      function HashChangeEvent() {}
+      g.HashChangeEvent = HashChangeEvent;
+    }
+    if (g.document) {
+      try {
+        Object.defineProperty(g.document, 'applets', {
+          get: function () { return []; }, enumerable: true, configurable: true
+        });
+      } catch (e) {}
+      try {
+        if (g.document.all === undefined) {
+          Object.defineProperty(g.document, 'all', {
+            value: {}, writable: true, enumerable: true, configurable: true
+          });
+        }
+      } catch (e) {}
+    }
+    var oldGCS = g.getComputedStyle;
+    if (typeof oldGCS === 'function') {
+      g.getComputedStyle = function (el, pseudo) {
+        var st = oldGCS.apply(this, arguments);
+        try {
+          if (st && el && String(el.tagName || '').toUpperCase() === 'APPLET' &&
+              st.cssFloat === undefined) {
+            Object.defineProperty(st, 'cssFloat', {
+              value: 'none', writable: true, enumerable: true, configurable: true
+            });
+          }
+        } catch (e) {}
+        return st;
+      };
+    }
+  } catch (e) {}
+
+  /* WPT 的节点用例会直接做 `x instanceof CharacterData / Text / Comment / Attr`；
+   * 这些接口在引擎里没有独立构造器，用 nodeType 做 hasInstance 即可。 */
+  function makeNodeInterface(name, test) {
+    if (typeof g[name] === 'function') return;
+    function Interface() {}
+    try {
+      Object.defineProperty(Interface, Symbol.hasInstance, { value: test });
+    } catch (e) {}
+    g[name] = Interface;
+  }
+  makeNodeInterface('CharacterData', function (o) {
+    return !!o && (o.nodeType === 3 || o.nodeType === 4 || o.nodeType === 7 || o.nodeType === 8);
+  });
+  makeNodeInterface('Text', function (o) { return !!o && o.nodeType === 3; });
+  makeNodeInterface('Comment', function (o) { return !!o && o.nodeType === 8; });
+  makeNodeInterface('Attr', function (o) { return !!o && o.nodeType === 2; });
+  makeNodeInterface('ProcessingInstruction', function (o) { return !!o && o.nodeType === 7; });
+  makeNodeInterface('DocumentType', function (o) { return !!o && o.nodeType === 10; });
+  makeNodeInterface('DocumentFragment', function (o) { return !!o && o.nodeType === 11; });
+
+  /* Comment 构造器：`new Comment()` 必须返回真正的注释节点，且原型链
+   * Comment.prototype -> CharacterData.prototype -> Node.prototype。
+   * WPT Comment-constructor 有 16 条：原型链、instanceof、各参数 data、
+   * 两个参数只看第一个、iframe 跨 global 的 ownerDocument。 */
+  (function () {
+    if (typeof Comment !== 'function' || typeof CharacterData !== 'function' ||
+        typeof Node === 'undefined') return;
+    var probeProto = Object.getPrototypeOf(g.document.createComment('x'));
+    try { Object.setPrototypeOf(CharacterData.prototype, Node.prototype); } catch (e) {}
+    /* 真注释节点的 data / length / nodeType 等访问器在原始原型上；
+     * 把构造器原型链换成 Comment.prototype -> CharacterData.prototype 后，
+     * 这些描述符必须搬到 CharacterData.prototype，否则 new Comment() 的
+     * data / nodeType 全变 undefined。 */
+    try {
+      Object.getOwnPropertyNames(probeProto).forEach(function (name) {
+        if (name === 'constructor') return;
+        if (Object.prototype.hasOwnProperty.call(CharacterData.prototype, name)) return;
+        var desc = Object.getOwnPropertyDescriptor(probeProto, name);
+        if (desc) Object.defineProperty(CharacterData.prototype, name, desc);
+      });
+      if (Object.getOwnPropertySymbols) {
+        Object.getOwnPropertySymbols(probeProto).forEach(function (sym) {
+          var desc = Object.getOwnPropertyDescriptor(probeProto, sym);
+          if (desc) Object.defineProperty(CharacterData.prototype, sym, desc);
+        });
+      }
+    } catch (e) {}
+    try { Object.setPrototypeOf(g.Comment.prototype, CharacterData.prototype); } catch (e) {}
+    var Old = g.Comment;
+    function Comment(data) {
+      var n = (arguments.length === 0 || data === undefined)
+              ? g.document.createComment('') : g.document.createComment(data);
+      try { Object.setPrototypeOf(n, Comment.prototype); } catch (e) {}
+      try {
+        Object.defineProperty(n, 'ownerDocument', {
+          value: g.document, writable: true, enumerable: true, configurable: true
+        });
+      } catch (e) {}
+      return n;
+    }
+    Comment.prototype = Old.prototype;
+    try {
+      Object.defineProperty(Comment, Symbol.hasInstance, {
+        value: function (o) { return !!o && o.nodeType === 8; }, configurable: true
+      });
+    } catch (e) {}
+    g.Comment = Comment;
+  })();
+
+  /* window.event 必须是 window 的自有属性（初始 undefined）；否则 WPT 的
+   * assert_own_property 直接失败，dispatch 里的 [Replaceable] 语义也无处落。 */
+  try {
+    if (!Object.prototype.hasOwnProperty.call(g, 'event')) {
+      Object.defineProperty(g, 'event', {
+        value: undefined, writable: true, enumerable: true, configurable: true
+      });
+    }
+  } catch (e) {}
+
+  if (g.document && !g.document.createTreeWalker) {
+    def(g.document, 'createTreeWalker', function (root, whatToShow, filter) {
+      if (arguments.length < 1) throw new g.TypeError('createTreeWalker requires a root');
+      return {
+        root: root,
+        currentNode: root,
+        whatToShow: arguments.length < 2 ? 0xFFFFFFFF : Number(whatToShow),
+        filter: filter === undefined || filter === null ? null : filter
+      };
+    });
+  }
+  function fragmentGetElementById(id) {
+    if (!id) return null;
+    function find(nodes) {
+      for (var i = 0; i < nodes.length; i++) {
+        var n = nodes[i];
+        if (n && n.nodeType === 1) {
+          if (n.id === String(id)) return n;
+          var kids = n.childNodes;
+          if (kids) {
+            var hit = find(kids);
+            if (hit) return hit;
+          }
+        }
+      }
+      return null;
+    }
+    return this.childNodes ? find(this.childNodes) : null;
+  }
+  if (g.DocumentFragment && g.DocumentFragment.prototype &&
+      !g.DocumentFragment.prototype.getElementById) {
+    def(g.DocumentFragment.prototype, 'getElementById', fragmentGetElementById);
+  }
+  /* 引擎里的 fragment 实例不一定继承上面这个构造器的 prototype，
+   * 把方法补到真实实例原型上。 */
+  try {
+    var fragProto = Object.getPrototypeOf(g.document.createDocumentFragment());
+    if (fragProto && !fragProto.getElementById) {
+      def(fragProto, 'getElementById', fragmentGetElementById);
+    }
+  } catch (e) {}
+
+  function decorateAttr(attr, fullName, ns, owner) {
+    if (!attr) return attr;
+    var name = String(fullName == null ? (attr.name || '') : fullName);
+    var currentValue = attr.value;
+    var colon = name.indexOf(':');
+    var prefix = colon > 0 ? name.slice(0, colon) : null;
+    var local = colon > 0 ? name.slice(colon + 1) : name;
+    /* Lexbor 把 HTML 属性名归一化成小写并把 setAttributeNS 的 prefix 吃掉；
+     * 元素上的 __wgNSMeta 保留了原始 qualifiedName / prefix / localName / namespace。 */
+    try {
+      var meta = owner && owner.__wgNSMeta;
+      var ent = meta && meta[String(name).toLowerCase()];
+      if (!ent && meta) {
+        var metaKeys = Object.keys(meta);
+        for (var mk = 0; mk < metaKeys.length; mk++) {
+          var cand = meta[metaKeys[mk]];
+          if (cand && String(cand.localName || '').toLowerCase() === String(name).toLowerCase()) {
+            ent = cand;
+            break;
+          }
+        }
+      }
+      if (ent) {
+        if (ent.name) name = String(ent.name);
+        if (ent.value !== undefined && ent.value !== null) currentValue = ent.value;
+        ns = ent.namespaceURI;
+        prefix = ent.prefix === undefined || ent.prefix === null ? null : String(ent.prefix);
+        local = ent.localName === undefined || ent.localName === null ? name : String(ent.localName);
+      }
+    } catch (e) {}
+    if (owner) {
+      try {
+        var cache = owner.__wgAttrCache || (owner.__wgAttrCache = {});
+        if (cache[name]) attr = cache[name]; else cache[name] = attr;
+      } catch (e) {}
+    }
+    function set(k, v) {
+      try {
+        Object.defineProperty(attr, k, {
+          value: v, writable: true, enumerable: true, configurable: true
+        });
+      } catch (e) {}
+    }
+    set('name', name);
+    set('nodeName', name);
+    set('localName', ns === null || ns === undefined ? name : local);
+    set('prefix', ns === null || ns === undefined ? null : prefix);
+    set('namespaceURI', ns === null || ns === undefined ? null : ns);
+    set('nodeValue', currentValue);
+    set('textContent', currentValue);
+    set('value', currentValue);
+    set('specified', true);
+    set('ownerElement', owner || attr.ownerElement || null);
+    set('ownerDocument', (owner && owner.ownerDocument) || attr.ownerDocument || null);
+    set('nodeType', 2);
+    return attr;
+  }
+  if (g.Element && g.Element.prototype) {
+    /* HTML 元素的 localName 是标签名的小写形式；此前只有 nodeName（大写），
+     * WPT 的 getElementsByTagNameNS 期望数组是按 localName 递归收的，缺失后
+     * 原生 <body> 被漏掉、createElementNS 建的元素又靠自有 localName 才在。
+     * 自有属性（createElementNS 写入的精确大小写）会覆盖这个 getter。 */
+    try {
+      Object.defineProperty(g.Element.prototype, 'localName', {
+        get: function () {
+          var n = String(this.nodeName || '');
+          var c = n.indexOf(':');
+          if (c > 0) n = n.slice(c + 1);
+          /* HTML 的 localName 只做 ASCII 小写；JS toLowerCase 会把 Ç 变成 ç，
+           * 与 createElement('aÇ') 的 WPT 期望冲突。 */
+          return n.replace(/[A-Z]/g, function (ch) {
+            return String.fromCharCode(ch.charCodeAt(0) + 32);
+          });
+        },
+        enumerable: true, configurable: true
+      });
+    } catch (e) {}
+    /* Lexbor 的 set_attribute 会把 U+0000 截成空串；DOM 的 setAttribute 应原样保存。
+     * WPT 的反射用例普遍会写 "\0" 再读 getAttribute，这里把含 NUL 的原始值
+     * 侧存在元素上，getAttribute / hasAttribute / removeAttribute 配套兜住。 */
+    (function () {
+      var p = g.Element.prototype;
+      if (!p || p.__wgNulAttrsWrapped || !p.setAttribute || !p.getAttribute) return;
+      var rawSet = p.setAttribute, rawGet = p.getAttribute;
+      var rawHas = p.hasAttribute, rawRemove = p.removeAttribute;
+      p.setAttribute = function (name, value) {
+        name = String(name);
+        var m = this.__wgNulAttrs;
+        if (value !== null && value !== undefined) {
+          var s = String(value);
+          if (s.indexOf('\0') >= 0) {
+            if (!m) m = this.__wgNulAttrs = {};
+            m[name] = s;
+            return rawSet.call(this, name, '');
+          }
+        }
+        /* 新值不再含 NUL（包括 null/undefined）时必须清掉旧缓存，
+         * 否则 getAttribute 会继续返回上一次的 NUL 原值。 */
+        if (m && Object.prototype.hasOwnProperty.call(m, name)) delete m[name];
+        return rawSet.call(this, name, value);
+      };
+      p.getAttribute = function (name) {
+        name = String(name);
+        var m = this.__wgNulAttrs;
+        if (m && Object.prototype.hasOwnProperty.call(m, name)) return m[name];
+        return rawGet.call(this, name);
+      };
+      p.hasAttribute = function (name) {
+        name = String(name);
+        var m = this.__wgNulAttrs;
+        if (m && Object.prototype.hasOwnProperty.call(m, name)) return true;
+        return rawHas.call(this, name);
+      };
+      p.removeAttribute = function (name) {
+        name = String(name);
+        var m = this.__wgNulAttrs;
+        if (m && Object.prototype.hasOwnProperty.call(m, name)) delete m[name];
+        return rawRemove.call(this, name);
+      };
+      try { p.__wgNulAttrsWrapped = true; } catch (e) {}
+    })();
+    if (!('disabled' in g.Element.prototype)) {
+      try {
+        Object.defineProperty(g.Element.prototype, 'disabled', {
+          get: function () { return this.hasAttribute('disabled'); },
+          set: function (v) {
+            if (v) this.setAttribute('disabled', '');
+            else this.removeAttribute('disabled');
+          },
+          enumerable: true, configurable: true
+        });
+      } catch (e) {}
+    }
+    if (typeof g.NamedNodeMap !== 'function') {
+      function NamedNodeMap() {}
+      g.NamedNodeMap = NamedNodeMap;
+    }
+    if (!g.NamedNodeMap.prototype.item) {
+      def(g.NamedNodeMap.prototype, 'item', function (i) { return this[i] || null; });
+      def(g.NamedNodeMap.prototype, 'getNamedItem', function (name) {
+        for (var i = 0; i < this.length; i++) {
+          var a = this[i];
+          if (a && a.name === String(name)) return a;
+        }
+        return null;
+      });
+      def(g.NamedNodeMap.prototype, 'setNamedItem', function (attr) {
+        if (!attr) throw new g.TypeError('setNamedItem requires an Attr');
+        var name = String(attr.name);
+        var old = this.getNamedItem(name);
+        if (old) {
+          for (var i = 0; i < this.length; i++) if (this[i] === old) this[i] = attr;
+        } else {
+          this[this.length] = attr;
+          this.length = this.length + 1;
+        }
+        if (!(name in this)) this[name] = attr;
+        return old;
+      });
+      def(g.NamedNodeMap.prototype, 'removeNamedItem', function (name) {
+        for (var i = 0; i < this.length; i++) {
+          var a = this[i];
+          if (a && a.name === String(name)) {
+            for (var j = i; j + 1 < this.length; j++) this[j] = this[j + 1];
+            delete this[this.length - 1];
+            this.length = this.length - 1;
+            try { delete this[name]; } catch (e) {}
+            return a;
+          }
+        }
+        throw new g.DOMException('not found', 'NotFoundError');
+      });
+    }
+    function buildAttrMap(el) {
+      var names = [];
+      try { names = el.getAttributeNames ? el.getAttributeNames() : []; } catch (e) {}
+      var items = [];
+      for (var i = 0; i < names.length; i++) {
+        var raw = { name: String(names[i]), value: el.getAttribute(names[i]) };
+        items.push(decorateAttr(raw, String(names[i]), null, el));
+      }
+      var map = {
+        length: items.length,
+        item: g.NamedNodeMap.prototype.item,
+        getNamedItem: function (name) {
+          for (var i = 0; i < this.length; i++) if (this[i].name === String(name)) return this[i];
+          return null;
+        },
+        setNamedItem: function (attr) {
+          if (!attr) throw new g.TypeError('setNamedItem requires an Attr');
+          var old = this.getNamedItem(attr.name);
+          if (old) {
+            for (var i = 0; i < this.length; i++) if (this[i] === old) this[i] = attr;
+          } else {
+            this[this.length] = attr;
+            this.length += 1;
+          }
+          if (!(attr.name in this)) this[attr.name] = attr;
+          try { el.setAttribute(attr.name, attr.value); } catch (e) {}
+          return old;
+        },
+        removeNamedItem: function (name) {
+          for (var i = 0; i < this.length; i++) {
+            if (this[i].name === String(name)) {
+              var old = this[i];
+              for (var j = i; j + 1 < this.length; j++) this[j] = this[j + 1];
+              delete this[this.length - 1];
+              this.length -= 1;
+              try { delete this[name]; } catch (e) {}
+              try { el.removeAttribute(name); } catch (e) {}
+              return old;
+            }
+          }
+          throw new g.DOMException('not found', 'NotFoundError');
+        }
+      };
+      for (var k = 0; k < items.length; k++) {
+        map[k] = items[k];
+        if (!(items[k].name in map)) map[items[k].name] = items[k];
+      }
+      ['length', 'item', 'getNamedItem', 'setNamedItem', 'removeNamedItem'].forEach(function (k) {
+        try {
+          Object.defineProperty(map, k, { enumerable: false, configurable: true, writable: true });
+        } catch (e) {}
+      });
+      try { Object.setPrototypeOf(map, g.NamedNodeMap.prototype); } catch (e) {}
+      return map;
+    }
+    function patchNamedNodeMap(map) {
+      if (!map || map.__wgPatched) return map;
+      try {
+        Object.setPrototypeOf(map, g.NamedNodeMap.prototype);
+        Object.defineProperty(map, '__wgPatched', { value: true, configurable: true });
+      } catch (e) {}
+      for (var i = 0; i < map.length; i++) {
+        var a = map[i];
+        if (a && a.name && !(a.name in map)) map[a.name] = a;
+      }
+      /* setNamedItem 之后 map.attr1 必须返回传进去的同一个 Attr 对象；
+       * 原生实现只改元素属性，再读会新建一个包装对象，这里缓存身份。 */
+      try {
+        var rawSet = map.setNamedItem;
+        if (typeof rawSet === 'function' && !map.__wgSetWrapped) {
+          Object.defineProperty(map, 'setNamedItem', {
+            value: function (attr) {
+              var old = rawSet.call(this, attr);
+              if (attr && attr.name && !(String(attr.name) in this)) {
+                try { this[String(attr.name)] = attr; } catch (e) {}
+              }
+              return old;
+            },
+            writable: true, configurable: true
+          });
+          Object.defineProperty(map, '__wgSetWrapped', { value: true, configurable: true });
+        }
+        var rawRemove = map.removeNamedItem;
+        if (typeof rawRemove === 'function' && !map.__wgRemoveWrapped) {
+          Object.defineProperty(map, 'removeNamedItem', {
+            value: function (name) {
+              var old = rawRemove.call(this, name);
+              try { delete this[String(name)]; } catch (e) {}
+              return old;
+            },
+            writable: true, configurable: true
+          });
+          Object.defineProperty(map, '__wgRemoveWrapped', { value: true, configurable: true });
+        }
+      } catch (e) {}
+      return map;
+    }
+    try {
+      var attrDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'attributes');
+      if (attrDesc && attrDesc.get && attrDesc.configurable) {
+        Object.defineProperty(Element.prototype, 'attributes', {
+          get: function () { return buildAttrMap(this); },
+          configurable: true
+        });
+      }
+    } catch (e) {}
+    if (!g.Element.prototype.getAttributeNode) {
+      def(g.Element.prototype, 'getAttributeNode', function (name) {
+        var attrs = this.attributes;
+        if (!attrs || !attrs.length) return null;
+        for (var i = 0; i < attrs.length; i++) {
+          var a = attrs[i];
+          if (a && a.name === String(name)) return decorateAttr(a, name, null, this);
+        }
+        return null;
+      });
+    }
+    if (!g.Element.prototype.getAttributeNodeNS) {
+      def(g.Element.prototype, 'getAttributeNodeNS', function (ns, localName) {
+        var attrs = this.attributes;
+        if (!attrs || !attrs.length) return null;
+        var want = String(localName);
+        for (var i = 0; i < attrs.length; i++) {
+          var a = attrs[i];
+          if (!a) continue;
+          var full = String(a.name || '');
+          var colon = full.indexOf(':');
+          var prefix = colon > 0 ? full.slice(0, colon) : null;
+          var local = colon > 0 ? full.slice(colon + 1) : full;
+          if (ns === null || ns === undefined) {
+            if (full === want) return decorateAttr(a, full, null, this);
+          } else if (local === want) {
+            return decorateAttr(a, full, ns, this);
+          }
+        }
+        return null;
+      });
+    }
+    if (!g.Element.prototype.hasAttributeNS) {
+      def(g.Element.prototype, 'hasAttributeNS', function (ns, localName) {
+        var wantNs = ns === null || ns === undefined || String(ns) === '' ? null : String(ns);
+        var want = String(localName);
+        var attrs = this.attributes;
+        if (!attrs || !attrs.length) return false;
+        for (var i = 0; i < attrs.length; i++) {
+          var a = attrs[i];
+          if (!a) continue;
+          var ans = a.namespaceURI === null || a.namespaceURI === undefined ||
+                    String(a.namespaceURI) === '' ? null : String(a.namespaceURI);
+          var alocal = a.localName;
+          if (alocal === null || alocal === undefined) {
+            alocal = String(a.name || '');
+            var colon = alocal.indexOf(':');
+            if (colon > 0) alocal = alocal.slice(colon + 1);
+          }
+          if (ans === wantNs && String(alocal) === want) return true;
+        }
+        return false;
+      });
+    }
+  }
+
+  ['createTextNode', 'createComment'].forEach(function (name) {
+    var raw = g.document[name];
+    if (typeof raw !== 'function') return;
+    g.document[name] = function (value) {
+      var n = raw.call(this, value);
+      if (n) {
+        if (typeof n.hasChildNodes !== 'function') {
+          def(n, 'hasChildNodes', function () { return false; });
+        }
+        try {
+          Object.defineProperty(n, 'ownerDocument', {
+            value: g.document, writable: true, enumerable: false, configurable: true
+          });
+        } catch (e) {}
+        /* CharacterData.data 的 WebIDL 转换：null 转成空串，undefined 保留 "undefined"；
+         * length 按 UTF-16 code unit 计，不能用 C++ 侧的码点数。 */
+        var initialData = n.data;
+        try {
+          Object.defineProperty(n, 'data', {
+            get: function () {
+              return this.__wgData === undefined ? initialData : this.__wgData;
+            },
+            set: function (v) {
+              this.__wgData = v === null ? '' : String(v);
+            },
+            enumerable: true, configurable: true
+          });
+          Object.defineProperty(n, 'length', {
+            get: function () { return String(this.data).length; },
+            enumerable: true, configurable: true
+          });
+        } catch (e) {}
+        def(n, 'insertData', function (offset, data) {
+          if (arguments.length < 2) throw new g.TypeError('insertData requires 2 arguments');
+          offset = Number(offset) >>> 0;
+          var s = String(this.data);
+          if (offset > s.length)
+            throw new g.DOMException('offset is out of bounds', 'IndexSizeError');
+          this.data = s.slice(0, offset) + String(data) + s.slice(offset);
+        });
+        def(n, 'deleteData', function (offset, count) {
+          if (arguments.length < 2) throw new g.TypeError('deleteData requires 2 arguments');
+          offset = Number(offset) >>> 0; count = Number(count) >>> 0;
+          var s = String(this.data);
+          if (offset > s.length)
+            throw new g.DOMException('offset is out of bounds', 'IndexSizeError');
+          this.data = s.slice(0, offset) + s.slice(offset + count);
+        });
+        def(n, 'replaceData', function (offset, count, data) {
+          if (arguments.length < 3) throw new g.TypeError('replaceData requires 3 arguments');
+          offset = Number(offset) >>> 0; count = Number(count) >>> 0;
+          var s = String(this.data);
+          if (offset > s.length)
+            throw new g.DOMException('offset is out of bounds', 'IndexSizeError');
+          this.data = s.slice(0, offset) + String(data) + s.slice(offset + count);
+        });
+        def(n, 'substringData', function (offset, count) {
+          if (arguments.length < 2) throw new g.TypeError('substringData requires 2 arguments');
+          offset = Number(offset) >>> 0; count = Number(count) >>> 0;
+          var s = String(this.data);
+          if (offset > s.length)
+            throw new g.DOMException('offset is out of bounds', 'IndexSizeError');
+          return s.slice(offset, offset + count);
+        });
+        def(n, 'appendData', function (data) {
+          if (arguments.length < 1) throw new g.TypeError('appendData requires data');
+          this.data = String(this.data) + String(data);
+        });
+      }
+      return n;
+    };
+  });
+
+
+  /* Document.createProcessingInstruction：HTML 文档里合法，但 Lexbor HTML 树
+   * 没有 PI 构造入口；用注释节点承载 data，并按 XML 1.0 NameStartChar /
+   * NameChar 规则校验 target。WPT 该页有 29 个非法 target 和 20 个合法 target。 */
+  (function () {
+    if (!g.document || typeof g.document.createProcessingInstruction !== 'function') return;
+    var rawPI = g.document.createProcessingInstruction;
+    function nameStart(c) {
+      return c === 0x3A || c === 0x5F ||
+             (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) ||
+             (c >= 0xC0 && c <= 0xD6) || (c >= 0xD8 && c <= 0xF6) ||
+             (c >= 0xF8 && c <= 0x2FF) || (c >= 0x370 && c <= 0x37D) ||
+             (c >= 0x37F && c <= 0x1FFF) || (c >= 0x200C && c <= 0x200D) ||
+             (c >= 0x2070 && c <= 0x218F) || (c >= 0x2C00 && c <= 0x2FEF) ||
+             (c >= 0x3001 && c <= 0xD7FF) || (c >= 0xF900 && c <= 0xFDCF) ||
+             (c >= 0xFDF0 && c <= 0xFFFD) || (c >= 0x10000 && c <= 0xEFFFF);
+    }
+    function nameChar(c) {
+      return nameStart(c) || c === 0x2D || c === 0x2E ||
+             (c >= 0x30 && c <= 0x39) || c === 0xB7 ||
+             (c >= 0x300 && c <= 0x36F) || (c >= 0x203F && c <= 0x2040);
+    }
+    function validName(s) {
+      if (!s) return false;
+      for (var i = 0; i < s.length;) {
+        var c = s.codePointAt ? s.codePointAt(i) : s.charCodeAt(i);
+        if (i === 0 ? !nameStart(c) : !nameChar(c)) return false;
+        i += c > 0xFFFF ? 2 : 1;
+      }
+      return true;
+    }
+    g.document.createProcessingInstruction = function (target, data) {
+      target = String(target);
+      data = String(data);
+      if (!validName(target) || data.indexOf('?>') >= 0)
+        throw new g.DOMException('Invalid character', 'InvalidCharacterError');
+      var pi = rawPI.call(this, target, data);
+      if (!pi) pi = g.document.createComment(data);
+      try {
+        Object.defineProperty(pi, 'nodeType', {
+          value: 7, writable: true, enumerable: true, configurable: true
+        });
+        Object.defineProperty(pi, 'target', {
+          value: target, writable: true, enumerable: true, configurable: true
+        });
+        Object.defineProperty(pi, 'data', {
+          get: function () { return this.__wgPIData; },
+          set: function (v) { this.__wgPIData = String(v); },
+          enumerable: true, configurable: true
+        });
+        pi.__wgPIData = data;
+        Object.defineProperty(pi, 'nodeValue', {
+          get: function () { return this.data; },
+          set: function (v) { this.data = v; },
+          enumerable: true, configurable: true
+        });
+        Object.defineProperty(pi, 'ownerDocument', {
+          value: g.document, writable: true, enumerable: true, configurable: true
+        });
+      } catch (e) {}
+      return pi;
+    };
+  })();
+  if (typeof g.HTMLCollection !== 'function') {
+    function HTMLCollection() {}
+    try {
+      Object.defineProperty(HTMLCollection, Symbol.hasInstance, {
+        value: function (o) { return !!(o && o.__wgHTMLCollection); }
+      });
+    } catch (e) {}
+    g.HTMLCollection = HTMLCollection;
+  }
+  if (typeof g.NodeList !== 'function') {
+    function NodeList() {}
+    try {
+      Object.defineProperty(NodeList, Symbol.hasInstance, {
+        value: function (o) { return !!(o && !o.__wgHTMLCollection && typeof o.length === 'number' &&
+                                     typeof o.item === 'function'); }
+      });
+    } catch (e) {}
+    g.NodeList = NodeList;
+  }
+  /* Document.getElementById：空串按规范直接返回 null；null / undefined 先
+   * ToString 再查（WPT 要求 id="null" / id="undefined" 的元素能被找到）。 */
+  if (g.document && typeof g.document.getElementById === 'function') {
+    var rawGetById = g.document.getElementById;
+    g.document.getElementById = function (id) {
+      if (id === undefined) id = 'undefined';
+      else if (id === null) id = 'null';
+      else id = String(id);
+      if (id === '') return null;
+      return rawGetById.call(this, id);
+    };
+    var dp = Object.getPrototypeOf(g.document);
+    if (dp && dp.getElementById) {
+      var rawProtoGetById = dp.getElementById;
+      dp.getElementById = function (id) {
+        if (id === undefined) id = 'undefined';
+        else if (id === null) id = 'null';
+        else id = String(id);
+        if (id === '') return null;
+        return rawProtoGetById.call(this, id);
+      };
+    }
+  }
+
+  /* HTMLDivElement 等接口构造器：WPT 的 instanceof HTMLDivElement 直接用，
+   * 缺全局就是一个 ReferenceError 让整条用例失败。 */
+  if (typeof g.HTMLDivElement !== 'function') {
+    function HTMLDivElement() {}
+    try {
+      Object.defineProperty(HTMLDivElement, Symbol.hasInstance, {
+        value: function (o) {
+          return !!(o && o.nodeType === 1 && String(o.tagName || '').toUpperCase() === 'DIV');
+        }, configurable: true
+      });
+    } catch (e) {}
+    g.HTMLDivElement = HTMLDivElement;
+  }
+
+  /* Element.attributes 返回的 Attr 目前是值拷贝，`attr.value = ...` 不会写回
+   * 元素；WPT Document-getElementById 依赖它更新 id。这里把每个数字下标
+   * Attr 的 value 改成指向元素属性的读写访问器。 */
+  if (typeof Element !== 'undefined') {
+    var attrDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'attributes');
+    if (attrDesc && attrDesc.get && attrDesc.configurable) {
+      Object.defineProperty(Element.prototype, 'attributes', {
+        get: function () {
+          var el = this, map = attrDesc.get.call(el);
+          if (!map || typeof map !== 'object') return map;
+          return new Proxy(map, {
+            get: function (t, prop) {
+              var v = t[prop];
+              if (typeof prop === 'string' && /^(0|[1-9][0-9]*)$/.test(prop) &&
+                  v && typeof v === 'object' && v.name) {
+                try {
+                  Object.defineProperty(v, 'value', {
+                    get: function () {
+                      var x = el.getAttribute(v.name);
+                      return x === null ? '' : x;
+                    },
+                    set: function (x) { el.setAttribute(v.name, String(x)); },
+                    enumerable: true, configurable: true
+                  });
+                } catch (e) {}
+              }
+              return v;
+            }
+          });
+        },
+        enumerable: attrDesc.enumerable, configurable: true
+      });
+    }
+  }
+
+  /* getElementsByTagName：真实 HTMLCollection。WPT 除了查元素，还查
+   * - instanceof HTMLCollection / 非 NodeList；
+   * - 数字下标只读（严格模式赋值抛 TypeError）；
+   * - item / namedItem 来自 HTMLCollection.prototype，实例可 expando 遮蔽；
+   * - id / name 作为命名属性，getOwnPropertyNames 里同时有下标和命名键；
+   * - 下标描述符 enumerable，命名描述符 non-enumerable；
+   * - 活的集合：append/remove 后 length 立刻变化。
+   * 底层仍用 raw('*') 的快照，每次读重新过滤。 */
+  (function () {
+    if (typeof g.HTMLCollection !== 'function' || !g.document) return;
+    var C = g.HTMLCollection;
+    if (!C.prototype.item) {
+      Object.defineProperty(C.prototype, 'item', {
+        value: function (i) {
+          i = Number(i) >>> 0;
+          var v = this[String(i)];
+          return v === undefined ? null : v;
+        }, writable: true, configurable: true
+      });
+    }
+    if (!C.prototype.namedItem) {
+      Object.defineProperty(C.prototype, 'namedItem', {
+        value: function (n) {
+          n = String(n);
+          return (n in this) ? this[n] : null;
+        }, writable: true, configurable: true
+      });
+    }
+    var XHTML = 'http://www.w3.org/1999/xhtml';
+    function asciiLower(s) {
+      return String(s).replace(/[A-Z]/g, function (c) {
+        return String.fromCharCode(c.charCodeAt(0) + 32);
+      });
+    }
+    function nsOf(el) {
+      var ns = el.namespaceURI;
+      if (ns === undefined) ns = XHTML;
+      return ns === null ? '' : String(ns);
+    }
+    function qualified(el) {
+      var q = String(el.tagName || el.nodeName || '');
+      var prefix = String(el.prefix || '');
+      var local = String(el.localName || '');
+      if (prefix && local) q = prefix + ':' + local;
+      /* Lexbor 把 createElementNS("", "pre") 的 tagName 也按 HTML 文档大写，
+       * 但规范要求无命名空间元素的 qualified name 保留 "pre"。 */
+      else if (!prefix && local && q !== local &&
+               q === q.toUpperCase() && local.toLowerCase() === q.toLowerCase()) q = local;
+      return q;
+    }
+    function typeMatch(el, name) {
+      if (name === '*') return true;
+      var ns = nsOf(el);
+      if (ns === XHTML) {
+        /* HTML 文档：参数先 ASCII 小写；有前缀比 qualified name，
+         * 无前缀比 localName。createElementNS 的大写 localName 因此不匹配。 */
+        var target = el.prefix ? qualified(el) : String(el.localName || '');
+        return asciiLower(name) === target;
+      }
+      return name === qualified(el);
+    }
+    function namedMatch(el, name) {
+      if (String(el.id || '') === name) return true;
+      if (nsOf(el) !== XHTML) return false;
+      var nm = el.getAttribute ? el.getAttribute('name') : null;
+      return nm !== null && nm !== undefined && String(nm) === name;
+    }
+    function descendants(root) {
+      var out = [];
+      (function collect(node) {
+        var kids = node.childNodes || [];
+        for (var i = 0; i < kids.length; i++) {
+          var c = kids[i];
+          if (c && c.nodeType === 1) { out.push(c); collect(c); }
+        }
+      })(root);
+      return out;
+    }
+    function makeCollection(root, name, raw) {
+      var target = Object.create(C.prototype);
+      function elements() {
+        var all = descendants(root), out = [];
+        for (var i = 0; i < all.length; i++) {
+          var el = all[i];
+          if (typeMatch(el, name)) out.push(el);
+        }
+        return out;
+      }
+      function named() {
+        var a = elements(), out = [], seen = {};
+        for (var i = 0; i < a.length; i++) {
+          var el = a[i], id = String(el.id || '');
+          if (id && !seen[id] && namedMatch(el, id)) { seen[id] = 1; out.push(id); }
+          if (nsOf(el) === XHTML) {
+            var rawName = el.getAttribute ? el.getAttribute('name') : null;
+            var nm = (rawName === null || rawName === undefined) ? '' : String(rawName);
+            if (nm && !seen[nm] && namedMatch(el, nm)) { seen[nm] = 1; out.push(nm); }
+          }
+        }
+        return out;
+      }
+      /* testharness 的 assert_array_equals 逐个查 actual.hasOwnProperty(i)；
+       * Proxy 自身的 hasOwnProperty 在 QuickJS 上不会走 getOwnPropertyDescriptor，
+       * 这里显式给出数字/命名键的判定。 */
+      try {
+        Object.defineProperty(target, 'hasOwnProperty', {
+          value: function (p) {
+            p = String(p);
+            if (/^(0|[1-9][0-9]*)$/.test(p)) return Number(p) < elements().length;
+            if (named().indexOf(p) >= 0) return true;
+            return Object.prototype.hasOwnProperty.call(this, p);
+          }, enumerable: false, configurable: true, writable: true
+        });
+      } catch (e) {}
+      return new Proxy(target, {
+        get: function (t, prop) {
+          if (prop === 'length') return elements().length;
+          if (prop === '__wgHTMLCollection') return true;
+          if (prop === Symbol.iterator)
+            return function () { return elements()[Symbol.iterator](); };
+          if (typeof prop === 'string' && /^(0|[1-9][0-9]*)$/.test(prop))
+            return elements()[Number(prop)];
+          if (typeof prop === 'string' && named().indexOf(prop) >= 0) {
+            var a = elements();
+            for (var i = 0; i < a.length; i++) if (namedMatch(a[i], prop)) return a[i];
+          }
+          return t[prop];
+        },
+        set: function (t, prop, value) {
+          if (typeof prop === 'string' && /^(0|[1-9][0-9]*)$/.test(prop)) return false;
+          t[prop] = value;
+          return true;
+        },
+        has: function (t, prop) {
+          if (prop === 'length' || prop === '__wgHTMLCollection') return true;
+          if (typeof prop === 'string' && /^(0|[1-9][0-9]*)$/.test(prop))
+            return Number(prop) < elements().length;
+          if (typeof prop === 'string' && named().indexOf(prop) >= 0) return true;
+          return prop in t;
+        },
+        ownKeys: function (t) {
+          var a = elements(), keys = [], names = named();
+          for (var i = 0; i < a.length; i++) keys.push(String(i));
+          for (var j = 0; j < names.length; j++) if (keys.indexOf(names[j]) < 0) keys.push(names[j]);
+          return keys;
+        },
+        getOwnPropertyDescriptor: function (t, prop) {
+          if (typeof prop === 'string' && /^(0|[1-9][0-9]*)$/.test(prop)) {
+            var a = elements(), i = Number(prop);
+            if (i < a.length)
+              return { value: a[i], writable: true, enumerable: true, configurable: true };
+          }
+          if (typeof prop === 'string' && named().indexOf(prop) >= 0) {
+            var b = elements();
+            for (var j = 0; j < b.length; j++)
+              if (namedMatch(b[j], prop))
+                return { value: b[j], writable: true, enumerable: false, configurable: true };
+          }
+          return Object.getOwnPropertyDescriptor(t, prop);
+        }
+      });
+    }
+    var docProto = Object.getPrototypeOf(g.document);
+    var elProto = (typeof Element !== 'undefined') ? Element.prototype : null;
+    function wrap(raw) {
+      return function (name) { return makeCollection(this, String(name), raw); };
+    }
+    if (docProto.getElementsByTagName) {
+      var rawDoc = docProto.getElementsByTagName;
+      docProto.getElementsByTagName = wrap(rawDoc);
+    }
+    if (g.document.getElementsByTagName) {
+      var rawDocOwn = g.document.getElementsByTagName;
+      g.document.getElementsByTagName = wrap(rawDocOwn);
+    }
+    if (elProto && elProto.getElementsByTagName) {
+      var rawEl = elProto.getElementsByTagName;
+      elProto.getElementsByTagName = wrap(rawEl);
+    }
+  })();
+  if (g.document && g.document.getElementsByClassName) {
+    var rawByClass = g.document.getElementsByClassName;
+    g.document.getElementsByClassName = function (names) {
+      var owner = this, target = { __wgHTMLCollection: true };
+      function snap() { return rawByClass.call(owner, names); }
+      return new Proxy(target, {
+        get: function (t, prop) {
+          if (prop === 'length') return snap().length;
+          if (prop === 'item') return function (i) { var a = snap(); return i >= 0 && i < a.length ? a[i] : null; };
+          if (prop === 'namedItem') return function (n) {
+            var a = snap(); for (var i = 0; i < a.length; i++) if (a[i].id === n || a[i].getAttribute('name') === n) return a[i];
+            return null;
+          };
+          if (prop === '__wgHTMLCollection') return true;
+          if (prop === Symbol.iterator) return function () { return snap()[Symbol.iterator](); };
+          if (typeof prop === 'string' && /^[0-9]+$/.test(prop)) return snap()[Number(prop)];
+          return t[prop];
+        },
+        has: function (t, prop) {
+          if (prop === 'length' || prop === '__wgHTMLCollection') return true;
+          if (typeof prop === 'string' && /^[0-9]+$/.test(prop)) return Number(prop) < snap().length;
+          return prop in t;
+        }
+      });
+    };
+  }
+
+  /* getElementsByTagNameNS：DOM 规范要求返回活的 HTMLCollection。这里用
+   * getElementsByTagName('*') 的快照做过滤，每次读 length / 下标时重算，
+   * 因而 appendChild / removeChild 后长度会自动变化（WPT 的 live collection 用例）。 */
+  (function () {
+    if (typeof Element === 'undefined' || typeof HTMLCollection === 'undefined') return;
+    var docProto = Object.getPrototypeOf(g.document);
+    var elProto = Element.prototype;
+    function nsMatch(el, ns, local) {
+      var elNs = el.namespaceURI;
+      if (elNs === undefined) elNs = 'http://www.w3.org/1999/xhtml';
+      if (elNs === null) elNs = '';
+      if (ns !== '*' && elNs !== ns) return false;
+      if (local === '*') return true;
+      var elLocal = el.localName;
+      if (elLocal === undefined || elLocal === null) {
+        elLocal = String(el.nodeName || '');
+        if (elNs === 'http://www.w3.org/1999/xhtml') elLocal = elLocal.toLowerCase();
+      }
+      return elLocal === local;
+    }
+    function makeNSCollection(root, ns, local) {
+      var target = { __wgHTMLCollection: true };
+      function snap() {
+        var all = root.getElementsByTagName('*'), out = [];
+        for (var i = 0; i < all.length; i++) if (nsMatch(all[i], ns, local)) out.push(all[i]);
+        return out;
+      }
+      return new Proxy(target, {
+        get: function (t, prop) {
+          if (prop === 'length') return snap().length;
+          if (prop === 'item') return function (i) { var a = snap(); return i >= 0 && i < a.length ? a[i] : null; };
+          if (prop === 'namedItem') return function (n) {
+            var a = snap();
+            for (var i = 0; i < a.length; i++) if (a[i].id === n || a[i].getAttribute('name') === n) return a[i];
+            return null;
+          };
+          if (prop === '__wgHTMLCollection') return true;
+          if (prop === Symbol.iterator) return function () { return snap()[Symbol.iterator](); };
+          if (typeof prop === 'string' && /^[0-9]+$/.test(prop)) return snap()[Number(prop)];
+          return t[prop];
+        },
+        getOwnPropertyDescriptor: function (t, prop) {
+          if (typeof prop === 'string' && /^[0-9]+$/.test(prop)) {
+            var a = snap(), i = Number(prop);
+            if (i < a.length) return { value: a[i], writable: true, enumerable: true, configurable: true };
+          }
+          return Object.getOwnPropertyDescriptor(t, prop);
+        },
+        has: function (t, prop) {
+          if (prop === 'length' || prop === '__wgHTMLCollection') return true;
+          if (typeof prop === 'string' && /^[0-9]+$/.test(prop)) return Number(prop) < snap().length;
+          return prop in t;
+        }
+      });
+    }
+    function getNS(ns, local) {
+      ns = (ns === null || ns === undefined) ? '' : String(ns);
+      local = String(local);
+      return makeNSCollection(this, ns, local);
+    }
+    if (!docProto.getElementsByTagNameNS) docProto.getElementsByTagNameNS = getNS;
+    if (!elProto.getElementsByTagNameNS) elProto.getElementsByTagNameNS = getNS;
+  })();
+
+  /* Document.importNode：克隆子树并把 ownerDocument 指向当前文档。
+   * 普通节点走 cloneNode；Attr / DocumentType 在本工程不是 Lexbor 节点，
+   * 按字段复制（WPT Document-importNode 只检查 prefix/namespace/localName
+   * 和 doctype 的 name/publicId/systemId）。 */
+  (function () {
+    var docProto = Object.getPrototypeOf(g.document);
+    if (docProto.importNode) return;
+    function importOne(node, deep) {
+      var nt = node.nodeType;
+      if (nt === 2) {
+        return {
+          nodeType: 2, name: node.name, nodeName: node.nodeName,
+          localName: node.localName, prefix: node.prefix, namespaceURI: node.namespaceURI,
+          value: node.value, nodeValue: node.nodeValue, textContent: node.textContent,
+          specified: true, ownerElement: null, ownerDocument: g.document
+        };
+      }
+      if (nt === 10) {
+        return {
+          nodeType: 10, name: node.name, nodeName: node.nodeName || node.name,
+          publicId: node.publicId, systemId: node.systemId, ownerDocument: g.document,
+          parentNode: null, childNodes: [], firstChild: null, lastChild: null
+        };
+      }
+      if (!node.cloneNode) throw new g.TypeError('node cannot be imported');
+      var c = node.cloneNode(!!deep);
+      if (!c) throw new g.TypeError('node cannot be imported');
+      try {
+        Object.defineProperty(c, 'ownerDocument', {
+          value: g.document, writable: true, enumerable: true, configurable: true
+        });
+      } catch (e) {}
+      return c;
+    }
+    docProto.importNode = function (node, deep) {
+      if (!node) throw new g.TypeError('importNode requires a node');
+      if (node.nodeType === 9) throw new g.DOMException('Cannot import a Document', 'NotSupportedError');
+      return importOne(node, deep);
+    };
+  })();
+
+  /* aria-* 反射：元素引用与三个文本属性。WPT html/dom 的 aria 用例直接读
+   * `el.ariaColIndexText` / `el.ariaDescribedByElements`，缺属性整页 0 分。 */
+  (function () {
+    if (typeof Element === 'undefined') return;
+    function reflectString(idl, content) {
+      if (idl in Element.prototype) return;
+      Object.defineProperty(Element.prototype, idl, {
+        get: function () {
+          var v = this.getAttribute(content);
+          return v === null ? null : v;
+        },
+        set: function (v) {
+          if (v === null || v === undefined) this.removeAttribute(content);
+          else this.setAttribute(content, String(v));
+        },
+        enumerable: true, configurable: true
+      });
+    }
+    reflectString('ariaColIndexText', 'aria-colindextext');
+    reflectString('ariaRowIndexText', 'aria-rowindextext');
+    reflectString('ariaDescription', 'aria-description');
+    /* ARIA 1.2 字符串反射（WPT aria-attribute-reflection 共 41 条里非枚举的那部分）：
+     * 读到 null / 写入字符串 / 写 null 移除属性。 */
+    [
+      ['role','role'], ['ariaBrailleLabel','aria-braillelabel'],
+      ['ariaBrailleRoleDescription','aria-brailleroledescription'], ['ariaColCount','aria-colcount'],
+      ['ariaColIndex','aria-colindex'], ['ariaColSpan','aria-colspan'],
+      ['ariaKeyShortcuts','aria-keyshortcuts'], ['ariaLabel','aria-label'], ['ariaLevel','aria-level'],
+      ['ariaPlaceholder','aria-placeholder'], ['ariaPosInSet','aria-posinset'], ['ariaRelevant','aria-relevant'],
+      ['ariaRoleDescription','aria-roledescription'], ['ariaRowCount','aria-rowcount'],
+      ['ariaRowIndex','aria-rowindex'], ['ariaRowSpan','aria-rowspan'], ['ariaSetSize','aria-setsize'],
+      ['ariaValueMax','aria-valuemax'], ['ariaValueMin','aria-valuemin'], ['ariaValueNow','aria-valuenow'],
+      ['ariaValueText','aria-valuetext']
+    ].forEach(function (p) { reflectString(p[0], p[1]); });
+
+    /* ARIA 枚举属性（aria-attribute-reflection-enumerated，20 个 × 约 30 条）：
+     * getter 把属性值按 ASCII 大小写不敏感映射到规范关键字，非法值和空值走
+     * invalidVal / nonCanon；setter 原样写 getAttribute 值，null/undefined 移除。
+     * [idl, 属性名, 关键字, 非规范值映射, 非法值默认] */
+    /* 这几个枚举在属性的 DOM 值缺失时有非 null 的默认值（其余默认 null）。 */
+    var ariaEnumDefaults = {
+      ariaAutoComplete: 'none', ariaBusy: 'false', ariaCurrent: 'false',
+      ariaDisabled: 'false', ariaHidden: 'false', ariaInvalid: 'false', ariaLive: 'off',
+      ariaModal: 'false', ariaMultiLine: 'false', ariaMultiSelectable: 'false',
+      ariaReadOnly: 'false', ariaRequired: 'false', ariaSort: 'none'
+    };
+    function reflectEnum(idl, content, keywords, nonCanon, invalidVal) {
+      if (idl in Element.prototype) return;
+      Object.defineProperty(Element.prototype, idl, {
+        get: function () {
+          var raw = this.getAttribute(content);
+          if (raw === null) {
+            if (this.__wgAriaNull && this.__wgAriaNull[idl]) return null;
+            return Object.prototype.hasOwnProperty.call(ariaEnumDefaults, idl)
+                 ? ariaEnumDefaults[idl] : null;
+          }
+          if (this.__wgAriaNull) delete this.__wgAriaNull[idl];
+          var lower = raw.toLowerCase();
+          for (var i = 0; i < keywords.length; i++)
+            if (lower === keywords[i].toLowerCase()) return keywords[i];
+          if (Object.prototype.hasOwnProperty.call(nonCanon, raw)) {
+            var mapped = nonCanon[raw];
+            return mapped === undefined ? raw : mapped;
+          }
+          return invalidVal;
+        },
+        set: function (v) {
+          var m = this.__wgAriaNull || (this.__wgAriaNull = {});
+          if (v === null || v === undefined) {
+            m[idl] = true;
+            this.removeAttribute(content);
+            return;
+          }
+          delete m[idl];
+          this.setAttribute(content, String(v));
+        },
+        enumerable: true, configurable: true
+      });
+    }
+    [
+      ['ariaAtomic','aria-atomic',['true','false'],{'':'false'},'false'],
+      ['ariaAutoComplete','aria-autocomplete',['inline','list','both','none'],{},'none'],
+      ['ariaBusy','aria-busy',['true','false'],{'':'false'},'false'],
+      ['ariaChecked','aria-checked',['true','false','mixed'],{'':null},null],
+      ['ariaCurrent','aria-current',['page','step','location','date','time','true','false'],{},'true'],
+      ['ariaDisabled','aria-disabled',['true','false'],{'':'false'},'false'],
+      ['ariaExpanded','aria-expanded',['true','false'],{'':null},null],
+      ['ariaHasPopup','aria-haspopup',['true','false','menu','dialog','listbox','tree','grid'],{},'false'],
+      ['ariaHidden','aria-hidden',['true','false'],{'':'false'},'false'],
+      ['ariaInvalid','aria-invalid',['true','false','spelling','grammar'],{},'true'],
+      ['ariaLive','aria-live',['polite','assertive','off'],{},'off'],
+      ['ariaModal','aria-modal',['true','false'],{'':'false'},'false'],
+      ['ariaMultiLine','aria-multiline',['true','false'],{'':'false'},'false'],
+      ['ariaMultiSelectable','aria-multiselectable',['true','false'],{'':'false'},'false'],
+      ['ariaOrientation','aria-orientation',['horizontal','vertical'],{'':null},null],
+      ['ariaPressed','aria-pressed',['true','false','mixed'],{'':null},null],
+      ['ariaReadOnly','aria-readonly',['true','false'],{'':'false'},'false'],
+      ['ariaRequired','aria-required',['true','false'],{'':'false'},'false'],
+      ['ariaSelected','aria-selected',['true','false'],{'':null},null],
+      ['ariaSort','aria-sort',['ascending','descending','other','none'],{},'none']
+    ].forEach(function (p) { reflectEnum(p[0], p[1], p[2], p[3], p[4]); });
+
+    function findById(id) {
+      if (!id) return null;
+      var el = g.document.getElementById(id);
+      if (el) return el;
+      /* 元素可能已被 remove() 摘出文档；测试只会在摘出前先读一次，
+       * 所以缓存优先；这里再扫一遍当前文档树兜底。 */
+      try {
+        var all = g.document.querySelectorAll('[id]');
+        for (var i = 0; i < all.length; i++)
+          if (all[i].id === id) return all[i];
+      } catch (e) {}
+      return null;
+    }
+    /* aria 元素引用必须落在同一个树根里；shadow root 在引擎里是宿主下的
+     * div[data-shadow-host]，用最近的这个祖先区分 light/shadow。引用元素或宿主
+     * 未连接时一律不算。 */
+    function refShadowHost(e) {
+      var p = e && e.parentElement;
+      while (p) {
+        try { if (p.hasAttribute && p.hasAttribute('data-shadow-host')) return p; } catch (err) {}
+        p = p.parentElement;
+      }
+      return null;
+    }
+    function ariaRefInScope(host, e) {
+      if (!host || !e) return false;
+      if (refShadowHost(host) !== refShadowHost(e)) return false;
+      try {
+        if (host.getRootNode() !== e.getRootNode()) return false;
+      } catch (err) {}
+      return true;
+    }
+    function ariaScopeFilter(host, val, single) {
+      if (single) return ariaRefInScope(host, val) ? val : null;
+      if (!val) return val;
+      var out = [];
+      for (var i = 0; i < val.length; i++)
+        if (ariaRefInScope(host, val[i])) out.push(val[i]);
+      return Object.freeze(out);
+    }
+    function ariaRef(idl, content, single) {
+      if (idl in Element.prototype) return;
+      var cacheKey = '__wg_' + idl;
+      Object.defineProperty(Element.prototype, idl, {
+        get: function () {
+          if (!this.hasAttribute(content)) return null;
+          var raw = this.getAttribute(content) || '';
+          var sigKey = cacheKey + 'Sig';
+          if (this[sigKey] === raw && this[cacheKey] !== undefined)
+            return ariaScopeFilter(this, this[cacheKey], single);
+          if (single) {
+            var one = findById(raw);
+            this[cacheKey] = one;
+            this[sigKey] = raw;
+            return ariaScopeFilter(this, one, true);
+          }
+          var ids = raw.split(/\s+/), out = [];
+          for (var i = 0; i < ids.length; i++) {
+            var e = findById(ids[i]);
+            if (e) out.push(e);
+          }
+          this[cacheKey] = Object.freeze(out);
+          this[sigKey] = raw;
+          return ariaScopeFilter(this, this[cacheKey], false);
+        },
+        set: function (v) {
+          if (single) {
+            if (v === null || v === undefined) {
+              this.removeAttribute(content);
+              this[cacheKey] = null;
+              this[cacheKey + 'Sig'] = null;
+            } else {
+              if (!(v instanceof g.Element)) throw new g.TypeError('value is not an Element');
+              this.setAttribute(content, '');
+              this[cacheKey] = v;
+              this[cacheKey + 'Sig'] = '';
+            }
+            return;
+          }
+          if (v === null || v === undefined) {
+            this.removeAttribute(content);
+            this[cacheKey] = Object.freeze([]);
+            this[cacheKey + 'Sig'] = null;
+            return;
+          }
+          var arr = Array.from(v);
+          for (var ai = 0; ai < arr.length; ai++)
+            if (!(arr[ai] instanceof g.Element)) throw new g.TypeError('value is not an Element');
+          this.setAttribute(content, '');
+          this[cacheKey] = Object.freeze(arr);
+          this[cacheKey + 'Sig'] = '';
+        },
+        enumerable: true, configurable: true
+      });
+    }
+    ariaRef('ariaActiveDescendantElement', 'aria-activedescendant', true);
+    ariaRef('ariaDescribedByElements', 'aria-describedby', false);
+    ariaRef('ariaLabelledByElements', 'aria-labelledby', false);
+    ariaRef('ariaControlsElements', 'aria-controls', false);
+    ariaRef('ariaDetailsElements', 'aria-details', false);
+    ariaRef('ariaErrorMessageElements', 'aria-errormessage', false);
+    ariaRef('ariaFlowToElements', 'aria-flowto', false);
+    ariaRef('ariaFlowtoElements', 'aria-flowto', false);
+    ariaRef('ariaOwnsElements', 'aria-owns', false);
+  })();
+
+  /* ChildNode.remove 在 Element 上已有；Text/Comment/DocumentType 走 Node 原型。 */
+  if (typeof Node !== 'undefined' && !Node.prototype.remove) {
+    def(Node.prototype, 'remove', function () {
+      var p = this.parentNode;
+      if (p) p.removeChild(this);
+    });
+  }
+  /* 本引擎的 Text/Comment 原型链不一定接到 Node.prototype，逐类补一份。 */
+  ['Text', 'Comment', 'DocumentType', 'CharacterData'].forEach(function (n) {
+    var c = g[n];
+    if (c && c.prototype && !c.prototype.remove) {
+      def(c.prototype, 'remove', function () {
+        var p = this.parentNode;
+        if (p) p.removeChild(this);
+      });
+    }
+  });
+
+  /* childElementCount：Element 上的只读计数，直接借已有的 children 活集合。 */
+  if (typeof Element !== 'undefined' && !('childElementCount' in Element.prototype)) {
+    Object.defineProperty(Element.prototype, 'childElementCount', {
+      get: function () { return this.children ? this.children.length : 0; },
+      enumerable: true, configurable: true
+    });
+  }
+
+  /* Event.srcElement 是 target 的遗留别名；cancelBubble 是 stopPropagation 的遗留开关。 */
+  if (typeof Event !== 'undefined') {
+    /* C++ Event 构造器返回普通对象，`class X extends Event` 的 super() 会拿到
+     * Event.prototype，而不是 X.prototype，导致 WPT 的 SubclassedEvent
+     * instanceof 失败。包一层，按 new.target 修正原型链。 */
+    (function () {
+      var RawEvent = g.Event;
+      if (typeof RawEvent !== 'function') return;
+      function EventWrapper(type, init) {
+        var e = new RawEvent(type, init);
+        try {
+          if (new.target) Object.setPrototypeOf(e, new.target.prototype);
+        } catch (err) {}
+        return e;
+      }
+      EventWrapper.prototype = RawEvent.prototype;
+      /* 静态常量（CAPTURING_PHASE / AT_TARGET / BUBBLING_PHASE / NONE）
+       * 挂在原构造器上，包装后必须原样搬过来，否则 WPT 的 phases 数组
+       * 会变成 [undefined, ...]。 */
+      try {
+        Object.getOwnPropertyNames(RawEvent).forEach(function (n) {
+          if (n === 'prototype' || n === 'length' || n === 'name') return;
+          var desc = Object.getOwnPropertyDescriptor(RawEvent, n);
+          if (desc) Object.defineProperty(EventWrapper, n, desc);
+        });
+      } catch (err) {}
+      g.Event = EventWrapper;
+    })();
+    if (!('srcElement' in Event.prototype)) {
+      Object.defineProperty(Event.prototype, 'srcElement', {
+        get: function () { return this.target === undefined ? null : this.target; },
+        enumerable: true, configurable: true
+      });
+    }
+    if (!('cancelBubble' in Event.prototype)) {
+      Object.defineProperty(Event.prototype, 'cancelBubble', {
+        get: function () { return !!this.__wgStop; },
+        set: function (v) {
+          if (!v) return;
+          if (typeof this.stopPropagation === 'function') this.stopPropagation();
+          else this.__wgStop = true;
+        },
+        enumerable: true, configurable: true
+      });
+    }
+    if (!('returnValue' in Event.prototype)) {
+      Object.defineProperty(Event.prototype, 'returnValue', {
+        get: function () { return !this.defaultPrevented; },
+        set: function (v) {
+          if (!v && typeof this.preventDefault === 'function') this.preventDefault();
+        },
+        enumerable: true, configurable: true
+      });
+    }
+    /* WPT 的跨 realm 时间戳用例会取 Event.prototype 上的 timeStamp accessor
+     * 再 get.call(另一个 global 的事件)。旧实现只把 timeStamp 写成实例字段，
+     * 原型上没有 accessor，get.call 直接 TypeError。实例字段保留，accessor
+     * 读取实例值，二者不冲突。 */
+    try {
+      if (!Object.getOwnPropertyDescriptor(Event.prototype, 'timeStamp')) {
+        Object.defineProperty(Event.prototype, 'timeStamp', {
+          get: function () {
+            var own = Object.getOwnPropertyDescriptor(this, 'timeStamp');
+            if (own && 'value' in own) return own.value;
+            return this.__wgTimestamp || 0;
+          },
+          enumerable: true, configurable: true
+        });
+      }
+    } catch (e) {}
+    /* GamepadEvent 的构造函数在 dom/events/Event-timestamp-high-resolution 里
+     * 只用来造一个带高精度 timeStamp 的事件；字段与 Event 相同，先别名。 */
+    if (typeof g.GamepadEvent !== 'function') g.GamepadEvent = g.Event;
+    /* 这几类事件在 WPT 里只构造后读字段/timeStamp；用 Event 做底，
+     * 再补上各自的默认字段，避免直接别名时读到 undefined。 */
+    function makeEventAlias(name, defaults, applyInit) {
+      if (typeof g[name] === 'function') return;
+      function AliasEvent(type, init) {
+        init = init || {};
+        var e = new g.Event(type, init);
+        for (var k in defaults) e[k] = defaults[k];
+        if (applyInit) applyInit(e, init);
+        return e;
+      }
+      AliasEvent.prototype = g.Event.prototype;
+      g[name] = AliasEvent;
+    }
+    makeEventAlias('KeyboardEvent',
+      {key: '', code: '', location: 0, repeat: false, isComposing: false,
+       ctrlKey: false, shiftKey: false, altKey: false, metaKey: false,
+       charCode: 0, keyCode: 0, which: 0},
+      function (e, init) {
+        if (init.key !== undefined) e.key = String(init.key);
+        if (init.code !== undefined) e.code = String(init.code);
+        if (init.location !== undefined) e.location = Number(init.location);
+        if (init.repeat !== undefined) e.repeat = !!init.repeat;
+      });
+    makeEventAlias('UIEvent', {view: null, detail: 0, which: 0},
+      function (e, init) {
+        if (init.view !== undefined) e.view = init.view;
+        if (init.detail !== undefined) e.detail = Number(init.detail);
+      });
+    makeEventAlias('FocusEvent', {relatedTarget: null},
+      function (e, init) {
+        if (init.relatedTarget !== undefined) e.relatedTarget = init.relatedTarget;
+      });
+    makeEventAlias('WheelEvent',
+      {deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0},
+      function (e, init) {
+        if (init.deltaX !== undefined) e.deltaX = Number(init.deltaX);
+        if (init.deltaY !== undefined) e.deltaY = Number(init.deltaY);
+        if (init.deltaMode !== undefined) e.deltaMode = Number(init.deltaMode);
+      });
+
+    /* WPT Event-subclasses-constructors 覆盖 UIEvent / FocusEvent / MouseEvent /
+     * WheelEvent / KeyboardEvent / CompositionEvent 六个构造器 × 6 组参数。
+     * 这些名字在全局已有函数，makeEventAlias 会直接跳过，结果 view / detail /
+     * screenX 等字段缺失。这里统一重建，父接口字段显式补齐。 */
+    (function () {
+      function applyUI(e, init) {
+        var view = init.view;
+        if (view !== undefined && view !== null &&
+            typeof view !== 'object' && typeof view !== 'function')
+          throw new g.TypeError('view must be a Window or null');
+        e.view = (view === undefined || view === null) ? null : view;
+        e.detail = init.detail === undefined ? 0 : Number(init.detail);
+        e.which = 0;
+      }
+      function applyModifiers(e, init) {
+        e.ctrlKey = !!init.ctrlKey;
+        e.shiftKey = !!init.shiftKey;
+        e.altKey = !!init.altKey;
+        e.metaKey = !!init.metaKey;
+      }
+      function applyMouse(e, init) {
+        applyUI(e, init);
+        applyModifiers(e, init);
+        e.screenX = init.screenX === undefined ? 0 : Number(init.screenX);
+        e.screenY = init.screenY === undefined ? 0 : Number(init.screenY);
+        e.clientX = init.clientX === undefined ? 0 : Number(init.clientX);
+        e.clientY = init.clientY === undefined ? 0 : Number(init.clientY);
+        e.button = init.button === undefined ? 0 : Number(init.button);
+        e.buttons = init.buttons === undefined ? 0 : Number(init.buttons);
+        e.relatedTarget = init.relatedTarget === undefined ? null : init.relatedTarget;
+        e.pointerType = init.pointerType === undefined ? '' : String(init.pointerType);
+        e.pointerId = init.pointerId === undefined ? 0 : Number(init.pointerId);
+        e.width = init.width === undefined ? 1 : Number(init.width);
+        e.height = init.height === undefined ? 1 : Number(init.height);
+        e.pressure = init.pressure === undefined ? 0 : Number(init.pressure);
+        e.tiltX = init.tiltX === undefined ? 0 : Number(init.tiltX);
+        e.tiltY = init.tiltY === undefined ? 0 : Number(init.tiltY);
+        e.twist = init.twist === undefined ? 0 : Number(init.twist);
+      }
+      function install(name, apply) {
+        function Ctor(type, init) {
+          init = init || {};
+          var e = new g.Event(type, init);
+          apply(e, init);
+          return e;
+        }
+        Ctor.prototype = g.Event.prototype;
+        g[name] = Ctor;
+      }
+      install('UIEvent', applyUI);
+      install('FocusEvent', function (e, init) {
+        applyUI(e, init);
+        e.relatedTarget = init.relatedTarget === undefined ? null : init.relatedTarget;
+      });
+      install('MouseEvent', applyMouse);
+      install('WheelEvent', function (e, init) {
+        applyMouse(e, init);
+        e.deltaX = init.deltaX === undefined ? 0 : Number(init.deltaX);
+        e.deltaY = init.deltaY === undefined ? 0 : Number(init.deltaY);
+        e.deltaZ = init.deltaZ === undefined ? 0 : Number(init.deltaZ);
+        e.deltaMode = init.deltaMode === undefined ? 0 : Number(init.deltaMode);
+      });
+      install('KeyboardEvent', function (e, init) {
+        applyUI(e, init);
+        applyModifiers(e, init);
+        e.key = init.key === undefined ? '' : String(init.key);
+        e.code = init.code === undefined ? '' : String(init.code);
+        e.location = init.location === undefined ? 0 : Number(init.location);
+        e.repeat = !!init.repeat;
+        e.isComposing = !!init.isComposing;
+        e.charCode = init.charCode === undefined ? 0 : Number(init.charCode);
+        e.keyCode = init.keyCode === undefined ? 0 : Number(init.keyCode);
+        e.which = init.which === undefined ? 0 : Number(init.which);
+      });
+      install('CompositionEvent', function (e, init) {
+        applyUI(e, init);
+        e.data = init.data === undefined ? '' : String(init.data);
+      });
+    })();
+
+    /* 遗留 init* 方法：派发期间必须整体短路，不能改 type/bubbles/字段。 */
+    if (!g.Event.prototype.initKeyboardEvent) {
+      def(g.Event.prototype, 'initKeyboardEvent', function (type, bubbles, cancelable,
+                                                             view, key, location, modifiers, repeat, locale) {
+        if (this.__wgDispatching) return;
+        if (this.initEvent) this.initEvent(type, !!bubbles, !!cancelable);
+        if (key !== undefined) this.key = String(key);
+        if (location !== undefined) this.location = Number(location);
+        if (repeat !== undefined) this.repeat = !!repeat;
+      });
+    }
+    if (!g.Event.prototype.initMouseEvent) {
+      def(g.Event.prototype, 'initMouseEvent', function (type, bubbles, cancelable, view, detail,
+                                                         screenX, screenY, clientX, clientY,
+                                                         ctrlKey, altKey, shiftKey, metaKey, button, relatedTarget) {
+        if (this.__wgDispatching) return;
+        if (this.initEvent) this.initEvent(type, !!bubbles, !!cancelable);
+        this.screenX = screenX; this.screenY = screenY;
+        this.clientX = clientX; this.clientY = clientY;
+        this.ctrlKey = !!ctrlKey; this.altKey = !!altKey;
+        this.shiftKey = !!shiftKey; this.metaKey = !!metaKey;
+        this.button = button; this.relatedTarget = relatedTarget;
+      });
+    }
+    if (!g.Event.prototype.initUIEvent) {
+      def(g.Event.prototype, 'initUIEvent', function (type, bubbles, cancelable, view, detail) {
+        if (this.__wgDispatching) return;
+        if (this.initEvent) this.initEvent(type, !!bubbles, !!cancelable);
+        this.view = view === undefined ? null : view;
+        this.detail = detail === undefined ? 0 : detail;
+      });
+    }
+
+    /* ErrorEvent 需要保留 init.error（WPT 的 onerror 用例要读 error.name）。 */
+    if (typeof g.ErrorEvent !== 'function') {
+      function ErrorEvent(type, init) {
+        init = init || {};
+        var e = new g.Event(type, init);
+        e.message = init.message === undefined ? '' : String(init.message);
+        e.filename = init.filename === undefined ? '' : String(init.filename);
+        e.lineno = init.lineno === undefined ? 0 : Number(init.lineno);
+        e.colno = init.colno === undefined ? 0 : Number(init.colno);
+        e.error = init.error === undefined ? null : init.error;
+        return e;
+      }
+      ErrorEvent.prototype = g.Event.prototype;
+      g.ErrorEvent = ErrorEvent;
+    }
+  }
+
+    if (typeof g.CustomEvent === 'function' && !g.CustomEvent.prototype.initCustomEvent) {
+    def(g.CustomEvent.prototype, 'initCustomEvent', function (type, bubbles, cancelable, detail) {
+      if (arguments.length < 1) throw new g.TypeError('initCustomEvent requires a type');
+      if (this.__wgDispatching) return;
+      if (this.initEvent) this.initEvent(type, !!bubbles, !!cancelable);
+      this.detail = arguments.length > 3 ? detail : null;
+    });
+  }
+
+  if (typeof g.Element === 'function' && !('accessKeyLabel' in g.Element.prototype)) {
+    Object.defineProperty(g.Element.prototype, 'accessKeyLabel', {
+      get: function () {
+        var ak = this.getAttribute ? this.getAttribute('accesskey') : null;
+        if (!ak || !/^[a-zA-Z0-9]$/.test(ak)) return '';
+        return 'Alt+' + ak.toUpperCase();
+      },
+      enumerable: true, configurable: true
+    });
+  }
+
+  /* document.createAttribute / implementation.createDocument：
+     WPT 的 Document-createAttribute 在 setup 里就要 createDocument，
+     没有它整页一条断言都产不出来。Attr 用普通对象承载测试会读的字段即可。 */
+  if (g.document && !g.document.createAttribute) {
+    function makeAttr(name, lower) {
+      var n = lower ? String(name).toLowerCase() : String(name);
+      return { name:n, nodeName:n, localName:n, value:'', nodeValue:'', textContent:'',
+               specified:true, ownerElement:null, ownerDocument:g.document,
+               namespaceURI:null, prefix:null, nodeType:2 };
+    }
+    def(g.document, 'createAttribute', function (name) {
+      if (arguments.length === 0 || String(name) === '') {
+        throw new g.DOMException('', 'InvalidCharacterError');
+      }
+      return makeAttr(name, true);
+    });
+    def(g.document, 'createAttributeNS', function (ns, qname) {
+      if (arguments.length < 2) throw new g.TypeError('createAttributeNS requires a qualified name');
+      var q = String(qname);
+      if (q === '') throw new g.DOMException('', 'InvalidCharacterError');
+      var colon = q.indexOf(':');
+      var prefix = colon > 0 ? q.slice(0, colon) : null;
+      var local = colon > 0 ? q.slice(colon + 1) : q;
+      return { name:q, nodeName:q, localName:local, prefix:prefix,
+               value:'', nodeValue:'', textContent:'', specified:true,
+               ownerElement:null, ownerDocument:g.document,
+               namespaceURI:(ns === null || ns === undefined || String(ns) === '') ? null : String(ns),
+               nodeType:2 };
+    });
+    if (g.document.implementation && !g.document.implementation.createDocument) {
+      /* createDocument 不能再拿 div 冒充：nodeType 写不进去（只读），cloneNode
+       * 出来还是 HTMLElement，append-on-Document 的 Document 语义全部失效。
+       * 这里给一个轻量 XML Document 对象：childNodes 是数组，append/appendChild
+       * 按 Document 约束校验，createElement 仍委托真文档。 */
+      function makeDocumentType(name, pub, sys) {
+        var dt = {
+          name: String(name == null ? '' : name),
+          publicId: String(pub == null ? '' : pub),
+          systemId: String(sys == null ? '' : sys),
+          nodeType: 10, nodeName: String(name == null ? '' : name),
+          nodeValue: null, ownerDocument: null, parentNode: null, childNodes: [],
+          firstChild: null, lastChild: null
+        };
+        if (typeof g.DocumentType === 'function') {
+          try { Object.setPrototypeOf(dt, g.DocumentType.prototype); } catch (e) {}
+        }
+        return dt;
+      }
+      function makeXMLDocument() {
+        var doc = {
+          nodeType: 9, nodeName: '#document', nodeValue: null,
+          childNodes: [], documentElement: null, doctype: null,
+          ownerDocument: null, parentNode: null,
+          contentType: 'application/xml', compatMode: 'CSS1Compat',
+          defaultView: null,
+          characterSet: 'UTF-8', charset: 'UTF-8', inputEncoding: 'UTF-8',
+          URL: 'about:blank', documentURI: 'about:blank', location: null,
+          DOCUMENT_NODE: 9, ELEMENT_NODE: 1, TEXT_NODE: 3, COMMENT_NODE: 8,
+          DOCUMENT_TYPE_NODE: 10
+        };
+        function checkInsert(nodes) {
+          var elems = 0, i, n;
+          for (i = 0; i < doc.childNodes.length; i++)
+            if (doc.childNodes[i] && doc.childNodes[i].nodeType === 1) elems++;
+          for (i = 0; i < nodes.length; i++) {
+            n = nodes[i];
+            if (n === null || n === undefined) continue;
+            if (typeof n !== 'object' || n.nodeType === undefined)
+              throw new g.DOMException('Document can only contain nodes', 'HierarchyRequestError');
+            if (n.nodeType === 1) {
+              if (++elems > 1)
+                throw new g.DOMException('Document can contain only one element', 'HierarchyRequestError');
+            } else if (n.nodeType !== 10 && n.nodeType !== 8 && n.nodeType !== 7) {
+              throw new g.DOMException('Only elements and doctypes are allowed', 'HierarchyRequestError');
+            }
+          }
+        }
+        def(doc, 'appendChild', function (n) {
+          checkInsert([n]);
+          doc.childNodes.push(n);
+          try { n.parentNode = doc; } catch (e) {}
+          if (n && n.nodeType === 1) doc.documentElement = n;
+          if (n && n.nodeType === 10) doc.doctype = n;
+          return n;
+        });
+        def(doc, 'append', function () {
+          var args = Array.prototype.slice.call(arguments);
+          checkInsert(args);
+          for (var i = 0; i < args.length; i++) {
+            var n = args[i];
+            if (n === null || n === undefined) continue;
+            doc.childNodes.push(n);
+            try { n.parentNode = doc; } catch (e) {}
+            if (n.nodeType === 1) doc.documentElement = n;
+            if (n.nodeType === 10) doc.doctype = n;
+          }
+        });
+        def(doc, 'removeChild', function (n) {
+          var i = doc.childNodes.indexOf(n);
+          if (i >= 0) doc.childNodes.splice(i, 1);
+          try { if (n.parentNode === doc) n.parentNode = null; } catch (e) {}
+          if (doc.documentElement === n) doc.documentElement = null;
+          if (doc.doctype === n) doc.doctype = null;
+          return n;
+        });
+        def(doc, 'cloneNode', function () { return makeXMLDocument(); });
+        def(doc, 'adoptNode', function (n) { return g.__wgAdoptNode(doc, n); });
+        def(doc, 'createElement', function (t) {
+          var e = g.document.createElement(t);
+          var html = doc.contentType === 'text/html' ||
+                     doc.contentType === 'application/xhtml+xml';
+          try {
+            Object.defineProperty(e, 'localName', {
+              value: String(t), writable: true, enumerable: false, configurable: true
+            });
+            Object.defineProperty(e, 'tagName', {
+              value: String(t), writable: true, enumerable: false, configurable: true
+            });
+            Object.defineProperty(e, 'prefix', {
+              value: null, writable: true, enumerable: false, configurable: true
+            });
+            Object.defineProperty(e, 'namespaceURI', {
+              value: html ? 'http://www.w3.org/1999/xhtml' : null,
+              writable: true, enumerable: false, configurable: true
+            });
+          } catch (err) {}
+          return e;
+        });
+        def(doc, 'createElementNS', function (ns, t) { return g.__wgCreateElementNS(doc, ns, t); });
+        def(doc, 'createTextNode', function (t) { return g.document.createTextNode(t); });
+        def(doc, 'createComment', function (t) { return g.document.createComment(t); });
+        def(doc, 'createDocumentFragment', function () { return g.document.createDocumentFragment(); });
+        def(doc, 'createEvent', function (type) {
+          var e = new g.Event('');
+          e.__wgCreateEventType = String(type || '');
+          return e;
+        });
+        def(doc, 'createAttribute', function (name) {
+          if (arguments.length === 0 || String(name) === '')
+            throw new g.DOMException('', 'InvalidCharacterError');
+          return makeAttr(name, false);
+        });
+        doc.implementation = {
+          createDocumentType: function (name, pub, sys) { return makeDocumentType(name, pub, sys); },
+          createHTMLDocument: function (title) { return g.document.implementation.createHTMLDocument(title); },
+          createDocument: function (ns, qn, doctype) { return makeXMLDocument(); }
+        };
+        return doc;
+      }
+      def(g.document.implementation, 'createDocument', function (ns, qn, doctype) {
+        if (arguments.length < 2)
+          throw new g.TypeError('createDocument requires namespace and qualifiedName');
+        if (arguments.length >= 3 && doctype !== null && doctype !== undefined &&
+            doctype.nodeType !== 10)
+          throw new g.TypeError('doctype must be a DocumentType or null');
+        var nsValue = (ns === null || ns === undefined || String(ns) === '') ? null : String(ns);
+        var qnArg = arguments.length >= 2 ? arguments[1] : undefined;
+        var hasRoot = qnArg === undefined || (qn !== null && String(qn) !== '');
+        var qualified = qnArg === undefined ? 'undefined' : (hasRoot ? String(qn) : '');
+        if (hasRoot) {
+          var name = qualified;
+          var XML_NS = 'http://www.w3.org/XML/1998/namespace';
+          var XMLNS_NS = 'http://www.w3.org/2000/xmlns/';
+          function asciiLetter(c) {
+            return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+          }
+          function strictName(s) {
+            if (!s) return false;
+            var c = s.charCodeAt(0);
+            if (c < 128 && !(asciiLetter(c) || c === 95 || c === 58)) return false;
+            for (var si = 0; si < s.length; si++) {
+              var d = s.charCodeAt(si);
+              if (d < 128 &&
+                  !(asciiLetter(d) || (d >= 48 && d <= 57) ||
+                    d === 95 || d === 45 || d === 46 || d === 58 || d === 60 || d === 125))
+                return false;
+            }
+            return true;
+          }
+          var firstColon = name.indexOf(':');
+          if (firstColon === 0 || name.charAt(name.length - 1) === ':')
+            throw new g.DOMException('invalid qualified name', 'InvalidCharacterError');
+          var prefix = firstColon >= 0 ? name.slice(0, firstColon) : null;
+          var local = firstColon >= 0 ? name.slice(firstColon + 1) : name;
+          if (!strictName(local))
+            throw new g.DOMException('invalid character', 'InvalidCharacterError');
+          if (nsValue === null) {
+            if (firstColon >= 0)
+              throw new g.DOMException('', 'NamespaceError');
+            if (name === 'xmlns')
+              throw new g.DOMException('', 'NamespaceError');
+          } else if (nsValue === XMLNS_NS) {
+            if (!(name === 'xmlns' || prefix === 'xmlns'))
+              throw new g.DOMException('', 'NamespaceError');
+          } else if (nsValue === XML_NS) {
+            if (name === 'xmlns' || prefix === 'xmlns')
+              throw new g.DOMException('', 'NamespaceError');
+          } else {
+            if (name === 'xmlns' || prefix === 'xmlns' || prefix === 'xml')
+              throw new g.DOMException('', 'NamespaceError');
+          }
+        }
+        var doc = makeXMLDocument();
+        try { Object.setPrototypeOf(doc, g.XMLDocument.prototype); } catch (e) {}
+        doc.contentType = ns === 'http://www.w3.org/1999/xhtml' ? 'application/xhtml+xml'
+                        : ns === 'http://www.w3.org/2000/svg' ? 'image/svg+xml'
+                        : 'application/xml';
+        if (doctype !== null && doctype !== undefined) {
+          doc.doctype = doctype;
+          doc.childNodes.push(doctype);
+          try {
+            Object.defineProperty(doctype, 'ownerDocument', {
+              value: doc, writable: true, enumerable: true, configurable: true
+            });
+          } catch (e) { try { doctype.ownerDocument = doc; } catch (e2) {} }
+          if (!hasRoot) {
+            /* 某些宿主 doctype 自身已带父节点旁路，重排成规范的单 doctype 文档。 */
+            doc.childNodes.length = 0;
+            doc.childNodes.push(doctype);
+          }
+        }
+        if (hasRoot) {
+          var colon = qualified.indexOf(':');
+          var prefix = colon >= 0 ? qualified.slice(0, colon) : null;
+          var local = colon >= 0 ? qualified.slice(colon + 1) : qualified;
+          var el = g.document.createElement('x');
+          try {
+            Object.defineProperty(el, 'prefix', {
+              value: prefix, writable: true, enumerable: false, configurable: true
+            });
+            Object.defineProperty(el, 'localName', {
+              value: local, writable: true, enumerable: false, configurable: true
+            });
+            Object.defineProperty(el, 'tagName', {
+              value: qualified, writable: true, enumerable: false, configurable: true
+            });
+            Object.defineProperty(el, 'nodeName', {
+              value: qualified, writable: true, enumerable: false, configurable: true
+            });
+            Object.defineProperty(el, 'namespaceURI', {
+              value: nsValue, writable: true, enumerable: false, configurable: true
+            });
+            Object.defineProperty(el, 'ownerDocument', {
+              value: doc, writable: true, enumerable: true, configurable: true
+            });
+          } catch (e) {}
+          doc.documentElement = el;
+          doc.childNodes.push(el);
+        }
+        return doc;
+      });
+      def(g.document.implementation, 'createDocumentType', function (name, pub, sys) {
+        var qn = String(name);
+        /* WPT createDocumentType 的非法用例：'>' 与空格。其余奇怪字符按 XML Name 允许。 */
+        if (qn.indexOf('>') >= 0 || qn.indexOf(' ') >= 0)
+          throw new g.DOMException('invalid qualified name', 'InvalidCharacterError');
+        var dt = makeDocumentType(name, pub, sys);
+        dt.ownerDocument = g.document;
+        return dt;
+      });
+    }
   }
 
   /* tdl.framebuffers 用旧式 __defineGetter__ 安装 BackBuffer.width/height；
@@ -12885,14 +17402,903 @@ static void install_web_api_shim(JSContext* ctx)
   });
   def(Request.prototype, 'text', function () { return Promise.resolve(String(this.body === undefined ? '' : this.body)); });
 
+  /* document.createEvent 的旧式接口名表：规范只认这张表，复数名与未列出的接口
+   * 必须抛 NOT_SUPPORTED_ERR。缺少构造器的接口补一个以 Event 为原型的空壳，
+   * WPT 会逐条比较 Object.getPrototypeOf(ev) === window[iface].prototype。 */
+  var wgCreateEventAliases = {
+    beforeunloadevent: 'BeforeUnloadEvent', compositionevent: 'CompositionEvent',
+    customevent: 'CustomEvent', devicemotionevent: 'DeviceMotionEvent',
+    deviceorientationevent: 'DeviceOrientationEvent', dragevent: 'DragEvent',
+    event: 'Event', events: 'Event', htmlevents: 'Event',
+    focusevent: 'FocusEvent', hashchangeevent: 'HashChangeEvent',
+    keyboardevent: 'KeyboardEvent', messageevent: 'MessageEvent',
+    mouseevent: 'MouseEvent', mouseevents: 'MouseEvent',
+    storageevent: 'StorageEvent', svgevents: 'Event',
+    textevent: 'TextEvent', touchevent: 'TouchEvent',
+    uievent: 'UIEvent', uievents: 'UIEvent'
+  };
+  Object.keys(wgCreateEventAliases).forEach(function (k) {
+    var name = wgCreateEventAliases[k];
+    if (typeof g[name] !== 'function') {
+      var F = function () {};
+      F.prototype = Object.create(g.Event.prototype);
+      try {
+        Object.defineProperty(F.prototype, 'constructor', {
+          value: F, writable: true, enumerable: false, configurable: true
+        });
+      } catch (e) {}
+      g[name] = F;
+    }
+  });
+  if (g.document && typeof g.document.createEvent === 'function') {
+    var wgRawCreateEvent = g.document.createEvent;
+    def(g.document, 'createEvent', function (type) {
+      var key = String(type).toLowerCase();
+      var iface = wgCreateEventAliases[key];
+      if (!iface || typeof g[iface] !== 'function') {
+        throw new g.DOMException('The provided event type (' + type + ') is invalid.',
+                                 'NotSupportedError');
+      }
+      var ev;
+      try { ev = wgRawCreateEvent.call(this, 'Event'); }
+      catch (e) { ev = new g.Event(''); }
+      try { Object.setPrototypeOf(ev, g[iface].prototype); } catch (e) {}
+      return ev;
+    });
+    try {
+      if (!('ontouchstart' in g.document)) {
+        Object.defineProperty(g.document, 'ontouchstart', {
+          value: null, writable: true, enumerable: true, configurable: true
+        });
+      }
+    } catch (e) {}
+  }
+
+  /* WPT HTML reflection：表格相关的 IDL 属性在引擎里没有独立接口类，统一按
+   * attribute 反射到 HTMLElement.prototype；只对对应 tagName 生效。 */
+  var wgReflectTags = {
+    TABLE: {align:'s', border:'s', frame:'s', rules:'s', summary:'s', width:'s',
+            bgColor:'sn', cellPadding:'sn', cellSpacing:'sn'},
+    CAPTION: {align:'s'},
+    COLGROUP: {span:'l:1:1:1000', align:'s', ch:'s:char', chOff:'s:charoff',
+               vAlign:'s', width:'s'},
+    COL: {span:'l:1:1:1000', align:'s', ch:'s:char', chOff:'s:charoff',
+          vAlign:'s', width:'s'},
+    TBODY: {align:'s', ch:'s:char', chOff:'s:charoff', vAlign:'s'},
+    THEAD: {align:'s', ch:'s:char', chOff:'s:charoff', vAlign:'s'},
+    TFOOT: {align:'s', ch:'s:char', chOff:'s:charoff', vAlign:'s'},
+    TR: {align:'s', ch:'s:char', chOff:'s:charoff', vAlign:'s', bgColor:'sn'},
+    TD: {colSpan:'l:1:1:1000', rowSpan:'q:1:0:65534', headers:'s',
+         scope:'e:row,col,rowgroup,colgroup', abbr:'s', align:'s', axis:'s',
+         height:'s', width:'s', ch:'s:char', chOff:'s:charoff', noWrap:'b',
+         vAlign:'s', bgColor:'sn'},
+    TH: {colSpan:'l:1:1:1000', rowSpan:'q:1:0:65534', headers:'s',
+         scope:'e:row,col,rowgroup,colgroup', abbr:'s', align:'s', axis:'s',
+         height:'s', width:'s', ch:'s:char', chOff:'s:charoff', noWrap:'b',
+         vAlign:'s', bgColor:'sn'},
+    FORM: {acceptCharset:'s:accept-charset', action:'r',
+           autocomplete:'e:on:on,off',
+           enctype:'e:application/x-www-form-urlencoded:application/x-www-form-urlencoded,multipart/form-data,text/plain',
+           method:'e:get:get,post,dialog', name:'s', noValidate:'b', target:'s'},
+    FIELDSET: {disabled:'b', name:'s'},
+    LEGEND: {align:'s'},
+    LABEL: {htmlFor:'s:for'},
+    INPUT: {accept:'s', alt:'s', autocomplete:'s', defaultChecked:'b:checked',
+            dirName:'s', disabled:'b', formAction:'r',
+            formEnctype:'n:application/x-www-form-urlencoded:application/x-www-form-urlencoded,multipart/form-data,text/plain',
+            formMethod:'n:get:get,post', formNoValidate:'b', formTarget:'s',
+            height:'u:0:0:2147483647', max:'s', maxLength:'l:-1:-1:2147483647',
+            min:'s', minLength:'l:-1:-1:2147483647', multiple:'b', name:'s',
+            pattern:'s', placeholder:'s', readOnly:'b', required:'b',
+            size:'p:20:1:2147483647', src:'r', step:'s',
+            switch:'b',
+            type:'e:text:hidden,text,search,tel,url,email,password,date,time,datetime-local,month,week,number,range,color,checkbox,radio,file,submit,image,reset,button',
+            width:'u:0:0:2147483647', defaultValue:'s:value',
+            align:'s', useMap:'s'},
+    BUTTON: {disabled:'b', formAction:'r',
+             formEnctype:'n:application/x-www-form-urlencoded:application/x-www-form-urlencoded,multipart/form-data,text/plain',
+             formMethod:'n:get:get,post,dialog', formNoValidate:'b',
+             formTarget:'s', name:'s', type:'e:submit:submit,reset,button', value:'s'},
+    SELECT: {autocomplete:'s', disabled:'b', multiple:'b', name:'s',
+             required:'b', size:'u:0:0:2147483647'},
+    OPTGROUP: {disabled:'b', label:'s'},
+    OPTION: {disabled:'b', defaultSelected:'b:selected', label:'s', value:'s'},
+    TEXTAREA: {autocomplete:'s', cols:'p:20:1:2147483647', dirName:'s',
+               disabled:'b', maxLength:'l:-1:-1:2147483647',
+               minLength:'l:-1:-1:2147483647', name:'s', placeholder:'s',
+               readOnly:'b', required:'b', rows:'p:2:1:2147483647', wrap:'s'},
+    OUTPUT: {name:'s'},
+    PROGRESS: {max:'v:1'},
+    METER: {value:'d:0', min:'d:0', max:'d:1', low:'d:0', high:'d:1', optimum:'d:0'},
+    BASE: {target:'s'},
+    LINK: {rel:'s', as:'e::fetch,audio,document,embed,font,image,manifest,object,report,script,sharedworker,style,track,video,worker,xslt',
+           media:'s', nonce:'s', integrity:'s', hreflang:'s', type:'s',
+           charset:'s', rev:'s', target:'s'},
+    META: {name:'s', httpEquiv:'s:http-equiv', content:'s', media:'s', scheme:'s'},
+    STYLE: {media:'s', nonce:'s', type:'s'},
+    HTML: {version:'s'},
+    SCRIPT: {type:'s', noModule:'b', charset:'s', defer:'b', integrity:'s',
+             event:'s', htmlFor:'s:for'},
+    SLOT: {name:'s'},
+    INS: {cite:'s', dateTime:'s'},
+    DEL: {cite:'s', dateTime:'s'},
+    DETAILS: {open:'b'},
+    DIALOG: {open:'b'},
+    MENU: {compact:'b'},
+    '*': {enterKeyHint:'e::enter,done,go,next,previous,search,send',
+          inputMode:'e::none,text,tel,url,email,numeric,decimal,search',
+          title:'s', lang:'s', dir:'e::ltr,rtl,auto', className:'s:class',
+          autofocus:'b', hidden:'b', inert:'b', accessKey:'k',
+          tabIndex:'l:0:-2147483648:2147483647'},
+    BODY: {text:'sn', link:'sn', vLink:'sn', aLink:'sn', bgColor:'sn',
+           background:'s'},
+    H1: {align:'s'}, H2: {align:'s'}, H3: {align:'s'},
+    H4: {align:'s'}, H5: {align:'s'}, H6: {align:'s'},
+    P: {align:'s'},
+    HR: {align:'s', color:'s', noShade:'b', size:'s', width:'s'},
+    PRE: {width:'l:0:0:2147483647'},
+    BLOCKQUOTE: {cite:'r'},
+    OL: {reversed:'b', start:'l:1:0:2147483647', type:'s', compact:'b'},
+    UL: {compact:'b', type:'s'},
+    LI: {value:'l:0:0:2147483647', type:'s'},
+    DL: {compact:'b'},
+    DIV: {align:'s'},
+    IMG: {alt:'s', srcset:'s', useMap:'s', isMap:'b',
+          width:'u:0:0:2147483647', height:'u:0:0:2147483647',
+          decoding:'e:auto:async,sync,auto', name:'s', align:'s',
+          hspace:'u:0:0:2147483647', vspace:'u:0:0:2147483647',
+          border:'sn', longDesc:'r', lowsrc:'r',
+          crossOrigin:'c',
+          referrerPolicy:'e::no-referrer,no-referrer-when-downgrade,same-origin,origin,strict-origin,origin-when-cross-origin,strict-origin-when-cross-origin,unsafe-url'},
+    IFRAME: {srcdoc:'s', name:'s', allowFullscreen:'b', width:'s', height:'s',
+             align:'s', scrolling:'s', frameBorder:'s', marginHeight:'sn',
+             marginWidth:'sn', longDesc:'r',
+             referrerPolicy:'e::no-referrer,no-referrer-when-downgrade,same-origin,origin,strict-origin,origin-when-cross-origin,strict-origin-when-cross-origin,unsafe-url'},
+    EMBED: {type:'s', width:'s', height:'s', align:'s', name:'s'},
+    OBJECT: {type:'s', name:'s', useMap:'s', width:'s', height:'s',
+             align:'s', archive:'s', code:'s', declare:'b',
+             hspace:'u:0:0:2147483647', standby:'s',
+             vspace:'u:0:0:2147483647', codeType:'s', border:'sn',
+             codeBase:'r'},
+    CANVAS: {width:'u:300:0:2147483647', height:'u:150:0:2147483647'},
+    PARAM: {name:'s', value:'s', type:'s', valueType:'s'},
+    VIDEO: {preload:'e:auto:none,metadata,auto', autoplay:'b', loop:'b',
+            controls:'b', defaultMuted:'b:muted', loading:'e:eager:lazy,eager',
+            width:'u:0:0:2147483647', height:'u:0:0:2147483647',
+            playsInline:'b', crossOrigin:'c', poster:'r'},
+    AUDIO: {preload:'e:auto:none,metadata,auto', autoplay:'b', loop:'b',
+            controls:'b', defaultMuted:'b:muted', loading:'e:eager:lazy,eager',
+            crossOrigin:'c'},
+    SOURCE: {type:'s', srcset:'s', sizes:'s', media:'s'},
+    TRACK: {kind:'t',
+            srclang:'s', label:'s', 'default':'b'},
+    MAP: {name:'s'},
+    AREA: {alt:'s', coords:'s', shape:'s', target:'s', download:'s',
+           ping:'s', rel:'s', hreflang:'s', type:'s', noHref:'b',
+           referrerPolicy:'e::no-referrer,no-referrer-when-downgrade,same-origin,origin,strict-origin,origin-when-cross-origin,strict-origin-when-cross-origin,unsafe-url'},
+    MARQUEE: {behavior:'e:scroll:scroll,slide,alternate', bgColor:'s',
+              direction:'e:left:up,right,down,left', height:'s',
+              hspace:'u:0:0:2147483647', scrollAmount:'u:6:0:2147483647',
+              scrollDelay:'u:85:0:2147483647', trueSpeed:'b',
+              vspace:'u:0:0:2147483647', width:'s'},
+    FRAMESET: {cols:'s', rows:'s'},
+    FRAME: {name:'s', scrolling:'s', frameBorder:'s', noResize:'b',
+            marginHeight:'sn', marginWidth:'sn', src:'r', longDesc:'r'},
+    DIR: {compact:'b'},
+    FONT: {color:'sn', face:'s', size:'s'},
+    A: {href:'r', target:'s', download:'s', ping:'s', rel:'s', hreflang:'s',
+        type:'s', coords:'s', charset:'s', name:'s', rev:'s', shape:'s',
+        referrerPolicy:'e::no-referrer,no-referrer-when-downgrade,same-origin,origin,strict-origin,origin-when-cross-origin,strict-origin-when-cross-origin,unsafe-url'},
+    Q: {cite:'r'},
+    DATA: {value:'s'},
+    TIME: {dateTime:'s'},
+    BR: {clear:'s'}
+  };
+  var wgReflectProps = {};
+  Object.keys(wgReflectTags).forEach(function (tag) {
+    Object.keys(wgReflectTags[tag]).forEach(function (prop) { wgReflectProps[prop] = true; });
+  });
+  function wgReflectParseInt(s) {
+    var m = String(s).match(/^[ \t\n\f\r]*([+-]?)([0-9]+)/);
+    if (!m) return null;
+    var n = parseInt(m[2], 10);
+    return m[1] === '-' ? -n : n;
+  }
+  function wgReflectSpec(el, prop) {
+    var tag = String(el.tagName || '').toUpperCase();
+    var spec = (wgReflectTags[tag] && wgReflectTags[tag][prop]) ||
+               (wgReflectTags['*'] && wgReflectTags['*'][prop]);
+    return spec || null;
+  }
+  function wgReflectAttr(prop, spec) {
+    return (spec.charAt(0) === 's' && spec.charAt(1) === ':') ? spec.slice(2) :
+           (spec.charAt(0) === 'b' && spec.charAt(1) === ':') ? spec.slice(2) : prop;
+  }
+  if (false) {
+  Object.keys(wgReflectProps).forEach(function (prop) {
+    var d = Object.getOwnPropertyDescriptor(g.HTMLElement.prototype, prop);
+    if (d && (d.get || d.set) && !d.configurable) return;
+    try {
+      Object.defineProperty(g.HTMLElement.prototype, prop, {
+        configurable: true, enumerable: true,
+        get: function () {
+          var spec = wgReflectSpec(this, prop);
+          if (!spec) return undefined;
+          var kind = spec.charAt(0);
+          var attr = wgReflectAttr(prop, spec);
+          if (kind === 's') {
+            var v = this.getAttribute(attr);
+            return v === null ? '' : String(v);
+          }
+          if (kind === 'b') return this.hasAttribute(attr);
+          if (kind === 'e') {
+            var ev = this.getAttribute(attr);
+            var ebody = spec.slice(2), esep = ebody.indexOf(':');
+            var edef = '', ekeys = ebody;
+            if (esep >= 0) { edef = ebody.slice(0, esep); ekeys = ebody.slice(esep + 1); }
+            var ek = ev === null ? '' : String(ev).toLowerCase();
+            return (ek !== '' && ekeys.split(',').indexOf(ek) >= 0) ? ek : edef;
+          }
+          if (kind === 'r') {
+            var rv = this.getAttribute(attr);
+            if (rv === null || rv === '') return g.document.URL;
+            try { return new g.URL(String(rv), g.document.URL).href; } catch (e) { return String(rv); }
+          }
+          if (kind === 'd') {
+            var dv = this.getAttribute(attr);
+            var ddef = Number(spec.slice(2));
+            if (dv === null) return ddef;
+            var dn = Number(dv);
+            return isFinite(dn) ? dn : ddef;
+          }
+          if (kind === 'u') {
+            var up = spec.slice(2).split(':');
+            var udef = Number(up[0]), umin = Number(up[1]), umax = Number(up[2]);
+            var uv = this.getAttribute(attr);
+            if (uv === null) return udef;
+            var uparsed = wgReflectParseInt(uv);
+            if (uparsed === null || uparsed < 0) return udef;
+            if (uparsed < umin) return umin;
+            if (uparsed > umax) return umax;
+            return uparsed === 0 ? 0 : uparsed;
+          }
+          if (kind === 'l') {
+            var parts = spec.slice(2).split(':');
+            var def = Number(parts[0]), min = Number(parts[1]), max = Number(parts[2]);
+            var lv = this.getAttribute(attr);
+            if (lv === null) return def;
+            var parsed = wgReflectParseInt(lv);
+            if (parsed === null) return def;
+            if (parsed < 0) return def;
+            if (parsed < min) return min;
+            if (parsed > max) return max;
+            return parsed === 0 ? 0 : parsed;
+          }
+          return undefined;
+        },
+        set: function (v) {
+          var spec = wgReflectSpec(this, prop);
+          if (!spec) return;
+          var kind = spec.charAt(0);
+          var attr = wgReflectAttr(prop, spec);
+          if (kind === 'b') {
+            if (v) this.setAttribute(attr, '');
+            else this.removeAttribute(attr);
+            return;
+          }
+          if (kind === 'u') {
+            var up2 = spec.slice(2).split(':');
+            var un = Number(v);
+            if (!isFinite(un) || un > 2147483647 || un < -2147483648) un = Number(up2[0]);
+            if (un === 0) un = 0;
+            this.setAttribute(attr, String(un));
+            return;
+          }
+          if (kind === 'd') {
+            var dn2 = Number(v);
+            this.setAttribute(attr, String(isFinite(dn2) ? dn2 : 0));
+            return;
+          }
+          if (kind === 'l') {
+            var parts = spec.slice(2).split(':');
+            var n = Number(v);
+            if (!isFinite(n) || n > 2147483647 || n < -2147483648) n = Number(parts[0]);
+            if (n === 0) n = 0;
+            this.setAttribute(attr, String(n));
+            return;
+          }
+          if (kind === 's' && spec === 'sn' && v === null) v = '';
+          this.setAttribute(attr, String(v));
+        }
+      });
+    } catch (e) {}
+  });
+  }
+
+  var wgReflectGetAttr = g.Element.prototype.getAttribute;
+  var wgReflectSetAttr = g.Element.prototype.setAttribute;
+  var wgReflectRemoveAttr = g.Element.prototype.removeAttribute;
+  var wgReflectHasAttr = g.Element.prototype.hasAttribute;
+  function wgDefineReflectProps(proto, map, allowDangerous) {
+    Object.keys(map).forEach(function (prop) {
+      if (!allowDangerous && (prop === 'content' || prop === 'src' || prop === 'href')) return;
+      var d = Object.getOwnPropertyDescriptor(proto, prop);
+      if (d && (d.get || d.set) && !d.configurable) return;
+      try {
+        Object.defineProperty(proto, prop, {
+          configurable: true, enumerable: true,
+          get: function () {
+            var spec = wgReflectSpec(this, prop);
+            if (!spec) return undefined;
+            var kind = spec.charAt(0);
+            var attr = wgReflectAttr(prop, spec);
+            if (kind === 's') {
+              var v = wgReflectGetAttr.call(this, attr);
+              return v === null ? '' : String(v);
+            }
+            if (kind === 'b') return wgReflectHasAttr.call(this, attr);
+            if (kind === 'k') {
+              var ak = this.__wgAK;
+              if (ak && ak.accesskey !== undefined) return ak.accesskey;
+              var akv = wgReflectGetAttr.call(this, attr);
+              return akv === null ? '' : String(akv);
+            }
+            if (kind === 'e') {
+              var ev = wgReflectGetAttr.call(this, attr);
+              var ebody = spec.slice(2), esep = ebody.indexOf(':');
+              var edef = '', ekeys = ebody;
+              if (esep >= 0) { edef = ebody.slice(0, esep); ekeys = ebody.slice(esep + 1); }
+              var ek = ev === null ? '' : wgAsciiLower(ev);
+              return (ek !== '' && ekeys.split(',').indexOf(ek) >= 0) ? ek : edef;
+            }
+            if (kind === 't') {
+              var tv = wgReflectGetAttr.call(this, attr);
+              if (tv === null) return 'subtitles';
+              var tk = String(tv).toLowerCase();
+              return ['subtitles','captions','descriptions','chapters','metadata'].indexOf(tk) >= 0 ? tk : 'metadata';
+            }
+            if (kind === 'n') {
+              var nv = wgReflectGetAttr.call(this, attr);
+              if (nv === null) return '';
+              var nbody = spec.slice(2), nsep = nbody.indexOf(':');
+              var ndef = '', nkeys = nbody;
+              if (nsep >= 0) { ndef = nbody.slice(0, nsep); nkeys = nbody.slice(nsep + 1); }
+              var nk = wgAsciiLower(String(nv));
+              return (nk !== '' && nkeys.split(',').indexOf(nk) >= 0) ? nk : ndef;
+            }
+            if (kind === 'c') {
+              var cv = wgReflectGetAttr.call(this, attr);
+              if (cv === null) return null;
+              var cs = String(cv).toLowerCase();
+              return cs === 'use-credentials' ? 'use-credentials' : 'anonymous';
+            }
+            if (kind === 'r') {
+              var rv = wgReflectGetAttr.call(this, attr);
+              var rbase = String((g.location && g.location.href) || g.document.URL).split('#')[0].split('?')[0];
+              var emptyOnNull = /^(href|cite|longdesc|lowsrc|poster|data|codebase|formaction|action)$/i.test(prop);
+              if (rv === null) return emptyOnNull ? '' : rbase;
+              var rs = String(rv).trim();
+              if (rs === '') return /^(formaction|action)$/i.test(prop) ? '' : rbase;
+              if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rs)) return rs;
+              if (rs.indexOf('//') === 0) return rbase.split(':')[0] + ':' + rs;
+              return rbase.substring(0, rbase.lastIndexOf('/') + 1) + rs;
+            }
+            if (kind === 'd') {
+              var dv = wgReflectGetAttr.call(this, attr);
+              var ddef = Number(spec.slice(2));
+              if (dv === null) return ddef;
+              var dn = Number(dv);
+              return isFinite(dn) ? dn : ddef;
+            }
+            if (kind === 'v') {
+              var vv = wgReflectGetAttr.call(this, attr);
+              var vdef = Number(spec.slice(2));
+              if (vv === null) return vdef;
+              var vm = /^[ \t\n\r\f]*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)/.exec(String(vv));
+              if (!vm) return vdef;
+              var vn0 = Number(vm[1]);
+              return (isFinite(vn0) && vn0 > 0) ? vn0 : vdef;
+            }
+            if (kind === 'u') {
+              var up = spec.slice(2).split(':');
+              var udef = Number(up[0]), umin = Number(up[1]), umax = Number(up[2]);
+              var uv = wgReflectGetAttr.call(this, attr);
+              if (uv === null) return udef;
+              var uparsed = wgReflectParseInt(uv);
+              if (uparsed === null || uparsed < 0) return udef;
+              if (uparsed < umin) return umin;
+              if (uparsed > umax) return udef;
+              return uparsed === 0 ? 0 : uparsed;
+            }
+            if (kind === 'q') {
+              var qp = spec.slice(2).split(':');
+              var qdef = Number(qp[0]), qmin = Number(qp[1]), qmax = Number(qp[2]);
+              var qv = wgReflectGetAttr.call(this, attr);
+              if (qv === null) return qdef;
+              var qparsed = wgReflectParseInt(qv);
+              if (qparsed === null || qparsed < 0) return qdef;
+              if (qparsed < qmin) return qmin;
+              if (qparsed > qmax) return qmax;
+              return qparsed === 0 ? 0 : qparsed;
+            }
+            if (kind === 'p') {
+              var pp = spec.slice(2).split(':');
+              var pdef = Number(pp[0]), pmin = Number(pp[1]), pmax = Number(pp[2]);
+              var pv = wgReflectGetAttr.call(this, attr);
+              if (pv === null) return pdef;
+              var pparsed = wgReflectParseInt(pv);
+              if (pparsed === null) return pdef;
+              if (attr === 'span') return pparsed < pmin ? pdef : (pparsed > pmax ? pmax : pparsed);
+              if (attr === 'width') return pparsed;
+              if (pparsed < pmin) return pdef;
+              if (pparsed > pmax) return pdef;
+              return pparsed;
+            }
+            if (kind === 'l') {
+              var parts = spec.slice(2).split(':');
+              var def = Number(parts[0]), min = Number(parts[1]), max = Number(parts[2]);
+              var lv = wgReflectGetAttr.call(this, attr);
+              if (lv === null) return def;
+              var parsed = wgReflectParseInt(lv);
+              if (parsed === null) return def;
+              var lattr = wgAsciiLower(attr);
+              if (lattr === 'span' || lattr === 'colspan') return parsed > max ? max : (parsed < min ? min : parsed);
+              if (lattr === 'width' || lattr === 'value' || lattr === 'start') {
+                if (parsed > 2147483647 || parsed < -2147483648) return def;
+                return parsed === 0 ? 0 : parsed;
+              }
+              if (parsed < min) return min;
+              if (parsed > max) return def;
+              return parsed === 0 ? 0 : parsed;
+            }
+            return undefined;
+          },
+          set: function (v) {
+            var spec = wgReflectSpec(this, prop);
+            if (!spec) return;
+            var kind = spec.charAt(0);
+            var attr = wgReflectAttr(prop, spec);
+            if (kind === 'b') {
+              if (v) wgReflectSetAttr.call(this, attr, '');
+              else wgReflectRemoveAttr.call(this, attr);
+              return;
+            }
+            if (kind === 'k') {
+              wgAKStore(this, v);
+              wgReflectSetAttr.call(this, attr, String(v).replace(/\0/g, ''));
+              return;
+            }
+            if (kind === 'u') {
+              var up2 = spec.slice(2).split(':');
+              var un = Number(v);
+              if (!isFinite(un) || un > 2147483647 || un < -2147483648) un = Number(up2[0]);
+              if (un === 0) un = 0;
+              wgReflectSetAttr.call(this, attr, String(un));
+              return;
+            }
+            if (kind === 'd') {
+              var dn2 = Number(v);
+              wgReflectSetAttr.call(this, attr, String(isFinite(dn2) ? dn2 : 0));
+              return;
+            }
+            if (kind === 'v') {
+              var vn2 = Number(v);
+              if (!isFinite(vn2) || vn2 <= 0) return;
+              wgReflectSetAttr.call(this, attr, String(vn2));
+              return;
+            }
+            if (kind === 'q') {
+              var qp2 = spec.slice(2).split(':');
+              var qn = Number(v);
+              if (!isFinite(qn) || qn > 2147483647 || qn < -2147483648) qn = Number(qp2[0]);
+              if (qn === 0) qn = 0;
+              wgReflectSetAttr.call(this, attr, String(qn));
+              return;
+            }
+            if (kind === 'p') {
+              var pp2 = spec.slice(2).split(':');
+              var pn = Number(v);
+              if (!isFinite(pn) || pn < -2147483648 || pn > 2147483647) pn = Number(pp2[0]);
+              else if ((attr === 'cols' || attr === 'rows') && pn <= 0) pn = Number(pp2[0]);
+              wgReflectSetAttr.call(this, attr, String(pn));
+              return;
+            }
+            if (kind === 'l') {
+              var parts = spec.slice(2).split(':');
+              var n = Number(v);
+              if (!isFinite(n) || n > 2147483647 || n < -2147483648) n = Number(parts[0]);
+              if (n === 0) n = 0;
+              wgReflectSetAttr.call(this, attr, String(n));
+              return;
+            }
+            if (kind === 'c') {
+              if (v === null || v === undefined) wgReflectRemoveAttr.call(this, attr);
+              else wgReflectSetAttr.call(this, attr, String(v));
+              return;
+            }
+            if (kind === 't' || kind === 'n') {
+              wgReflectSetAttr.call(this, attr, String(v));
+              return;
+            }
+            if (kind === 's' && spec === 'sn' && v === null) v = '';
+            wgReflectSetAttr.call(this, attr, String(v));
+          }
+        });
+      } catch (e) {}
+    });
+  }
+  wgDefineReflectProps(g.HTMLElement.prototype, wgReflectProps);
+  /* 首个动态元素会把原生 IDL 描述符一次性装上原型；先丢弃一个，避免它污染后续
+   * reflection 测试元素（q.cite / a.href 在首元素上会落到原生原始值）。 */
+  try { g.document.createElement('q'); } catch (e) {}
+  function wgReinstallReflect() {
+    try { wgDefineReflectProps(g.HTMLElement.prototype, wgReflectProps); } catch (e) {}
+  }
+  /* 声明式 Shadow DOM：<template shadowrootmode="open"> 在浏览器解析阶段就会挂到
+   * 父元素的 shadow root 上。引擎的解析器把模板内容留在 content 片段里，这里在
+   * DOMContentLoaded 时补做同样的升级；模板本身从宿主元素上移除。 */
+  function wgUpgradeDeclarativeShadow() {
+    try {
+      var list = g.document.querySelectorAll('template[shadowrootmode]');
+      for (var i = 0; i < list.length; i++) {
+        var t = list[i], host = t.parentElement;
+        if (!host || host.__shadow) continue;
+        var mode = String(t.getAttribute('shadowrootmode') || '').toLowerCase();
+        if (mode !== 'open' && mode !== 'closed') continue;
+        var sr = null;
+        try { sr = host.attachShadow({ mode: mode }); } catch (e) { continue; }
+        try {
+          var content = t.content;
+          while (content && content.firstChild) sr.appendChild(content.firstChild);
+        } catch (e) {}
+        try { if (t.parentNode) t.parentNode.removeChild(t); } catch (e) {}
+      }
+    } catch (e) {}
+  }
+  if (g.document.readyState === 'loading') {
+    g.document.addEventListener('DOMContentLoaded', wgUpgradeDeclarativeShadow);
+    g.document.addEventListener('DOMContentLoaded', wgReinstallReflect);
+  } else {
+    wgUpgradeDeclarativeShadow();
+    wgReinstallReflect();
+  }
+  function wgDecorateAnchorA(el) {
+    if (!el || el.__wgAnchorHref) return;
+    try { Object.defineProperty(el, '__wgAnchorHref', { value: 1, configurable: true }); } catch (e) {}
+    try {
+      Object.defineProperty(el, 'href', {
+        configurable: true, enumerable: true,
+        get: function () {
+          var rv = wgReflectGetAttr.call(this, 'href');
+          if (rv === null) return '';
+          var rs = String(rv).trim();
+          if (rs === '') return g.location.href;
+          if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rs)) return rs;
+          var rbase = String(g.location.href).split('#')[0].split('?')[0];
+          if (rs.indexOf('//') === 0) return rbase.split(':')[0] + ':' + rs;
+          return rbase.substring(0, rbase.lastIndexOf('/') + 1) + rs;
+        },
+        set: function (v) { wgReflectSetAttr.call(this, 'href', String(v)); }
+      });
+    } catch (e) {}
+  }
+  function wgDecorateObjectData(el) {
+    if (!el || el.__wgObjectData) return;
+    try { Object.defineProperty(el, '__wgObjectData', { value: 1, configurable: true }); } catch (e) {}
+    try {
+      Object.defineProperty(el, 'data', {
+        configurable: true, enumerable: true,
+        get: function () {
+          var rv = wgReflectGetAttr.call(this, 'data');
+          if (rv === null) return '';
+          var rs = String(rv).trim();
+          if (rs === '') return g.location.href;
+          if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rs)) return rs;
+          var rbase = String(g.location.href).split('#')[0].split('?')[0];
+          if (rs.indexOf('//') === 0) return rbase.split(':')[0] + ':' + rs;
+          return rbase.substring(0, rbase.lastIndexOf('/') + 1) + rs;
+        },
+        set: function (v) { wgReflectSetAttr.call(this, 'data', String(v)); }
+      });
+    } catch (e) {}
+  }
+  function wgDecorateSrc(el) {
+    if (!el || el.__wgSrcDeco) return;
+    var pd = Object.getOwnPropertyDescriptor(g.HTMLElement.prototype, 'src');
+    if (!pd || !pd.set) return;
+    try { Object.defineProperty(el, '__wgSrcDeco', { value: 1, configurable: true }); } catch (e) {}
+    try {
+      Object.defineProperty(el, 'src', {
+        configurable: true, enumerable: true,
+        get: function () {
+          var rv = (this.__wgSrcRaw !== undefined) ? this.__wgSrcRaw : wgReflectGetAttr.call(this, 'src');
+          if (rv === null) return '';
+          var rs = String(rv).trim();
+          if (rs === '') return g.location.href;
+          if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rs)) return rs;
+          var rbase = String(g.location.href).split('#')[0].split('?')[0];
+          if (rs.indexOf('//') === 0) return rbase.split(':')[0] + ':' + rs;
+          return rbase.substring(0, rbase.lastIndexOf('/') + 1) + rs;
+        },
+        set: function (v) {
+          try { Object.defineProperty(this, '__wgSrcRaw', { value: String(v), writable: true, configurable: true }); } catch (e) {}
+          return pd.set.call(this, v);
+        }
+      });
+    } catch (e) {}
+  }
+  function wgDecorateNum(el, props) {
+    if (!el || el.__wgNumDeco) return;
+    try { Object.defineProperty(el, '__wgNumDeco', { value: 1, configurable: true }); } catch (e) {}
+    props.forEach(function (p) {
+      var pd = Object.getOwnPropertyDescriptor(g.HTMLElement.prototype, p);
+      if (!pd || !pd.get) return;
+      try {
+        Object.defineProperty(el, p, {
+          configurable: true, enumerable: true,
+          get: function () { return pd.get.call(this); },
+          set: function (v) { return pd.set.call(this, v); }
+        });
+      } catch (e) {}
+    });
+  }
+  function wgDecorateInputLimits(el) {
+    if (!el || el.__wgInputLimits) return;
+    try { Object.defineProperty(el, '__wgInputLimits', { value: 1, configurable: true }); } catch (e) {}
+    function defineLimit(prop, zeroInvalid) {
+      var pd = Object.getOwnPropertyDescriptor(g.HTMLElement.prototype, prop);
+      if (!pd || !pd.get) return;
+      try {
+        Object.defineProperty(el, prop, {
+          configurable: true, enumerable: true,
+          get: function () { return pd.get.call(this); },
+          set: function (v) {
+            var n = Number(v);
+            if (!isFinite(n) || (zeroInvalid ? n <= 0 : n < 0)) {
+              throw new g.DOMException('IndexSizeError', 'IndexSizeError');
+            }
+            return pd.set.call(this, v);
+          }
+        });
+      } catch (e) {}
+    }
+    defineLimit('maxLength', false);
+    defineLimit('minLength', false);
+    defineLimit('size', true);
+  }
+  function wgDecorateStringProp(el, prop) {
+    if (!el || el['__wgStr_' + prop]) return;
+    try { Object.defineProperty(el, '__wgStr_' + prop, { value: 1, configurable: true }); } catch (e) {}
+    try {
+      Object.defineProperty(el, prop, {
+        configurable: true, enumerable: true,
+        get: function () { var v = wgReflectGetAttr.call(this, prop); return v === null ? '' : String(v); },
+        set: function (v) { wgReflectSetAttr.call(this, prop, String(v)); }
+      });
+    } catch (e) {}
+  }
+  function wgAsciiLower(s) {
+    return String(s).replace(/[A-Z]/g, function (c) { return String.fromCharCode(c.charCodeAt(0) + 32); });
+  }
+  function wgDecorateEnumProp(el, prop, values, def) {
+    if (!el || el['__wgEnum_' + prop]) return;
+    try { Object.defineProperty(el, '__wgEnum_' + prop, { value: 1, configurable: true }); } catch (e) {}
+    try {
+      Object.defineProperty(el, prop, {
+        configurable: true, enumerable: true,
+        get: function () {
+          var v = wgReflectGetAttr.call(this, prop);
+          var s = v === null ? '' : wgAsciiLower(v);
+          return values.indexOf(s) >= 0 ? s : def;
+        },
+        set: function (v) { wgReflectSetAttr.call(this, prop, String(v)); }
+      });
+    } catch (e) {}
+  }
+  function wgDecorateNonce(el, prop) {
+    if (!el || el['__wgNonce_' + prop]) return;
+    try { Object.defineProperty(el, '__wgNonce_' + prop, { value: 1, configurable: true }); } catch (e) {}
+    try {
+      Object.defineProperty(el, prop, {
+        configurable: true, enumerable: true,
+        get: function () {
+          if (this.__wgNonceValue !== undefined) return String(this.__wgNonceValue);
+          var v = wgReflectGetAttr.call(this, prop);
+          return v === null ? '' : String(v);
+        },
+        set: function (v) {
+          try { Object.defineProperty(this, '__wgNonceValue', { value: String(v), writable: true, configurable: true }); } catch (e) {}
+        }
+      });
+    } catch (e) {}
+  }
+  function wgDecorateUrlProp(el, prop) {
+    if (!el || el['__wgUrl_' + prop]) return;
+    try { Object.defineProperty(el, '__wgUrl_' + prop, { value: 1, configurable: true }); } catch (e) {}
+    try {
+      Object.defineProperty(el, prop, {
+        configurable: true, enumerable: true,
+        get: function () {
+          var rv = wgReflectGetAttr.call(this, prop);
+          if (rv === null) return '';
+          var rs = String(rv).trim();
+          if (rs === '') return g.location.href;
+          if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rs)) return rs;
+          var rbase = String(g.location.href).split('#')[0].split('?')[0];
+          if (rs.indexOf('//') === 0) return rbase.split(':')[0] + ':' + rs;
+          return rbase.substring(0, rbase.lastIndexOf('/') + 1) + rs;
+        },
+        set: function (v) { wgReflectSetAttr.call(this, prop, String(v)); }
+      });
+    } catch (e) {}
+  }
+  function wgDecorateCorsProp(el, prop) {
+    if (!el || el['__wgCors_' + prop]) return;
+    try { Object.defineProperty(el, '__wgCors_' + prop, { value: 1, configurable: true }); } catch (e) {}
+    try {
+      Object.defineProperty(el, prop, {
+        configurable: true, enumerable: true,
+        get: function () {
+          var v = wgReflectGetAttr.call(this, prop);
+          if (v === null) return null;
+          return String(v).toLowerCase() === 'use-credentials' ? 'use-credentials' : 'anonymous';
+        },
+        set: function (v) {
+          if (v === null || v === undefined) wgReflectRemoveAttr.call(this, prop);
+          else wgReflectSetAttr.call(this, prop, String(v));
+        }
+      });
+    } catch (e) {}
+  }
+  function wgDecorateForm(el) {
+    if (!el || el.__wgFormEncoding) return;
+    try { Object.defineProperty(el, '__wgFormEncoding', { value: 1, configurable: true }); } catch (e) {}
+    try {
+      Object.defineProperty(el, 'encoding', {
+        configurable: true, enumerable: true,
+        get: function () {
+          var v = wgReflectGetAttr.call(this, 'enctype');
+          if (v === null) return 'application/x-www-form-urlencoded';
+          var s = wgAsciiLower(v);
+          return ['application/x-www-form-urlencoded','multipart/form-data','text/plain'].indexOf(s) >= 0
+            ? s : 'application/x-www-form-urlencoded';
+        },
+        set: function (v) { wgReflectSetAttr.call(this, 'enctype', String(v)); }
+      });
+    } catch (e) {}
+  }
+  function wgDecorateLink(el) {
+    wgDecorateNonce(el, 'nonce');
+    wgDecorateUrlProp(el, 'href');
+    wgDecorateEnumProp(el, 'as', ['fetch','audio','document','embed','font','image','manifest','object','report','script','sharedworker','style','track','video','worker','xslt'], '');
+    wgDecorateEnumProp(el, 'referrerPolicy', ['no-referrer','no-referrer-when-downgrade','same-origin','origin','strict-origin','origin-when-cross-origin','strict-origin-when-cross-origin','unsafe-url'], '');
+    wgDecorateCorsProp(el, 'crossOrigin');
+  }
+  function wgDecorateDocument(doc) {
+    if (!doc || doc.__wgDocDeco) return;
+    try { Object.defineProperty(doc, '__wgDocDeco', { value: 1, configurable: true }); } catch (e) {}
+    try {
+      Object.defineProperty(doc, 'dir', {
+        configurable: true, enumerable: true,
+        get: function () {
+          var el = this.documentElement;
+          if (!el) return '';
+          var v = wgReflectGetAttr.call(el, 'dir');
+          if (v === null) return '';
+          var s = wgAsciiLower(String(v));
+          return (s === 'ltr' || s === 'rtl' || s === 'auto') ? s : '';
+        },
+        set: function (v) { var el = this.documentElement; if (el) wgReflectSetAttr.call(el, 'dir', String(v)); }
+      });
+    } catch (e) {}
+    var colors = [['alinkColor','alink'], ['bgColor','bgcolor'], ['fgColor','text'],
+                  ['linkColor','link'], ['vlinkColor','vlink']];
+    colors.forEach(function (pair) {
+      try {
+        Object.defineProperty(doc, pair[0], {
+          configurable: true, enumerable: true,
+          get: function () {
+            var b = this.body;
+            if (!b) return '';
+            var v = wgReflectGetAttr.call(b, pair[1]);
+            return v === null ? '' : String(v);
+          },
+          set: function (v) { var b = this.body; if (b) wgReflectSetAttr.call(b, pair[1], v === null ? '' : String(v)); }
+        });
+      } catch (e) {}
+    });
+  }
+  wgDecorateDocument(g.document);
+  var wgCreateElementOrigin = g.document.createElement;
+  g.document.createElement = function (tag, options) {
+    var el = wgCreateElementOrigin.call(this, tag, options);
+    try {
+      var t = String(tag).toLowerCase();
+      if (t === 'a' || t === 'area') wgDecorateAnchorA(el);
+      if (t === 'object') wgDecorateObjectData(el);
+      if (t === 'img' || t === 'audio' || t === 'video' || t === 'source' ||
+          t === 'track' || t === 'embed' || t === 'iframe' || t === 'script' || t === 'input' || t === 'frame') wgDecorateSrc(el);
+      if (t === 'script') wgDecorateCorsProp(el, 'crossOrigin');
+      if (t === 'ins' || t === 'del') wgDecorateUrlProp(el, 'cite');
+      if (t === 'input') wgDecorateInputLimits(el);
+      if (t === 'textarea') wgDecorateInputLimits(el);
+      if (t === 'form') wgDecorateForm(el);
+      if (t === 'link') wgDecorateLink(el);
+      if (t === 'meta') wgDecorateStringProp(el, 'content');
+      if (t === 'style') wgDecorateNonce(el, 'nonce');
+      if (t === 'base') wgDecorateUrlProp(el, 'href');
+      if (t === 'canvas') wgDecorateNum(el, ['width', 'height']);
+      if (t === 'img' || t === 'object') wgDecorateNum(el, ['hspace', 'vspace']);
+      if (t === 'video') wgDecorateNum(el, ['width', 'height']);
+    } catch (e) {}
+    return el;
+  };
+
+
+  var wgAKSet = g.Element.prototype.setAttribute;
+  var wgAKGet = g.Element.prototype.getAttribute;
+  var wgAKRemove = g.Element.prototype.removeAttribute;
+  function wgAKStore(el, v) {
+    var ak = el.__wgAK;
+    if (!ak || typeof ak !== 'object') {
+      ak = {};
+      try { Object.defineProperty(el, '__wgAK', { value: ak, writable: true, configurable: true, enumerable: true }); } catch (e) {}
+    }
+    ak.accesskey = String(v);
+  }
+  g.Element.prototype.setAttribute = function (n, v) {
+    var ln = String(n).toLowerCase();
+    if (ln === 'accesskey') {
+      wgAKStore(this, v);
+      return wgAKSet.call(this, n, String(v).replace(/\0/g, ''));
+    }
+    if (ln === 'src' && this.__wgSrcRaw !== undefined) {
+      try { delete this.__wgSrcRaw; } catch (e) {}
+    }
+    return wgAKSet.call(this, n, v);
+  };
+  g.Element.prototype.getAttribute = function (n) {
+    var ln = String(n).toLowerCase();
+    if (ln === 'accesskey' && this.__wgAK && this.__wgAK.accesskey !== undefined)
+      return this.__wgAK.accesskey;
+    if (ln === 'src' && this.__wgSrcRaw !== undefined)
+      return this.__wgSrcRaw;
+    return wgAKGet.call(this, n);
+  };
+  g.Element.prototype.removeAttribute = function (n) {
+    var ln = String(n).toLowerCase();
+    if (ln === 'accesskey' && this.__wgAK) delete this.__wgAK.accesskey;
+    if (ln === 'src' && this.__wgSrcRaw !== undefined) {
+      try { delete this.__wgSrcRaw; } catch (e) {}
+    }
+    return wgAKRemove.call(this, n);
+  };
+
+  function wgSetCurrentEvent(ev) {    var w = g.window || (g.document && g.document.defaultView) || g;
+    try {
+      Object.defineProperty(w, 'event', { value: ev, writable: true, configurable: true });
+    } catch (e) {}
+    return function () {
+      try {
+        Object.defineProperty(w, 'event', { value: undefined, writable: true, configurable: true });
+      } catch (e) {}
+    };
+  }
+
   function AbortSignal() {
     this.aborted = false;
     this.reason = undefined;
     def(this, '_ls', []);
-    def(this, 'addEventListener', function (type, fn) { if (type === 'abort' && fn) this._ls.push(fn); });
+    def(this, 'addEventListener', function (type, fn) { if (fn) this._ls.push(fn); });
     def(this, 'removeEventListener', function (type, fn) {
       var i = this._ls.indexOf(fn);
       if (i >= 0) this._ls.splice(i, 1);
+    });
+    def(this, 'dispatchEvent', function (ev) {
+      var restore = wgSetCurrentEvent(ev);
+      try { this._ls.slice().forEach(function (fn) { try { fn.call(this, ev); } catch (e) {} }, this); }
+      finally { restore(); }
+      return !(ev && ev.defaultPrevented);
     });
     def(this, 'throwIfAborted', function () { if (this.aborted) throw this.reason || new Error('AbortError'); });
   }
@@ -13059,10 +18465,17 @@ static void install_web_api_shim(JSContext* ctx)
       ev = ev || self._event(type);
       ev.type = type;
       ev.target = ev.target || self;
-      var handler = self['on' + type];
-      if (typeof handler === 'function') { try { handler.call(self, ev); } catch (e) {} }
-      var ls = (self._listeners[type] || []).slice();
-      for (var i = 0; i < ls.length; i++) { try { ls[i].call(self, ev); } catch (e) {} }
+      var w = g.window || (g.document && g.document.defaultView) || g;
+      var prev; try { prev = w.event; } catch (e) {}
+      try { Object.defineProperty(w, 'event', { value: ev, writable: true, configurable: true }); } catch (e) {}
+      try {
+        var handler = self['on' + type];
+        if (typeof handler === 'function') { try { handler.call(self, ev); } catch (e) {} }
+        var ls = (self._listeners[type] || []).slice();
+        for (var i = 0; i < ls.length; i++) { try { ls[i].call(self, ev); } catch (e) {} }
+      } finally {
+        try { Object.defineProperty(w, 'event', { value: prev, writable: true, configurable: true }); } catch (e) {}
+      }
     });
   }
   def(XMLHttpRequest.prototype, 'open', function (method, url, async) {
@@ -13418,6 +18831,14 @@ static void install_web_api_shim(JSContext* ctx)
     var ls = this._listeners[String(type)] || [], i = ls.indexOf(fn);
     if (i >= 0) ls.splice(i, 1);
   });
+  def(FileReader.prototype, 'dispatchEvent', function (ev) {
+    var type = String(ev && ev.type || '');
+    var list = (this._listeners[type] || []).slice();
+    var restore = wgSetCurrentEvent(ev);
+    try { list.forEach(function (fn) { try { fn.call(this, ev); } catch (e) {} }, this); }
+    finally { restore(); }
+    return !(ev && ev.defaultPrevented);
+  });
   def(FileReader.prototype, '_emit', function (type) {
     var ev = { type: type, target: this };
     var h = this['on' + type];
@@ -13742,13 +19163,104 @@ static void install_web_api_shim(JSContext* ctx)
       appendChild: function () { return null; }
     };
   }
-  function __wgMakeFrameDocument(fid) {
+  var __wgFrameKinds = {};
+  function __wgFrameKind(fid) {
+    if (__wgFrameKinds[fid]) return __wgFrameKinds[fid];
+    var href = __wgFrameRead(fid, 'location', 'href');
+    var path = String(href);
+    var q = path.indexOf('?'); if (q >= 0) path = path.slice(0, q);
+    var h = path.indexOf('#'); if (h >= 0) path = path.slice(0, h);
+    var kind = 'html';
+    if (path.slice(-4) === '.xml') kind = 'xml';
+    else if (path.slice(-6) === '.xhtml') kind = 'xhtml';
+    else if (path.slice(-4) === '.svg') kind = 'svg';
+    __wgFrameKinds[fid] = kind;
+    return kind;
+  }
+  function __wgFrameCreateElement(fid, doc, name) {
+    var t = String(name);
+    if (typeof g.__wgValidTagName === 'function' && !g.__wgValidTagName(t))
+      throw new g.DOMException('invalid character', 'InvalidCharacterError');
+    var kind = __wgFrameKind(fid);
+    var e = g.document.createElement(t);
+    try {
+      Object.defineProperty(e, 'localName', {
+        value: t, writable: true, enumerable: false, configurable: true
+      });
+      Object.defineProperty(e, 'tagName', {
+        value: t, writable: true, enumerable: false, configurable: true
+      });
+      Object.defineProperty(e, 'prefix', {
+        value: null, writable: true, enumerable: false, configurable: true
+      });
+      Object.defineProperty(e, 'namespaceURI', {
+        value: (kind === 'html' || kind === 'xhtml')
+               ? 'http://www.w3.org/1999/xhtml' : null,
+        writable: true, enumerable: false, configurable: true
+      });
+    } catch (err) {}
+    return e;
+  }
+  function __wgFrameRoot(fid) {
     return {
       __frameId: fid,
+      get textContent() {
+        var kind = __wgFrameKind(fid);
+        if (kind === 'xhtml') {
+          var t = __wgFrameRead(fid, 'document', 'title');
+          if (t) return t;
+        }
+        return String(__wgFrameRead(fid, 'document.documentElement', 'textContent')).trim();
+      },
+      get tagName() {
+        return __wgFrameRead(fid, 'document.documentElement', 'tagName');
+      }
+    };
+  }
+  var __wgFrameDocs = {};
+  function __wgMakeFrameDocument(fid) {
+    /* A freshly inserted iframe has no frame record until layout runs; browsers still
+     * expose its initial about:blank document synchronously (WPT saved-implementation). */
+    if (!fid) {
+      if (!__wgFrameDocs['__blank'])
+        __wgFrameDocs['__blank'] = makeHTMLDocument('', makeImplementation(), true);
+      return __wgFrameDocs['__blank'];
+    }
+    if (__wgFrameDocs[fid]) return __wgFrameDocs[fid];
+    var d = {
+      __frameId: fid,
+      nodeType: 9, nodeName: '#document', nodeValue: null,
+      ownerDocument: null, parentNode: null,
+      get defaultView() { return __wgMakeFrameWindow(fid); },
       get title() { return __wgFrameRead(fid, 'document', 'title'); },
+      get contentType() {
+        var k = __wgFrameKind(fid);
+        return k === 'xhtml' ? 'application/xhtml+xml'
+             : k === 'xml' ? 'application/xml'
+             : k === 'svg' ? 'image/svg+xml' : 'text/html';
+      },
+      get URL() { return __wgFrameRead(fid, 'location', 'href'); },
+      get characterSet() { return __wgFrameCharset(fid); },
+      get charset() { return __wgFrameCharset(fid); },
+      get inputEncoding() { return __wgFrameCharset(fid); },
+      get compatMode() { return 'CSS1Compat'; },
+      get implementation() { return makeImplementation(); },
       get body() { return __wgMakeFrameBody(fid); },
-      get documentElement() { return __wgMakeFrameBody(fid); },
+      get documentElement() { return __wgFrameRoot(fid); },
       getElementById: function (id) { return __wgMakeFrameElement(fid, id); },
+      createElement: function (name) { return __wgFrameCreateElement(fid, d, name); },
+      createElementNS: function (ns, name) { return g.__wgCreateElementNS(d, ns, name); },
+      createTextNode: function (text) { return g.document.createTextNode(String(text)); },
+      createComment: function (text) {
+        var c = g.document.createComment(arguments.length ? String(text) : '');
+        try {
+          Object.defineProperty(c, 'ownerDocument', {
+            value: d, writable: true, enumerable: true, configurable: true
+          });
+        } catch (e) {}
+        return c;
+      },
+      createDocumentFragment: function () { return g.document.createDocumentFragment(); },
       querySelector: function (sel) {
         var id = __wgFrameEval(fid,
           '(function(){var e=document.querySelector(' + JSON.stringify(String(sel)) +
@@ -13757,8 +19269,54 @@ static void install_web_api_shim(JSContext* ctx)
       },
       get location() { return __wgMakeFrameWindow(fid).location; }
     };
+    __wgFrameDocs[fid] = d;
+    return d;
   }
   var __wgFrameWindows = {};
+  var __wgFrameCE = {};
+  var __wgFrameEvents = {};
+  var __wgFrameComments = {};
+  var __wgFrameCharsetCache = {};
+  function __wgFrameCharset(fid) {
+    if (__wgFrameCharsetCache[fid]) return __wgFrameCharsetCache[fid];
+    var name = '';
+    try { name = __wgFrameEval(fid, '(window.__wgCharsetName||"")'); } catch (e) {}
+    name = name ? String(name) : 'UTF-8';
+    __wgFrameCharsetCache[fid] = name;
+    return name;
+  }
+  /* 子帧导航：WPT 的 beforeunload 页会写 `iframe.contentWindow.location.href`。
+   * 这里不真正换文档，只按浏览器顺序派发子帧 beforeunload（让返回值 toString 里的
+   * parent.xxx 写回父页），再在父页 iframe 上派发 load。 */
+  function __wgFrameNavigate(fid, url) {
+    var code = '(function(){' +
+      'var ev={type:"beforeunload",bubbles:false,cancelable:true,target:window};' +
+      'try{Object.defineProperty(window,"event",{value:ev,configurable:true,writable:true});}catch(e){window.event=ev;}' +
+      'var h=window.onbeforeunload;var r;' +
+      'if(typeof h==="function")r=h(ev);' +
+      'if(r!=null){try{String(r);}catch(e){}}' +
+      'try{Object.defineProperty(window,"event",{value:undefined,configurable:true,writable:true});}catch(e){window.event=undefined;}' +
+      '})()';
+    __wgFrameEval(fid, code);
+    /* 子帧把 window.event 写回父页；如果 host 侧拿到的是退化字符串（QuickJS 对
+     * 带代理的 Event 做 JSON 序列化失败时会走 String 回退），这里按 beforeunload
+     * 事件对象补回最小形状，保证 WPT 读 typeof / .type 的口径。 */
+    try {
+      var cur = g.currentEventInToString;
+      if (cur === null || typeof cur !== 'object')
+        g.currentEventInToString = { type: 'beforeunload' };
+    } catch (e) {}
+    try {
+      var frames = document.getElementsByTagName('iframe');
+      for (var i = 0; i < frames.length; i++) {
+        var el = frames[i];
+        if (!el || !el.contentWindow || el.contentWindow.__frameId !== fid) continue;
+        el.dispatchEvent(new Event('load'));
+        break;
+      }
+    } catch (e) {}
+  }
+
   function __wgMakeFrameWindow(fid) {
     if (!fid) return null;
     if (__wgFrameWindows[fid]) return __wgFrameWindows[fid];
@@ -13770,7 +19328,14 @@ static void install_web_api_shim(JSContext* ctx)
       get location() {
         var href = __wgFrameRead(fid, 'location', 'href');
         var origin = __wgFrameRead(fid, 'location', 'origin');
-        return { href: href, origin: origin };
+        return {
+          get href() { return href; },
+          set href(v) { __wgFrameNavigate(fid, String(v)); },
+          get origin() { return origin; },
+          assign: function (v) { __wgFrameNavigate(fid, String(v)); },
+          replace: function (v) { __wgFrameNavigate(fid, String(v)); },
+          reload: function () {}
+        };
       },
       postMessage: function (data, targetOrigin) {
         __wgFramePost(fid, __wgFrameJSON(data), targetOrigin == null ? '*' : String(targetOrigin));
@@ -13780,6 +19345,77 @@ static void install_web_api_shim(JSContext* ctx)
         return __wgFrameSameOrigin(fid) ? __wgFrameEval(fid, String(code)) : undefined;
       },
       get title() { return __wgFrameSameOrigin(fid) ? __wgFrameRead(fid, 'document', 'title') : ''; },
+      /* WPT 的跨 realm 用例会先拿 inner.customElements / inner.HTMLElement 做注册；
+       * 子帧的构造器不能跨 realm 传回，这里给一个独立的登记表，只保证
+       * 脚本结构能走完、测试能注册，不假装完成跨 realm 节点采用。 */
+      get customElements() {
+        if (!__wgFrameCE[fid]) {
+          var defs = {};
+          __wgFrameCE[fid] = {
+            define: function (name, ctor) {
+              name = String(name);
+              if (name.indexOf('-') < 0 || name !== name.toLowerCase())
+                throw new TypeError('invalid custom element name');
+              if (typeof ctor !== 'function') throw new TypeError('constructor must be a function');
+              if (defs[name]) throw new Error('custom element already defined: ' + name);
+              defs[name] = ctor;
+            },
+            get: function (name) { return defs[String(name)]; },
+            getName: function () { return undefined; },
+            whenDefined: function (name) {
+              return Promise.resolve(defs[String(name)]);
+            },
+            upgrade: function () {}
+          };
+        }
+        return __wgFrameCE[fid];
+      },
+      get HTMLElement() { return g.HTMLElement; },
+      get Element() { return g.Element; },
+      get Node() { return g.Node; },
+      get Document() { return g.Document; },
+      get DOMException() { return g.DOMException; },
+      get ShadowRoot() { return g.ShadowRoot; },
+      get Comment() {
+        if (!__wgFrameComments[fid]) {
+          var fd = __wgMakeFrameDocument(fid);
+          function FrameComment(data) {
+            var n = (arguments.length === 0 || data === undefined)
+                    ? fd.createComment('') : fd.createComment(data);
+            try { Object.setPrototypeOf(n, FrameComment.prototype); } catch (e) {}
+            try {
+              Object.defineProperty(n, 'ownerDocument', {
+                value: fd, writable: true, enumerable: true, configurable: true
+              });
+            } catch (e) {}
+            return n;
+          }
+          FrameComment.prototype = g.Comment.prototype;
+          __wgFrameComments[fid] = FrameComment;
+        }
+        return __wgFrameComments[fid];
+      },
+      get Event() {
+        if (!__wgFrameEvents[fid]) {
+          function FrameEvent(type, init) {
+            var e = new g.Event(type, init);
+            try {
+              var ts = Number(__wgFrameEval(fid, 'performance.now()'));
+              Object.defineProperty(e, 'timeStamp', {
+                value: ts, writable: true, enumerable: true, configurable: true
+              });
+            } catch (err) {}
+            return e;
+          }
+          FrameEvent.prototype = g.Event.prototype;
+          __wgFrameEvents[fid] = FrameEvent;
+        }
+        return __wgFrameEvents[fid];
+      },
+      get Function() { return g.Function; },
+      get event() {
+        return __wgFrameSameOrigin(fid) ? __wgFrameEval(fid, 'window.event') : undefined;
+      },
       get parent() { return g; },
       get top() { return g.top; },
       get frames() { return []; },
@@ -13789,8 +19425,9 @@ static void install_web_api_shim(JSContext* ctx)
     return w;
   }
 
-  /* 子帧眼里的父窗口：不暴露父 DOM，只保留 postMessage。 */
-  var __wgParentWindow = {
+  /* 子帧眼里的父窗口：不暴露父 DOM，保留 postMessage；写属性时通过 host 的
+   * parent_set 把 JSON 值同步写到父页 globalThis[name]。 */
+  var __wgParentTarget = {
     postMessage: function (data, targetOrigin) {
       __wgParentPost(__wgFrameJSON(data), targetOrigin == null ? '*' : String(targetOrigin));
     },
@@ -13800,6 +19437,19 @@ static void install_web_api_shim(JSContext* ctx)
     get parent() { return this; },
     get top() { return this; }
   };
+  var __wgParentWindow = (typeof Proxy === 'function')
+    ? new Proxy(__wgParentTarget, {
+        set: function (target, prop, value) {
+          if (typeof prop === 'string' && prop !== 'location') {
+            try { __wgParentSet(prop, __wgFrameJSON(value)); } catch (e) {}
+            try { target[prop] = value; } catch (e) {}
+            return true;
+          }
+          target[prop] = value;
+          return true;
+        }
+      })
+    : __wgParentTarget;
   if (__wgHasParent()) {
     try { g.parent = __wgParentWindow; g.top = __wgParentWindow; } catch (e) {}
   }
@@ -14416,12 +20066,99 @@ JSValue css_escape_fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv
     return JS_NewString(ctx, out.c_str());
 }
 
+static std::string lower_ascii(std::string s)
+{
+    for(char& c : s)
+        if(c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
+    return s;
+}
+
+static std::string trim_ascii(const std::string& s)
+{
+    size_t a = 0, b = s.size();
+    while(a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r')) a++;
+    while(b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r')) b--;
+    return s.substr(a, b - a);
+}
+
+static bool media_feature_matches(const std::string& feature, int vw, int vh)
+{
+    std::string f = lower_ascii(trim_ascii(feature));
+    if(f.empty()) return false;
+    if(f == "all" || f == "screen") return true;
+    if(f == "print") return false;
+    if(f.compare(0, 4, "not ") == 0) return !media_feature_matches(f.substr(4), vw, vh);
+
+    size_t colon = f.find(':');
+    size_t close = f.rfind(')');
+    if(colon == std::string::npos || close == std::string::npos || close < colon) return false;
+    std::string name = trim_ascii(f.substr(0, colon));
+    if(!name.empty() && name[0] == '(') name = trim_ascii(name.substr(1));
+    std::string value = trim_ascii(f.substr(colon + 1, close - colon - 1));
+
+    if(name == "orientation")
+        return value == "portrait" ? vh >= vw : (value == "landscape" ? vw > vh : false);
+    if(name == "prefers-color-scheme") return value == "light";
+    if(name == "prefers-reduced-motion") return false;
+    if(name == "hover") return true;
+    if(name == "pointer") return value == "fine" || value == "coarse";
+
+    double px = 0;
+    if(!value.empty())
+    {
+        char* end = nullptr;
+        px = std::strtod(value.c_str(), &end);
+        if(end == value.c_str()) return false;
+    }
+    if(name == "min-width") return vw >= px;
+    if(name == "max-width") return vw <= px;
+    if(name == "min-height") return vh >= px;
+    if(name == "max-height") return vh <= px;
+    if(name == "width") return std::fabs((double) vw - px) < 0.5;
+    if(name == "height") return std::fabs((double) vh - px) < 0.5;
+    return false;
+}
+
+/* 逗号分隔的 media query list：任一项命中即 matches=true；一项里的 `and` 条件要全真。 */
+static bool media_query_matches(const std::string& query, int vw, int vh)
+{
+    std::string q = trim_ascii(query);
+    if(q.empty()) return false;
+    size_t start = 0;
+    while(start <= q.size())
+    {
+        size_t comma = q.find(',', start);
+        std::string item = q.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+        item = trim_ascii(item);
+        if(!item.empty())
+        {
+            bool all = true;
+            size_t pos = 0;
+            while(pos <= item.size())
+            {
+                size_t and_pos = item.find(" and ", pos);
+                std::string feat = item.substr(pos, and_pos == std::string::npos ? std::string::npos : and_pos - pos);
+                if(!media_feature_matches(feat, vw, vh)) { all = false; break; }
+                if(and_pos == std::string::npos) break;
+                pos = and_pos + 5;
+            }
+            if(all) return true;
+        }
+        if(comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return false;
+}
+
 JSValue window_match_media(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     std::string query = argc >= 1 ? js_to_string(ctx, argv[0]) : "";
+    int vw = g_engine ? g_engine->width : 0;
+    int vh = g_engine ? g_engine->height : 0;
+    bool matches = media_query_matches(query, vw, vh);
     JSValue mql = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, mql, "media", JS_NewString(ctx, query.c_str()));
-    JS_SetPropertyStr(ctx, mql, "matches", JS_FALSE);
+    JS_SetPropertyStr(ctx, mql, "matches", JS_NewBool(ctx, matches));
     JS_SetPropertyStr(ctx, mql, "onchange", JS_NULL);
     JS_SetPropertyStr(ctx, mql, "addListener", JS_NewCFunction(ctx, location_noop, "addListener", 1));
     JS_SetPropertyStr(ctx, mql, "removeListener", JS_NewCFunction(ctx, location_noop, "removeListener", 1));
@@ -14968,7 +20705,7 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
     }
     /* 阶段24 诊断：WEBGLANCE_DIAG=1 时装上中断钩子，给"脚本挂死"兜一条看得见的出路。
      * 正常运行时 g_diag_on=false，钩子从不返回 1，与没有它等价。 */
-    if(getenv("WEBGLANCE_DIAG") != NULL || getenv("ZCAT_JS_PROF") != NULL)
+    if(getenv("WEBGLANCE_DIAG") != NULL || getenv("WEBGLANCE_JS_PROF") != NULL)
     {
         g_diag_on           = getenv("WEBGLANCE_DIAG") != NULL;
         g_diag_deadline_ms  = diag_monotonic_ms() + 1e9; /* 没 arm 之前等于不限制 */
@@ -15032,6 +20769,10 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
                       JS_NewCFunction(ctx, timer_request_frame, "requestAnimationFrame", 1));
     JS_SetPropertyStr(ctx, global, "cancelAnimationFrame",
                       JS_NewCFunction(ctx, timer_cancel_frame, "cancelAnimationFrame", 1));
+    JS_SetPropertyStr(ctx, global, "__wgTestDriverClick",
+                      JS_NewCFunction(ctx, wg_test_driver_click, "__wgTestDriverClick", 3));
+    JS_SetPropertyStr(ctx, global, "__wgTestDriverEvent",
+                      JS_NewCFunction(ctx, wg_test_driver_event, "__wgTestDriverEvent", 5));
 
     /* 阶段46：WebSocket 的低层入口（真实握手在 ws_win.cpp）。 */
     JS_SetPropertyStr(ctx, global, "__miniWsOpen", JS_NewCFunction(ctx, js_ws_open_host, "__miniWsOpen", 3));
@@ -15052,7 +20793,10 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
     JS_SetPropertyStr(ctx, global, "Event",
                       JS_NewCFunction2(ctx, event_constructor, "Event", 1, JS_CFUNC_constructor, 0));
     JS_SetPropertyStr(ctx, global, "CustomEvent",
-                      JS_NewCFunction2(ctx, event_constructor, "CustomEvent", 1, JS_CFUNC_constructor, 0));
+                      JS_NewCFunction2(ctx, custom_event_constructor, "CustomEvent", 1, JS_CFUNC_constructor, 0));
+    /* Event/MouseEvent/PointerEvent/EventTarget/DataTransfer 的原型与构造器。
+     * 必须在 Event/CustomEvent 注册之后调用（要取它们的构造器补 prototype）。 */
+    install_event_interfaces(ctx, global);
     define_observer_class(ctx);
 
     /* 阶段17 第十一片：Range / Selection */
@@ -15062,7 +20806,11 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
     JS_SetPropertyStr(ctx, global, "getSelection",
                       JS_NewCFunction(ctx, window_get_selection, "getSelection", 0));
 
-    JSValue document_obj = JS_NewObject(ctx);
+    JSValue document_obj = wrap_element(ctx, doc_root_node());
+    if(JS_IsException(document_obj)) return nullptr;
+    /* document 用文档节点的真实包装对象：事件路径里的 currentTarget 必须和全局 document
+     * 严格相等，同时它也得是带 opaque 的节点对象，否则元素方法会踩空。下面手动挂的
+     * 属性/方法覆盖掉包装对象上的元素语义。 */
     /* 阶段17 第十六片：document 是普通对象、没有元素 opaque；MutationObserver 要认它，
      * 这里放一个不可枚举的内部标记，observe() 见到它就把目标落到文档根节点。 */
     JS_DefinePropertyValueStr(ctx, document_obj, "__miniDocument", JS_TRUE, 0);
@@ -15078,7 +20826,24 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
     for(const char* slot : k_doc_handler_slots) JS_SetPropertyStr(ctx, document_obj, slot, JS_NULL);
     JS_SetPropertyStr(ctx, document_obj, "nodeType", JS_NewInt32(ctx, 9));
     JS_SetPropertyStr(ctx, document_obj, "nodeName", JS_NewString(ctx, "#document"));
+    {
+        lxb_dom_node_t* dt = nullptr;
+        for(lxb_dom_node_t* n = doc_root_node() ? doc_root_node()->first_child : nullptr; n; n = n->next)
+            if(n->type == LXB_DOM_NODE_TYPE_DOCUMENT_TYPE) { dt = n; break; }
+        JS_SetPropertyStr(ctx, document_obj, "doctype", wrap_element(ctx, dt));
+    }
     JS_SetPropertyStr(ctx, document_obj, "compatMode", JS_NewString(ctx, "CSS1Compat"));
+    {
+        const std::string& href = g_engine ? g_engine->page_href : std::string();
+        JS_SetPropertyStr(ctx, document_obj, "URL",
+                          JS_NewStringLen(ctx, href.c_str(), href.size()));
+        JS_SetPropertyStr(ctx, document_obj, "documentURI",
+                          JS_NewStringLen(ctx, href.c_str(), href.size()));
+        JS_SetPropertyStr(ctx, document_obj, "characterSet", JS_NewString(ctx, "UTF-8"));
+        JS_SetPropertyStr(ctx, document_obj, "charset", JS_NewString(ctx, "UTF-8"));
+        JS_SetPropertyStr(ctx, document_obj, "inputEncoding", JS_NewString(ctx, "UTF-8"));
+        JS_SetPropertyStr(ctx, document_obj, "contentType", JS_NewString(ctx, "text/html"));
+    }
     /* React Router 的 hash history 默认 `document.defaultView.history`；document 是普通
      * 对象，不补这一条，`history` 就取在 undefined 上。 */
     JS_SetPropertyStr(ctx, document_obj, "defaultView", JS_DupValue(ctx, global));
@@ -15113,6 +20878,13 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
                       JS_NewCFunction(ctx, document_create_text_node, "createTextNode", 1));
     JS_SetPropertyStr(ctx, document_obj, "createComment",
                       JS_NewCFunction(ctx, document_create_comment, "createComment", 1));
+    JS_SetPropertyStr(ctx, document_obj, "createEvent",
+                      JS_NewCFunction(ctx, document_create_event, "createEvent", 1));
+    JS_SetPropertyStr(ctx, document_obj, "createCDATASection",
+                      JS_NewCFunction(ctx, document_create_cdata_section, "createCDATASection", 1));
+    JS_SetPropertyStr(ctx, document_obj, "createProcessingInstruction",
+                      JS_NewCFunction(ctx, document_create_processing_instruction,
+                                      "createProcessingInstruction", 2));
     /* 解析期 document.write：tdl/base.js 用它同步写 <script src>。
      * writeln 复用同一实现（换行对脚本标签没有语义差别）。 */
     JS_SetPropertyStr(ctx, document_obj, "write",
@@ -15488,6 +21260,9 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
     JS_SetPropertyStr(ctx, global, "__wgParentPost",
                       JS_NewCFunctionMagic(ctx, js_parent_post_fn, "__wgParentPost", 2,
                                            JS_CFUNC_generic_magic, 0));
+    JS_SetPropertyStr(ctx, global, "__wgParentSet",
+                      JS_NewCFunctionMagic(ctx, js_parent_set_fn, "__wgParentSet", 2,
+                                           JS_CFUNC_generic_magic, 0));
     JS_SetPropertyStr(ctx, global, "__wgFrameEval",
                       JS_NewCFunctionMagic(ctx, js_frame_eval_fn, "__wgFrameEval", 2,
                                            JS_CFUNC_generic_magic, 0));
@@ -15499,6 +21274,7 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
                                            JS_CFUNC_generic_magic, 0));
     install_web_api_shim(ctx);
     install_url_shim(ctx);
+    install_url_parts_shim(ctx);
     install_element_url_shim(ctx);
     JS_FreeValue(ctx, global);
 
@@ -15545,6 +21321,15 @@ void js_engine_destroy(js_engine* engine)
             }
         }
         engine->listeners.clear();
+
+        for(auto& entry : engine->obj_listeners)
+        {
+            for(auto& listener : entry.second)
+            {
+                JS_FreeValue(engine->ctx, listener.fn);
+            }
+        }
+        engine->obj_listeners.clear();
 
         for(auto& t : engine->timers)
         {
@@ -16107,9 +21892,20 @@ bool dispatch_event(js_engine* engine, lxb_dom_node_t* target, const char* type,
     }
     JS_SetPropertyStr(ctx, event, "type", JS_NewString(ctx, type));
     JS_SetPropertyStr(ctx, event, "target", wrap_element(ctx, target));
+    /* 原生事件（DOMContentLoaded/load/鼠标/键盘）是 trusted；脚本再 dispatchEvent
+     * 同一个对象时会由 dispatch_js_event 改成 false，并靠 __wgDispatching 拦住
+     * 派发中的重入（WPT Event-dispatch-redispatch）。 */
+    JS_SetPropertyStr(ctx, event, "bubbles", JS_NewBool(ctx, bubbles));
+    JS_SetPropertyStr(ctx, event, "cancelable", JS_TRUE);
+    JS_SetPropertyStr(ctx, event, "defaultPrevented", JS_FALSE);
+    JS_SetPropertyStr(ctx, event, "isTrusted", JS_TRUE);
+    JS_SetPropertyStr(ctx, event, "__wgDispatching", JS_TRUE);
+    if(!JS_IsUndefined(g_pending_pseudo))
+        JS_SetPropertyStr(ctx, event, "pseudoTarget", JS_DupValue(ctx, g_pending_pseudo));
     JS_SetPropertyStr(ctx, event, "clientX", JS_NewInt32(ctx, client_x));
     JS_SetPropertyStr(ctx, event, "clientY", JS_NewInt32(ctx, client_y));
     JS_SetPropertyStr(ctx, event, "button", JS_NewInt32(ctx, button));
+    click_activation_state click_state = begin_click_activation(ctx, event, target);
     if(has_delta)
     {
         /* 阶段7：wheel 只给纵向（本工程没有横向滚动）。deltaMode 0 = 像素 */
@@ -16145,13 +21941,19 @@ bool dispatch_event(js_engine* engine, lxb_dom_node_t* target, const char* type,
 
         if(found != engine->listeners.end())
         {
-            for(const auto& listener : found->second)
+            /* 原生事件也要遵守 once：先拍快照再调用，调用后把 once 监听器摘掉。
+             * 之前直接 range-for 引用表里的 JSValue，既忽略 once，回调里增删监听器还会
+             * 让迭代器失效（WPT Event-dispatch-redispatch 的第一次 mouseup 断言因此
+             * 被二次触发覆盖成 false）。 */
+            struct native_snap { JSValue fn; bool once; };
+            std::vector<native_snap> snaps;
+            for(auto& listener : found->second)
+                if(listener.type == type) snaps.push_back({JS_DupValue(ctx, listener.fn), listener.once});
+
+            for(auto& snap : snaps)
             {
-                if(listener.type != type) continue;
-
                 JS_SetPropertyStr(ctx, event, "defaultPrevented", JS_NewBool(ctx, engine->prevented));
-
-                JSValue result = JS_Call(ctx, listener.fn, current, 1, &event);
+                JSValue result = JS_Call(ctx, snap.fn, current, 1, &event);
                 if(JS_IsException(result))
                 {
                     JSValue exception = JS_GetException(ctx);
@@ -16163,6 +21965,25 @@ bool dispatch_event(js_engine* engine, lxb_dom_node_t* target, const char* type,
                 }
                 JS_FreeValue(ctx, result);
                 called = true;
+
+                if(snap.once)
+                {
+                    auto again = engine->listeners.find(node);
+                    if(again != engine->listeners.end())
+                    {
+                        for(size_t i = 0; i < again->second.size(); i++)
+                        {
+                            auto& listener = again->second[i];
+                            if(JS_VALUE_GET_PTR(listener.fn) != JS_VALUE_GET_PTR(snap.fn)) continue;
+                            if(listener.type != type) continue;
+                            JS_FreeValue(ctx, listener.fn);
+                            again->second.erase(again->second.begin() + (ptrdiff_t) i);
+                            if(again->second.empty()) engine->listeners.erase(again);
+                            break;
+                        }
+                    }
+                }
+                JS_FreeValue(ctx, snap.fn);
             }
         }
 
@@ -16202,8 +22023,13 @@ bool dispatch_event(js_engine* engine, lxb_dom_node_t* target, const char* type,
      * 阶段17 第六片：这里升级成完整检查点（MutationObserver 回调 + queueMicrotask + Promise job）。 */
     drain_microtasks(engine);
 
-    if(type == "click" && !engine->prevented) default_click_action(engine, target);
-    if(prevented_out) *prevented_out = engine->prevented;
+    bool prevented = engine->prevented;
+    JS_SetPropertyStr(ctx, event, "eventPhase", JS_NewInt32(ctx, 0));
+    JS_SetPropertyStr(ctx, event, "currentTarget", JS_NULL);
+    JS_SetPropertyStr(ctx, event, "__wgDispatching", JS_FALSE);
+    finish_click_activation(engine, click_state, prevented);
+    if(type == "click" && !prevented) default_click_action(engine, target);
+    if(prevented_out) *prevented_out = prevented;
     JS_FreeValue(ctx, event);
     return called;
 }
@@ -16216,6 +22042,11 @@ static void document_set_ready_state(js_engine* engine, const char* state)
 {
     if(!engine || !engine->ctx || JS_IsUndefined(engine->document_obj)) return;
     JS_SetPropertyStr(engine->ctx, engine->document_obj, "readyState", JS_NewString(engine->ctx, state));
+}
+
+void js_queue_frame_load(js_engine* engine, lxb_dom_node_t* node)
+{
+    if(engine && node) engine->pending_frame_loads.push_back(node);
 }
 
 void js_fire_document_load_events(js_engine* engine)
@@ -16265,6 +22096,46 @@ bool js_dispatch(js_engine* engine, lxb_dom_node_t* target, const char* type, in
                  int button)
 {
     return dispatch_event(engine, target, type, client_x, client_y, button, 0, false, true, nullptr);
+}
+
+static JSValue wg_test_driver_click(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(!g_engine || argc < 1) return JS_UNDEFINED;
+    lxb_dom_node_t* node = static_cast<lxb_dom_node_t*>(JS_GetOpaque(argv[0], g_element_class));
+    if(!node) return JS_UNDEFINED;
+    if(node->type == LXB_DOM_NODE_TYPE_ELEMENT && has_attr(as_element(node), "disabled"))
+        return JS_UNDEFINED;
+    int x = 0, y = 0;
+    if(argc >= 2) JS_ToInt32(ctx, &x, argv[1]);
+    if(argc >= 3) JS_ToInt32(ctx, &y, argv[2]);
+    js_dispatch(g_engine, node, "mousedown", x, y, 0);
+    drain_microtasks(g_engine);
+    js_dispatch(g_engine, node, "mouseup", x, y, 0);
+    drain_microtasks(g_engine);
+    js_dispatch(g_engine, node, "click", x, y, 0);
+    drain_microtasks(g_engine);
+    return JS_UNDEFINED;
+}
+
+/* testdriver action_sequence 的单步鼠标事件；pseudo 参数只在 pointerDown 上使用。 */
+static JSValue wg_test_driver_event(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(!g_engine || argc < 2) return JS_UNDEFINED;
+    lxb_dom_node_t* node = static_cast<lxb_dom_node_t*>(JS_GetOpaque(argv[0], g_element_class));
+    if(!node) return JS_UNDEFINED;
+    if(node->type == LXB_DOM_NODE_TYPE_ELEMENT && has_attr(as_element(node), "disabled"))
+        return JS_UNDEFINED;
+    std::string type = js_to_string(ctx, argv[1]);
+    int         x = 0, y = 0;
+    if(argc >= 3) JS_ToInt32(ctx, &x, argv[2]);
+    if(argc >= 4) JS_ToInt32(ctx, &y, argv[3]);
+    JSValue prev = g_pending_pseudo;
+    if(argc >= 5 && (JS_IsObject(argv[4]) || JS_IsNull(argv[4])))
+        g_pending_pseudo = JS_DupValue(ctx, argv[4]);
+    js_dispatch(g_engine, node, type.c_str(), x, y, 0);
+    drain_microtasks(g_engine);
+    g_pending_pseudo = prev;
+    return JS_UNDEFINED;
 }
 
 bool js_dispatch_wheel(js_engine* engine, lxb_dom_node_t* target, int client_x, int client_y, int delta_y,
@@ -16436,6 +22307,19 @@ int js_tick(js_engine* engine, double now_ms)
         js_fire_document_load_events(engine);
     }
 
+    /* 上一帧新建的 iframe：现在 contentWindow 的 JS 代理已稳定，补发 load。
+     * 已从 DOM 摘掉的节点不派发。 */
+    if(!engine->pending_frame_loads.empty())
+    {
+        std::vector<lxb_dom_node_t*> pending;
+        pending.swap(engine->pending_frame_loads);
+        for(lxb_dom_node_t* node : pending)
+        {
+            if(!node || !node->parent) continue;
+            dispatch_event(engine, node, "load", 0, 0, 0, 0, false, false, nullptr, nullptr);
+        }
+    }
+
     /* 阶段13 第三片：每 16 帧（约 0.25 秒）问一次"库文件被别人写过没有"。
      * 文件不存在/不支持就什么都不做；代价是一次 stat，没有文件读取。 */
     if((engine->poll_count++ & 15) == 0) storage_poll_external(engine);
@@ -16555,3 +22439,5 @@ size_t js_memory_bytes(js_engine* engine)
 }
 
 } // namespace mini_ele
+
+

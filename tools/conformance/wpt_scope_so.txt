@@ -1,0 +1,2 @@
+html/dom/reflection-sections.html
+html/dom/reflection-obsolete.html

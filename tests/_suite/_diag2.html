@@ -1,0 +1,61 @@
+<!doctype html><html><head><meta charset="utf-8"><title>diag2</title></head><body>
+<div id="d" style="width:50px;height:20px"></div>
+<script>
+function L(k, v) { console.log('D2\t' + k + '\t' + (typeof v === 'string' ? v : JSON.stringify(v))); }
+var d = document.getElementById('d');
+L('styleProto', typeof d.style.setProperty + '/' + typeof d.style.getPropertyValue);
+try { d.style.setProperty('width', '33px'); L('setProp', d.style.getPropertyValue ? d.style.getPropertyValue('width') : 'noget'); } catch (e) { L('setPropErr', e.message); }
+try { document.body.style.setProperty('--t', '5px'); L('varSub', getComputedStyle(d).width); } catch (e) { L('varErr', e.message); }
+L('CSS', typeof CSS + '/' + typeof (CSS && CSS.supports));
+try { L('supportsFlex', CSS.supports('display', 'flex')); } catch (e) { L('supErr', e.message); }
+var o = document.createElement('div'); o.style.opacity = '.5'; document.body.appendChild(o); o.offsetWidth;
+L('opacity', getComputedStyle(o).opacity);
+var br = document.createElement('div'); br.style.borderRadius = '8px'; document.body.appendChild(br); br.offsetWidth;
+L('radius', getComputedStyle(br).borderTopLeftRadius);
+var ar = document.createElement('div'); ar.style.cssText = 'width:100px;aspect-ratio:2/1'; document.body.appendChild(ar); ar.offsetWidth;
+L('aspectH', ar.offsetHeight);
+var fx = document.createElement('div'); fx.style.cssText = 'display:flex;width:200px';
+var a1 = document.createElement('div'); a1.style.cssText = 'width:50px;height:10px';
+var a2 = document.createElement('div'); a2.style.cssText = 'width:50px;height:10px';
+fx.append(a1, a2); document.body.appendChild(fx); fx.offsetWidth;
+L('flexX', a1.offsetLeft + ',' + a2.offsetLeft);
+var gx = document.createElement('div'); gx.style.cssText = 'display:flex;gap:10px;width:200px';
+var b1 = document.createElement('div'); b1.style.cssText = 'width:50px;height:10px';
+var b2 = document.createElement('div'); b2.style.cssText = 'width:50px;height:10px';
+gx.append(b1, b2); document.body.appendChild(gx); gx.offsetWidth;
+L('gapX', b1.offsetLeft + ',' + b2.offsetLeft);
+try { L('mqMin', matchMedia('(min-width: 80px)').matches); } catch (e) { L('mqErr', e.message); }
+try { L('mqMedia', matchMedia('(min-width: 80px)').media); } catch (e) { L('mqmErr', e.message); }
+try { var u = new URL('http://a.b:8080/p/q?x=1&y=2'); L('url', u.href + ' | ' + u.search + ' | ' + u.hostname + ' | ' + u.port); } catch (e) { L('urlErr', e.message); }
+L('decGbk', typeof TextDecoder);
+try { L('gbkRes', new TextDecoder('gbk').decode(new Uint8Array([0xd6, 0xd0]))); } catch (e) { L('gbkErr', e.message); }
+var c = document.createElement('canvas'); c.width = c.height = 64; document.body.appendChild(c);
+var g = c.getContext('2d');
+L('ctx2d', !!g);
+if (g) { L('putImageData', typeof g.putImageData + '/' + typeof g.createImageData); }
+var gl = c.getContext('webgl');
+L('webglOn2d', !!gl);
+var c2 = document.createElement('canvas'); c2.width = c2.height = 32; document.body.appendChild(c2);
+var g2 = c2.getContext('webgl');
+L('webgl', !!g2);
+if (g2) {
+  var src = document.createElement('canvas'); src.width = src.height = 16; document.body.appendChild(src);
+  var sg = src.getContext('2d'); sg.fillStyle = '#00f'; sg.fillRect(0, 0, 16, 16);
+  var tex = g2.createTexture(); g2.bindTexture(g2.TEXTURE_2D, tex);
+  g2.pixelStorei(g2.UNPACK_FLIP_Y_WEBGL, true);
+  try { g2.texImage2D(g2.TEXTURE_2D, 0, g2.RGBA, g2.RGBA, g2.UNSIGNED_BYTE, src); L('texErr', g2.getError()); }
+  catch (e) { L('texThrow', e.message); }
+  L('texBound', g2.getParameter(g2.TEXTURE_BINDING_2D) === tex);
+}
+L('HTMLCanvasElement', typeof HTMLCanvasElement);
+L('toBlob', typeof c.toBlob);
+L('iframeCW', (function () { var f = document.createElement('iframe'); document.body.appendChild(f); var w = !!f.contentWindow; return w; })());
+L('eventGlobals', typeof EventTarget + '/' + typeof MouseEvent + '/' + typeof PointerEvent + '/' + typeof DataTransfer);
+L('validity', typeof document.createElement('input').validity);
+L('canPlay', typeof document.createElement('audio').canPlayType + '/' + typeof document.createElement('video').canPlayType);
+L('console', typeof console.table + '/' + typeof console.time + '/' + typeof console.group);
+L('svgNs', (function () { try { return document.createElementNS('http://www.w3.org/2000/svg', 'svg').namespaceURI; } catch (e) { return 'err:' + e.message; } })());
+L('createAttrNS', typeof document.createAttributeNS);
+L('TextData', (function () { var t = document.createTextNode('ab'); return typeof t.data + ':' + t.data; })());
+L('once', (function () { var n = 0, x = document.createElement('div'); x.addEventListener('z', function () { n++; }, { once: true }); x.dispatchEvent(new Event('z')); x.dispatchEvent(new Event('z')); return n; })());
+</script></body></html>

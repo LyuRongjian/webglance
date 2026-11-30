@@ -1,0 +1,12 @@
+dom/nodes/CharacterData-appendData.html
+dom/nodes/CharacterData-data.html
+dom/nodes/CharacterData-deleteData.html
+dom/nodes/CharacterData-insertData.html
+dom/nodes/CharacterData-remove.html
+dom/nodes/CharacterData-replaceData.html
+dom/nodes/CharacterData-substringData.html
+dom/nodes/CharacterData-surrogates.html
+dom/nodes/Comment-constructor.html
+dom/nodes/Document-createComment.html
+dom/nodes/Document-createTextNode.html
+html/dom/reflection-embedded.html

@@ -932,7 +932,7 @@ int main(int argc, char **argv)
 {
     log_init_console();
     /* 默认走原始纹理光栅（逐像素采样贴图 + 深度测试）。
-     * Zdog 形状化那套只作实验分支：要它得显式 ZCAT_ZDOG=1。
+     * Zdog 形状化那套只作实验分支：要它得显式 WEBGLANCE_ZDOG=1。
      * 注意这里**不能**再自动 _putenv_s 打开它——默认开着时所有"光栅"截图
      * 其实都还是色块版，和示例页原貌完全对不上。 */
     /* 阶段27：崩溃诊断最先装——参数解析期的崩溃也得留下报告。 */
@@ -3577,6 +3577,12 @@ int main(int argc, char **argv)
             if(render_dump_png(dump_path, pixels, width, height, width))
             {
                 printf("[main] 已导出 %s (%dx%d)\n", dump_path, width, height);
+                if(getenv("WEBGLANCE_JIT_STATS"))
+                {
+                    char jbuf[160];
+                    wg_jit_stats(jbuf, sizeof(jbuf));
+                    printf("[jit-stats] %s\n", jbuf);
+                }
             } else
             {
                 fprintf(stderr, "[main] 导出 PNG 失败\n");
@@ -4609,7 +4615,7 @@ int main(int argc, char **argv)
                 SDL_RenderTexture(ren, tex, NULL, NULL);
                 SDL_RenderPresent(ren);
             }
-            if(getenv("ZCAT_FRAME_STATS"))
+            if(getenv("WEBGLANCE_FRAME_STATS"))
             {
                 static Uint64 last_fs = 0;
                 Uint64 now_fs = SDL_GetTicks();

@@ -1010,7 +1010,7 @@ static JSValue worker_post_c(JSContext* ctx, JSValueConst, int argc, JSValueCons
     Worker* w = worker_of(ctx);
     if(!w || argc < 1) return JS_UNDEFINED;
     std::string msg = worker_encode(ctx, argv[0]);
-    if(std::getenv("ZCAT_DEBUG_WK"))
+    if(std::getenv("WEBGLANCE_DEBUG_WK"))
     {
         static int s_wkpost = 0;
         if(s_wkpost++ < 40)
@@ -1079,7 +1079,7 @@ static void worker_error(Worker* w, const char* message)
         body += msg;
     }
     worker_enqueue(w, body);
-    if(std::getenv("ZCAT_DEBUG_WK"))
+    if(std::getenv("WEBGLANCE_DEBUG_WK"))
         std::fprintf(stderr, "[wk-err] worker=%d %s\n", w ? w->id : -1, message ? message : "worker error");
     worker_dispatch(w, "error", message ? message : "worker error");
 }
@@ -1402,7 +1402,7 @@ static JSValue worker_post_message_c(JSContext* ctx, JSValueConst, int argc, JSV
     Worker* w = worker_find(st, id);
     if(!w) return JS_UNDEFINED;
     std::string msg = worker_encode(ctx, argv[1]);
-    if(std::getenv("ZCAT_DEBUG_WK"))
+    if(std::getenv("WEBGLANCE_DEBUG_WK"))
     {
         static int s_wkin = 0;
         if(s_wkin++ < 40)
@@ -1432,11 +1432,11 @@ static JSValue worker_poll_c(JSContext* ctx, JSValueConst, int argc, JSValueCons
         msg = std::move(w->out.front());
         w->out.pop_front();
     }
-    if(std::getenv("ZCAT_DEBUG_WK"))
+    if(std::getenv("WEBGLANCE_DEBUG_WK"))
         std::fprintf(stderr, "[wk-poll] id=%d mode=%d size=%zu\n", w->id,
                      msg.empty() ? -1 : (int) msg[0], msg.size());
     JSValue v = worker_decode(ctx, msg);
-    if(std::getenv("ZCAT_DEBUG_WK"))
+    if(std::getenv("WEBGLANCE_DEBUG_WK"))
     {
         std::string s = js_to_string(ctx, v);
         if(s.size() > 200) s.resize(200);

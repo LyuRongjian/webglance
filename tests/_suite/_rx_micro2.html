@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<pre id="out">running</pre>
+<script>
+var S = ("abc 123 xyz 456 ").repeat(60);
+function bench(name, fn, n) {
+  var t0 = performance.now();
+  for (var i = 0; i < n; i++) fn();
+  return name + "\t" + (performance.now() - t0).toFixed(1) + "ms";
+}
+var reLit = /abc 123/;
+var reClass = /[0-9]+/g;
+var reAlt = /abc|abd/g;
+var reEnd = /xyz$/;
+function execOnce() { reLit.exec(S); }
+function execLoop() { reClass.lastIndex = 0; var m, c = 0; while ((m = reClass.exec(S)) !== null) c++; return c; }
+function altLoop() { reAlt.lastIndex = 0; var m, c = 0; while ((m = reAlt.exec(S)) !== null) c++; return c; }
+function endOnce() { reEnd.exec(S); }
+function repl() { return S.replace(/[0-9]+/g, "#").length; }
+var lines = [];
+lines.push(bench("literal", execOnce, 200000));
+lines.push(bench("class_g", execLoop, 40000));
+lines.push(bench("alt_g", altLoop, 40000));
+lines.push(bench("end", endOnce, 200000));
+lines.push(bench("replace", repl, 40000));
+document.getElementById("out").textContent = lines.join("\n");
+</script>

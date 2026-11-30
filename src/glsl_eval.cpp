@@ -1090,7 +1090,7 @@ static Value coerce(const Value &v, VType want)
    target has no FPU-heavy budget to spare: sin/cos, atan, 2^x and log2 are all
    served from a 256-entry linearly interpolated table, pow is exp2(y*log2(x)),
    mod is x - y*floor(x/y).  sin/cos error stays under ~5e-6, the exponential and
-   logarithm family under ~1e-4 relative.  ZCAT_FASTMATH=0 restores libm. */
+   logarithm family under ~1e-4 relative.  WEBGLANCE_FASTMATH=0 restores libm. */
 namespace fm
 {
 static const int TN = 256;
@@ -1128,7 +1128,7 @@ static inline bool on()
     static int v = -1;
     if(v < 0)
     {
-        const char *e = std::getenv("ZCAT_FASTMATH");
+        const char *e = std::getenv("WEBGLANCE_FASTMATH");
         v = e ? (std::atoi(e) != 0) : 1;   /* default on: precision loss allowed */
     }
     return v != 0;
@@ -3770,7 +3770,7 @@ int glsl_run_vertex(GlslProgram *p, const float *attribs, const float *uniform_d
 static bool glsl_pf_on()
 {
     static const bool v = [](){
-        const char *e = std::getenv("ZCAT_GLSL_PF");
+        const char *e = std::getenv("WEBGLANCE_GLSL_PF");
         return !(e && e[0] == '0');
     }();
     return v;
@@ -3804,7 +3804,7 @@ static bool glsl_pf_analyze(GlslProgram *p)
     st.pf_vary_ops.clear();
     for(const InitOp &op : st.init_ops)
         if(op.kind == InitOp::Varying) st.pf_vary_ops.push_back(op);
-    if(std::getenv("ZCAT_GLSL_PFDBG"))
+    if(std::getenv("WEBGLANCE_GLSL_PFDBG"))
         std::fprintf(stderr, "[glsl-pf] on: init=%zu vary=%zu slots=%d\n",
                      st.init_ops.size(), st.pf_vary_ops.size(), st.slot_count);
     return true;
@@ -3853,7 +3853,7 @@ int glsl_run_fragment_cube(GlslProgram *p, const float *varyings_in, const float
     {
         const bool pf_ok = glsl_pf_on() && glsl_pf_analyze(p);
         p->fs_stage.pf_state = pf_ok ? 1 : -1;
-        if(!pf_ok && std::getenv("ZCAT_GLSL_PFDBG"))
+        if(!pf_ok && std::getenv("WEBGLANCE_GLSL_PFDBG"))
             std::fprintf(stderr, "[glsl-pf] off: body_ir=%d const_ok=%d consts=%zu\n",
                          p->fs_body->ir_state, p->fs_stage.const_cache_ok ? 1 : 0,
                          p->fs_stage.const_slots.size());

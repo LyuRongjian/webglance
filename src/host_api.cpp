@@ -173,7 +173,7 @@ static void release_backbuffer(webglance_impl *h)
     h->full_paint  = true;
 }
 
-/* -------- 分阶段计时（ZCAT_STAGE_STATS） --------
+/* -------- 分阶段计时（WEBGLANCE_STAGE_STATS） --------
  * 帧时间到底花在 JS/定时器、页面绘制还是窗口呈现，只看 GL 侧的 raster 分不出来。
  * 这里在三个唯一出口各记一次钟，每 10 帧打一行，用来定性能预算。 */
 static double    g_stage_tick  = 0.0;
@@ -183,7 +183,7 @@ static long long g_stage_frames = 0;
 static bool stage_stats_on()
 {
     static int on = -1;
-    if(on < 0) on = std::getenv("ZCAT_STAGE_STATS") ? 1 : 0;
+    if(on < 0) on = std::getenv("WEBGLANCE_STAGE_STATS") ? 1 : 0;
     return on == 1;
 }
 static double stage_now_ms()

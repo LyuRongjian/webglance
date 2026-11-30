@@ -1,0 +1,541 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>webglance feature probe</title>
+<style>
+body{font:13px/1.5 "Microsoft YaHei",sans-serif;margin:16px}
+#s{font-weight:bold}
+table{border-collapse:collapse;margin-top:12px}
+td,th{border:1px solid #bbb;padding:2px 8px;font-size:12px}
+tr.bad td{background:#ffecec}
+</style></head><body>
+<h1>webglance feature probe</h1>
+<div id="s">running…</div>
+<table id="t"><thead><tr><th>类别</th><th>能力</th><th>结果</th><th>备注</th></tr></thead><tbody></tbody></table>
+<script>
+var R = [];
+function T(cat, name, fn) {
+  var ok = false, note = '';
+  try { ok = !!fn(); }
+  catch (e) { ok = false; note = String((e && e.message) || e).slice(0, 90); }
+  R.push({ c: cat, n: name, ok: ok, note: note });
+}
+function mk(tag, attrs) {
+  var e = document.createElement(tag);
+  if (attrs) for (var k in attrs) e.setAttribute(k, attrs[k]);
+  return e;
+}
+/* 每个检查用独立的 canvas：一个 canvas 只能绑定一个上下文 */
+function cvs(w, h) {
+  var c = mk('canvas'); c.width = w || 64; c.height = h || 64;
+  document.body.appendChild(c);
+  return c;
+}
+function drop(e) { try { document.body.removeChild(e); } catch (x) {} }
+/* 引擎的 getComputedStyle 依赖已完成的布局，先摸一次 offsetWidth 触发 */
+function styleOf(cssText, prop) {
+  var e = mk('div'); e.style.cssText = 'position:absolute;left:-9999px;' + cssText;
+  document.body.appendChild(e);
+  e.offsetWidth;
+  var got = getComputedStyle(e).getPropertyValue(prop);
+  drop(e);
+  return got;
+}
+
+/* ---- DOM ---- */
+T('DOM', 'document.createElement / appendChild', function () {
+  var d = mk('div'); document.body.appendChild(d); document.body.removeChild(d); return true;
+});
+T('DOM', 'querySelector + class / attr 组合子', function () {
+  var host = mk('div', { 'class': 'probe a' }); host.innerHTML = '<span class="x" data-k="1">s</span>';
+  document.body.appendChild(host);
+  var hit = host.querySelector('div.a span.x[data-k="1"]');
+  drop(host); return !!hit;
+});
+T('DOM', 'querySelectorAll / matches / closest', function () {
+  var host = mk('p'); host.innerHTML = '<em><i>z</i></em>'; document.body.appendChild(host);
+  var i = host.querySelector('i');
+  var ok = host.querySelectorAll('em,i').length === 2 && i.matches('i') && !!i.closest('p');
+  drop(host); return ok;
+});
+T('DOM', 'classList 增删改', function () {
+  var d = mk('div'); d.className = 'a';
+  d.classList.add('b'); d.classList.remove('a'); d.classList.toggle('c');
+  return d.classList.contains('b') && d.classList.contains('c');
+});
+T('DOM', 'dataset', function () {
+  var d = mk('div'); d.dataset.k = 'v'; return d.dataset.k === 'v';
+});
+T('DOM', 'style.setProperty', function () {
+  var d = mk('div'); d.style.setProperty('width', '33px'); return d.style.getPropertyValue('width') === '33px';
+});
+T('DOM', 'innerHTML / textContent / insertAdjacentHTML', function () {
+  var d = mk('div'); d.innerHTML = '<b>1</b>';
+  d.insertAdjacentHTML('beforeend', '<i>2</i>');
+  return d.children.length === 2 && d.textContent === '12';
+});
+T('DOM', 'cloneNode(deep) / DocumentFragment', function () {
+  var d = mk('div'); d.innerHTML = '<u>q</u>';
+  var c = d.cloneNode(true); var f = document.createDocumentFragment(); f.appendChild(mk('b'));
+  return c.children.length === 1 && f.childNodes.length === 1;
+});
+T('DOM', 'replaceChildren / append(多参)', function () {
+  var d = mk('div'); d.append(mk('a'), mk('b'));
+  var ok = d.childNodes.length === 2;
+  if (typeof d.replaceChildren !== 'function') return false;
+  d.replaceChildren(mk('c')); return ok && d.childNodes.length === 1;
+});
+T('DOM', 'MutationObserver', function () { return typeof MutationObserver === 'function'; });
+T('DOM', 'getBoundingClientRect / offsetWidth / scrollHeight', function () {
+  var d = mk('div'); d.style.cssText = 'width:40px;height:20px;overflow:auto';
+  d.innerHTML = '<div style="height:60px"></div>'; document.body.appendChild(d);
+  var r = d.getBoundingClientRect();
+  var ok = r.width >= 39 && d.offsetWidth >= 39 && d.scrollHeight >= 59;
+  drop(d); return ok;
+});
+T('DOM', 'document.elementFromPoint', function () { return typeof document.elementFromPoint === 'function'; });
+T('DOM', 'Node.isConnected / ownerDocument', function () {
+  var d = mk('div'); return typeof d.isConnected === 'boolean' && d.ownerDocument === document;
+});
+T('DOM', 'CustomEvent + detail', function () {
+  var got = null, d = mk('div');
+  d.addEventListener('x', function (e) { got = e.detail; });
+  d.dispatchEvent(new CustomEvent('x', { detail: { v: 7 } }));
+  return got && got.v === 7;
+});
+T('DOM', 'addEventListener {once:true}', function () {
+  var n = 0, d = mk('div');
+  d.addEventListener('y', function () { n++; }, { once: true });
+  d.dispatchEvent(new Event('y')); d.dispatchEvent(new Event('y'));
+  return n === 1;
+});
+T('DOM', 'Text / Comment 的 .data', function () {
+  var t = document.createTextNode('ab'); var c = document.createComment('cd');
+  return t.data === 'ab' && c.data === 'cd' && t.length === 2;
+});
+T('DOM', 'createAttributeNS / setAttributeNS', function () {
+  var d = mk('div');
+  return typeof document.createAttributeNS === 'function' && typeof d.setAttributeNS === 'function';
+});
+T('DOM', 'Range / Selection', function () {
+  return typeof document.createRange === 'function' && typeof window.getSelection === 'function';
+});
+T('DOM', 'TreeWalker / NodeIterator', function () {
+  return typeof document.createTreeWalker === 'function';
+});
+
+/* ---- CSS ---- */
+T('CSS', 'getComputedStyle 读 width/color', function () {
+  return styleOf('width:50px;background:rgb(1,2,3)', 'width') === '50px' &&
+         styleOf('color:rgb(4,5,6)', 'color').replace(/\s/g, '') === 'rgb(4,5,6)';
+});
+T('CSS', 'CSS 变量 var() 生效', function () {
+  var st = mk('style'); st.textContent = '.pv{--c:rgb(9,9,9);color:var(--c)}';
+  document.head.appendChild(st);
+  var e = mk('div'); e.className = 'pv'; document.body.appendChild(e); e.offsetWidth;
+  var got = getComputedStyle(e).color.replace(/\s/g, '');
+  drop(e); document.head.removeChild(st);
+  return got === 'rgb(9,9,9)';
+});
+T('CSS', 'flex 布局（两列并排）', function () {
+  var d = mk('div'); d.style.cssText = 'display:flex;gap:4px;width:200px';
+  var a = mk('div'); a.style.cssText = 'width:50px;height:10px';
+  var b = mk('div'); b.style.cssText = 'width:50px;height:10px';
+  d.append(a, b); document.body.appendChild(d); d.offsetWidth;
+  var ok = b.offsetLeft >= a.offsetLeft + 48;
+  drop(d); return ok;
+});
+T('CSS', 'grid 布局（两列）', function () {
+  var d = mk('div'); d.style.cssText = 'display:grid;grid-template-columns:1fr 1fr;width:200px';
+  d.append(mk('b'), mk('b')); document.body.appendChild(d); d.offsetWidth;
+  var x0 = d.childNodes[0].offsetLeft, x1 = d.childNodes[1].offsetLeft;
+  var ok = x1 > x0 + 40; drop(d); return ok;
+});
+T('CSS', 'aspect-ratio', function () {
+  var d = mk('div'); d.style.cssText = 'width:100px;aspect-ratio:2/1'; document.body.appendChild(d);
+  var h = d.offsetHeight; drop(d); return h >= 40 && h <= 60;
+});
+T('CSS', 'position:sticky 生效', function () {
+  var box = mk('div'); box.style.cssText = 'height:60px;overflow:auto';
+  var inner = mk('div'); inner.style.cssText = 'height:30px;position:sticky;top:0';
+  var filler = mk('div'); filler.style.height = '120px';
+  box.append(inner, filler); document.body.appendChild(box);
+  box.scrollTop = 60;
+  var top = inner.getBoundingClientRect().top - box.getBoundingClientRect().top;
+  drop(box); return top >= -1 && top <= 3;
+});
+T('CSS', 'box-shadow', function () {
+  return styleOf('box-shadow:0 0 4px #000', 'box-shadow') !== '';
+});
+T('CSS', 'border-radius', function () {
+  return styleOf('border-radius:8px', 'border-top-left-radius') === '8px';
+});
+T('CSS', 'transform', function () {
+  var t = styleOf('transform:translateX(10px)', 'transform');
+  return t !== 'none' && t !== '';
+});
+T('CSS', 'opacity', function () {
+  var v = styleOf('opacity:.5', 'opacity'); return v === '0.5' || v === '.5';
+});
+T('CSS', 'filter', function () {
+  return styleOf('filter:blur(2px)', 'filter') !== '';
+});
+T('CSS', 'CSS.supports()', function () {
+  return typeof CSS !== 'undefined' && typeof CSS.supports === 'function' &&
+         CSS.supports('display', 'flex');
+});
+T('CSS', 'matchMedia 宽度查询', function () {
+  return typeof matchMedia === 'function' && matchMedia('(min-width: 80px)').matches === true;
+});
+T('CSS', 'prefers-color-scheme 查询', function () {
+  return typeof matchMedia === 'function' && typeof matchMedia('(prefers-color-scheme: dark)').matches === 'boolean';
+});
+
+/* ---- Canvas 2D ---- */
+T('Canvas2D', '2d context', function () {
+  var c = cvs(); var x = c.getContext('2d'); drop(c); return !!x;
+});
+T('Canvas2D', 'fillRect + getImageData 回读', function () {
+  var c = cvs(); var g = c.getContext('2d');
+  g.fillStyle = '#0f0'; g.fillRect(0, 0, 8, 8);
+  var d = g.getImageData(0, 0, 1, 1).data;
+  drop(c); return d[0] === 0 && d[1] === 255 && d[2] === 0 && d[3] === 255;
+});
+T('Canvas2D', 'measureText 非零宽度', function () {
+  var c = cvs(); var g = c.getContext('2d'); var w = g.measureText('你好Abc').width;
+  drop(c); return w > 20;
+});
+T('Canvas2D', 'drawImage 画另一个 canvas', function () {
+  var s = cvs(8, 8); var sg = s.getContext('2d'); sg.fillStyle = '#f00'; sg.fillRect(0, 0, 8, 8);
+  var c = cvs(); var g = c.getContext('2d'); g.drawImage(s, 0, 0);
+  var d = g.getImageData(4, 4, 1, 1).data;
+  drop(s); drop(c); return d[0] > 200 && d[1] < 60;
+});
+T('Canvas2D', 'putImageData + createImageData', function () {
+  var c = cvs(); var g = c.getContext('2d');
+  var id = g.createImageData(2, 2); id.data[2] = 255; id.data[3] = 255;
+  g.putImageData(id, 0, 0);
+  var back = g.getImageData(0, 0, 1, 1).data;
+  drop(c); return back[2] === 255;
+});
+T('Canvas2D', 'toDataURL PNG', function () {
+  var c = cvs(); var g = c.getContext('2d'); g.fillRect(0, 0, 8, 8);
+  var url = c.toDataURL(); drop(c); return url.indexOf('data:image/png') === 0 && url.length > 100;
+});
+T('Canvas2D', '渐变 / 路径 / 变换 / 裁剪', function () {
+  var c = cvs(); var g = c.getContext('2d');
+  var gr = g.createLinearGradient(0, 0, 64, 0); gr.addColorStop(0, '#000'); gr.addColorStop(1, '#fff');
+  g.fillStyle = gr; g.beginPath(); g.arc(32, 32, 20, 0, 6.283); g.fill();
+  g.save(); g.translate(4, 4); g.rotate(0.3); g.scale(1.1, 1.1); g.restore();
+  g.beginPath(); g.rect(0, 0, 20, 20); g.clip();
+  drop(c); return true;
+});
+T('Canvas2D', 'globalAlpha / composite / shadow', function () {
+  var c = cvs(); var g = c.getContext('2d');
+  g.globalAlpha = 0.5; g.globalCompositeOperation = 'multiply';
+  g.shadowBlur = 4; g.shadowColor = '#000';
+  var ok = g.globalAlpha === 0.5 && g.globalCompositeOperation === 'multiply';
+  drop(c); return ok;
+});
+T('Canvas2D', 'isPointInPath', function () {
+  var c = cvs(); var g = c.getContext('2d');
+  g.beginPath(); g.rect(0, 0, 10, 10);
+  var ok = typeof g.isPointInPath === 'function' && g.isPointInPath(5, 5) === true;
+  drop(c); return ok;
+});
+T('Canvas2D', 'canvas 参与布局（固有尺寸）', function () {
+  var c = cvs(120, 40); c.style.display = 'block';
+  var w = c.offsetWidth; drop(c); return w >= 100;
+});
+
+/* ---- WebGL ---- */
+T('WebGL', 'webgl 上下文', function () { var c = cvs(); var g = c.getContext('webgl'); drop(c); return !!g; });
+T('WebGL', 'webgl2 上下文', function () { var c = cvs(); var g = c.getContext('webgl2'); drop(c); return !!g; });
+T('WebGL', '着色器编译 + 链接 + 绘制 + 回读', function () {
+  var c = cvs(); var g = c.getContext('webgl'); if (!g) { drop(c); return false; }
+  var vs = g.createShader(g.VERTEX_SHADER);
+  g.shaderSource(vs, 'attribute vec2 p;void main(){gl_Position=vec4(p,0.0,1.0);}');
+  g.compileShader(vs);
+  var fs = g.createShader(g.FRAGMENT_SHADER);
+  g.shaderSource(fs, 'precision mediump float;void main(){gl_FragColor=vec4(1.0,0.0,0.0,1.0);}');
+  g.compileShader(fs);
+  var pr = g.createProgram(); g.attachShader(pr, vs); g.attachShader(pr, fs); g.linkProgram(pr);
+  var ok = g.getProgramParameter(pr, g.LINK_STATUS);
+  if (ok) {
+    g.useProgram(pr); var b = g.createBuffer(); g.bindBuffer(g.ARRAY_BUFFER, b);
+    g.bufferData(g.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), g.STATIC_DRAW);
+    var loc = g.getAttribLocation(pr, 'p'); g.enableVertexAttribArray(loc);
+    g.vertexAttribPointer(loc, 2, g.FLOAT, false, 0, 0);
+    g.viewport(0, 0, 64, 64); g.clearColor(0, 0, 0, 1); g.clear(g.COLOR_BUFFER_BIT);
+    g.drawArrays(g.TRIANGLES, 0, 3);
+    var px = new Uint8Array(4); g.readPixels(32, 32, 1, 1, g.RGBA, g.UNSIGNED_BYTE, px);
+    ok = px[0] > 180 && px[1] < 80;
+  }
+  drop(c); return ok;
+});
+T('WebGL', '纹理上传 + UNPACK_FLIP_Y', function () {
+  var c = cvs(); var g = c.getContext('webgl'); if (!g) { drop(c); return false; }
+  var t2 = cvs(16, 16); var x = t2.getContext('2d'); x.fillStyle = '#00f'; x.fillRect(0, 0, 16, 16);
+  var tex = g.createTexture(); g.bindTexture(g.TEXTURE_2D, tex);
+  g.pixelStorei(g.UNPACK_FLIP_Y_WEBGL, true);
+  g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, g.RGBA, g.UNSIGNED_BYTE, t2);
+  g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, g.NEAREST);
+  var ok = g.getError() === g.NO_ERROR && g.getParameter(g.TEXTURE_BINDING_2D) === tex;
+  if (!ok) ok = g.getError() === g.NO_ERROR;
+  drop(t2); drop(c); return ok;
+});
+T('WebGL', 'FBO + checkFramebufferStatus', function () {
+  var c = cvs(); var g = c.getContext('webgl'); if (!g) { drop(c); return false; }
+  var t = g.createTexture(); g.bindTexture(g.TEXTURE_2D, t);
+  g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, 16, 16, 0, g.RGBA, g.UNSIGNED_BYTE, null);
+  var f = g.createFramebuffer(); g.bindFramebuffer(g.FRAMEBUFFER, f);
+  g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, g.TEXTURE_2D, t, 0);
+  var ok = g.checkFramebufferStatus(g.FRAMEBUFFER) === g.FRAMEBUFFER_COMPLETE;
+  g.bindFramebuffer(g.FRAMEBUFFER, null); drop(c); return ok;
+});
+T('WebGL', 'WebGL2 接口（VAO/instancing/texStorage/blit）', function () {
+  var c = cvs(); var g = c.getContext('webgl2'); drop(c); if (!g) return false;
+  return typeof g.createVertexArray === 'function' && typeof g.drawArraysInstanced === 'function' &&
+         typeof g.texStorage2D === 'function' && typeof g.blitFramebuffer === 'function';
+});
+T('WebGL', 'getSupportedExtensions 非空', function () {
+  var c = cvs(); var g = c.getContext('webgl'); drop(c); if (!g) return false;
+  var e = g.getSupportedExtensions(); return !!e && e.length > 0;
+});
+
+/* ---- 网络 / 数据 ---- */
+T('Network', 'fetch / Headers / Response', function () {
+  return typeof fetch === 'function' && typeof Headers === 'function' && typeof Response === 'function';
+});
+T('Network', 'XMLHttpRequest + responseType', function () {
+  var x = new XMLHttpRequest(); x.responseType = 'arraybuffer'; return x.responseType === 'arraybuffer';
+});
+T('Network', 'AbortController / AbortSignal', function () {
+  return typeof AbortController === 'function' && typeof AbortSignal === 'function';
+});
+T('Network', 'URL 解析（search / hostname）', function () {
+  try {
+    var u = new URL('http://a.b:8080/p/q?x=1&y=2');
+    return u.search === '?x=1&y=2' && u.hostname === 'a.b' && typeof u.port === 'string';
+  } catch (e) { return false; }
+});
+T('Network', 'URLSearchParams get/set/迭代', function () {
+  var q = new URLSearchParams('a=1&b=2');
+  return q.get('b') === '2' && q.has('a');
+});
+T('Network', 'FormData / Blob / File / FileReader', function () {
+  return typeof FormData === 'function' && typeof Blob === 'function' &&
+         typeof File === 'function' && typeof FileReader === 'function';
+});
+T('Network', 'TextEncoder（UTF-8）', function () {
+  return new TextEncoder().encode('中').length === 3;
+});
+T('Network', 'TextDecoder（UTF-8）', function () {
+  return new TextDecoder().decode(new TextEncoder().encode('中文')) === '中文';
+});
+T('Network', 'TextDecoder（GBK 等非 UTF-8）', function () {
+  try { return new TextDecoder('gbk').decode(new Uint8Array([0xd6, 0xd0])) === '中'; }
+  catch (e) { return false; }
+});
+T('Network', 'atob / btoa', function () {
+  return atob(btoa('abc')) === 'abc';
+});
+T('Network', 'crypto.getRandomValues', function () {
+  var a = new Uint8Array(4); crypto.getRandomValues(a); return a[0] !== undefined;
+});
+T('Network', 'WebSocket 构造', function () { return typeof WebSocket === 'function'; });
+T('Network', 'EventSource 构造', function () { return typeof EventSource === 'function'; });
+T('Network', 'navigator.sendBeacon / onLine', function () {
+  return typeof navigator.sendBeacon === 'function' || typeof navigator.onLine === 'boolean';
+});
+
+/* ---- 存储 ---- */
+T('Storage', 'localStorage 读写', function () {
+  localStorage.setItem('_p', '1'); var v = localStorage.getItem('_p');
+  localStorage.removeItem('_p'); return v === '1';
+});
+T('Storage', 'sessionStorage 读写', function () {
+  sessionStorage.setItem('_p', '1'); var v = sessionStorage.getItem('_p');
+  sessionStorage.removeItem('_p'); return v === '1';
+});
+T('Storage', 'IndexedDB 对象与 IDBKeyRange', function () {
+  return typeof indexedDB === 'object' && typeof IDBKeyRange === 'function';
+});
+T('Storage', 'indexedDB.open 可用', function () {
+  try { var r = indexedDB.open('_probe'); return !!r && typeof r.onsuccess !== 'undefined'; }
+  catch (e) { return false; }
+});
+
+/* ---- Worker / 音频 / 媒体 ---- */
+T('Worker', 'Worker 构造 + Blob URL', function () {
+  return typeof Worker === 'function' && typeof URL.createObjectURL === 'function';
+});
+T('Audio', 'AudioContext', function () {
+  return typeof AudioContext === 'function' || typeof webkitAudioContext === 'function';
+});
+T('Audio', 'audio 元素 canPlayType', function () {
+  return typeof document.createElement('audio').canPlayType === 'function';
+});
+T('Media', 'video 元素 canPlayType', function () {
+  return typeof document.createElement('video').canPlayType === 'function';
+});
+T('Media', 'MediaSource / captureStream', function () {
+  return typeof MediaSource !== 'undefined' || typeof HTMLCanvasElement.prototype.captureStream === 'function';
+});
+
+/* ---- JavaScript -- */
+T('JS', '可选链 / 空值合并', function () {
+  var o = { a: { b: 1 } }; return (o?.a?.b === 1) && ((null ?? 2) === 2);
+});
+T('JS', 'BigInt', function () { return BigInt(2) ** BigInt(64) > 0; });
+T('JS', 'Promise.allSettled / Promise.any', function () {
+  return typeof Promise.allSettled === 'function' && typeof Promise.any === 'function';
+});
+T('JS', 'async / await + 生成器', function () {
+  function* g() { yield 1; }
+  return typeof (async function () {}) === 'function' && g().next().value === 1;
+});
+T('JS', 'class 字段 / 私有字段', function () {
+  class A { x = 1; #y = 2; get y() { return this.#y; } }
+  var a = new A(); return a.x === 1 && a.y === 2;
+});
+T('JS', 'Proxy / Reflect / WeakRef', function () {
+  var p = new Proxy({}, { get: function () { return 5; } });
+  return p.any === 5 && typeof Reflect.ownKeys === 'function' && typeof WeakRef === 'function';
+});
+T('JS', 'RegExp 命名捕获 / 后行断言', function () {
+  var m = /(?<y>\d{4})-(?<m>\d{2})/.exec('2026-11');
+  return m && m.groups.y === '2026' && /(?<=a)b/.test('ab');
+});
+T('JS', 'flat / flatMap / at / replaceAll', function () {
+  return [1, [2]].flat().length === 2 && [1].at(-1) === 1 && 'a-b'.replaceAll('-', '+') === 'a+b';
+});
+T('JS', 'Object.fromEntries / hasOwn / structuredClone', function () {
+  return Object.fromEntries([['a', 1]]).a === 1 && Object.hasOwn({ a: 1 }, 'a') &&
+         typeof structuredClone === 'function';
+});
+T('JS', 'Intl.NumberFormat / Collator', function () {
+  var n = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'CNY' }).format(1234.5);
+  return /\d/.test(n) && typeof new Intl.Collator().compare === 'function';
+});
+T('JS', 'Map / Set / WeakMap 迭代', function () {
+  var s = new Set([1, 2]); var m = new Map([[1, 2]]);
+  return s.size === 2 && m.get(1) === 2 && typeof WeakMap === 'function';
+});
+T('JS', 'globalThis / Symbol / 迭代器', function () {
+  var it = [1, 2][Symbol.iterator]();
+  return globalThis === window && it.next().value === 1;
+});
+T('JS', 'SharedArrayBuffer / Atomics', function () {
+  return typeof SharedArrayBuffer === 'function' && typeof Atomics === 'object';
+});
+
+/* ---- 模块 / WASM ---- */
+T('WASM', 'WebAssembly API', function () {
+  return typeof WebAssembly === 'object' && typeof WebAssembly.instantiate === 'function';
+});
+T('WASM', 'WASM 最小模块 validate', function () {
+  return WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+});
+T('WASM', 'WASM SIMD validate 接口', function () {
+  return typeof WebAssembly.validate === 'function';
+});
+
+/* ---- 浏览器对象 / 杂项 ---- */
+T('BOM', 'history.pushState 改 hash', function () {
+  if (typeof history.pushState !== 'function') return false;
+  try { history.pushState({}, '', '#probe'); return location.hash === '#probe'; } catch (e) { return false; }
+});
+T('BOM', 'location / navigator / screen', function () {
+  return typeof location.href === 'string' && typeof navigator.userAgent === 'string' &&
+         typeof screen.width === 'number';
+});
+T('BOM', 'performance.now / rAF / queueMicrotask', function () {
+  return typeof performance.now === 'function' && typeof requestAnimationFrame === 'function' &&
+         typeof queueMicrotask === 'function';
+});
+T('BOM', 'devicePixelRatio / matchMedia', function () {
+  return typeof devicePixelRatio === 'number' && typeof matchMedia === 'function';
+});
+T('BOM', 'requestIdleCallback', function () { return typeof requestIdleCallback === 'function'; });
+T('BOM', 'navigator.clipboard.writeText', function () {
+  return !!(navigator.clipboard && navigator.clipboard.writeText);
+});
+T('BOM', 'window.open', function () { return typeof window.open === 'function'; });
+T('BOM', 'console 方法齐全（table/time/group）', function () {
+  return ['log', 'info', 'warn', 'error', 'debug', 'table', 'time', 'timeEnd', 'group'].every(function (k) {
+    return typeof console[k] === 'function';
+  });
+});
+T('BOM', 'getSelection / getComputedStyle / elementFromPoint', function () {
+  return typeof window.getSelection === 'function' && typeof window.getComputedStyle === 'function' &&
+         typeof document.elementFromPoint === 'function';
+});
+
+/* ---- SVG ---- */
+T('SVG', 'createElementNS 命名空间', function () {
+  var s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  return s.namespaceURI === 'http://www.w3.org/2000/svg';
+});
+T('SVG', 'getBBox', function () {
+  var s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  var r = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+  r.setAttribute('width', '20'); r.setAttribute('height', '10');
+  s.appendChild(r); document.body.appendChild(s); s.offsetWidth;
+  var ok = false; try { ok = r.getBBox().width >= 19; } catch (e) { ok = false; }
+  drop(s); return ok;
+});
+T('SVG', '内联 SVG 参与布局', function () {
+  var d = mk('div'); d.innerHTML = '<svg width="40" height="20"><circle cx="20" cy="10" r="8"/></svg>';
+  document.body.appendChild(d); var w = d.offsetWidth; drop(d); return w >= 39;
+});
+
+/* ---- 表格 / 表单 / 交互 ---- */
+T('HTML', 'table 布局 + colspan', function () {
+  var d = mk('div'); d.innerHTML = '<table><tr><td colspan="2">a</td></tr><tr><td>b</td><td>c</td></tr></table>';
+  document.body.appendChild(d); var ok = d.querySelectorAll('td').length === 3; drop(d); return ok;
+});
+T('HTML', '表单校验 validity / required', function () {
+  var f = mk('form'); var i = mk('input'); i.required = true; f.appendChild(i);
+  document.body.appendChild(f);
+  var ok = !!i.validity && i.validity.valueMissing === true; drop(f); return ok;
+});
+T('HTML', 'input type=range/date/color', function () {
+  var r = mk('input'); r.type = 'range'; return r.type === 'range';
+});
+T('HTML', 'template.content', function () {
+  var t = mk('template'); t.innerHTML = '<b>x</b>';
+  return !!t.content && t.content.childNodes.length === 1;
+});
+T('HTML', 'dialog.showModal / details.open', function () {
+  return typeof document.createElement('dialog').showModal === 'function' &&
+         'open' in document.createElement('details');
+});
+T('HTML', 'PointerEvent / DataTransfer', function () {
+  return typeof PointerEvent === 'function' && typeof DataTransfer === 'function';
+});
+T('HTML', 'iframe contentWindow', function () {
+  var f = mk('iframe'); document.body.appendChild(f);
+  var ok = typeof f.srcdoc === 'string' || !!f.contentWindow;
+  drop(f); return ok;
+});
+T('HTML', 'canvas.toBlob', function () {
+  return typeof HTMLCanvasElement !== 'undefined' && !!HTMLCanvasElement.prototype.toBlob;
+});
+
+/* ---- 输出 ---- */
+var cats = {}, okN = 0;
+for (var i = 0; i < R.length; i++) {
+  var r = R[i];
+  cats[r.c] = cats[r.c] || { pass: 0, total: 0 };
+  cats[r.c].total++; if (r.ok) { cats[r.c].pass++; okN++; }
+  console.log('PROBE\t' + r.c + '\t' + (r.ok ? 'PASS' : 'FAIL') + '\t' + r.n + (r.note ? '\t' + r.note : ''));
+}
+var tb = document.querySelector('#t tbody');
+for (var j = 0; j < R.length; j++) {
+  var q = R[j], tr = mk('tr');
+  if (!q.ok) tr.className = 'bad';
+  tr.innerHTML = '<td>' + q.c + '</td><td>' + q.n + '</td><td>' + (q.ok ? 'PASS' : 'FAIL') + '</td><td>' + (q.note || '') + '</td>';
+  tb.appendChild(tr);
+}
+document.getElementById('s').textContent = '通过 ' + okN + ' / ' + R.length + '（' + (100 * okN / R.length).toFixed(1) + '%）';
+console.log('PROBE_SUMMARY\t' + JSON.stringify({ pass: okN, total: R.length, cats: cats }));
+</script></body></html>

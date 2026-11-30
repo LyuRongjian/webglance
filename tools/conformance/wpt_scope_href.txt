@@ -1,0 +1,8 @@
+html/dom/reflection-text.html
+html/dom/reflection-misc.html
+html/dom/reflection-metadata.html
+html/dom/Document-characterSet-normalization-1.html
+html/dom/Document-characterSet-normalization-2.html
+html/dom/Document-URL.html
+html/dom/Document-createElement-namespace.html
+html/dom/DocumentFragment-getElementById.html

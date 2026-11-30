@@ -1496,7 +1496,7 @@ void render_blit_rgba(render_ctx_t *ctx, const unsigned char *rgba, int iw, int 
     recti in   = rect_intersect(clip, want);
     {
         static int _dbg = 0;
-        if(getenv("ZCAT_DEBUG_BLIT") && _dbg < 4)
+        if(getenv("WEBGLANCE_DEBUG_BLIT") && _dbg < 4)
         {
             ++_dbg;
             const unsigned char *m = rgba + ((size_t) (ih / 2) * iw + iw / 2) * 4;
@@ -1509,6 +1509,76 @@ void render_blit_rgba(render_ctx_t *ctx, const unsigned char *rgba, int iw, int 
     if(in.x1 <= in.x0 || in.y1 <= in.y0) return;
 
     const int stride = iw * 4;
+
+    /* 整数倍放大（内部按 PIXEL_BUDGET 渲染后再贴回 720p 是最常见的形态）：
+     * 双线性每像素要 4 次取点 + 12 次浮点乘加；2x/3x 用块复制在视觉上几乎等价
+     * （源本来就是低分辨率渲染），成本能降到三分之一左右。 */
+    if(opacity >= 0.999f && in.x0 == x && in.y0 == y && in.x1 == x + w && in.y1 == y + h &&
+       w % iw == 0 && h % ih == 0 && (w / iw) == (h / ih))
+    {
+        const int k = w / iw;
+        if(k >= 2 && k <= 4)
+        {
+            for(int sy = 0; sy < ih; ++sy)
+            {
+                const unsigned char *src = rgba + (size_t) sy * stride;
+                for(int ky = 0; ky < k; ++ky)
+                {
+                    int py = y + sy * k + ky;
+                    for(int sx = 0; sx < iw; ++sx)
+                    {
+                        uint32_t color = MKE_RGBA(src[sx * 4 + 0], src[sx * 4 + 1],
+                                                  src[sx * 4 + 2],
+                                                  (uint32_t) (src[sx * 4 + 3] * opacity + 0.5f));
+                        int px0 = x + sx * k;
+                        for(int kx = 0; kx < k; ++kx) blend_px(ctx, px0 + kx, py, color, 1.0f);
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    /* 非整数倍但整块可见的常见情形（1276x690 的窗口里放 640x360 的 drawingBuffer）：
+     * 用最近邻查表代替双线性。每像素从 4 次取点 + 12 次浮点乘加降到 1 次取点。 */
+    static int blit_nearest = -1;
+    if(blit_nearest < 0)
+    {
+        const char *env = getenv("WEBGLANCE_BLIT_NEAREST");
+        blit_nearest = (env && env[0] == '1') ? 1 : 0;
+    }
+    if(blit_nearest && opacity >= 0.999f && in.x0 == x && in.y0 == y &&
+       in.x1 == x + w && in.y1 == y + h)
+    {
+        static int *nxs = NULL;
+        static int  nxcap = 0;
+        if(w > nxcap)
+        {
+            nxs = (int *) realloc(nxs, (size_t) w * sizeof(int));
+            nxcap = w;
+        }
+        for(int i = 0; i < w; ++i)
+        {
+            int sx = (int) ((((float) (x + i) + 0.5f) / (float) w) * (float) iw);
+            if(sx < 0) sx = 0;
+            if(sx > iw - 1) sx = iw - 1;
+            nxs[i] = sx;
+        }
+        for(int py = y; py < y + h; ++py)
+        {
+            int sy = (int) ((((float) (py - y) + 0.5f) / (float) h) * (float) ih);
+            if(sy < 0) sy = 0;
+            if(sy > ih - 1) sy = ih - 1;
+            const unsigned char *row = rgba + (size_t) sy * stride;
+            for(int i = 0; i < w; ++i)
+            {
+                const unsigned char *s = row + (size_t) nxs[i] * 4;
+                uint32_t color = MKE_RGBA(s[0], s[1], s[2], (uint32_t) (s[3] * opacity + 0.5f));
+                blend_px(ctx, x + i, py, color, 1.0f);
+            }
+        }
+        return;
+    }
 
     /* 横向采样点（源列、次列、混合系数）只跟 x 映射有关，跟 py 无关：
      * 一次算好整行复用。原来的写法每像素都要算一遍 u → sx → clamp → fx，

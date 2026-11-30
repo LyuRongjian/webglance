@@ -281,7 +281,7 @@ set(WEBGLANCE_ENGINE_SOURCES
     src/native_win.c
     src/canvas_host.cpp
     src/webgl_host.cpp
-    src/zcat/zcat.cpp
+    src/swpaint/swpaint.cpp
     src/glsl_eval.cpp
     src/image_win.c
     src/svg_host.cpp
@@ -302,40 +302,6 @@ set(WEBGLANCE_ENGINE_SOURCES
 )
 
 add_library(webglance_engine OBJECT ${WEBGLANCE_ENGINE_SOURCES})
-
-# ZCat 为底的独立 GLES 2.0/3.x 软件实现。它与 PortableGL 都导出标准 gl*
-# 符号，因此不能和 webglance_engine 链接进同一个可执行文件；这里只作为
-# 独立静态库编译、验收，后续替换 PortableGL 时再切换。
-add_library(zcat_gles STATIC
-    src/zcat/gles_zcat.cpp
-    src/zcat/zcat.cpp
-    src/glsl_eval.cpp
-)
-target_include_directories(zcat_gles PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/zcat
-    ${CMAKE_CURRENT_SOURCE_DIR}/deps/SDL3/src/video/khronos
-)
-target_compile_definitions(zcat_gles PRIVATE KHRONOS_STATIC=1)
-
-add_executable(zcat_gles_smoke tests/zcat_gles_smoke.cpp)
-target_link_libraries(zcat_gles_smoke PRIVATE zcat_gles)
-target_include_directories(zcat_gles_smoke PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/zcat
-    ${CMAKE_CURRENT_SOURCE_DIR}/deps/SDL3/src/video/khronos
-)
-target_compile_definitions(zcat_gles_smoke PRIVATE KHRONOS_STATIC=1)
-
-# GLES 3.2 语义探针：逐项验证 ES3 入口的语义（UBO/查询/fence/映射/绘制形态…）
-add_executable(zcat_gles32_probe tests/zcat_gles32_probe.cpp)
-target_link_libraries(zcat_gles32_probe PRIVATE zcat_gles)
-target_include_directories(zcat_gles32_probe PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/zcat
-    ${CMAKE_CURRENT_SOURCE_DIR}/deps/SDL3/src/video/khronos
-)
-target_compile_definitions(zcat_gles32_probe PRIVATE KHRONOS_STATIC=1)
 
 # deps/canvas_ity：阶段14 的单头文件 Canvas2D（ISC 许可，逐字节原样引入，规矩 R1）
 target_include_directories(webglance_engine PRIVATE
@@ -379,17 +345,77 @@ target_include_directories(webglance PRIVATE
 )
 
 # 阶段43：宿主 DLL。对外只有 include/webglance.h 里的 C ABI；内部仍是同一套 page_t。
-# 阶段75：ZCat 后端的可执行文件。与 webglance 同构，只把 PortableGL 宿主
-# （src/webgl_host.cpp）换成 ZCat 宿主（src/webgl_host_zcat.cpp + src/zcat/gles_zcat.cpp）。
-set(WEBGLANCE_ENGINE_SOURCES_ZCAT ${WEBGLANCE_ENGINE_SOURCES})
-list(REMOVE_ITEM WEBGLANCE_ENGINE_SOURCES_ZCAT src/webgl_host.cpp)
-list(APPEND WEBGLANCE_ENGINE_SOURCES_ZCAT src/webgl_host_zcat.cpp src/zcat/gles_zcat.cpp)
+# ---------------------------------------------------------------------------
+# 阶段76：Glanceasy 后端（纯 CPU 的 GLES 3.0 实现，
+# https://github.com/LyuRongjian/glanceasy）。取舍与软件画家后端相同：它导出标准
+# gl* 符号，只能进 webglance_glanceasy 这一个可执行文件。
+#
+# 它自带的 deps/sljit 不能 add_subdirectory —— 会和 webglance 已有的 sljit 目标撞名，
+# 且两份 sljitLir.c 版本不同。这里把源码列表并进本项目的 target，直接复用已有 sljit。
+set(GLANCEASY_SOURCES
+    deps/glanceasy/src/glanceasy_context.cpp
+    deps/glanceasy/src/glanceasy_raster.cpp
+    deps/glanceasy/src/glanceasy_texture.cpp
+    deps/glanceasy/src/glanceasy_texture_compressed.cpp
+    deps/glanceasy/src/glanceasy_draw.cpp
+    deps/glanceasy/src/glanceasy_fastmath.cpp
+    deps/glanceasy/src/glanceasy_simd.cpp
+    deps/glanceasy/src/glanceasy_api_common.cpp
+    deps/glanceasy/src/glanceasy_api_state.cpp
+    deps/glanceasy/src/glanceasy_api_buffer.cpp
+    deps/glanceasy/src/glanceasy_api_texture.cpp
+    deps/glanceasy/src/glanceasy_api_texture3d.cpp
+    deps/glanceasy/src/glanceasy_api_framebuffer.cpp
+    deps/glanceasy/src/glanceasy_api_program.cpp
+    deps/glanceasy/src/glanceasy_api_draw.cpp
+    deps/glanceasy/src/glanceasy_api_stubs.cpp
+    deps/glanceasy/src/glsl/glsl_types.cpp
+    deps/glanceasy/src/glsl/glsl_lexer.cpp
+    deps/glanceasy/src/glsl/glsl_parser.cpp
+    deps/glanceasy/src/glsl/glsl_program.cpp
+    deps/glanceasy/src/glsl/glsl_eval.cpp
+)
+if(NOT WEBGLANCE_GLANCEASY_NO_JIT)
+    list(APPEND GLANCEASY_SOURCES deps/glanceasy/src/glsl/glsl_jit.cpp)
+endif()
 
-add_library(webglance_zcat_engine OBJECT ${WEBGLANCE_ENGINE_SOURCES_ZCAT})
-target_include_directories(webglance_zcat_engine PRIVATE
+# 平台相关的 NEON/SSE2 路径统一走 glanceasy_simd.h 里的 GLANCEASY_HAVE_* 开关。
+# 关掉这个选项只定义 GLANCEASY_NO_SIMD=1，引擎退回纯标量实现（移植/排查数值差异用）。
+option(WEBGLANCE_GLANCEASY_SIMD "glanceasy 的 NEON/SSE2 向量化路径" ON)
+# 片元热路径（ShadeFragment -> Program::RunFragment -> ShaderJit::Run）跨三个
+# 翻译单元，不内联时每片元要多付 0.4us 左右的调用/搬运开销（Cortex-A7 实测）。
+# 只对 glanceasy 这一个静态库开 LTO，采样实现已经用 GLANCEASY_NOINLINE 钉住，
+# 避免纹理代码被塞进片元循环把 32KB L1 挤爆。
+option(WEBGLANCE_GLANCEASY_LTO "glanceasy 静态库启用 LTO（片元热路径内联）" ON)
+add_library(glanceasy STATIC ${GLANCEASY_SOURCES})
+if(WEBGLANCE_GLANCEASY_LTO)
+    set_target_properties(glanceasy PROPERTIES INTERPROCEDURAL_OPTIMIZATION TRUE)
+endif()
+if(NOT WEBGLANCE_GLANCEASY_SIMD)
+    target_compile_definitions(glanceasy PRIVATE GLANCEASY_NO_SIMD=1)
+endif()
+target_include_directories(glanceasy
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/deps/glanceasy/include
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/deps/glanceasy
+)
+target_compile_definitions(glanceasy PUBLIC KHRONOS_STATIC=1)
+if(NOT WEBGLANCE_GLANCEASY_NO_JIT)
+    target_compile_definitions(glanceasy PRIVATE GLANCEASY_ENABLE_JIT=1)
+    target_link_libraries(glanceasy PUBLIC sljit)
+endif()
+if(MINGW)
+    target_compile_options(glanceasy PRIVATE -w)
+endif()
+
+set(WEBGLANCE_ENGINE_SOURCES_GLANCEASY ${WEBGLANCE_ENGINE_SOURCES})
+list(REMOVE_ITEM WEBGLANCE_ENGINE_SOURCES_GLANCEASY src/webgl_host.cpp)
+list(APPEND WEBGLANCE_ENGINE_SOURCES_GLANCEASY src/webgl_host_glanceasy.cpp)
+
+add_library(webglance_glanceasy_engine OBJECT ${WEBGLANCE_ENGINE_SOURCES_GLANCEASY})
+target_include_directories(webglance_glanceasy_engine PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/glanceasy/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/src/jit
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/zcat
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/sljit/sljit_src
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/sljit/regex_src
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/olive.c
@@ -400,22 +426,23 @@ target_include_directories(webglance_zcat_engine PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/portablegl
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/SDL3/src/video/khronos
 )
-target_compile_definitions(webglance_zcat_engine PRIVATE KHRONOS_STATIC=1)
+target_compile_definitions(webglance_glanceasy_engine PRIVATE KHRONOS_STATIC=1)
 if(WEBGLANCE_WAMR_GC)
-    target_compile_definitions(webglance_zcat_engine PRIVATE WASM_ENABLE_GC=1)
+    target_compile_definitions(webglance_glanceasy_engine PRIVATE WASM_ENABLE_GC=1)
 endif()
+target_link_libraries(webglance_glanceasy_engine PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic libiconv sljit sljit_regex sqlite3 miniaudio)
 
-add_executable(webglance_zcat
+add_executable(webglance_glanceasy
     src/main.c
     src/ui_shell.c
     src/crash.cpp
     ${ERUDA_OBJ}
-    $<TARGET_OBJECTS:webglance_zcat_engine>
+    $<TARGET_OBJECTS:webglance_glanceasy_engine>
 )
-target_include_directories(webglance_zcat PRIVATE
+target_include_directories(webglance_glanceasy PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/glanceasy/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/zcat
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/olive.c
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/stb
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/clay
@@ -424,15 +451,18 @@ target_include_directories(webglance_zcat PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/portablegl
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/SDL3/src/video/khronos
 )
-target_link_libraries(webglance_zcat PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic libiconv sljit sljit_regex sqlite3 miniaudio)
-target_link_libraries(webglance_zcat_engine PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic libiconv sljit sljit_regex sqlite3 miniaudio)
+target_link_libraries(webglance_glanceasy PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic libiconv sljit sljit_regex sqlite3 miniaudio glanceasy)
+if(WEBGLANCE_GLANCEASY_LTO)
+    # 链接期也要 -flto，否则链接器不会调 LTO 插件，库里的内联机会全丢。
+    target_link_options(webglance_glanceasy PRIVATE -flto)
+endif()
 if(WIN32)
-    target_link_libraries(webglance_zcat PRIVATE shell32 user32 psapi winhttp windowscodecs ole32 comdlg32 ws2_32 dbghelp bcrypt)
-    target_link_options(webglance_zcat PRIVATE "-Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/webglance_zcat.map")
+    target_link_libraries(webglance_glanceasy PRIVATE shell32 user32 psapi winhttp windowscodecs ole32 comdlg32 ws2_32 dbghelp bcrypt)
+    target_link_options(webglance_glanceasy PRIVATE "-Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/webglance_glanceasy.map")
 endif()
 if(MINGW)
-    target_compile_options(webglance_zcat PRIVATE -ffunction-sections -fdata-sections)
-    target_link_options(webglance_zcat PRIVATE -static -static-libgcc -static-libstdc++ -Wl,--gc-sections)
+    target_compile_options(webglance_glanceasy PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(webglance_glanceasy PRIVATE -static -static-libgcc -static-libstdc++ -Wl,--gc-sections)
 endif()
 
 add_library(webglance_embed SHARED

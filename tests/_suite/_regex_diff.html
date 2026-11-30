@@ -1,0 +1,49 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>regex diff harness v3</title></head><body>
+<pre id="out"></pre>
+<script>
+var lines = [];
+var q = '&' + (location.hash || '').replace(/^#/, '');
+function qi(name, def) {
+  var m = new RegExp('[&]' + name + '=([0-9]+)').exec(q);
+  return m ? parseInt(m[1], 10) : def;
+}
+var startIdx = qi('a', 0), count = qi('n', 20);
+var seed = 987654321;
+function rnd(n) { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; }
+var atoms = ['a', 'b', 'c', 'A', 'ab', 'abc', 'x', 'q',
+             '[ab]', '[a-c]', '[^ab]', '[^a-c]', '\\d', '\\w', '\\s',
+             '[A-Za-z]', '[0-9_]', '[a-c0-9]'];
+var quants = ['', '', '', '*', '+', '?', '{1,2}', '{2}'];
+function genSeq(maxLen) {
+  var n = 1 + rnd(maxLen), s = '';
+  for (var i = 0; i < n; i++) s += atoms[rnd(atoms.length)] + quants[rnd(quants.length)];
+  return s;
+}
+var subjects = ['', 'a', 'b', 'ab', 'abc', 'xxa', 'xxabcxx', 'a b c', '  ', '123', 'aaa',
+                'abcabc', 'ababab', 'A B', 'x0_9y', 'q a b q', 'aa', 'aaaa', 'ab12', '  a',
+                'a  ', '9', 'a9b', 'BA', 'cab', 'bbb'];
+
+for (var t = 0; t < 260; t++) {
+  var p = genSeq(3);
+  var kind = t % 6;
+  if (kind === 0) p = '^' + p;
+  else if (kind === 1) p = p + '$';
+  else if (kind === 2) p = '^' + p + '$';
+  else if (kind === 3) p = genSeq(2) + '|' + genSeq(2);
+  var flags = (t % 4 === 0) ? 'g' : ((t % 8 === 0) ? 'i' : '');
+  if (t < startIdx || t >= startIdx + count) continue;
+  for (var si = 0; si < subjects.length; si++) {
+    var sub = subjects[si], out = '';
+    try {
+      var re = new RegExp(p, flags);
+      var m = re.exec(sub);
+      out += (m ? (m.index + ':' + m[0] + ':' + m.length) : 'null');
+      out += '|' + sub.replace(new RegExp(p, flags), '<>');
+    } catch (e) { out = 'ERR:' + (e && e.message); }
+    lines.push(JSON.stringify(p) + '\t' + JSON.stringify(sub) + '\t' + flags + '\t' + out);
+  }
+}
+lines.push('RX_END\t' + startIdx + '\t' + count);
+document.getElementById('out').textContent = lines.join('\n');
+</script></body></html>

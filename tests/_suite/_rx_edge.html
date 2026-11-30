@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<pre id="out">running</pre>
+<script>
+var cases = [
+  [/$/, "ab"], [/$/, ""], [/^$/, ""], [/^$/, "a"],
+  [/a|/, "b"], [/|a/, "b"], [/|a/, "a"],
+  [/a|$/, "b"], [/$|a/, "b"],
+  [/\s*$/, "ab  "], [/\s*$/, "ab"], [/^\s*|\s*$/, "  ab  "]
+];
+var lines = [];
+for (var i = 0; i < cases.length; i++) {
+  var re = cases[i][0], s = cases[i][1], m;
+  try { m = re.exec(s); } catch (e) { lines.push(i + "\tTHROW\t" + e.message); continue; }
+  lines.push(i + "\t" + re.source + "\t" + JSON.stringify(s) + "\t" +
+             (m ? (m.index + ":" + m[0] + ":" + m[0].length) : "null"));
+}
+document.getElementById("out").textContent = lines.join("\n");
+</script>

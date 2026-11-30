@@ -8,7 +8,7 @@
  *  - PortableGL 的 shader 是 C 函数指针，不解析 GLSL。这里按“常见 WebGL 教学页/演示页”
  *    的声明形状做一层 shim：attribute 位置、mat4 uniform、纯色/varying/纹理片段着色器。
  *    无法识别的 shader 会在 link 阶段失败并给出 info log，而不是假装成功。
- *  - `WEBGLANCE_ZCAT=1` 时改走 C 软件画家后端：帧级命令缓冲、跨 draw 全局深度排序、
+ *  - `WEBGLANCE_PAINTER=1` 时改走 C 软件画家后端：帧级命令缓冲、跨 draw 全局深度排序、
  *    平涂 + 可选描边；阶段70 增加可选的 16 位软件 z-buffer 与近平面裁剪，
  *    用来兜住相交几何和镜头贴近时的覆盖错误。它不复刻完整 GLES 语义，但保留同一套 JS/宿主 API 入口。
  *
@@ -32,11 +32,11 @@ canvas_entry *webgl_owner(webgl_ctx *gl);
 void       webgl_destroy(webgl_ctx *gl);
 void       webgl_set_webgl2(webgl_ctx *gl, int enabled);
 int        webgl_is_webgl2(const webgl_ctx *gl);
-void       webgl_set_zcat(webgl_ctx *gl, int enabled);
-int        webgl_is_zcat(const webgl_ctx *gl);
-/* 阶段69：ZCat 帧级命令缓冲。frame_empty 用于 JS 包装层判断“这一帧是否已经标脏过”，
+void       webgl_set_immediate_sw(webgl_ctx *gl, int enabled);
+int        webgl_is_immediate_sw(const webgl_ctx *gl);
+/* 阶段69：软件画家 帧级命令缓冲。frame_empty 用于 JS 包装层判断“这一帧是否已经标脏过”，
  * flush 在本帧末尾/readPixels/画布贴图前把命令一次性排序并填充。 */
-int        webgl_zcat_frame_empty(const webgl_ctx *gl);
+int        webgl_frame_empty(const webgl_ctx *gl);
 void       webgl_flush(webgl_ctx *gl);
 int        webgl_width(const webgl_ctx *gl);
 int        webgl_height(const webgl_ctx *gl);

@@ -9,21 +9,21 @@
 
 ## 怎么测（三个开关，全部 env 门控、关掉零成本）
 
-- `ZCAT_FRAME_STATS=1`：现有 `[tick-split] js=/rebuild=` 与 `[zcat-frame] dt=`。
-- `ZCAT_JS_SPLIT=1`：WebGL 方法级统计（调用次数 + 累计毫秒 + 耗时前八）。统计是累计的，
+- `WEBGLANCE_FRAME_STATS=1`：现有 `[tick-split] js=/rebuild=`。
+- `WEBGLANCE_JS_SPLIT=1`：WebGL 方法级统计（调用次数 + 累计毫秒 + 耗时前八）。统计是累计的，
   而 `js=` 是当帧的，所以报告里打印的是**两次报告之间的增量**，百分比才有意义。
-  `ZCAT_JS_SPLIT=2` 时每帧都打印 profile/slowc 明细表，平时只在第一帧打印一次。
-- `ZCAT_JS_SLOWC=1`：**跨语言边界**的计时。`deps/quickjs/quickjs.c` 把 `js_call_c_function`
+  `WEBGLANCE_JS_SPLIT=2` 时每帧都打印 profile/slowc 明细表，平时只在第一帧打印一次。
+- `WEBGLANCE_JS_SLOWC=1`：**跨语言边界**的计时。`deps/quickjs/quickjs.c` 把 `js_call_c_function`
   包了一层，记录每个 C 入口的调用次数与累计毫秒（按函数对象指针归并，名字取 `name` 属性），
   单次超过 150ms 还会打一行 `[slowc-call]`。这是定位"JS 时间里其实全是 C"的关键工具。
-- `ZCAT_JS_PROF=1`：QuickJS 栈采样。`quickjs.c` 暴露 `wg_js_prof_capture()`（遍历
+- `WEBGLANCE_JS_PROF=1`：QuickJS 栈采样。`quickjs.c` 暴露 `wg_js_prof_capture()`（遍历
   `current_stack_frame`，跳过 C 帧，取出 bytecode 对象与函数名 atom），宿主在中断回调里采样。
   中断计数器是 `JS_INTERRUPT_COUNTER_INIT=10000`，所以只适合看"哪个函数占大头"，
   不适合数指令。匿名函数没有 `func_name`，报告里显示 `?`。
 
 ## 实测（columns，720p，同一台机器）
 
-`ZCAT_JS_SLOWC=1` 的边界表（修复前）：
+`WEBGLANCE_JS_SLOWC=1` 的边界表（修复前）：
 
 ```
 [js-slowc] log      calls=368   ms=46471.0     <- console.log
@@ -50,7 +50,7 @@ len=62977 echo=8646.2ms      <- 一行 60KB 就是 8.6 秒
 | 修复前（原样 echo） | 47050ms / 66429ms |
 | 只截断到 4KB | 12505ms |
 | echo 完全关掉 | **500～542ms** |
-| 强制 echo（`ZCAT_CONSOLE_STDERR=1`） | 8523ms |
+| 强制 echo（`WEBGLANCE_CONSOLE_STDERR=1`） | 8523ms |
 
 ## 修法
 
@@ -58,7 +58,7 @@ len=62977 echo=8646.2ms      <- 一行 60KB 就是 8.6 秒
 
 1. **默认只在 stderr 是终端时 echo**（`_isatty(_fileno(stderr))`）。被重定向到文件/管道时默认
    不写，因为环形缓冲（600 行）和 `logs/webglance.log` 已经留了完整历史。
-2. `ZCAT_CONSOLE_STDERR=0/1` 强制关/开；`ZCAT_CONSOLE_QUIET=1` 只关 echo。
+2. `WEBGLANCE_CONSOLE_STDERR=0/1` 强制关/开；`WEBGLANCE_CONSOLE_QUIET=1` 只关 echo。
 3. 单条 echo **硬截断 4KB**，尾巴补 `[... N bytes truncated]`。这一条与 sink 快慢无关，
    是防止一条日志把帧卡死的下限保护（板子上 stderr 是 115200 的串口时更明显）。
 
@@ -83,6 +83,6 @@ columns_jit_off_b  frames=124 avg_dt=83.0ms
 
 ## 还没做的
 
-- `ZCAT_JS_PROF` 只能给函数名，匿名函数是 `?`；要行号得再把 `pc2line` 暴露出来。
+- `WEBGLANCE_JS_PROF` 只能给函数名，匿名函数是 `?`；要行号得再把 `pc2line` 暴露出来。
 - `[js-slowc]` 的名字来自函数对象的 `name` 属性，同名方法（比如多个类的 `src`）会分到不同槽，
   但报告里看起来一样，需要时按调用次数区分。

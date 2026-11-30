@@ -1,0 +1,11 @@
+<!doctype html><html><head><title>suite probe</title></head><body>
+<div id="r">pending</div>
+<script>
+console.log('probe:start');
+var t0 = performance.now ? performance.now() : Date.now();
+setTimeout(function () {
+  var dt = (performance.now ? performance.now() : Date.now()) - t0;
+  document.getElementById('r').textContent = 'done ' + dt.toFixed(0);
+  console.log('probe:RESULT ' + JSON.stringify({ok: 1, dt: Math.round(dt)}));
+}, 120);
+</script></body></html>

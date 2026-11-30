@@ -184,6 +184,9 @@ struct js_host
                        char *err, int err_cap);
     int  (*frame_post)(void *user, const char *frame_id, const char *json, const char *target_origin);
     int  (*parent_post)(void *user, const char *json, const char *target_origin);
+    /* 子帧写 `parent.name = value`：把 JSON 值写到父页 globalThis[name]。
+     * 用于 WPT 的 window.event / callback 暴露；没有父页返回 0。 */
+    int  (*parent_set)(void *user, const char *name, const char *json);
     int  (*self_id)(void *user, char *out, int cap);
     int  (*has_parent)(void *user);
     /* 阶段50：sandbox 没有 allow-popups 时 window.open 返回 null。
@@ -224,6 +227,8 @@ bool js_run_document_scripts(js_engine *engine);
 /* 脚本执行完、首次布局完成后派发 DOMContentLoaded / load。
  * 覆盖 window.addEventListener、document.addEventListener、body onload 和 window.onload。 */
 void js_fire_document_load_events(js_engine *engine);
+/* 动态插入的 iframe 在下一帧补派发 load（contentWindow 的代理对象要过一帧才稳定）。 */
+void js_queue_frame_load(js_engine *engine, lxb_dom_node_t *node);
 
 /* 视口尺寸变化时更新 innerWidth/innerHeight */
 void js_set_viewport(js_engine *engine, int width, int height);
@@ -311,7 +316,7 @@ size_t js_memory_bytes(js_engine *engine);
  * 而不是整进程挂死等外部杀。产品路径不调用（默认一直是 0 = 不限制）。 */
 void js_diag_arm(double budget_ms);
 
-/* Diagnostic: per-method WebGL call timing (ZCAT_JS_SPLIT). js_ms is the
+/* Diagnostic: per-method WebGL call timing (WEBGLANCE_JS_SPLIT). js_ms is the
  * js_tick total for this tick, used to show what share crossing into the host
  * takes; the top methods are listed too. Not called on the product path. */
 void webgl_api_stats_report(double js_ms);

@@ -1,5 +1,5 @@
 /* ============================================================================
- * Flat IR for GLSL expression evaluation (zcat interpreter fast path)
+ * Flat IR for GLSL expression evaluation (software raster interpreter fast path)
  *
  * The tree walker costs ~20ns per AST node: recursion, a shared_ptr dereference
  * per child, and a 64-byte Value returned for every node.  This compiles one
@@ -14,7 +14,7 @@
  * the run and signals the caller to fall back, so a bad guess can cost time
  * but cannot change a result.
  *
- * ZCAT_GLSL_IR=0 disables it; ZCAT_GLSL_IR_STATS=1 prints hit/miss counters.
+ * WEBGLANCE_GLSL_IR=0 disables it; WEBGLANCE_GLSL_IR_STATS=1 prints hit/miss counters.
  * ========================================================================= */
 
 struct IrProg;
@@ -80,7 +80,7 @@ static void ir_report_stats();
 static bool ir_on()
 {
     static const bool on = []() {
-        const char *s = std::getenv("ZCAT_GLSL_IR");
+        const char *s = std::getenv("WEBGLANCE_GLSL_IR");
         return !(s && s[0] == '0');
     }();
     return on;
@@ -773,7 +773,7 @@ static bool ir_compile_raw(const ExprPtr &e, RunCtx &c, IrProg &pr, int *out_reg
 static bool ir_cse_on()
 {
     static const bool v = []() {
-        const char *e = std::getenv("ZCAT_GLSL_CSE");
+        const char *e = std::getenv("WEBGLANCE_GLSL_CSE");
         return !(e && e[0] == '0');
     }();
     return v;
@@ -1571,7 +1571,7 @@ static bool ir_load_lvalue(const ExprPtr &lhs, IrProg &pr, RunCtx &c, const IrLo
 
 static bool ir_body_warn_on()
 {
-    static const bool v = [](){ return std::getenv("ZCAT_GLSL_IR_BODYWARN") != nullptr; }();
+    static const bool v = [](){ return std::getenv("WEBGLANCE_GLSL_IR_BODYWARN") != nullptr; }();
     return v;
 }
 
@@ -1692,7 +1692,7 @@ static bool ir_body_program(const StmtPtr &body, RunCtx &c, IrProg &pr)
     g_ir_cur_locals = &locals;
     const bool ok = ir_compile_body(body, c, pr, locals);
     g_ir_cur_locals = prev;
-    if(ok && std::getenv("ZCAT_GLSL_IR_OPS")) ir_op_histogram(pr);
+    if(ok && std::getenv("WEBGLANCE_GLSL_IR_OPS")) ir_op_histogram(pr);
     return ok;
 }
 static bool ir_run_body(const StmtPtr &body, RunCtx &c)
@@ -1783,7 +1783,7 @@ static bool ir_eval_into(const ExprPtr &e, RunCtx &c, Value *out)
 
 static void ir_report_stats()
 {
-    if(!std::getenv("ZCAT_GLSL_IR_STATS")) return;
+    if(!std::getenv("WEBGLANCE_GLSL_IR_STATS")) return;
     std::fprintf(stderr, "[glsl-ir] compiled=%lld fastpath=%lld miss=%lld bail=%lld"
                          " body=%lld body_miss=%lld\n",
                  g_ir_stat.ok, g_ir_stat.run, g_ir_stat.miss, g_ir_stat.bail,

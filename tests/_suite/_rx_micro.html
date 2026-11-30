@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<pre id="out">running</pre>
+<script>
+var S = "  " + "abc def ghi jkl mno pqr stu vwx yz  ".repeat(4) + "   ";
+var N = 4000;
+function bench(name, pat) {
+  var t0 = performance.now();
+  var total = 0;
+  for (var i = 0; i < N; i++) total += S.replace(pat, "").length;
+  var t1 = performance.now();
+  return name + "\t" + (t1 - t0).toFixed(0) + "ms\t" + total;
+}
+var lines = [];
+lines.push(bench("trim_alt", /^\s*|\s*$/g));
+lines.push(bench("lead", /^\s*/g));
+lines.push(bench("trail", /\s*$/g));
+lines.push(bench("plus_alt", /^\s+|\s+$/g));
+lines.push(bench("nongreedy", /a/g));
+document.getElementById("out").textContent = lines.join("\n");
+</script>

@@ -38,6 +38,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 
@@ -1889,7 +1890,7 @@ static bool load_frame_document(page *parent, const std::string &src, const std:
                                    local.c_str(), &body, &len, &status, &headers, err, (int) sizeof err);
     }
 
-    if(rc != 0 || !body || len <= 0 || status < 200 || status >= 300)
+    if(rc != 0 || status < 200 || status >= 300)
     {
         std::fprintf(stderr, "[iframe] 瀛愭枃妗ｅ姞杞藉け璐ワ細%s锛圚TTP %d锛?s锛塡n", src.c_str(), status,
                      err[0] ? err : "empty response");
@@ -1900,6 +1901,17 @@ static bool load_frame_document(page *parent, const std::string &src, const std:
                         "</head><body style=\"font:13px sans-serif;color:#888;padding:8px\">iframe 鍔犺浇澶辫触</body></html>";
         final_url_out = src;
         return false;
+    }
+    /* 200 的空正文是合法的空白文档（common/blank.html 就是空文件）。 */
+    if(!body || len <= 0)
+    {
+        std::string final_copy = (final_url && final_url[0]) ? std::string(final_url) : src;
+        if(body) mini_ele_bytes_free(body);
+        if(headers) mini_ele_bytes_free(headers);
+        if(final_url) mini_ele_bytes_free(final_url);
+        body_out      = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body></body></html>";
+        final_url_out = final_copy;
+        return true;
     }
 
     std::string charset;
@@ -2081,6 +2093,10 @@ static bool create_or_reload_frame(page *p, lxb_dom_node_t *node, embedded_frame
         std::fprintf(stderr, "[iframe] 瀛愬抚 %s锛?s锛?dx%d锛宒epth=%d锛塡n", id.c_str(),
                      resolved.c_str(), iw, ih, child->frame_depth);
     }
+    /* iframe 的 load 事件：WPT 里大量 async_test 靠 iframe.onload 收尾。子帧是同步建出来的，
+     * 但 contentWindow 的 JS 代理要等下一次 tick 才稳定；这里排队，js_tick 下一帧派发。 */
+    if(p->js)
+        mini_ele::js_queue_frame_load(p->js, node);
     return true;
 }
 
@@ -2570,6 +2586,35 @@ static void draw_frames(page *p, uint32_t *pixels, int width, int height, int st
 static void grow_with_descendants(const litehtml::element *el, int &x0, int &y0, int &x1, int &y1);
 
 /* 鎷嶅揩鐓э細鎶?Lexbor 鑺傜偣 鈫?褰撳墠鐩掑瓙 + 鍐呭鎸囩汗"璁颁笅鏉ャ€? * 蹇呴』鍦?render() 涔嬪悗鎷嶏紙render 涔嬪墠鎵€鏈夌洅瀛愮殑鍧愭爣閮芥槸 0锛夈€?*/
+/* litehtml 排版的收尾阶段可能丢掉元素（head、重复根、被 display:none 整棵摘掉的子树），
+ * 而 p->map 里是裸指针，后面每次按 map 取 get_placement 都会踩已释放内存。
+ * 每轮 render 之后按当前文档树剪一遍，只保留可达元素。 */
+static void gather_live_elements(const litehtml::element *el,
+                                 std::unordered_set<const litehtml::element *> &live)
+{
+    if(!el) return;
+    live.insert(el);
+    for(const auto &child : el->children())
+        gather_live_elements(child.get(), live);
+}
+
+static void prune_dead_map(page *p)
+{
+    if(!p || !p->doc) return;
+    std::unordered_set<const litehtml::element *> live;
+    std::shared_ptr<litehtml::element> root = p->doc->root();
+    gather_live_elements(root.get(), live);
+    size_t before = p->map.size();
+    p->map.erase(std::remove_if(p->map.begin(), p->map.end(),
+                                [&](const std::pair<litehtml::element *, lxb_dom_node_t *> &kv) {
+                                    return live.find(kv.first) == live.end();
+                                }),
+                 p->map.end());
+    if(p->map.size() != before)
+        std::fprintf(stderr, "[page] 剪掉失效元素映射 %zu 个（重建后元素已被 litehtml 释放）\n",
+                     before - p->map.size());
+}
+
 static void snap_take(page *p)
 {
     if(!p) return;
@@ -2874,6 +2919,8 @@ static int host_frame_same_origin(void *user, const char *frame_id)
     page *p = static_cast<page *>(user);
     embedded_frame *f = frame_by_id(p, frame_id);
     if(!f || !f->child) return 0;
+    /* about:blank / no-src frames inherit the parent document's origin. */
+    if(!f->opaque_origin && (f->src.empty() || f->src == "about:blank")) return 1;
     /* sandbox 鏈?allow-same-origin锛氫笉绠?URL 鏄惁鐩稿悓閮芥寜 opaque origin 闅旂銆?*/
     if(f->opaque_origin || f->child->opaque_origin) return 0;
     if(getenv("WEBGLANCE_DIAG"))
@@ -2927,6 +2974,31 @@ static int host_parent_post(void *user, const char *json, const char *target_ori
     m.source_id = p->frame_id;
     p->parent_page->inbox.push_back(std::move(m));
     return 1;
+}
+
+static std::string js_quote(const std::string& s)
+{
+    std::string out = "\"";
+    for(char c : s)
+    {
+        if(c == '\\' || c == '"') { out += '\\'; out += c; }
+        else if(c == '\n') out += "\\n";
+        else if(c == '\r') out += "\\r";
+        else out += c;
+    }
+    out += '"';
+    return out;
+}
+
+static int host_parent_set(void *user, const char *name, const char *json)
+{
+    page *p = static_cast<page *>(user);
+    if(!p || !p->parent_page || !p->parent_page->js || !name || !json) return 0;
+    std::string code = "globalThis[" + js_quote(name) + "] = " + json + ";";
+    char out[64] = {0}, err[256] = {0};
+    return mini_ele::js_eval_global_capture(p->parent_page->js, code.c_str(), code.size(),
+                                            "parent-set", out, (int) sizeof(out), err,
+                                            (int) sizeof(err)) ? 1 : 0;
 }
 
 static int host_self_id(void *user, char *out, int cap)
@@ -3254,6 +3326,7 @@ static page *page_create_internal(const char *html, int width, int height, const
         p->js_host.frame_eval        = host_frame_eval;
         p->js_host.frame_post        = host_frame_post;
         p->js_host.parent_post       = host_parent_post;
+    p->js_host.parent_set        = host_parent_set;
         p->js_host.self_id           = host_self_id;
         p->js_host.has_parent        = host_has_parent;
         p->js_host.allow_popups      = host_allow_popups;
@@ -3266,6 +3339,7 @@ static page *page_create_internal(const char *html, int width, int height, const
         /* 闃舵11锛氬唴鑱旇剼鏈篃瑕佽寰楀埌甯冨眬锛堟祻瑙堝櫒閲屽竷灞€瀵?JS 鏄悓姝ュ彲瑙佺殑锛岃 clientHeight 绔嬪嵆鏈夊€硷級銆?         * 鏈澹冲師鏈槸"鑴氭湰鍏堣窇銆佹渶鍚庢墠 render"锛屼簬鏄剼鏈噷璇诲埌鐨勫嚑浣曞叏鏄?0鈥斺€斿嚑浣?API 涓€涓婄嚎灏变細
          * 琚繖涓『搴忕粖浣忋€傛墍浠ヨ剼鏈繖妫垫爲鍏?render 涓€娆★紱浠ｄ环鏄墦寮€鏂囦欢澶氫竴娆″竷灞€锛堜竴娆℃€э紝闈炴瘡甯э級銆?*/
         if(p->doc) p->doc->render((pixel_t) width, render_all);
+        prune_dead_map(p);
 
         bool dirty = p->js ? mini_ele::js_run_document_scripts(p->js) : false;
         if(dirty)
@@ -3283,6 +3357,9 @@ static page *page_create_internal(const char *html, int width, int height, const
             }
         }
         /* 鍒濆鑴氭湰鐨勮剰鏍囪鍦ㄨ繖閲屾秷璐规帀锛屽埆璁╃涓€娆￠紶鏍囩Щ鍔ㄧ櫧閲嶅缓涓€娆?*/
+        /* 脚本里就 append 的 iframe（async_test().step 的常见写法）也要同步子帧；
+         * 初始 load_iframes 发生在脚本之前，这里补一次。 */
+        sync_iframes(p);
         mini_ele::js_take_dirty(p->js);
     }
 
@@ -3771,6 +3848,7 @@ static int rebuild_if_dirty(page *p)
 
     /* 椤哄簭寰堝叧閿細**鍏?render 鍐嶅す婊氬姩**銆傚垰寤哄嚭鏉ョ殑 document 楂樺害杩樻槸 0锛?     * 濡傛灉鍏堝す鍙栵紝max_scroll 浼氱畻鎴?0锛屾妸 JS 鍒氳鐨?scrollTop 鎵撳洖 0锛堥樁娈? 瀹炴祴韪╁埌锛夈€?     * 婊氬姩涓嶅奖鍝嶅竷灞€锛屾墍浠?render 涔嬪悗鍐嶅す涓嶇敤閲嶆柊鎺掍竴娆°€?*/
     p->doc->render((pixel_t) p->width);
+    prune_dead_map(p);
     scroll_state_restore(p);
     /* 闃舵50锛欴OM 閲嶅缓鍚庡悓姝ュ瓙甯ф爲鈥斺€旀柊澧?鍒犻櫎 iframe銆佹敼 src/srcdoc/sandbox
      * 閮藉湪杩欓噷钀藉湴锛涘瓙甯х粨鏋勪笉鍙備笌鐖堕〉甯冨眬锛屾墍浠ユ斁鍦?render 涔嬪悗鍗冲彲銆?*/
@@ -5691,13 +5769,13 @@ int page_tick(page_t *p, double now_ms)
             for(int i = 0; i < 4 && rebuild_if_dirty(p); i++) need = 1;
             if(p->canvas_pending) need = 1;
         }
-        if(std::getenv("ZCAT_FRAME_STATS"))
+        if(std::getenv("WEBGLANCE_FRAME_STATS"))
         {
             auto tick_t2 = std::chrono::steady_clock::now();
             std::fprintf(stderr, "[tick-split] js=%.1fms rebuild=%.1fms\n",
                          std::chrono::duration<double, std::milli>(tick_t1 - tick_t0).count(),
                          std::chrono::duration<double, std::milli>(tick_t2 - tick_t1).count());
-            if(std::getenv("ZCAT_JS_SPLIT"))
+            if(std::getenv("WEBGLANCE_JS_SPLIT"))
                 mini_ele::webgl_api_stats_report(
                     std::chrono::duration<double, std::milli>(tick_t1 - tick_t0).count());
         }
@@ -5930,10 +6008,10 @@ static void draw_degraded_banner(page *p, render_ctx_t *ctx, int width)
 static void draw_canvases(page *p, render_ctx_t *ctx, std::vector<litehtml::position> *out_boxes = nullptr)
 {
     if(!p || !p->doc || !ctx || !p->lex) return;
-    if(std::getenv("ZCAT_NO_CANVAS_BLIT")) return;
+    if(std::getenv("WEBGLANCE_NO_CANVAS_BLIT")) return;
 
     const int n = mini_ele::canvas_count();
-    const bool dbg = std::getenv("ZCAT_DEBUG_CANVAS") != nullptr;
+    const bool dbg = std::getenv("WEBGLANCE_DEBUG_CANVAS") != nullptr;
     if(dbg) std::fprintf(stderr, "[canvas-box] count=%d\n", n);
     /* canvas 鏄暣鍧椾綅鍥撅紝涓嶈琚笂涓€娆＄粯鍒舵畫鐣欑殑瑁佸壀灞傞檺鍒讹紱鍏堝浣嶅埌鏁村潡鐢诲竷銆?*/
     render_reset_clip(ctx);
@@ -6158,7 +6236,7 @@ static void redraw_canvas_overlays(page *p, render_ctx_t *ctx,
                                    const std::vector<litehtml::position> &canvas_boxes)
 {
     if(!p || !p->doc || !ctx || canvas_boxes.empty()) return;
-    if(std::getenv("ZCAT_NO_OVERLAY")) return;
+    if(std::getenv("WEBGLANCE_NO_OVERLAY")) return;
     std::vector<litehtml::position> picked;
     for(const auto &kv : p->map)
     {
@@ -6166,7 +6244,7 @@ static void redraw_canvas_overlays(page *p, render_ctx_t *ctx,
         if(!el) continue;
         litehtml::element_position epos = el->css().get_position();
         int z = el->css().get_z_index();
-        if(std::getenv("ZCAT_DEBUG_PANEL") && std::strcmp(el->get_attr("id", ""), "uiContainer") == 0)
+        if(std::getenv("WEBGLANCE_DEBUG_PANEL") && std::strcmp(el->get_attr("id", ""), "uiContainer") == 0)
         {
             static int s_disp = -1, s_bw = -1;
             std::shared_ptr<litehtml::render_item> ri0 = el->get_render_item();
@@ -6204,7 +6282,7 @@ static void redraw_canvas_overlays(page *p, render_ctx_t *ctx,
         if(!ri) continue;
         litehtml::position box = ri->get_placement();
         box.y -= (litehtml::pixel_t) p->scroll_y;
-        if(std::getenv("ZCAT_DEBUG_PANEL") && std::strcmp(el->get_attr("id", ""), "uiContainer") == 0)
+        if(std::getenv("WEBGLANCE_DEBUG_PANEL") && std::strcmp(el->get_attr("id", ""), "uiContainer") == 0)
         {
             static int s_uic = 0;
             if(s_uic++ < 12)
@@ -6232,7 +6310,7 @@ static void redraw_canvas_overlays(page *p, render_ctx_t *ctx,
                 contained = true;
                 break;
             }
-        if(std::getenv("ZCAT_DEBUG_PANEL"))
+        if(std::getenv("WEBGLANCE_DEBUG_PANEL"))
         {
             static int s_p = 0;
             if(s_p++ < 24)
@@ -6245,7 +6323,7 @@ static void redraw_canvas_overlays(page *p, render_ctx_t *ctx,
     }
     for(auto &r : picked)
     {
-        if(std::getenv("ZCAT_DEBUG_OVERLAY"))
+        if(std::getenv("WEBGLANCE_DEBUG_OVERLAY"))
             std::fprintf(stderr, "[overlay] rect=%d,%d %dx%d canvas=%d,%d %dx%d\n",
                          (int) r.x, (int) r.y, (int) r.width, (int) r.height,
                          (int) canvas_boxes[0].x, (int) canvas_boxes[0].y,
@@ -6707,7 +6785,7 @@ int page_render(page_t *p, uint32_t *pixels, int width, int height, int stride_p
 
     p->cont->ctx = ctx;
     render_clear(ctx, p->background);
-    if(std::getenv("ZCAT_PROBE_PIX"))
+    if(std::getenv("WEBGLANCE_PROBE_PIX"))
     {
         static int n1 = 0;
         if(n1++ < 2) std::fprintf(stderr, "[probe-pix] render %dx%d stride=%d\n", width, height, stride_px);
@@ -6764,7 +6842,7 @@ int page_render_dirty(page_t *p, uint32_t *pixels, int width, int height, int st
     auto prof_t0 = std::chrono::steady_clock::now();
     if(!p || !p->doc || !pixels) return -1;
     if(!p->dirty) return 1; /* 娌℃湁鑴忓尯锛氱紦鍐插尯鍐呭浠嶇劧鏈夋晥锛岃皟鐢ㄦ柟鐩存帴 present 灏辫 */
-    if(std::getenv("ZCAT_PROBE_PIX"))
+    if(std::getenv("WEBGLANCE_PROBE_PIX"))
     {
         /* 璇婃柇锛氱洿鎺ユ敼鍍忕礌缂撳啿锛岀‘璁?杩欏潡缂撳啿鏄笉鏄獥鍙ｇ湡姝ｆ樉绀虹殑閭ｅ潡" */
         static int n2 = 0;
@@ -6833,6 +6911,7 @@ int page_render_dirty(page_t *p, uint32_t *pixels, int width, int height, int st
 
     p->cont->ctx = ctx;
 
+    double blit_ms = 0.0;
     if(p->dirty_full || p->degraded)
     {
         /* 鏁村睆璺緞锛氬拰 page_render 瀹屽叏涓€鑷达紙闄嶇骇鎻愮ず鏉¤妯法鏁村睆锛屼篃璧拌繖閲岋級 */
@@ -6842,7 +6921,12 @@ int page_render_dirty(page_t *p, uint32_t *pixels, int width, int height, int st
         compat_draw_menu_items(p, ctx, clip);
     compat_draw_svg_icons(p, ctx, clip);
         std::vector<litehtml::position> canvas_boxes;
-        draw_canvases(p, ctx, &canvas_boxes);
+        {
+            auto bt0 = std::chrono::steady_clock::now();
+            draw_canvases(p, ctx, &canvas_boxes);
+            blit_ms += std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - bt0).count();
+        }
         redraw_canvas_overlays(p, ctx, canvas_boxes);
         draw_frames(p, pixels, width, height, stride_px, 0, 0, width, height);
         draw_edit_caret(p, ctx);
@@ -6904,7 +6988,7 @@ int page_render_dirty(page_t *p, uint32_t *pixels, int width, int height, int st
 
     draw_degraded_banner(p, ctx, width);
 
-    if(std::getenv("ZCAT_PROBE_PIX_END"))
+    if(std::getenv("WEBGLANCE_PROBE_PIX_END"))
     {
         /* 璇婃柇锛氬湪鏈€鍚庝竴姝ョ洿鎺ユ敼鍍忕礌缂撳啿鈥斺€斿嚭鐜版磱绾㈣鏄?鍓嶉潰鐢荤殑涓滆タ琚悗闈㈢洊鎺変簡"锛?         * 涓嶅嚭鐜拌鏄庤繖鍧楃紦鍐蹭笉鏄渶缁堟樉绀虹殑銆?*/
         for(int y = 0; y < 80 && y < height; ++y)
@@ -6923,11 +7007,11 @@ int page_render_dirty(page_t *p, uint32_t *pixels, int width, int height, int st
     p->last_h           = height;
     p->dirty_why  = NULL;
     p->canvas_pending = 0;
-    if(std::getenv("ZCAT_FRAME_STATS"))
+    if(std::getenv("WEBGLANCE_FRAME_STATS"))
     {
         auto prof_t1 = std::chrono::steady_clock::now();
-        std::fprintf(stderr, "[page-repaint] %dx%d %.1fms\n", width, height,
-                     std::chrono::duration<double, std::milli>(prof_t1 - prof_t0).count());
+        std::fprintf(stderr, "[page-repaint] %dx%d %.1fms (canvas_blit=%.1fms)\n", width, height,
+                     std::chrono::duration<double, std::milli>(prof_t1 - prof_t0).count(), blit_ms);
     }
     return 0;
 }
@@ -7000,3 +7084,5 @@ int page_active_image_pixels(const char *src, int *out_w, int *out_h, const unsi
 }
 
 } /* extern "C" */
+
+

@@ -1,0 +1,55 @@
+<!doctype html><html><head><meta charset="utf-8"><title>diag</title></head><body>
+<canvas id="c" width="64" height="64"></canvas>
+<div id="d" style="width:50px;height:20px;background:#123"></div>
+<script>
+function L(k,v){ console.log('DIAG\t'+k+'\t'+v); }
+var c = document.getElementById('c');
+L('inDOM', !!c.ownerDocument);
+var g1=null,g2=null,e1='',e2='';
+try{ g1 = c.getContext('webgl'); }catch(e){ e1 = String(e.message||e); }
+try{ g2 = c.getContext('webgl2'); }catch(e){ e2 = String(e.message||e); }
+L('webgl', g1 ? 'ok' : 'null '+e1);
+L('webgl2', g2 ? 'ok' : 'null '+e2);
+L('canvasHost', typeof CanvasRenderingContext2D);
+var ctx = c.getContext('2d'); L('ctx2d', ctx ? 'ok':'null');
+L('qsaTypes', typeof document.querySelector + '/' + typeof document.querySelectorAll);
+var d = document.getElementById('d');
+L('classListType', typeof d.classList);
+L('classListKeys', d.classList ? Object.keys(d.classList).join(',') : '-');
+L('classListAdd', typeof (d.classList && d.classList.add));
+L('appendType', typeof d.append);
+L('replaceChildrenType', typeof d.replaceChildren);
+L('datasetKeys', typeof d.dataset);
+L('setProperty', typeof d.style.setProperty);
+var cs = getComputedStyle(d);
+L('computedW', JSON.stringify(cs.width));
+L('computedColor', JSON.stringify(cs.color));
+L('computedBg', JSON.stringify(cs.backgroundColor));
+L('offsetW', d.offsetWidth);
+d.style.setProperty('--k','7px');
+L('varRead', JSON.stringify(cs.getPropertyValue('--k')));
+L('CSSupports', typeof CSS);
+L('mql', typeof matchMedia);
+try{ L('mqlRes', JSON.stringify(matchMedia('(max-width:9999px)').matches)); }catch(e){ L('mqlErr', e.message); }
+L('urlCtor', typeof URL + '/' + typeof URLSearchParams);
+try{ L('urlTest', new URL('http://a.b:8080/p?x=1').port); }catch(e){ L('urlErr', e.message); }
+L('textEnc', typeof TextEncoder + '/' + typeof TextDecoder);
+L('atob', typeof atob + '/' + typeof btoa);
+L('cookie', JSON.stringify(document.cookie));
+document.cookie='_p=1; path=/'; L('cookieAfter', JSON.stringify(document.cookie));
+L('svgNs', typeof document.createElementNS);
+try{ var s=document.createElementNS('http://www.w3.org/2000/svg','svg'); L('svgNsUri', JSON.stringify(s.namespaceURI)); }catch(e){ L('svgErr', e.message); }
+L('evSrc', typeof EventSource);
+L('ptr', typeof PointerEvent + ' dt=' + typeof DataTransfer + ' dialogShow=' + (typeof document.createElement('dialog').showModal));
+L('validity', typeof document.createElement('input').validity);
+L('audioEl', typeof document.createElement('audio').canPlayType);
+L('notif', typeof Notification + ' geo=' + (typeof navigator.geolocation));
+L('consoleTable', typeof console.table + '/' + typeof console.time + '/' + typeof console.group);
+L('onceOpt', (function(){ var n=0, x=document.createElement('div'); x.addEventListener('z',function(){n++;},{once:true}); x.dispatchEvent(new Event('z')); x.dispatchEvent(new Event('z')); return n; })());
+L('putImageData', typeof ctx.putImageData + ' ' + typeof ctx.createImageData + ' ' + typeof c.toDataURL);
+L('isPointInPath', typeof ctx.isPointInPath);
+L('aspect', (function(){var a=document.createElement('div');a.style.cssText='width:100px;aspect-ratio:2/1';document.body.appendChild(a);var h=a.offsetHeight;return h;})());
+L('shadow', getComputedStyle(document.getElementById('d')).boxShadow);
+L('transform', (function(){var a=document.createElement('div');a.style.transform='translateX(10px)';document.body.appendChild(a);return getComputedStyle(a).transform;})());
+L('opacity', (function(){var a=document.createElement('div');a.style.opacity='.5';document.body.appendChild(a);return getComputedStyle(a).opacity;})());
+</script></body></html>

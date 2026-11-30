@@ -1,0 +1,5 @@
+html/dom/reflection-embedded.html
+html/dom/reflection-text.html
+html/dom/reflection-metadata.html
+dom/nodes/Document-URL.html
+dom/nodes/Document-characterSet-normalization-1.html
