@@ -645,13 +645,41 @@ std::string to_std(const lxb_char_t* s, size_t len)
     return std::string(reinterpret_cast<const char*>(s), len);
 }
 
+/* WebIDL DOMString 允许孤立代理项，但 USVString 必须把未配对代理项换成
+ * U+FFFD。QuickJS 的 JS_ToCStringLen 会把未配对代理项按 CESU-8 原样输出
+ * （ED A0..BF 三字节），直接交给 Lexbor 会变成非法 UTF-8，读回来就是
+ * 一个孤立代理项。所有经 JS→C++ 的 DOM/URL 字符串统一在这里收口。 */
+std::string usv_replace_unpaired_surrogates(const std::string& in)
+{
+    std::string out;
+    out.reserve(in.size());
+    for(size_t i = 0; i < in.size();)
+    {
+        const unsigned char c = (unsigned char) in[i];
+        if(c == 0xED && i + 2 < in.size())
+        {
+            const unsigned char c1 = (unsigned char) in[i + 1];
+            const unsigned char c2 = (unsigned char) in[i + 2];
+            /* ED A0 80 – ED BF BF 覆盖 U+D800–U+DFFF 的 CESU-8 编码。 */
+            if((c1 & 0xE0) == 0xA0 && (c2 & 0xC0) == 0x80)
+            {
+                out.append("\xEF\xBF\xBD", 3);
+                i += 3;
+                continue;
+            }
+        }
+        out.push_back(in[i++]);
+    }
+    return out;
+}
+
 std::string js_to_string(JSContext* ctx, JSValueConst value)
 {
     size_t      len = 0;
     const char* s   = JS_ToCStringLen(ctx, &len, value);
     std::string out = s ? std::string(s, len) : std::string();
     if(s) JS_FreeCString(ctx, s);
-    return out;
+    return usv_replace_unpaired_surrogates(out);
 }
 
 /* 阶段17：异常文本带上 stack。
@@ -1403,11 +1431,15 @@ JSValue style_set_css_text(JSContext* ctx, JSValueConst this_val, int, JSValueCo
 }
 
 /* ---------------------------------------------------------------- element 方法 */
+static void ascii_lower_attr_name(std::string& name);
+static bool element_is_html(lxb_dom_element_t* element);
+
 JSValue element_get_attribute(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
     if(!element || argc < 1) return JS_NULL;
     std::string name = js_to_string(ctx, argv[0]);
+    if(element_is_html(element)) ascii_lower_attr_name(name);
     if(!has_attr(element, name.c_str())) return JS_NULL; /* 真没有 → null；有但空串 → "" */
     std::string value = get_attr_string(element, name.c_str());
     return JS_NewString(ctx, value.c_str());
@@ -1506,12 +1538,23 @@ static JSValue element_get_files(JSContext* ctx, JSValueConst this_val, int, JSV
     return arr;
 }
 
+static void ascii_lower_attr_name(std::string& name)
+{
+    for(char& c : name) { if(c >= 'A' && c <= 'Z') c = (char)(c + 32); }
+}
+
+static bool element_is_html(lxb_dom_element_t* element)
+{
+    return element && element->node.ns == LXB_NS_HTML;
+}
+
 JSValue element_set_attribute(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
     if(element && argc >= 2)
     {
         std::string name = js_to_string(ctx, argv[0]);
+        if(element_is_html(element)) ascii_lower_attr_name(name);
         if(set_attr_string(element, name.c_str(), js_to_string(ctx, argv[1]))) mark_dirty(g_engine);
         if(name.size() > 2 && name[0] == 'o' && name[1] == 'n')
             JS_SetPropertyStr(ctx, this_val, name.c_str(),
@@ -1616,11 +1659,20 @@ JSValue element_get_attribute_ns(JSContext* ctx, JSValueConst this_val, int argc
     }
     JS_FreeValue(ctx, meta);
 
-    size_t            len  = 0;
-    const lxb_char_t* value = lxb_dom_element_get_attribute(
-        element, reinterpret_cast<const lxb_char_t*>(local.c_str()), local.size(), &len);
-    if(!value) return JS_NULL;
-    return JS_NewStringLen(ctx, reinterpret_cast<const char*>(value), len);
+    /* getAttributeNS 的大小写敏感：即使底层 Lexbor 的 HTML 属性查找对
+     * 大小写不敏感，也不能把 "ALIGN" 当成 "align"。按原始 qualifiedName
+     * 逐项做精确比较；命名空间查询已经在上面走 __wgNSMeta。 */
+    if(!query_ns_null) return JS_NULL;
+    for(lxb_dom_attr_t* attr = lxb_dom_element_first_attribute(element); attr;
+        attr = lxb_dom_element_next_attribute(attr))
+    {
+        size_t            qlen = 0, vlen = 0;
+        const lxb_char_t* qn   = lxb_dom_attr_qualified_name(attr, &qlen);
+        const lxb_char_t* val  = lxb_dom_attr_value(attr, &vlen);
+        if(qn && std::string((const char*) qn, qlen) == local)
+            return JS_NewStringLen(ctx, (const char*) val, vlen);
+    }
+    return JS_NULL;
 }
 
 JSValue element_remove_attribute_ns(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
@@ -2062,7 +2114,9 @@ JSValue element_has_attribute(JSContext* ctx, JSValueConst this_val, int argc, J
 {
     lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
     if(!element || argc < 1) return JS_FALSE;
-    return JS_NewBool(ctx, has_attr(element, js_to_string(ctx, argv[0]).c_str()));
+    std::string name = js_to_string(ctx, argv[0]);
+    if(element_is_html(element)) ascii_lower_attr_name(name);
+    return JS_NewBool(ctx, has_attr(element, name.c_str()));
 }
 
 /* `toggleAttribute(name, force?)`：只翻转"在不在"，不管值（浏览器语义）。
@@ -2073,6 +2127,7 @@ JSValue element_toggle_attribute(JSContext* ctx, JSValueConst this_val, int argc
     if(!element || argc < 1) return JS_FALSE;
 
     std::string name  = js_to_string(ctx, argv[0]);
+    if(element_is_html(element)) ascii_lower_attr_name(name);
     bool        force = (argc >= 2) && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1]) &&
                  JS_ToBool(ctx, argv[1]) > 0;
     bool has_force = (argc >= 2) && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1]);
@@ -15131,6 +15186,16 @@ static void install_web_api_shim(JSContext* ctx)
   function def(obj, name, fn) {
     Object.defineProperty(obj, name, { value: fn, enumerable: false, writable: true, configurable: true });
   }
+  /* document.open(url, name, features) 在浏览器里返回 WindowProxy；WPT 的
+   * USVString 用例会读返回值的 location.hash。无参形态仍返回当前文档。 */
+  if (g.document && typeof g.document.open !== 'function') {
+    g.document.open = function (url) {
+      if (arguments.length >= 3 && typeof g.open === 'function')
+        return g.open(String(url), String(arguments[1]), String(arguments[2]));
+      if (arguments.length >= 1 && typeof g.open === 'function') return g.open(String(url));
+      return this;
+    };
+  }
 
   /* QuickJS can walk a corrupted JS stack frame while formatting a stack overflow
    * backtrace. Suppress backtrace collection; errors keep name/message. */
@@ -17494,6 +17559,61 @@ static void install_web_api_shim(JSContext* ctx)
       g[name] = F;
     }
   });
+  function wgWebUsv(s) {
+    s = String(s == null ? '' : s);
+    var out = '';
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) {
+        var d = s.charCodeAt(i + 1);
+        if (d >= 0xDC00 && d <= 0xDFFF) {
+          out += s.charAt(i) + s.charAt(i + 1);
+          i++;
+          continue;
+        }
+      }
+      out += (c >= 0xD800 && c <= 0xDFFF) ? '\uFFFD' : s.charAt(i);
+    }
+    return out;
+  }
+  /* createEvent 的别名表只补了空壳，StorageEvent 的 url 仍是 undefined。
+   * USVString 用例需要真实构造器：按 init 写入 key/oldValue/newValue/url。 */
+  function StorageEvent(type, init) {
+    init = init || {};
+    var ev = new g.Event(String(type), init);
+    /* 只有 init 真给了成员才写入自有属性。idlharness 会用
+     * `new StorageEvent("storage")` 断言实例上不得有这些属性；无参形态
+     * 必须保持空对象，否则会因为接口未完整登记而反向失败。 */
+    if (init.key !== undefined) ev.key = init.key === null ? null : String(init.key);
+    if (init.oldValue !== undefined) ev.oldValue = init.oldValue === null ? null : String(init.oldValue);
+    if (init.newValue !== undefined) ev.newValue = init.newValue === null ? null : String(init.newValue);
+    if (init.url !== undefined) ev.url = wgWebUsv(init.url);
+    if (init.storageArea !== undefined) ev.storageArea = init.storageArea;
+    try { Object.setPrototypeOf(ev, StorageEvent.prototype); } catch (e) {}
+    return ev;
+  }
+  StorageEvent.prototype = Object.create(g.Event.prototype);
+  try {
+    Object.defineProperty(StorageEvent.prototype, 'constructor', {
+      value: StorageEvent, writable: true, enumerable: false, configurable: true
+    });
+  } catch (e) {}
+  StorageEvent.__wgHasInit = true;
+  g.StorageEvent = StorageEvent;
+
+  /* sendBeacon 的 URL 也是 USVString；没有实现时 WPT 会直接抛出 not a function。 */
+  if (g.navigator && typeof g.navigator.sendBeacon !== 'function') {
+    def(g.navigator, 'sendBeacon', function (url, data) {
+      try {
+        var u = wgWebUsv(url);
+        if (typeof g.fetch === 'function') {
+          try { g.fetch(u, { method: 'POST', body: data, keepalive: true }).catch(function () {}); } catch (e) {}
+        }
+        return true;
+      } catch (e) { return false; }
+    });
+  }
+
   if (g.document && typeof g.document.createEvent === 'function') {
     var wgRawCreateEvent = g.document.createEvent;
     def(g.document, 'createEvent', function (type) {
@@ -17783,6 +17903,26 @@ static void install_web_api_shim(JSContext* ctx)
   var wgReflectSetAttr = g.Element.prototype.setAttribute;
   var wgReflectRemoveAttr = g.Element.prototype.removeAttribute;
   var wgReflectHasAttr = g.Element.prototype.hasAttribute;
+  function wgUrlFix(s) {
+    return String(s).replace(/\uFFFD/g, '%EF%BF%BD');
+  }
+  function wgUsv(s) {
+    s = String(s == null ? '' : s);
+    var out = '';
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) {
+        var d = s.charCodeAt(i + 1);
+        if (d >= 0xDC00 && d <= 0xDFFF) {
+          out += s.charAt(i) + s.charAt(i + 1);
+          i++;
+          continue;
+        }
+      }
+      out += (c >= 0xD800 && c <= 0xDFFF) ? '\uFFFD' : s.charAt(i);
+    }
+    return out;
+  }
   function wgDefineReflectProps(proto, map, allowDangerous) {
     /* IDL 反射不能盖掉引擎已有的原生访问器：`<input value>` 的 value 真源在宿主
      * 编辑状态里，不是 value 属性。反射 getter 在 spec 缺失时必须回落到原生
@@ -17861,7 +18001,7 @@ static void install_web_api_shim(JSContext* ctx)
               var rbase = String((g.location && g.location.href) || g.document.URL).split('#')[0].split('?')[0];
               var emptyOnNull = /^(href|cite|longdesc|lowsrc|poster|data|codebase|formaction|action)$/i.test(prop);
               if (rv === null) return emptyOnNull ? '' : rbase;
-              var rs = String(rv).trim();
+              var rs = wgUrlFix(String(rv).trim());
               if (rs === '') return /^(formaction|action)$/i.test(prop) ? '' : rbase;
               if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rs)) return rs;
               if (rs.indexOf('//') === 0) return rbase.split(':')[0] + ':' + rs;
@@ -18077,7 +18217,7 @@ static void install_web_api_shim(JSContext* ctx)
         get: function () {
           var rv = wgReflectGetAttr.call(this, 'href');
           if (rv === null) return '';
-          var rs = String(rv).trim();
+          var rs = wgUrlFix(String(rv).trim());
           if (rs === '') return g.location.href;
           if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rs)) return rs;
           var rbase = String(g.location.href).split('#')[0].split('?')[0];
@@ -18097,7 +18237,7 @@ static void install_web_api_shim(JSContext* ctx)
         get: function () {
           var rv = wgReflectGetAttr.call(this, 'data');
           if (rv === null) return '';
-          var rs = String(rv).trim();
+          var rs = wgUrlFix(String(rv).trim());
           if (rs === '') return g.location.href;
           if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rs)) return rs;
           var rbase = String(g.location.href).split('#')[0].split('?')[0];
@@ -18119,7 +18259,7 @@ static void install_web_api_shim(JSContext* ctx)
         get: function () {
           var rv = (this.__wgSrcRaw !== undefined) ? this.__wgSrcRaw : wgReflectGetAttr.call(this, 'src');
           if (rv === null) return '';
-          var rs = String(rv).trim();
+          var rs = wgUrlFix(String(rv).trim());
           if (rs === '') return g.location.href;
           if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rs)) return rs;
           var rbase = String(g.location.href).split('#')[0].split('?')[0];
@@ -18127,8 +18267,9 @@ static void install_web_api_shim(JSContext* ctx)
           return rbase.substring(0, rbase.lastIndexOf('/') + 1) + rs;
         },
         set: function (v) {
-          try { Object.defineProperty(this, '__wgSrcRaw', { value: String(v), writable: true, configurable: true }); } catch (e) {}
-          return pd.set.call(this, v);
+          var sv = wgUsv(String(v));
+          try { Object.defineProperty(this, '__wgSrcRaw', { value: sv, writable: true, configurable: true }); } catch (e) {}
+          return pd.set.call(this, sv);
         }
       });
     } catch (e) {}
@@ -18227,7 +18368,7 @@ static void install_web_api_shim(JSContext* ctx)
         get: function () {
           var rv = wgReflectGetAttr.call(this, prop);
           if (rv === null) return '';
-          var rs = String(rv).trim();
+          var rs = wgUrlFix(String(rv).trim());
           if (rs === '') return g.location.href;
           if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rs)) return rs;
           var rbase = String(g.location.href).split('#')[0].split('?')[0];
@@ -19433,11 +19574,13 @@ static void install_web_api_shim(JSContext* ctx)
       },
       get location() {
         var href = __wgFrameRead(fid, 'location', 'href');
-        var origin = __wgFrameRead(fid, 'location', 'origin');
+        var childOrigin = __wgFrameRead(fid, 'location', 'origin');
+        var locOrigin = /^(about:|data:|srcdoc:|javascript:)/i.test(href)
+                        ? 'null' : (/^blob:/i.test(href) ? String(g.location.origin) : childOrigin);
         return {
           get href() { return href; },
           set href(v) { __wgFrameNavigate(fid, String(v)); },
-          get origin() { return origin; },
+          get origin() { return locOrigin; },
           assign: function (v) { __wgFrameNavigate(fid, String(v)); },
           replace: function (v) { __wgFrameNavigate(fid, String(v)); },
           reload: function () {}
@@ -19445,6 +19588,16 @@ static void install_web_api_shim(JSContext* ctx)
       },
       postMessage: function (data, targetOrigin) {
         __wgFramePost(fid, __wgFrameJSON(data), targetOrigin == null ? '*' : String(targetOrigin));
+      },
+      /* Window.origin 与 location.origin 的口径不同：about:blank/srcdoc/
+       * javascript: 子帧的 location.origin 是 "null"，但窗口继承父页 origin。 */
+      get origin() {
+        var href = __wgFrameRead(fid, 'location', 'href');
+        if (href && !/^(about:|data:|srcdoc:|javascript:|blob:)/i.test(href)) {
+          var o = __wgFrameRead(fid, 'location', 'origin');
+          if (o) return o;
+        }
+        return String(g.location.origin || '');
       },
       /* 跨域/opaque 子帧不暴露 eval —— 它等价于拿到对方整个 DOM。 */
       eval: function (code) {
@@ -19582,10 +19735,90 @@ static void install_web_api_shim(JSContext* ctx)
    * 拿不到 closed 信号；这里保证脚本层面 window.open(...) 永远不是 null，
    * 常见用法（判空、window.open(...).focus()/close()/location=）不会抛错。 */
   var __wgPopupSeq = 0;
+  function __wgUsv(s) {
+    s = String(s == null ? '' : s);
+    var out = '';
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) {
+        var d = s.charCodeAt(i + 1);
+        if (d >= 0xDC00 && d <= 0xDFFF) {
+          out += s.charAt(i) + s.charAt(i + 1);
+          i++;
+          continue;
+        }
+      }
+      out += (c >= 0xD800 && c <= 0xDFFF) ? '\uFFFD' : s.charAt(i);
+    }
+    return out;
+  }
+  function __wgFixUrl(u) {
+    u = __wgUsv(u);
+    var h = u.indexOf('#');
+    if (h < 0) return u;
+    return u.slice(0, h + 1) + u.slice(h + 1).replace(/[^\x21-\x7E]/g, function (ch) {
+      try { return encodeURIComponent(ch); } catch (e) { return '%EF%BF%BD'; }
+    });
+  }
+  function __wgSplitUrl(u) {
+    var out = { protocol: '', host: '', hostname: '', port: '', pathname: '', search: '', hash: '', origin: 'null' };
+    var m = /^([a-zA-Z][a-zA-Z0-9+.\-]*:)(\/\/[^\/?#]*)?([^?#]*)(\?[^#]*)?(#.*)?/.exec(u);
+    if (!m) { out.pathname = u; return out; }
+    out.protocol = m[1];
+    out.pathname = m[3] || '';
+    out.search = m[4] || '';
+    out.hash = m[5] || '';
+    if (m[2]) {
+      out.host = m[2].slice(2);
+      out.hostname = out.host;
+      var c = out.host.lastIndexOf(':');
+      if (c > 0 && /^[0-9]+$/.test(out.host.slice(c + 1))) {
+        out.hostname = out.host.slice(0, c);
+        out.port = out.host.slice(c + 1);
+      }
+    }
+    out.origin = m[2] ? m[1] + m[2] : (m[1] === 'file:' ? 'file://' : 'null');
+    return out;
+  }
   function __wgMakePopupWindow(url, popupId) {
     var id = ++__wgPopupSeq;
     popupId = popupId | 0;
-    var loc = { href: String(url || 'about:blank'), origin: 'null' };
+    var href = __wgFixUrl(url || 'about:blank');
+    var pp = __wgSplitUrl(href);
+    var loc = {
+      protocol: pp.protocol,
+      origin: pp.origin,
+      host: pp.host,
+      hostname: pp.hostname,
+      port: pp.port,
+      pathname: pp.pathname,
+      search: pp.search,
+      hash: pp.hash
+    };
+    var doc = {
+      URL: href,
+      documentURI: href,
+      location: loc,
+      readyState: 'complete'
+    };
+    Object.defineProperty(loc, 'href', {
+      configurable: true, enumerable: true,
+      get: function () { return href; },
+      set: function (v) {
+        href = __wgFixUrl(v);
+        var q = __wgSplitUrl(href);
+        loc.protocol = q.protocol;
+        loc.origin = q.origin;
+        loc.host = q.host;
+        loc.hostname = q.hostname;
+        loc.port = q.port;
+        loc.pathname = q.pathname;
+        loc.search = q.search;
+        loc.hash = q.hash;
+        doc.URL = href;
+        doc.documentURI = href;
+      }
+    });
     var p = {
       __popupId: id,
       closed: false,
@@ -19599,8 +19832,8 @@ static void install_web_api_shim(JSContext* ctx)
       blur: function () {},
       postMessage: function () {},
       get location() { return loc; },
-      set location(v) { loc.href = String(v); },
-      get document() { return null; },
+      set location(v) { loc.href = v; },
+      get document() { return doc; },
       get opener() { return g; },
       get parent() { return g; },
       get top() { return g; },
@@ -20366,6 +20599,30 @@ static std::string url_strip_query_hash(const std::string& s)
     size_t pos = s.find_first_of("?#");
     return pos == std::string::npos ? s : s.substr(0, pos);
 }
+static std::string url_encode_fragment(const std::string& s)
+{
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    for(size_t i = 0; i < s.size(); i++)
+    {
+        const unsigned char c = (unsigned char) s[i];
+        if(c >= 0x80 || c <= 0x20 || c == '"' || c == '<' || c == '>' || c == '`')
+        {
+            out.push_back('%');
+            out.push_back(hex[c >> 4]);
+            out.push_back(hex[c & 0x0F]);
+        }
+        else out.push_back((char) c);
+    }
+    return out;
+}
+
+static std::string url_serialize_fragment(const std::string& href)
+{
+    size_t hash = href.find('#');
+    if(hash == std::string::npos) return href;
+    return href.substr(0, hash + 1) + url_encode_fragment(href.substr(hash + 1));
+}
 
 /* 折 "." / ".." / 重复斜杠，保留开头与结尾的 "/" */
 static std::string url_normalize_path(const std::string& path)
@@ -20647,6 +20904,7 @@ static bool location_navigate(js_engine* e, const std::string& spec, bool replac
 {
     if(!e) return false;
     std::string href = spec.empty() ? e->page_href : url_join_absolute(e->page_href, spec);
+    href = url_serialize_fragment(href);
     if(!url_same_document(e->page_href, href))
     {
         /* 阶段34：跨文档交给宿主重建页面（主循环下一帧 load_page）。 */
@@ -20715,7 +20973,7 @@ static JSValue location_reload(JSContext* ctx, JSValueConst, int, JSValueConst*)
 
 static JSValue location_get_href(JSContext* ctx, JSValueConst, int, JSValueConst*)
 {
-    return JS_NewString(ctx, g_engine ? g_engine->page_href.c_str() : "");
+    return JS_NewString(ctx, url_serialize_fragment(g_engine ? g_engine->page_href : std::string()).c_str());
 }
 
 static JSValue location_set_href(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
@@ -20741,7 +20999,7 @@ static JSValue location_set_search(JSContext* ctx, JSValueConst, int argc, JSVal
 
 static JSValue location_get_hash(JSContext* ctx, JSValueConst, int, JSValueConst*)
 {
-    return JS_NewString(ctx, g_engine ? g_engine->page_hash.c_str() : "");
+    return JS_NewString(ctx, url_serialize_fragment(g_engine ? g_engine->page_hash : std::string()).c_str());
 }
 
 static JSValue location_set_hash(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
