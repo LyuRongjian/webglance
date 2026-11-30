@@ -158,6 +158,10 @@ G3 三项硬指标（M/F/S）均有明显裕量；下一步继续在 v1 上抬 M
     143/70763、PASS 68636、FAIL 2127、M 90.59%、F127、`no_result=3`、`timeout=0`、`crash=0`；
     与 `final50e` 逐文件 diff **0 个文件**，127 个全过集合一致；`final50f` 与 `final50f_run2` 的 143 个文件指标
     同样 **0 差异**，两遍都是 70763 条断言、68636 PASS、M 90.59%、`no_result=3`、`timeout=0`、`crash=0`。
+11. 第三十轮 `wpt_accept_v1_deps_migration`（binary `DB59FD1D44A29FA02E530A3B92DF8F6B02318396B855EF8B46582CEE87CEC14B`）
+    为依赖收口（17 submodule + 7 文件入库）后的单跑复核，143/70763、PASS 68636、FAIL 2127、M 90.59%、F127、
+    `no_result=3`、`timeout=0`、`crash=0`；与 `final50f` 逐文件比较 **`DIFF_FILES=0`**，127 个全过文件集合一致。
+    结果存 `build/_suites/wpt_accept_v1_deps_migration.json`，`scope_sha256` 仍为 `4818EF69…E674A`。
 
 ## 8. 配套护栏（WPT 之外，防止"为过 WPT 把别处搞坏"）
 

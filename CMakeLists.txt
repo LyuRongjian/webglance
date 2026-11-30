@@ -12,7 +12,10 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 # ----------------------------------------------------------------------------
-# 依赖：全部 vendored 在 deps/ 下，构建期禁止联网（规矩 R7）
+# 依赖：源码固定在 deps/ 下，构建期禁止联网（规矩 R7）。
+# 17 个依赖用 git submodule 钉定 commit；7 个单文件/amalgamation/small-tree
+# 依赖（stb、canvas_ity、miniaudio、nanosvg、portablegl、sqlite3、sljit）
+# 直接入库，避免为几个文件拉整仓。
 # ----------------------------------------------------------------------------
 
 # --- SDL3：只要窗口 / 事件 / 渲染，其余子系统全部关掉以控制体积 ---
@@ -46,11 +49,25 @@ add_subdirectory(deps/lexbor EXCLUDE_FROM_ALL)
 # 只编库本体 + 内置 DAFSA 数据；不启用 libidn2/ICU 运行时 IDNA（纯 C 可移植，
 # Windows / Android 同一份源码）。DAFSA 由 src/psl-make-dafsa 预生成在
 # src/suffixes_dafsa.h，构建期不联网、不跑 Python。
+# libpsl.h 由上游 libpsl.h.in 在构建目录生成，避免依赖未入库的生成文件。
+set(LIBPSL_VERSION "0.23.3")
+set(LIBPSL_VERSION_MAJOR 0)
+set(LIBPSL_VERSION_MINOR 23)
+set(LIBPSL_VERSION_PATCH 3)
+set(LIBPSL_VERSION_NUMBER "0x00170003")
+set(COPYRIGHT_YEAR "2024")
+file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/libpsl_include)
+configure_file(
+    deps/libpsl/include/libpsl.h.in
+    ${CMAKE_CURRENT_BINARY_DIR}/libpsl_include/libpsl.h
+    @ONLY
+)
 add_library(psl STATIC
     deps/libpsl/src/psl.c
     deps/libpsl/src/lookup_string_in_fixed_set.c
 )
 target_include_directories(psl PUBLIC
+    ${CMAKE_CURRENT_BINARY_DIR}/libpsl_include
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/libpsl/include
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/libpsl/src
 )

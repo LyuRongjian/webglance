@@ -187,7 +187,7 @@ Set-Location .\build
 
 ## 依赖
 
-8 个外部源码依赖以 git submodule 钉定 commit：
+17 个外部源码依赖以 git submodule 钉定 commit：
 
 - `deps/glanceasy` — CPU GLES 渲染器与 WebGL 后端
 - `deps/litehtml` — CSS 布局引擎
@@ -196,9 +196,18 @@ Set-Location .\build
 - `deps/SDL3` — 窗口、输入与平台层
 - `deps/clay` — 原生外壳布局
 - `deps/wamr` — WebAssembly 运行时
+- `deps/simde` — WAMR 快速解释器使用的 SIMD 头文件
 - `deps/olive.c` — 旧路径使用的轻量 2D 光栅辅助
+- `deps/mbedtls` — IXWebSocket 的 TLS 后端
+- `deps/zlib` — HTTP gzip 与 WebSocket 压缩
+- `deps/libdeflate` — HTTP deflate 快速解压
+- `deps/ixwebsocket` — WebSocket 传输层
+- `deps/libpsl` — cookie 校验使用的 Public Suffix List
+- `deps/libiconv` — 字符集解码
+- `deps/bearssl` — 非 Windows SRI 使用的 SHA-2 子集
+- `deps/woff2` — 裁剪后的 WOFF2/Brotli 解码器快照
 
-`litehtml` 和 `quickjs` 指向项目 fork，因为它们带少量本地补丁；其余 6 个指向上游仓库。SQLite、miniaudio、SLJIT、libiconv、libpsl、libdeflate、BearSSL、mbedTLS、zlib、Brotli、WOFF2、IXWebSocket 等 tarball/vendored 依赖记录在 [`deps/VERSIONS.md`](deps/VERSIONS.md)。
+`litehtml` 和 `quickjs` 指向项目 fork，因为它们带少量本地补丁。`mbedtls`、`libpsl`、`libiconv`、`bearssl`、`woff2` 指向固定版本的 Webglance 源码镜像，因为它们需要构建期配置、生成数据或只保留解码器子集。其余 7 个组件有意保留为文件入库：`stb`、`canvas_ity`、`miniaudio`、`nanosvg`、`portablegl`、`sqlite3`、`sljit`。所有 pin 与来源记录在 [`deps/VERSIONS.md`](deps/VERSIONS.md)。
 
 ## 文档
 

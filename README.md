@@ -187,7 +187,7 @@ The host owns its message loop; webglance owns the child window and a 16 ms time
 
 ## Dependencies
 
-The eight external source dependencies are git submodules, pinned by commit:
+Seventeen external source dependencies are git submodules, pinned by commit:
 
 - `deps/glanceasy` — CPU GLES renderer and WebGL backend
 - `deps/litehtml` — CSS layout engine
@@ -196,9 +196,18 @@ The eight external source dependencies are git submodules, pinned by commit:
 - `deps/SDL3` — window, input, and platform layer
 - `deps/clay` — native shell layout
 - `deps/wamr` — WebAssembly runtime
+- `deps/simde` — SIMD headers used by WAMR's fast interpreter
 - `deps/olive.c` — lightweight 2D raster helpers used by legacy paths
+- `deps/mbedtls` — TLS backend for IXWebSocket
+- `deps/zlib` — HTTP gzip and WebSocket compression
+- `deps/libdeflate` — fast HTTP deflate decompression
+- `deps/ixwebsocket` — WebSocket transport
+- `deps/libpsl` — Public Suffix List checks for cookies
+- `deps/libiconv` — character-set decoding
+- `deps/bearssl` — SHA-2 subset used by non-Windows SRI
+- `deps/woff2` — curated WOFF2/Brotli decoder snapshot
 
-`litehtml` and `quickjs` point to project forks because they carry small local patches; the other six point to their upstream repositories. Tarball/vendored dependencies such as SQLite, miniaudio, SLJIT, libiconv, libpsl, libdeflate, BearSSL, mbedTLS, zlib, Brotli, WOFF2, and IXWebSocket are recorded in [`deps/VERSIONS.md`](deps/VERSIONS.md).
+`litehtml` and `quickjs` point to project forks because they carry small local patches. `mbedtls`, `libpsl`, `libiconv`, `bearssl`, and `woff2` point to pinned Webglance source mirrors because they need build-time configuration, generated data, or a decoder-only tree. The remaining seven components are deliberately file-vendored: `stb`, `canvas_ity`, `miniaudio`, `nanosvg`, `portablegl`, `sqlite3`, and `sljit`. All pins and provenance are recorded in [`deps/VERSIONS.md`](deps/VERSIONS.md).
 
 ## Documentation
 

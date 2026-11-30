@@ -1,6 +1,6 @@
-# 浏览器引擎兼容性 / 性能测试套件与第二十九轮结果
+# 浏览器引擎兼容性 / 性能测试套件与第三十轮结果
 
-本文件记录"用现成公开套件量 webglance"的可执行做法和 2026-11-30 第二十九轮数据。结论只覆盖
+本文件记录"用现成公开套件量 webglance"的可执行做法和 2026-11-30 第三十轮数据。结论只覆盖
 本文列出的用例集合，不等于产品验收口径（产品口径仍见 `docs/COMPATIBILITY.md`）。
 
 ## 1. 一句话结论
@@ -99,7 +99,7 @@ Octane 侧另有两个页面（放在 `build/_suites/octane-master/`，属下载
 - HTML：`input.validity`；`dialog.showModal` / `details.open`；`iframe.contentWindow/srcdoc`。
 - BOM：`console.table/time/timeEnd/group`。
 
-## 5. WPT 冻结子集（第二十八轮基线 + 第二十九轮复核，v1.2 运行口径）：68636 / 70763 断言，127 个文件全过，G1/G2/G3 通过
+## 5. WPT 冻结子集（第二十八轮基线 + 第二十九/三十轮复核，v1.2 运行口径）：68636 / 70763 断言，127 个文件全过，G1/G2/G3 通过
 
 同一份 143 文件冻结清单（`tools/conformance/wpt_scope_v1.txt`，SHA256
 `4818EF69…E674A`），同一台机器、同一个二进制、同样的 `800×600 / settle 20000`：
@@ -158,6 +158,11 @@ checkbox/radio 在监听器前翻转、cancel 后回滚、`onclick` 里可读到
 说明 `deps/` 改 8 个 gitlink、litehtml/quickjs 改用保留补丁的 fork 后，验收口径没有变化。
 本轮 Release 构建必须带 `-O2 -DNDEBUG`；漏掉 `NDEBUG` 时 QuickJS 会在退出时命中
 `assert(list_empty(&rt->gc_obj_list))`（`0xC0000409`），导致大量文件 `no_result`。
+
+第三十轮 `wpt_accept_v1_deps_migration`（binary `DB59FD1D…C14B`）把依赖收口到 17 个 submodule
+加 7 个文件入库：143/70763、PASS 68636、FAIL 2127、M 90.59%、F127、`no_result=3`、`timeout=0`、
+`crash=0`；与 `final50f` 逐文件 **`DIFF_FILES=0`**，127 个全过集合一致。该轮为单跑，
+`scope_sha256=4818EF69…E674A`，结果存 `build/_suites/wpt_accept_v1_deps_migration.json`。
 
 此前 `final52` 的双跑稳定性仍保留作历史证据：同一二进制 `2FCF6719…2493` 的 `final52`
 与 `final52_run2` 在 143 个文件指标上 **0 差异**，120 个全过文件集合一致；

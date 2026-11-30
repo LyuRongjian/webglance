@@ -5,10 +5,11 @@
 > 便携包（zip）体积上限放宽到 **20 MB**，当前未压缩二进制约 30 MB、zip 约 14 MB。新依赖必须记录来源、版本、
 > 许可证、编译后体积增量与选型理由。
 
-构建期不联网。**2026-11-14 起第三方源码改走 git 子模块**；**2026-11-30 已扩到 8 个**
-（`.gitmodules`，含 `glanceasy`），`stb` 与 `canvas_ity` 两个小件仍以文件入库（理由见文末「阶段16 收尾」一节）。
-阶段21 的多头文件库 SIMDe（v0.8.2）也以文件入库（`deps/simde`，469 个文件），
-不单独加子模块。本机网络环境下 `raw.githubusercontent.com` 与 `github.com` 的 git 协议不稳定，取包走
+构建期不联网。**2026-11-14 起第三方源码改走 git 子模块**；**2026-11-30 已扩到 17 个**
+（`.gitmodules`，含 `glanceasy`），覆盖渲染、JS、网络、压缩、字符集和 WebSocket 依赖。
+`stb`、`canvas_ity`、`miniaudio`、`nanosvg`、`portablegl`、`sqlite3`、`sljit` 这 7 个
+单文件/amalgamation/小树依赖仍以文件入库，不为几个文件拉整仓。本机网络环境下
+`raw.githubusercontent.com` 与 `github.com` 的 git 协议不稳定，取包走
 `codeload.github.com` / `cdn.jsdelivr.net`，API 走 `api.github.com`。
 
 | 依赖 | 目录 | 来源 | 版本/分支 | 获取日期 | 备注 |
@@ -21,20 +22,20 @@
 | clay | `deps/clay/` | https://github.com/nicbarker/clay | `0.14`（submodule @ `e6cc3694`） | 2026-11-13 | MIT；阶段5 的原生外壳布局（顶栏/菜单/面板）。单文件 303,701 字节，`CLAY_IMPLEMENTATION` 只在 `src/ui_shell.c` 里定义一次 |
 | SDL3 | `deps/SDL3/` | https://github.com/libsdl-org/SDL | submodule @ `fff6448f` | 2026-11-13 | Zlib；源码内置构建 |
 | WAMR | `deps/wamr/` | https://github.com/bytecodealliance/wasm-micro-runtime | submodule @ `25bd7eb6`（tag `WAMR-2.4.5`） | 2026-11-16 | Apache-2.0 WITH LLVM-exception；阶段19 接入、阶段20 扩展为解释器 + FAST_INTERP + REF_TYPES，阶段21 再开 SIMD（SIMDe）与 GC；构建选项与补丁见文末「阶段19」「阶段20」「阶段21」 |
-| SIMDe | `deps/simde/` | https://github.com/simd-everywhere/simde | v0.8.2（vendored，删 `.git`/测试/CI） | 2026-11-17 | MIT；只保留 `simde/` 头文件、`COPYING`、`README.md`（469 文件、8,577,938 字节）；WAMR Fast 解释器在 Windows 上的 SIMD 实现靠它 |
+| SIMDe | `deps/simde/` | https://github.com/simd-everywhere/simde | v0.8.2（submodule @ `71fd833d`） | 2026-11-17 | MIT；WAMR Fast 解释器在 Windows 上的 SIMD 实现靠它 |
 | ~~puff~~ | ~~`deps/puff/`~~ | ~~zlib `contrib/puff`~~ | 2.3（2026-11-17 入库，2026-11-18 移除） | 阶段25 曾用于 WOFF1 表解压、阶段42 曾用于 HTTP gzip；阶段47 统一改走已在树内的 zlib，`deps/puff` 不再随源码分发 |
-| woff2 | `deps/woff2/` | https://github.com/google/woff2 | `master`（2026-11-18 浅克隆，文件入库） | 2026-11-18 | MIT；只保留 decoder 需要的 `include/woff2/decode.h`、`output.h` 与 `src/{table_tags,variable_length,woff2_common,woff2_dec,woff2_out}` 及头文件；不引入 encoder、CLI、测试 |
-| Brotli | `deps/woff2/brotli/` | https://github.com/google/brotli | submodule `db24a98aed38a16de78cc05ca15cdd8dc2a0d92d`（文件入库） | 2026-11-18 | MIT；只保留 `c/include/brotli` + `c/common` + `c/dec`，不编 `c/enc`、CLI、测试；供 woff2 解码使用。裁剪后 `deps/woff2` 共 49 文件、898,415 字节 |
+| woff2 | `deps/woff2/` | https://github.com/LyuRongjian/woff2 | submodule @ `326f4f5`（裁剪快照） | 2026-11-18 | MIT；只保留 decoder 需要的 `include/woff2/` 与 `src/{table_tags,variable_length,woff2_common,woff2_dec,woff2_out}` 及头文件；Brotli 解码子集随该子模块入库 |
+| Brotli | `deps/woff2/brotli/` | https://github.com/google/brotli | 随 `deps/woff2` 子模块入库 | 2026-11-18 | MIT；只保留 `c/include/brotli` + `c/common` + `c/dec`，不编 `c/enc`、CLI、测试；供 woff2 解码使用 |
 | stb_truetype.h | `deps/stb/` | https://github.com/nothings/stb | `master`（文件入库） | 2026-11-13 | Public Domain |
 | stb_image.h | `deps/stb/` | https://github.com/nothings/stb | `master`（文件入库） | 2026-11-13 | Public Domain |
 | stb_image_write.h | `deps/stb/` | https://github.com/nothings/stb | `master`（文件入库） | 2026-11-13 | 仅用于调试帧导出 |
-| libpsl | `deps/libpsl/` | https://github.com/rockdaboot/libpsl | 0.23.3（tarball，文件入库） | 2026-11-18 | MIT；只编 `psl.c` + `lookup_string_in_fixed_set.c`，内置 DAFSA（`public_suffix_list.dat` 342 KB → `suffixes_dafsa.h` 57.6 KB）；cookie Domain 边界用 `psl_is_cookie_domain_acceptable` |
-| libdeflate | `deps/libdeflate/` | https://github.com/ebiggers/libdeflate | 1.26（tarball，文件入库） | 2026-11-18 | MIT；只编静态库，关 shared/gzip/tests/install；HTTP `Content-Encoding: deflate` 用 `libdeflate_zlib_decompress`，失败回退裸 deflate |
-| libiconv | `deps/libiconv/` | https://ftp.gnu.org/pub/gnu/libiconv/libiconv-1.18.tar.gz | 1.18（tarball，文件入库） | 2026-11-18 | LGPL-2.1；只编 `lib/iconv.c` + 编码表，不编 CLI/tests/libcharset；`localcharset_stub.c` 固定 UTF-8；阶段48 的字符集解码后端，Windows/Android 同一套实现 |
-| BearSSL（哈希子集） | `deps/bearssl/` | https://github.com/bearssl/bearssl | 0.6（tarball，文件入库） | 2026-11-18 | MIT；只取 `sha2small.c` + `sha2big.c`（SHA-224/256/384/512），不引 TLS/网络栈；非 Windows 的 SRI 后端 |
-| IXWebSocket | `deps/ixwebsocket/` | https://github.com/machinezone/IXWebSocket | 12.1.0（tarball，文件入库） | 2026-11-18 | BSD-3-Clause；WebSocket 传输层，默认启用 `permessage-deflate`；客户端/服务端同源，无 Boost |
-| mbedTLS | `deps/mbedtls/` | https://github.com/Mbed-TLS/mbedtls | 3.6.2（tarball，文件入库） | 2026-11-18 | Apache-2.0；IXWebSocket 的 TLS 后端；`framework` 子模块另取 `mbedtls-framework` main |
-| zlib | `deps/zlib/` | https://github.com/madler/zlib | 1.4（tarball，文件入库） | 2026-11-18 | zlib 许可；IXWebSocket 的 permessage-deflate 压缩后端，阶段47 起也负责 HTTP gzip 与 WOFF1 表解压 |
+| libpsl | `deps/libpsl/` | https://github.com/LyuRongjian/libpsl | submodule @ `12f4b61`（0.23.3 + DAFSA） | 2026-11-18 | MIT；只编 `psl.c` + `lookup_string_in_fixed_set.c`；`src/suffixes_dafsa.h` 已随镜像入库，`libpsl.h` 由 `libpsl.h.in` 在构建目录生成；cookie Domain 边界用 `psl_is_cookie_domain_acceptable` |
+| libdeflate | `deps/libdeflate/` | https://github.com/ebiggers/libdeflate | v1.26（submodule @ `92e6a0d`） | 2026-11-18 | MIT；只编静态库，关 shared/gzip/tests/install；HTTP `Content-Encoding: deflate` 用 `libdeflate_zlib_decompress`，失败回退裸 deflate |
+| libiconv | `deps/libiconv/` | https://github.com/LyuRongjian/libiconv | submodule @ `66fcc4d`（1.18 + 构建配置） | 2026-11-18 | LGPL-2.1；只编 `lib/iconv.c` + 编码表，不编 CLI/tests/libcharset；`localcharset_stub.c` 固定 UTF-8；镜像保留 `config.h` / `iconv.h` / `localcharset.h` |
+| BearSSL（哈希子集） | `deps/bearssl/` | https://github.com/LyuRongjian/bearssl | submodule @ `42529da`（0.6 快照） | 2026-11-18 | MIT；只取 `sha2small.c` + `sha2big.c`（SHA-224/256/384/512），不引 TLS/网络栈；非 Windows 的 SRI 后端 |
+| IXWebSocket | `deps/ixwebsocket/` | https://github.com/machinezone/IXWebSocket | v12.1.0（submodule @ `bf7ad53`） | 2026-11-18 | BSD-3-Clause；WebSocket 传输层，默认启用 `permessage-deflate`；客户端/服务端同源，无 Boost |
+| mbedTLS | `deps/mbedtls/` | https://github.com/LyuRongjian/mbedtls | submodule @ `7006283`（v3.6.2 + framework） | 2026-11-18 | Apache-2.0；IXWebSocket 的 TLS 后端；镜像直接包含 `framework` 树，无需嵌套子模块 |
+| zlib | `deps/zlib/` | https://github.com/madler/zlib | v1.4（submodule @ `99623ef`） | 2026-11-18 | zlib 许可；IXWebSocket 的 permessage-deflate 压缩后端，阶段47 起也负责 HTTP gzip 与 WOFF1 表解压 |
 
 > 阶段4（鼠标事件 / 命中测试 / 滚动）**没有引入任何新依赖**：命中测试用 litehtml 现成的
 > `on_mouse_*` 与 `get_over_element()`，事件派发与冒泡在已接入的 QuickJS 里做，光标用 SDL 系统光标。
@@ -1885,3 +1886,45 @@ QuickJS 依赖不变：`deps/quickjs/`、上游 `f265a18a`、MIT；SLJIT 仍是
   `67A12EC3B1FA0A68FBBF9FB9005AF31DA971B61EF72E0FA44F948CBD541127D5`（重建 ID 不同，验收口径不变）。
 - 2026-11-30 已把父仓库 `master` 推送到 `https://github.com/LyuRongjian/webglance`（public）；
   GitHub 页面上的 8 个 `deps/...` 已按 `路径 @ commit` 显示并跳转到对应仓库。
+
+## 2026-11-30：依赖收口为 17 个 submodule + 7 个文件入库
+
+第二轮收口把原先直接入库的 9 个依赖改成 submodule。判断标准不是“能不能找到 GitHub 仓库”，
+而是“整棵上游树是否适合直接引用”：完整上游树优先 submodule；只取一个子目录、需要生成物、
+或只有几个文件的依赖保留为文件入库。
+
+| 路径 | 仓库 | 钉定 commit | 版本/说明 |
+| --- | --- | --- | --- |
+| `deps/mbedtls` | `LyuRongjian/mbedtls` | `70062838cc455ef5d163e9f181845344e0a4aa62` | v3.6.2 镜像；直接包含 `framework` 树，无嵌套子模块 |
+| `deps/libpsl` | `LyuRongjian/libpsl` | `12f4b6108eea8c8cb68c215277848cd9f8e61b68` | 0.23.3 镜像；含生成的 `src/suffixes_dafsa.h` 与 PSL 数据 |
+| `deps/libiconv` | `LyuRongjian/libiconv` | `66fcc4db8f1e45899fb7a1eda5fac94ec8067885` | 1.18 镜像；含 `config.h` / `iconv.h` / `localcharset_stub.c` |
+| `deps/bearssl` | `LyuRongjian/bearssl` | `42529da671afeae1d29a8fd3a9544b28793c036d` | 0.6 镜像；只编 SHA-2 两个文件 |
+| `deps/woff2` | `LyuRongjian/woff2` | `326f4f56ecb60a021fc81b363b89f15a289cadc8` | decoder-only 快照；Brotli 解码子集随仓库入库 |
+| `deps/zlib` | `madler/zlib` | `99623ef7097352da7993ba614161fd6a311e046e` | v1.4；上游原树 |
+| `deps/libdeflate` | `ebiggers/libdeflate` | `92e6a0db9fa848d742f9eb286c92afc60f2c3dda` | v1.26；上游原树 |
+| `deps/simde` | `simd-everywhere/simde` | `71fd833d9666141edcd1d3c109a80e228303d8d7` | v0.8.2；上游原树 |
+| `deps/ixwebsocket` | `machinezone/IXWebSocket` | `bf7ad53c02612643e1cf72e37c8749491798d33d` | v12.1.0；上游原树 |
+
+仍然文件入库的 7 个：
+
+- `stb` — 三个单头文件；
+- `canvas_ity` — 两个文件；
+- `miniaudio` — 单头文件；
+- `nanosvg` — 三个文件；
+- `portablegl` — 单头文件；
+- `sqlite3` — amalgamation；
+- `sljit` — 紧凑源码树，41 个文件，和 JIT 绑定。
+
+`libpsl` 的 `include/libpsl.h` 现在由 CMake 从上游 `libpsl.h.in` 生成到
+`build/libpsl_include/libpsl.h`，不再依赖未入库的生成文件；`src/suffixes_dafsa.h`
+由镜像固定提供。构建仍不联网。
+
+本轮构建：`build\webglance_glanceasy.exe` 21,819,790 字节，SHA256
+`DB59FD1D44A29FA02E530A3B92DF8F6B02318396B855EF8B46582CEE87CEC14B`。
+
+WPT 冻结子集单跑复核（2026-11-30 18:36，settle 20000，binary 与上同一 SHA256）：
+143 个文件、70,763 条断言、PASS 68,636、FAIL 2,127、M 90.59%、F127、`no_result=3`、
+`timeout=0`、`crash=0`，G1/G2/G3 全部通过。与迁移前 `wpt_accept_v1_final50f.json`
+逐文件比较 **`DIFF_FILES=0`**，127 个全过文件集合一致；结果存
+`build/_suites/wpt_accept_v1_deps_migration.json`。本轮是单跑，稳定性和迁移前双跑基线一致。
+

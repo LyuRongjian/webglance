@@ -22,3 +22,30 @@
 [submodule "deps/quickjs"]
 	path = deps/quickjs
 	url = https://github.com/LyuRongjian/quickjs.git
+[submodule "deps/woff2"]
+	path = deps/woff2
+	url = https://github.com/LyuRongjian/woff2.git
+[submodule "deps/libpsl"]
+	path = deps/libpsl
+	url = https://github.com/LyuRongjian/libpsl.git
+[submodule "deps/libiconv"]
+	path = deps/libiconv
+	url = https://github.com/LyuRongjian/libiconv.git
+[submodule "deps/bearssl"]
+	path = deps/bearssl
+	url = https://github.com/LyuRongjian/bearssl.git
+[submodule "deps/zlib"]
+	path = deps/zlib
+	url = https://github.com/madler/zlib.git
+[submodule "deps/libdeflate"]
+	path = deps/libdeflate
+	url = https://github.com/ebiggers/libdeflate.git
+[submodule "deps/simde"]
+	path = deps/simde
+	url = https://github.com/simd-everywhere/simde.git
+[submodule "deps/ixwebsocket"]
+	path = deps/ixwebsocket
+	url = https://github.com/machinezone/IXWebSocket.git
+[submodule "deps/mbedtls"]
+	path = deps/mbedtls
+	url = https://github.com/LyuRongjian/mbedtls.git
