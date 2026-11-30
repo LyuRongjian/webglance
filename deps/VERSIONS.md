@@ -1883,5 +1883,5 @@ QuickJS 依赖不变：`deps/quickjs/`、上游 `f265a18a`、MIT；SLJIT 仍是
 - 与 `final50e` 逐文件对比：`DIFF_FILES=0`；两次 final50f 之间同样 `DIFF_FILES=0`。
 - 二进制 `build\webglance_glanceasy.exe`：21,855,607 字节，SHA256
   `67A12EC3B1FA0A68FBBF9FB9005AF31DA971B61EF72E0FA44F948CBD541127D5`（重建 ID 不同，验收口径不变）。
-- 2026-11-30 已把父仓库 `master` 推送到 `https://github.com/LyuRongjian/webglance`（private）；
+- 2026-11-30 已把父仓库 `master` 推送到 `https://github.com/LyuRongjian/webglance`（public）；
   GitHub 页面上的 8 个 `deps/...` 已按 `路径 @ commit` 显示并跳转到对应仓库。
