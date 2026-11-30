@@ -684,7 +684,7 @@ int webgl_get_active_attrib(webgl_ctx *gl, unsigned program, int index,
 }
 
 int webgl_get_active_uniform(webgl_ctx *gl, unsigned program, int index,
-                             const char **name, unsigned *type)
+                             const char **name, unsigned *type, int *size_out)
 {
     if(!gl || !program || index < 0) return 0;
     make_current(gl);
@@ -698,6 +698,7 @@ int webgl_get_active_uniform(webgl_ctx *gl, unsigned program, int index,
     name_buf[sizeof(name_buf) - 1] = '\0';
     if(name) *name = name_buf;
     if(type) *type = (unsigned) ty;
+    if(size_out) *size_out = (int) size;
     return 1;
 }
 
@@ -999,6 +1000,20 @@ void webgl_uniform1i(webgl_ctx *gl, unsigned program, int location, int v)
     if(!gl || location < 0) return;
     bind_program(gl, program);
     glUniform1i(location, v);
+}
+
+void webgl_uniform1fv(webgl_ctx *gl, unsigned program, int location, const float *v, int count)
+{
+    if(!gl || location < 0 || !v || count <= 0) return;
+    bind_program(gl, program);
+    glUniform1fv(location, count, v);
+}
+
+void webgl_uniform1iv(webgl_ctx *gl, unsigned program, int location, const int *v, int count)
+{
+    if(!gl || location < 0 || !v || count <= 0) return;
+    bind_program(gl, program);
+    glUniform1iv(location, count, v);
 }
 
 /* ---------------------------------------------------------------- draw */

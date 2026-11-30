@@ -1854,13 +1854,14 @@ int webgl_get_active_attrib(webgl_ctx *gl, unsigned program, int index,
 }
 
 int webgl_get_active_uniform(webgl_ctx *gl, unsigned program, int index,
-                             const char **name, unsigned *type)
+                             const char **name, unsigned *type, int *size_out)
 {
     program_obj *p = uniform_program(gl, program);
     if(!p || index < 0 || index >= (int) p->uniforms.size()) return 0;
     const uniform_info &u = p->uniforms[(size_t) index];
     if(name) *name = u.name.c_str();
     if(type) *type = webgl_type_enum(u.type);
+    if(size_out) *size_out = 1;
     return 1;
 }
 
@@ -2524,6 +2525,22 @@ void webgl_uniform1i(webgl_ctx *gl, unsigned program, int location, int v)
         }
     }
     if(v >= 0 && v < 8) p->uni.tex_unit = v;
+}
+
+void webgl_uniform1fv(webgl_ctx *gl, unsigned program, int location, const float *v, int count)
+{
+    program_obj *p = uniform_program(gl, program);
+    size_t off = 0;
+    if(!v || count <= 0 || !uniform_offset(p, location, count, &off)) return;
+    std::memcpy(p->uni.data + off, v, (size_t) count * sizeof(float));
+}
+
+void webgl_uniform1iv(webgl_ctx *gl, unsigned program, int location, const int *v, int count)
+{
+    program_obj *p = uniform_program(gl, program);
+    size_t off = 0;
+    if(!v || count <= 0 || !uniform_offset(p, location, count, &off)) return;
+    for(int i = 0; i < count; i++) p->uni.data[off + (size_t) i] = (float) v[i];
 }
 
 /* ---------------------------------------------------------------- draw */

@@ -7494,10 +7494,11 @@ static JSValue js_webgl_get_active_uniform(JSContext* ctx, JSValueConst this_val
     int         i = js_webgl_arg_int(ctx, argc, argv, 1);
     const char* name = nullptr;
     unsigned    type = 0;
-    if(!webgl_get_active_uniform(gl, p, i, &name, &type)) return JS_NULL;
+    int         size = 0;
+    if(!webgl_get_active_uniform(gl, p, i, &name, &type, &size)) return JS_NULL;
     JSValue o = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, o, "name", JS_NewString(ctx, name ? name : ""));
-    JS_SetPropertyStr(ctx, o, "size", JS_NewInt32(ctx, 1));
+    JS_SetPropertyStr(ctx, o, "size", JS_NewInt32(ctx, size > 0 ? size : 1));
     JS_SetPropertyStr(ctx, o, "type", JS_NewInt32(ctx, (int32_t) type));
     return o;
 }
@@ -7902,6 +7903,26 @@ static JSValue js_webgl_uniform_matrix3(JSContext* ctx, JSValueConst this_val, i
     if(!js_webgl_floats(ctx, argv[2], &v) || v.size() < 9) return JS_UNDEFINED;
     webgl_uniform_matrix3(gl, 0, js_webgl_arg_int(ctx, argc, argv, 0),
                           js_webgl_arg_int(ctx, argc, argv, 1), v.data());
+    return JS_UNDEFINED;
+}
+
+static JSValue js_webgl_uniform1fv(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    webgl_ctx* gl = this_webgl(ctx, this_val);
+    if(!gl || argc < 2 || JS_IsNull(argv[0])) return JS_UNDEFINED;
+    std::vector<float> v;
+    if(!js_webgl_floats(ctx, argv[1], &v) || v.empty()) return JS_UNDEFINED;
+    webgl_uniform1fv(gl, 0, js_webgl_arg_int(ctx, argc, argv, 0), v.data(), (int) v.size());
+    return JS_UNDEFINED;
+}
+
+static JSValue js_webgl_uniform1iv(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    webgl_ctx* gl = this_webgl(ctx, this_val);
+    if(!gl || argc < 2 || JS_IsNull(argv[0])) return JS_UNDEFINED;
+    std::vector<int> v;
+    if(!js_webgl_ints(ctx, argv[1], &v) || v.empty()) return JS_UNDEFINED;
+    webgl_uniform1iv(gl, 0, js_webgl_arg_int(ctx, argc, argv, 0), v.data(), (int) v.size());
     return JS_UNDEFINED;
 }
 
@@ -8888,6 +8909,8 @@ void define_webgl_class(JSContext* ctx)
         {"uniform2f", js_webgl_uniform2f, 3},
         {"uniform1f", js_webgl_uniform1f, 2},
         {"uniform1i", js_webgl_uniform1i, 2},
+        {"uniform1fv", js_webgl_uniform1fv, 2},
+        {"uniform1iv", js_webgl_uniform1iv, 2},
         {"drawArrays", js_webgl_draw_arrays, 3},
         {"drawElements", js_webgl_draw_elements, 4},
         {"createVertexArray", js_webgl_create_vertex_array, 0},

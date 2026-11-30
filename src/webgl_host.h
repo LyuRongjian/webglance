@@ -71,7 +71,7 @@ int      webgl_program_shader(webgl_ctx *gl, unsigned program, int fragment);
 int      webgl_get_active_attrib(webgl_ctx *gl, unsigned program, int index,
                                  const char **name, unsigned *type);
 int      webgl_get_active_uniform(webgl_ctx *gl, unsigned program, int index,
-                                  const char **name, unsigned *type);
+                                  const char **name, unsigned *type, int *size);
 int      webgl_use_program(webgl_ctx *gl, unsigned program);
 int      webgl_get_attrib_location(webgl_ctx *gl, unsigned program, const char *name);
 int      webgl_get_uniform_location(webgl_ctx *gl, unsigned program, const char *name);
@@ -107,6 +107,8 @@ void webgl_uniform3(webgl_ctx *gl, unsigned program, int location, const float *
 void webgl_uniform2(webgl_ctx *gl, unsigned program, int location, const float *v);
 void webgl_uniform1f(webgl_ctx *gl, unsigned program, int location, float v);
 void webgl_uniform1i(webgl_ctx *gl, unsigned program, int location, int v);
+void webgl_uniform1fv(webgl_ctx *gl, unsigned program, int location, const float *v, int count);
+void webgl_uniform1iv(webgl_ctx *gl, unsigned program, int location, const int *v, int count);
 
 void webgl_draw_arrays(webgl_ctx *gl, unsigned mode, int first, int count);
 void webgl_draw_elements(webgl_ctx *gl, unsigned mode, int count, unsigned type, size_t offset);
