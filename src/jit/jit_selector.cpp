@@ -1652,6 +1652,15 @@ bool selector_enabled()
 
 } // namespace
 
+void wg_jit_selector_reset()
+{
+    std::lock_guard<std::mutex> lock(g_mu);
+    ++g_generation;
+    if(g_generation == 0) g_generation = 1;
+    g_indexes.clear();
+    g_results.clear();
+}
+
 void wg_jit_selector_note_mutation(int kind, lxb_dom_node_t *target,
                                    const std::vector<lxb_dom_node_t *> &added,
                                    const std::vector<lxb_dom_node_t *> &removed,

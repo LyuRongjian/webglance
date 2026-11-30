@@ -17720,6 +17720,14 @@ static void install_web_api_shim(JSContext* ctx)
   var wgReflectRemoveAttr = g.Element.prototype.removeAttribute;
   var wgReflectHasAttr = g.Element.prototype.hasAttribute;
   function wgDefineReflectProps(proto, map, allowDangerous) {
+    /* IDL 反射不能盖掉引擎已有的原生访问器：`<input value>` 的 value 真源在宿主
+     * 编辑状态里，不是 value 属性。反射 getter 在 spec 缺失时必须回落到原生
+     * 描述符，否则 input/textarea 的 value 会读到 undefined（阶段12 自检回归）。 */
+    var wgNativeReflectDesc = {};
+    Object.keys(map).forEach(function (prop) {
+      var nativeDesc = Object.getOwnPropertyDescriptor(g.Element.prototype, prop);
+      if (nativeDesc) wgNativeReflectDesc[prop] = nativeDesc;
+    });
     Object.keys(map).forEach(function (prop) {
       if (!allowDangerous && (prop === 'content' || prop === 'src' || prop === 'href')) return;
       var d = Object.getOwnPropertyDescriptor(proto, prop);
@@ -17729,7 +17737,10 @@ static void install_web_api_shim(JSContext* ctx)
           configurable: true, enumerable: true,
           get: function () {
             var spec = wgReflectSpec(this, prop);
-            if (!spec) return undefined;
+            if (!spec) {
+              var nd = wgNativeReflectDesc[prop];
+              return (nd && nd.get) ? nd.get.call(this) : undefined;
+            }
             var kind = spec.charAt(0);
             var attr = wgReflectAttr(prop, spec);
             if (kind === 's') {
@@ -17855,7 +17866,11 @@ static void install_web_api_shim(JSContext* ctx)
           },
           set: function (v) {
             var spec = wgReflectSpec(this, prop);
-            if (!spec) return;
+            if (!spec) {
+              var nd = wgNativeReflectDesc[prop];
+              if (nd && nd.set) nd.set.call(this, v);
+              return;
+            }
             var kind = spec.charAt(0);
             var attr = wgReflectAttr(prop, spec);
             if (kind === 'b') {
@@ -21296,6 +21311,10 @@ void js_engine_set_initial_hash(js_engine* engine, const char* hash)
 void js_engine_destroy(js_engine* engine)
 {
     if(!engine) return;
+
+    /* 阶段55：选择器索引/结果缓存按根节点地址索引，跨页面复用地址会拿到旧页节点。
+     * 必须在 Lexbor 文档释放前清掉这份全局账本。 */
+    wg_jit_selector_reset();
 
     if(engine->ctx)
     {

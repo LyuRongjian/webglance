@@ -28,3 +28,7 @@ void wg_jit_selector_note_mutation(int kind, struct lxb_dom_node *target,
                                   const std::vector<struct lxb_dom_node *> &removed,
                                   const char *attr_name, const char *old_value,
                                   size_t old_len);
+
+/* 引擎销毁时调用：选择器索引/结果缓存里的节点指针都指向即将释放的 Lexbor 文档。
+ * 新页面可能复用同一个根节点地址，若不清理会把旧页的索引当成新页的。 */
+void wg_jit_selector_reset();
