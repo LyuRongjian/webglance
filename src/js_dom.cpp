@@ -54,8 +54,8 @@ extern "C"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <cstdlib>
 #include <cstring>
+#include <deque>
 #ifdef _WIN32
 #include <io.h>
 #endif
@@ -241,6 +241,19 @@ struct js_range
     size_t          end_off   = 0;
 };
 
+/* ---------------------------------------------------------------- 脚本收集 */
+struct script_block
+{
+    std::string code;       /* 内联脚本的源码（外链留空） */
+    std::string src;        /* 阶段17：<script src> 的地址（原样，未解析） */
+    std::string integrity;  /* 阶段47：<script integrity> 的 SRI 摘要 */
+    bool        external = false;
+    bool        module   = false; /* type="module"：阶段17 第三片接上了（deferred + 静态 import） */
+    bool        importmap = false; /* 阶段17 第七片：type="importmap"（裸模块名映射表，只解析不执行） */
+    bool        executable = true; /* type 不是 JS 的脚本块只作为数据（shader 等），不送进 JS 引擎 */
+    lxb_dom_node_t* node = nullptr; /* 对应的 DOM 节点；document.write 用它定位插入点 */
+};
+
 struct js_engine
 {
     JSRuntime* rt   = nullptr;
@@ -328,6 +341,12 @@ struct js_engine
     /* document.write 的插入点：正在执行的 <script> 节点。浏览器在解析期把写入内容
      * 插到当前脚本后面；tdl/base.js 的 writeScriptTag_ 就依赖这条。 */
     lxb_dom_node_t*                   current_script_node = nullptr;
+    /* 阶段72：document.write 的脚本队列。tdl 一次依赖加载会写十几段
+     * <script src>；浏览器由解析器在当前脚本结束后再执行这些写入的脚本，
+     * 这里若在 document.write 里直接递归执行，调用栈会随依赖数线性增长。
+     * 改成队列后由最外层一次排空，顺序仍是"当前脚本之后"。 */
+    std::deque<script_block>          pending_written_scripts;
+    bool                              writing_written_scripts = false;
 
     /* 阶段13 第三片：sessionStorage（**只活在这个引擎里**，永不落盘、不跨页面共享）
      * + `storage` 事件需要的两样东西：库的身份（同一个 .dat 才互相通知）与库的"代"。 */
@@ -4622,6 +4641,16 @@ JSValue dom_ctor_has_instance(JSContext* ctx, JSValueConst, int argc, JSValueCon
                 lxb_dom_element_local_name(lxb_dom_interface_element(node), &len);
             return (len == 1 && name[0] == 'p') ? JS_TRUE : JS_FALSE;
         }
+        case 20: /* HTMLImageElement：Three.js 的纹理加载用 instanceof 探测 */
+        {
+            if(node->type != LXB_DOM_NODE_TYPE_ELEMENT) return JS_FALSE;
+            size_t len = 0;
+            const lxb_char_t* name =
+                lxb_dom_element_local_name(lxb_dom_interface_element(node), &len);
+            return (len == 3 && name[0] == 'i' && name[1] == 'm' && name[2] == 'g')
+                       ? JS_TRUE
+                       : JS_FALSE;
+        }
         default: /* DocumentFragment */
             return node->type == LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT ? JS_TRUE : JS_FALSE;
     }
@@ -4676,6 +4705,7 @@ void define_dom_ctors(JSContext* ctx)
     def("DocumentFragment", 6, false);
     def("DocumentType", 18, false);
     def("HTMLParagraphElement", 19, true);
+    def("HTMLImageElement", 20, true);
     def("HTMLInputElement", 7, true);
     def("HTMLTextAreaElement", 8, true);
     def("HTMLSelectElement", 9, true);
@@ -9411,18 +9441,6 @@ void define_style_class(JSContext* ctx)
 }
 
 /* ---------------------------------------------------------------- 脚本收集 */
-struct script_block
-{
-    std::string code;       /* 内联脚本的源码（外链留空） */
-    std::string src;        /* 阶段17：<script src> 的地址（原样，未解析） */
-    std::string integrity;  /* 阶段47：<script integrity> 的 SRI 摘要 */
-    bool        external = false;
-    bool        module   = false; /* type="module"：阶段17 第三片接上了（deferred + 静态 import） */
-    bool        importmap = false; /* 阶段17 第七片：type="importmap"（裸模块名映射表，只解析不执行） */
-    bool        executable = true; /* type 不是 JS 的脚本块只作为数据（shader 等），不送进 JS 引擎 */
-    lxb_dom_node_t* node = nullptr; /* 对应的 DOM 节点；document.write 用它定位插入点 */
-};
-
 static bool script_type_is_javascript(const std::string& type)
 {
     if(type.empty()) return true;
@@ -20841,6 +20859,11 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
     for(const char* slot : k_doc_handler_slots) JS_SetPropertyStr(ctx, document_obj, slot, JS_NULL);
     JS_SetPropertyStr(ctx, document_obj, "nodeType", JS_NewInt32(ctx, 9));
     JS_SetPropertyStr(ctx, document_obj, "nodeName", JS_NewString(ctx, "#document"));
+    /* 规范里 Document.ownerDocument 是 null。包在文档根节点上的包装对象会从
+     * Node 原型拿到“返回所属文档”的 getter，也就是它自己；jQuery 的 trigger()
+     * 用 `parentNode || ownerDocument` 向上找祖先，document 指回自己就无限递归。 */
+    JS_DefinePropertyValueStr(ctx, document_obj, "ownerDocument", JS_NULL,
+                              JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
     {
         lxb_dom_node_t* dt = nullptr;
         for(lxb_dom_node_t* n = doc_root_node() ? doc_root_node()->first_child : nullptr; n; n = n->next)
@@ -21726,15 +21749,31 @@ bool js_run_document_scripts(js_engine* engine)
     return engine->dirty;
 }
 
-/* document.write 写入的脚本按浏览器语义立即执行（tdl 的依赖加载就靠这一点）。
+/* document.write 写入的脚本由浏览器在当前脚本结束后执行（tdl 的依赖加载就靠这一点）。
  * 只处理 classic 脚本；tdl 只写 <script src>，不涉及 module。 */
-static void execute_written_scripts(js_engine* engine, const std::vector<script_block>& scripts)
+static void execute_written_scripts(js_engine* engine, std::vector<script_block> scripts)
 {
     if(!engine || !engine->ctx) return;
+    if(engine->writing_written_scripts)
+    {
+        engine->pending_written_scripts.insert(engine->pending_written_scripts.end(),
+                                               std::make_move_iterator(scripts.begin()),
+                                               std::make_move_iterator(scripts.end()));
+        return;
+    }
+
+    engine->writing_written_scripts = true;
+    engine->pending_written_scripts.clear();
+    engine->pending_written_scripts.insert(engine->pending_written_scripts.end(),
+                                           std::make_move_iterator(scripts.begin()),
+                                           std::make_move_iterator(scripts.end()));
+
     const std::string base_dir = script_base_dir(engine);
     JSContext* ctx = engine->ctx;
-    for(const script_block& script : scripts)
+    while(!engine->pending_written_scripts.empty())
     {
+        script_block script = std::move(engine->pending_written_scripts.front());
+        engine->pending_written_scripts.pop_front();
         if(!script.executable || script.module) continue;
         std::string code = script.code;
         if(script.external)
@@ -21771,6 +21810,8 @@ static void execute_written_scripts(js_engine* engine, const std::vector<script_
         JS_FreeValue(ctx, result);
         engine->current_script_node = saved;
     }
+
+    engine->writing_written_scripts = false;
     drain_microtasks(engine);
 }
 
@@ -21805,7 +21846,7 @@ JSValue document_write(JSContext* ctx, JSValueConst, int argc, JSValueConst* arg
 
     std::fprintf(stderr, "[js] document.write：写入 %zu 字节，发现 %zu 段脚本（插入点=%s）\n",
                  html.size(), written.size(), script_node ? "当前 script 后" : "文档末尾");
-    execute_written_scripts(engine, written);
+    execute_written_scripts(engine, std::move(written));
     return JS_UNDEFINED;
 }
 
