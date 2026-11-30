@@ -5,18 +5,19 @@
 > 便携包（zip）体积上限放宽到 **20 MB**，当前未压缩二进制约 30 MB、zip 约 14 MB。新依赖必须记录来源、版本、
 > 许可证、编译后体积增量与选型理由。
 
-构建期不联网。**2026-11-14 起第三方源码改走 git 子模块**（`.gitmodules`，7 个），
-`stb` 与 `canvas_ity` 两个小件仍以文件入库（理由见文末「阶段16 收尾」一节）。
+构建期不联网。**2026-11-14 起第三方源码改走 git 子模块**；**2026-11-30 已扩到 8 个**
+（`.gitmodules`，含 `glanceasy`），`stb` 与 `canvas_ity` 两个小件仍以文件入库（理由见文末「阶段16 收尾」一节）。
 阶段21 的多头文件库 SIMDe（v0.8.2）也以文件入库（`deps/simde`，469 个文件），
 不单独加子模块。本机网络环境下 `raw.githubusercontent.com` 与 `github.com` 的 git 协议不稳定，取包走
 `codeload.github.com` / `cdn.jsdelivr.net`，API 走 `api.github.com`。
 
 | 依赖 | 目录 | 来源 | 版本/分支 | 获取日期 | 备注 |
 | --- | --- | --- | --- | --- | --- |
+| glanceasy | `deps/glanceasy/` | https://github.com/lyurongjian/glanceasy | submodule @ `59072582` | 2026-11-30 | BSD-3；核心 HTML/CSS 渲染后端，阶段73 接替 zcat；宿主适配层在 `src/webgl_host_glanceasy.cpp` |
 | olive.c | `deps/olive.c/` | https://github.com/tsoding/olive.c | submodule @ `e2a3edb5` | 2026-11-13 | 单文件 2D 光栅库，MIT |
-| litehtml | `deps/litehtml/` | https://github.com/litehtml/litehtml | submodule @ `5ab33701` | 2026-11-13 | BSD-3；自带 gumbo 解析器 |
+| litehtml | `deps/litehtml/` | https://github.com/LyuRongjian/litehtml | submodule @ `c537e328` | 2026-11-30 | BSD-3；上游 `5ab33701` + 本地 CSS/layout 扩展（22 文件），原来靠 `deps/patches/litehtml-local.patch`，现改为 fork 提交 |
 | lexbor | `deps/lexbor/` | https://github.com/lexbor/lexbor | submodule @ `775b995f` | 2026-11-13 | Apache-2.0；阶段2 的 HTML 解析与 DOM（只链 `lexbor_static`，关掉 shared/tests/examples/utils） |
-| quickjs | `deps/quickjs/` | https://github.com/quickjs-ng/quickjs | submodule @ `f265a18a` | 2026-11-13 | MIT；阶段3 的 JS 引擎。只编 `dtoa.c / libregexp.c / libunicode.c / quickjs.c` 四个文件（`libquickjs.a` 1.38 MB），关掉 qjs/qjsc 等可执行与测试 |
+| quickjs | `deps/quickjs/` | https://github.com/LyuRongjian/quickjs | submodule @ `254a09da` | 2026-11-30 | MIT；上游 `f265a18a` + 本地补丁（`performance.now` 5µs 栅格、`build_backtrace` 空指针保护）。只编 `dtoa.c / libregexp.c / libunicode.c / quickjs.c` 四个文件（`libquickjs.a` 1.38 MB），关掉 qjs/qjsc 等可执行与测试 |
 | clay | `deps/clay/` | https://github.com/nicbarker/clay | `0.14`（submodule @ `e6cc3694`） | 2026-11-13 | MIT；阶段5 的原生外壳布局（顶栏/菜单/面板）。单文件 303,701 字节，`CLAY_IMPLEMENTATION` 只在 `src/ui_shell.c` 里定义一次 |
 | SDL3 | `deps/SDL3/` | https://github.com/libsdl-org/SDL | submodule @ `fff6448f` | 2026-11-13 | Zlib；源码内置构建 |
 | WAMR | `deps/wamr/` | https://github.com/bytecodealliance/wasm-micro-runtime | submodule @ `25bd7eb6`（tag `WAMR-2.4.5`） | 2026-11-16 | Apache-2.0 WITH LLVM-exception；阶段19 接入、阶段20 扩展为解释器 + FAST_INTERP + REF_TYPES，阶段21 再开 SIMD（SIMDe）与 GC；构建选项与补丁见文末「阶段19」「阶段20」「阶段21」 |
@@ -1853,3 +1854,33 @@ QuickJS 依赖不变：`deps/quickjs/`、上游 `f265a18a`、MIT；SLJIT 仍是
 - 选择器链 A/B（`benchmarks/jit_selector_chain_page.html`，5 次中位数）：91 → 24 ms，约 3.79x，`n=0 m=421250` 一致；
 - 正则/选择器同页 A/B（`benchmarks/jit_regex_selector_page.html`，5 次中位数）：正则 3423 → 2359 ms（1.45x），选择器 44 → 26 ms（1.69x），`n=240000 m=364000` 一致；
 - 体积（阶段 55）：`webglance.exe` 15,574,542 字节、`webglance.dll` 14,500,030 字节；便携包 14,628,953 字节（13.95 MB），SHA256 `9C75CA8168DE2BF3256319CD2BF87E4D37C1D44E194C32EA7AA1B63FEA1A0C81`。
+
+## 2026-11-30：8 个外部依赖全部 gitlink 化
+
+`deps/` 下原先作为普通文件跟踪的 8 个外部依赖，已逐个注册成真正的 git submodule；
+父仓库只保留 gitlink，GitHub 页面按 `路径 @ commit` 展示并跳到对应仓库。
+
+| 路径 | 仓库 | 钉定 commit | 说明 |
+| --- | --- | --- | --- |
+| `deps/glanceasy` | `lyurongjian/glanceasy` | `59072582bdd2a476dbae9a4cf658055fdf272fd8` | BSD-3；核心渲染后端 |
+| `deps/olive.c` | `tsoding/olive.c` | `e2a3edb585ea643717f4f0d7f927ee83c9ec472c` | MIT；原树 |
+| `deps/litehtml` | `LyuRongjian/litehtml` | `c537e3285004714060d99688bb74c7c6c6fe02aa` | BSD-3；基于上游 `5ab33701`，fork 提交带本地 CSS/layout 扩展（22 文件，等价于原 `deps/patches/litehtml-local.patch`） |
+| `deps/lexbor` | `lexbor/lexbor` | `775b995f972ecc40ae5871f8870150d8692eb00f` | Apache-2.0；原树 |
+| `deps/clay` | `nicbarker/clay` | `e6cc36941ab2af5d81107617039d6f527a1c660b` | MIT；原树 |
+| `deps/SDL3` | `libsdl-org/SDL` | `fff6448f523f01e705d771a9f0ae782982b71482` | Zlib；原树 |
+| `deps/wamr` | `bytecodealliance/wasm-micro-runtime` | `25bd7eb63e828e4bd242cc9b38d260b4b31c6605` | Apache-2.0 WITH LLVM-exception；原树 |
+| `deps/quickjs` | `LyuRongjian/quickjs` | `254a09da15121df0e6ca7e8f27b5961de73bd03e` | MIT；基于上游 `f265a18a`，fork 提交带 `performance.now` 5µs 栅格与 `build_backtrace` 空指针保护 |
+
+`deps/litehtml` 与 `deps/quickjs` 必须用 fork（上游原树缺本地补丁，直接用原树会编译失败或丢补丁）；
+其余 6 个指向上游原树。`deps/glanceasy` 为本项目配套仓库。
+
+**依赖替换后的构建/WPT 验收**（2026-11-30）：
+
+- Release 编译必须带 `-O2 -DNDEBUG`；若漏 `NDEBUG`，QuickJS 会在进程退出时命中
+  `assert(list_empty(&rt->gc_obj_list))`，表现为 `0xC0000409`，不少页面会变成 `no_result`。
+- `final50f`：143 文件 / 70,763 断言 / PASS 68,636 / FAIL 2,127 / M 90.59% / F127 / P96.99% /
+  no_result 3 / timeout 0 / crash 0；`final50f_run2` 同数字。
+- 与 `final50e` 逐文件对比：`DIFF_FILES=0`；两次 final50f 之间同样 `DIFF_FILES=0`。
+- 二进制 `build\webglance_glanceasy.exe`：21,855,607 字节，SHA256
+  `67A12EC3B1FA0A68FBBF9FB9005AF31DA971B61EF72E0FA44F948CBD541127D5`（重建 ID 不同，验收口径不变）。
+- 子模块注册后尚未提父仓库；`webglance` 本身没有 GitHub remote，因此“GitHub 页面显示”需在推送后生效。

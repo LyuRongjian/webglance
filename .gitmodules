@@ -1,0 +1,24 @@
+[submodule "deps/glanceasy"]
+	path = deps/glanceasy
+	url = https://github.com/lyurongjian/glanceasy.git
+[submodule "deps/olive.c"]
+	path = deps/olive.c
+	url = https://github.com/tsoding/olive.c.git
+[submodule "deps/litehtml"]
+	path = deps/litehtml
+	url = https://github.com/LyuRongjian/litehtml.git
+[submodule "deps/lexbor"]
+	path = deps/lexbor
+	url = https://github.com/lexbor/lexbor.git
+[submodule "deps/clay"]
+	path = deps/clay
+	url = https://github.com/nicbarker/clay.git
+[submodule "deps/SDL3"]
+	path = deps/SDL3
+	url = https://github.com/libsdl-org/SDL.git
+[submodule "deps/wamr"]
+	path = deps/wamr
+	url = https://github.com/bytecodealliance/wasm-micro-runtime.git
+[submodule "deps/quickjs"]
+	path = deps/quickjs
+	url = https://github.com/LyuRongjian/quickjs.git
