@@ -59,7 +59,7 @@ IMG:later complete=true w=0 nat=1024
 数值反射 getter，属性缺失时返回空字符串，盖掉了 `element_get_dimension` 里
 “游离图片取固有尺寸”的原生路径。修法：在反射 getter 里，`img` 且属性缺失时
 回落到 `Element.prototype` 的原生 `width/height` getter。最小页随之为
-`IMG:onload 1024x384 nat=1024`，`sprites` 从全黑变为 1,505,294 字节的粒子画面。
+`IMG:onload 1024x384 nat=1024`，`sprites` 从全黑变为 1,465,831 字节的粒子画面。
 
 ### 1.5 `uniformMatrix2fv` / `3fv` 被错误扩成 4×4
 
@@ -68,7 +68,7 @@ IMG:later complete=true w=0 nat=1024
 location** 上，GL 报 `GL_INVALID_OPERATION`，uniform 保持全零，所有顶点被压到
 原点，整页只剩黑屏。修复：宿主新增 `webgl_uniform_matrix2/3`，分别调用
 `glUniformMatrix2fv` / `glUniformMatrix3fv`；软件后端同步保存 4/9 个 float。
-`halo` 从 19,598 字节黑屏变为 551,479 字节的双环光晕画面。
+`halo` 从 19,598 字节黑屏变为 597,941 字节的多环彩色光晕画面。
 
 ### 1.6 `canvas.width/height` 反射 setter 不重设绘制缓冲区
 
@@ -88,7 +88,17 @@ location** 上，GL 报 `GL_INVALID_OPERATION`，uniform 保持全零，所有�
 `TypeError: not a function`，rAF 每帧中断。修复：补 `uniform1fv` / `uniform1iv`
 的 JS 绑定与宿主 `glUniform1fv` / `glUniform1iv`；`getActiveUniform` 的 `size`
 也从硬编码 1 改为回传 GL 实际数组长度。修完后 `electroshock` 的 rAF
-`TypeError` 消失，但页面仍停在加载态黑屏，需继续查 worker/资源加载。
+`TypeError` 消失，加载链路继续跑通：7/7 texture pack、1/1 skybox、1/1 font
+全部完成，`StateLoader.finalize` 返回真，页面切到 `mode=1`（Preview），
+3 秒虚拟时间内执行 51 个 rAF，canvas 可见且为 400×300，scene 有 25 个
+Mesh，相机在 `(0,50,0)`，无 JS 错误。但画布仍全黑，说明问题已不在
+worker/资源加载，需继续查场景材质、bloom 与相机可见内容。
+
+### 1.8 线光栅路径验证
+
+额外最小页分别画 `gl.LINES`（红线）、`gl.LINE_STRIP`（绿色折线）和
+`gl.LINE_LOOP`（蓝色闭合三角形），三种模式均正确出图；`spacerocks`
+的蓝色线框球也保持通过。线宽目前为 1 像素，未实现 `lineWidth` 扩展。
 
 ## 2. 19 个入口结果
 
@@ -107,16 +117,17 @@ location** 上，GL 报 `GL_INVALID_OPERATION`，uniform 保持全零，所有�
 | dynamic-cubemap | 752,039 | 通过：室内反射球 |
 | electricflower | 715,699 | 通过：粉紫花瓣与辉光 |
 | spacerocks | 1,129,449 | 通过：地球、星空与蓝色线框球（`gl.LINES` 路径） |
-| sprites | 1,480,421 | 通过：asteroid/爆炸/星星/飞船 atlas 粒子满屏（修复前黑屏） |
+| sprites | 1,465,831 | 通过：asteroid/爆炸/星星/飞船 atlas 粒子满屏（修复前黑屏） |
 | toon-shading | 156,691 | 通过：彩色卡通茶壶与调参面板 |
 | book | 220,272 | 部分：右页已出现 Google 搜索页纹理（canvas 缓冲区修复后），左页与封面仍空 |
 | video | 81,791 | 部分：场景与播放按钮可见，视频纹理未播放 |
-| electroshock | 25,241 | 未通过：rAF `TypeError: not a function` 已消除（补 `uniform1fv/1iv`），但仍停在加载态黑屏 |
-| halo | 551,479 | 通过：双环光晕（修复前黑屏；mat2 uniform + canvas 绘制缓冲区） |
+| electroshock | 19,598 | 未通过：`uniform1fv/1iv` 修复后无 JS 错误，资源 7/7 + skybox/font 全载入，已切 Preview、rAF 正常执行，但画面仍全黑 |
+| halo | 597,941 | 通过：多环彩色光晕（修复前黑屏；mat2 uniform + canvas 绘制缓冲区） |
 
-统计：15 个通过 + 1 个部分（`fishtank`，有反射伪影）+ 2 个部分（`book`/`video`）
-+ 1 个未通过（`electroshock`），共 19 个。`spacerocks` 的蓝色线框球验证了
-新加入的 `GL_LINES` 光栅路径，`sprites` 验证了 `img` 纹理上传与点精灵路径，
+统计：15 个通过 + 3 个部分（`fishtank` 反射伪影、`book` 左页空白、
+`video` 纹理未播放）+ 1 个未通过（`electroshock`），共 19 个。`spacerocks`
+的蓝色线框球验证了 `GL_LINES` 光栅路径，最小页额外验证了
+`GL_LINE_STRIP` / `GL_LINE_LOOP`；`sprites` 验证了 `img` 纹理上传与点精灵路径，
 `halo` 验证了 `mat2` uniform 与 FBO 双纹理路径。
 
 ## 3. 复跑单页
@@ -133,8 +144,9 @@ python -m http.server 8123 --directory build\_webgl_samples\WebGLSamples.github.
 
 ## 4. 未收口
 
-- `electroshock`：rAF `TypeError` 已由 `uniform1fv/1iv` 修复，但仍停在加载态
-  黑屏，下一步查 worker 与资源加载链路。
+- `electroshock`：`uniform1fv/1iv` 修复后资源加载已完成并进入 Preview，
+  rAF 正常，但画面仍全黑；下一步查场景材质可见性、bloom 与相机取景，
+  不再是 worker/资源加载问题。
 - `book` / `video`：纹理与 `<video>` 播放未接上。
 - `fishtank`：反射纹理纵向拉伸，查 cubemap / 纹理坐标。
 
