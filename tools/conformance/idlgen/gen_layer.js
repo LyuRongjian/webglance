@@ -121,7 +121,7 @@ lines.push('    return nullable ? null : "";');
 lines.push('  }');
 lines.push('  function defineAttr(target, name, type, readonly, owner) {');
 lines.push('    if (!name) return;');
-lines.push('    if (owner === "Window" && type === "EventHandler" && !Object.prototype.hasOwnProperty.call(target, name)) return;');
+lines.push('    if (owner === "Window" && /EventHandler$/.test(type)) return;');
 lines.push('    var own = Object.getOwnPropertyDescriptor(target, name);');
 lines.push('    if (own) return;');
 lines.push('    if (own && !own.configurable) return;');

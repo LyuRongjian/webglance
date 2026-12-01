@@ -103,7 +103,7 @@ static const char kIdlLayerJS[] = R"IDLJS(
   }
   function defineAttr(target, name, type, readonly, owner) {
     if (!name) return;
-    if (owner === "Window" && type === "EventHandler" && !Object.prototype.hasOwnProperty.call(target, name)) return;
+    if (owner === "Window" && /EventHandler$/.test(type)) return;
     var own = Object.getOwnPropertyDescriptor(target, name);
     if (own) return;
     if (own && !own.configurable) return;

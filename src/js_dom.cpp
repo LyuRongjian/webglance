@@ -13213,8 +13213,9 @@ static void report_js_error(js_engine* engine, JSValueConst exception)
     std::string message = js_exception_text(ctx, exception);
     JSValue ev = new_event_object_for(ctx, "Event", "error", JS_UNDEFINED, false, true);
     if(JS_IsException(ev)) return;
-    JS_SetPropertyStr(ctx, ev, "message", JS_NewStringLen(ctx, message.c_str(), message.size()));
-    JS_SetPropertyStr(ctx, ev, "error", JS_DupValue(ctx, exception));
+    JS_DefinePropertyValueStr(ctx, ev, "message",
+                             JS_NewStringLen(ctx, message.c_str(), message.size()), JS_PROP_C_W_E);
+    JS_DefinePropertyValueStr(ctx, ev, "error", JS_DupValue(ctx, exception), JS_PROP_C_W_E);
     engine->reporting_error = true;
     dispatch_js_event(engine, doc_root_node(), ev);
     engine->reporting_error = false;

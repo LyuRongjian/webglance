@@ -184,6 +184,19 @@ G3 三项硬指标（M/F/S）均有明显裕量；下一步继续在 v1 上抬 M
     `EventListener-handleEvent-not-callable-after-caught-exception` -2、`Comment-constructor` -1、`event-global` -1。
     结果存 `build/_suites/wpt_p1_final2.json`，`scope_sha256` 仍为 `4818EF69…E674A`。
 
+14. 第三十三轮 `wpt_p2a_full`（binary `C26B0780CB2320E6`，P2a 事件错误通道）
+    冻结清单 143 文件、73,695 条，PASS 71,805、FAIL 1,890、M 97.43%、F123、`no_result=3`、`timeout=0`、`crash=0`。
+    对照 P1 `wpt_p1_final2`（71,797/1,898）：**PASS +8、FAIL -8**，全过文件 119→123，无回退。全部增量集中在这 4 个文件：
+    `Event-dispatch-throwing` 0→2、`event-global` 7→8、`EventListener-handleEvent` 3→6、
+    `EventListener-handleEvent-not-callable-after-caught-exception` 0→2。
+    根因：IDL 层把 `Window.onerror`（`OnErrorEventHandler`）定义成空返回的 accessor，赋值后 `window.onerror` 变成空字符串，
+    `call_inline_handler` 不认为它是函数。现在 `Window` 上所有 `*EventHandler` 一律不定义 accessor，赋值成为全局数据属性；
+    error 事件的 `message`/`error` 改用 `JS_DefinePropertyValueStr` 写自有属性（`Event.prototype` 的同名 getter 只读，
+    `JS_SetPropertyStr` 会被吞掉），EventWatcher 能拿到原始异常。
+    已知残差：`Event-dispatch-throwing-multiple-globals`（子 realm 监听器的 global 错误）、
+    `event-global-is-still-set-when-reporting-exception-onerror`（嵌套 error 期间 `window.event` 保持旧事件）仍失败；
+    iframe 跨 realm 的 `event-listener-not-fully-active-*` 仍是独立架构问题。结果存 `build/_suites/wpt_p2a_full.json`。
+
 ## 8. 配套护栏（WPT 之外，防止"为过 WPT 把别处搞坏"）
 
 - Octane 2.0 总分 **≥ 700**（上一代基线四次中位 1127，单次 1115–1144；第五轮二进制单次 1152）；`RegExp` 必须有 `RESULT` 且无 `Wrong checksum`。
