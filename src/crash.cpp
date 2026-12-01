@@ -1,19 +1,25 @@
-/* 阶段27 第一片：崩溃诊断。细节见 crash.h 的头注释。
- *
- * 三件事，按顺序：
- *   1. 装 SetUnhandledExceptionFilter（进程内所有线程的未处理异常都会进来）；
- *   2. 过滤器里写两份东西：`crash-<时间>-<pid>.txt`（人读）与同名 `.dmp`
- *      （MiniDumpWriteDump，MiniDumpNormal：线程栈 + 模块列表 + 寄存器上下文）；
- *   3. 留一个 `pending.txt` 指向这次报告；下次启动读到它就给用户一行提示，
- *      `crash_ack()` 把它改名成 `seen.txt`。
- *
- * 为什么要这么小心：过滤器跑在**栈可能已经坏掉**的线程上，里面每一次分配、
- * 每一次文件 IO 都可能再爆一次。所以：
- *   - 缓冲区全是 static，不用 std::string / malloc；
- *   - 用 InterlockedExchange 防重入（第二次进来的线程直接放行）；
- *   - MiniDumpWriteDump 直接调用、失败返回 0 而不是抛异常（下面有说明：
- *     本工具链 GCC/MinGW x64 不支持 C++ 的 __try/__except，所以没有 SEH 兜底）。
- */
+// Stage 27, part 1: crash diagnostics. See the header comment in crash.h for details.
+// Three things, in order:
+//   1. install SetUnhandledExceptionFilter (unhandled exceptions on every thread in the process land here);
+//   2. the filter writes two things: `crash-<time>-<pid>.txt` (human-readable) and a same-named `.dmp` (MiniDumpWriteDump, MiniDumpNormal: thread stacks + module list + register context);
+//   3. leave `pending.txt` pointing at this report; the next startup reads it and shows one line, and `crash_ack()` renames it to `seen.txt`.
+// Why so careful: the filter runs on a thread whose stack may already be corrupt, where every allocation and every file IO can blow up again. So:
+//   - all buffers are static, no std::string / malloc;
+//   - InterlockedExchange guards re-entry (a second thread is let through);
+//   - MiniDumpWriteDump is called directly and returns 0 on failure instead of throwing (see below: this GCC/MinGW x64 toolchain does not support C++ __try/__except, so there is no SEH fallback).
+// 阶段27 第一片：崩溃诊断。细节见 crash.h 的头注释。
+// 三件事，按顺序：
+// 1. 装 SetUnhandledExceptionFilter（进程内所有线程的未处理异常都会进来）；
+// 2. 过滤器里写两份东西：`crash-<时间>-<pid>.txt`（人读）与同名 `.dmp`
+// （MiniDumpWriteDump，MiniDumpNormal：线程栈 + 模块列表 + 寄存器上下文）；
+// 3. 留一个 `pending.txt` 指向这次报告；下次启动读到它就给用户一行提示，
+// `crash_ack()` 把它改名成 `seen.txt`。
+// 为什么要这么小心：过滤器跑在**栈可能已经坏掉**的线程上，里面每一次分配、
+// 每一次文件 IO 都可能再爆一次。所以：
+// - 缓冲区全是 static，不用 std::string / malloc；
+// - 用 InterlockedExchange 防重入（第二次进来的线程直接放行）；
+// - MiniDumpWriteDump 直接调用、失败返回 0 而不是抛异常（下面有说明：
+// 本工具链 GCC/MinGW x64 不支持 C++ 的 __try/__except，所以没有 SEH 兜底）。
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -32,8 +38,12 @@
 #define MAX_FRAMES       24
 
 static volatile LONG g_in_filter = 0;
-static WCHAR          g_dir_w[MAX_PATH];      /* 崩溃报告目录（宽字符，给 Win32 用） */
-static WCHAR          g_exe_w[MAX_PATH];      /* 主模块路径 */
+// Crash report directory (wide chars, for Win32).
+// 崩溃报告目录（宽字符，给 Win32 用）
+static WCHAR          g_dir_w[MAX_PATH];
+// Path of the main executable module.
+// 主模块路径
+static WCHAR          g_exe_w[MAX_PATH];
 static char           g_exe_utf8[MAX_PATH * 2];
 static char           g_cmdline[1024];
 static ULONGLONG      g_start_tick = 0;
@@ -63,7 +73,8 @@ static void basename_of(const char *path, char *out, int cap)
     out[n] = '\0';
 }
 
-/* 窄串（UTF-8）→ 宽串。文件名里有中文时靠它。 */
+// Narrow (UTF-8) to wide string. Needed when the filename contains non-ASCII.
+// 窄串（UTF-8）→ 宽串。文件名里有中文时靠它。
 static void utf8_to_wide(const char *in, WCHAR *out, int cap)
 {
     if(!out || cap <= 0) return;
@@ -73,9 +84,10 @@ static void utf8_to_wide(const char *in, WCHAR *out, int cap)
     out[cap - 1] = 0;
 }
 
-/* dir + "\\" + name，各自按 MAX_PATH 截断。
- * 不用 swprintf：MinGW 的宽字符 printf 里 `%s` 按窄串解释（MSVCRT 语义），
- * 传宽串进去会被截成第一个字节——第一版就是这么把路径变成 "C\" 的。 */
+// dir + "\\" + name, each truncated to MAX_PATH. Do not use swprintf: MinGW's wide printf interprets `%s` as a narrow string (MSVCRT semantics), so passing a wide string gets cut at the first byte -- the first version turned the path into "C\" this way.
+// dir + "\\" + name，各自按 MAX_PATH 截断。
+// 不用 swprintf：MinGW 的宽字符 printf 里 `%s` 按窄串解释（MSVCRT 语义），
+// 传宽串进去会被截成第一个字节——第一版就是这么把路径变成 "C\" 的。
 static void wpath_join(WCHAR *out, const WCHAR *dir, const WCHAR *name)
 {
     if(!out) return;
@@ -95,7 +107,8 @@ static void wpath_join(WCHAR *out, const WCHAR *dir, const WCHAR *name)
     out[MAX_PATH - 1] = 0;
 }
 
-/* 追加一行到报告缓冲；term 是当前长度，满了就丢掉后面的内容（不让它越界）。 */
+// Append a line to the report buffer; term is the current length, and overflow drops the rest (never writes past the end).
+// 追加一行到报告缓冲；term 是当前长度，满了就丢掉后面的内容（不让它越界）。
 static void app(char *buf, size_t cap, size_t *len, const char *fmt, ...)
 {
     if(*len >= cap) return;
@@ -128,7 +141,8 @@ static const char *exception_name(DWORD code)
     }
 }
 
-/* 把绝对地址翻成“模块名+偏移”；翻不出来就报裸地址。 */
+// Translate an absolute address into `module+offset`; fall back to the raw address when that fails.
+// 把绝对地址翻成“模块名+偏移”；翻不出来就报裸地址。
 static void resolve_addr(ULONG64 addr, char *out, int cap)
 {
     out[0] = '\0';
@@ -159,7 +173,8 @@ static void resolve_addr(ULONG64 addr, char *out, int cap)
 
 static BOOL ensure_dir(void)
 {
-    /* %LOCALAPPDATA%\webglance\crash，两级都 CreateDirectory，已存在就忽略 ERROR_ALREADY_EXISTS */
+    // %LOCALAPPDATA%\webglance\crash, CreateDirectory both levels, ignore ERROR_ALREADY_EXISTS.
+    // %LOCALAPPDATA%\webglance\crash，两级都 CreateDirectory，已存在就忽略 ERROR_ALREADY_EXISTS
     WCHAR parent[MAX_PATH];
     wcsncpy(parent, g_dir_w, MAX_PATH - 1);
     parent[MAX_PATH - 1] = 0;
@@ -209,7 +224,8 @@ static void write_report(EXCEPTION_POINTERS *ep, const char *stem, ULONGLONG dum
     ULONGLONG uptime = g_start_tick ? (GetTickCount64() - g_start_tick) : 0;
     app(buf, sizeof buf, &len, "存活: %.2f 秒\r\n", (double) uptime / 1000.0);
     app(buf, sizeof buf, &len, "阶段: %s\r\n", g_phase);
-    /* 阶段28：报告只留现场，历史和上下文在日志文件里——把路径写上，用户不用猜。 */
+    // Stage 28: the report keeps only the scene; history and context live in the log file -- write the path so users do not have to guess.
+    // 阶段28：报告只留现场，历史和上下文在日志文件里——把路径写上，用户不用猜。
     app(buf, sizeof buf, &len, "日志文件: %s\r\n",
         log_sink_path()[0] ? log_sink_path() : "（本轮日志未落盘）");
 
@@ -217,7 +233,8 @@ static void write_report(EXCEPTION_POINTERS *ep, const char *stem, ULONGLONG dum
         "异常代码: 0x%08lX (%s)\r\n",
         (unsigned long) code, exception_name(code));
 
-    /* 主模块基址：报告里的 `+0x偏移` 要靠它换回链接期地址，工具见 tools\crash_symbolize.ps1 */
+    // Main module base: the `+0x...` offsets in the report are converted back to link-time addresses with it; tooling in tools\crash_symbolize.ps1.
+    // 主模块基址：报告里的 `+0x偏移` 要靠它换回链接期地址，工具见 tools\crash_symbolize.ps1
     {
         MODULEINFO mi;
         memset(&mi, 0, sizeof mi);
@@ -281,8 +298,9 @@ static void write_report(EXCEPTION_POINTERS *ep, const char *stem, ULONGLONG dum
     int frames = 0;
     if(ctx && g_sym_ok)
     {
-        /* StackWalk64 从异常上下文里逐帧展开，用的是模块的 unwind info（不是帧指针），
-         * 所以 -O2 掉的帧指针也不影响；失败就退回到 CaptureStackBackTrace。 */
+        // StackWalk64 walks frames from the exception context using module unwind info (not frame pointers), so -O2 dropping frame pointers does not matter; on failure fall back to CaptureStackBackTrace.
+        // StackWalk64 从异常上下文里逐帧展开，用的是模块的 unwind info（不是帧指针），
+        // 所以 -O2 掉的帧指针也不影响；失败就退回到 CaptureStackBackTrace。
         CONTEXT walk_ctx = *ctx;
         STACKFRAME64 sf;
         memset(&sf, 0, sizeof sf);
@@ -310,7 +328,8 @@ static void write_report(EXCEPTION_POINTERS *ep, const char *stem, ULONGLONG dum
 
     if(frames == 0)
     {
-        /* 退路：只拿返回地址，不带符号。第一个是本函数，跳过。 */
+        // Fallback: return addresses only, no symbols. The first frame is this function, skip it.
+        // 退路：只拿返回地址，不带符号。第一个是本函数，跳过。
         void *stack[MAX_FRAMES + 2];
         USHORT n = CaptureStackBackTrace(2, MAX_FRAMES, stack, NULL);
         for(USHORT i = 0; i < n; i++)
@@ -347,7 +366,8 @@ static void write_report(EXCEPTION_POINTERS *ep, const char *stem, ULONGLONG dum
 
 static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep)
 {
-    /* 只接第一个进来的线程；并发崩溃的其余线程直接放行，避免两份报告互相覆盖。 */
+    // Only the first thread gets in; concurrent crashing threads are let through so two reports cannot overwrite each other.
+    // 只接第一个进来的线程；并发崩溃的其余线程直接放行，避免两份报告互相覆盖。
     if(InterlockedExchange(&g_in_filter, 1) != 0) return EXCEPTION_EXECUTE_HANDLER;
 
     SYSTEMTIME st;
@@ -359,9 +379,10 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep)
 
     ensure_dir();
 
-    /* 先落 dump：它最贵，也最可能因为内存/句柄耗尽而失败——失败了文本报告照样写。
-     * 注意：GCC（本工具链 MinGW x64）不支持 C++ 里的 __try/__except，所以这里没有 SEH 兜底；
-     * 靠的是 ① 重入闸门只放一个线程 ② 失败路径全部返回 0 而不是抛异常。 */
+    // Write the dump first: it is the most expensive and the most likely to fail on exhausted memory/handles -- the text report is still written if it does. Note: GCC (MinGW x64 here) does not support C++ __try/__except, so there is no SEH fallback; rely on (1) the re-entry gate admitting one thread and (2) every failure path returning 0 instead of throwing.
+    // 先落 dump：它最贵，也最可能因为内存/句柄耗尽而失败——失败了文本报告照样写。
+    // 注意：GCC（本工具链 MinGW x64）不支持 C++ 里的 __try/__except，所以这里没有 SEH 兜底；
+    // 靠的是 ① 重入闸门只放一个线程 ② 失败路径全部返回 0 而不是抛异常。
     ULONGLONG dump_size = 0;
     {
         WCHAR dpath[MAX_PATH], name_w[MAX_PATH];
@@ -391,7 +412,8 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep)
 
     write_report(ep, stem, dump_size);
 
-    /* pending.txt：只放文件名，下次启动照着它给提示。 */
+    // pending.txt: holds only the filename; the next startup uses it to show the notice.
+    // pending.txt：只放文件名，下次启动照着它给提示。
     {
         WCHAR ppath[MAX_PATH];
         wpath_join(ppath, g_dir_w, L"pending.txt");
@@ -401,7 +423,8 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep)
         write_bytes(ppath, name, (DWORD) strlen(name));
     }
 
-    /* 让工作组把这两个文件刷到磁盘再死。 */
+    // Ask the working set manager to flush these two files to disk before dying.
+    // 让工作组把这两个文件刷到磁盘再死。
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
@@ -413,7 +436,8 @@ void crash_install(void)
     local[0] = 0;
     if(!GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) || !local[0])
     {
-        /* 极端环境（服务账号 / 精简镜像）拿不到 LOCALAPPDATA：退到 exe 同目录 */
+        // Extreme environments (service accounts / trimmed images) may lack LOCALAPPDATA: fall back to the exe directory.
+        // 极端环境（服务账号 / 精简镜像）拿不到 LOCALAPPDATA：退到 exe 同目录
         GetModuleFileNameW(NULL, g_exe_w, MAX_PATH);
         WCHAR *slash = wcsrchr(g_exe_w, L'\\');
         if(slash)
@@ -437,9 +461,11 @@ void crash_install(void)
 
     g_start_tick = GetTickCount64();
 
-    /* dbghelp：只初始化一次，崩溃时不再走这步（它要建符号表和文件映射）。 */
+    // dbghelp: initialize once; never do this during a crash (it builds symbol tables and file mappings).
+    // dbghelp：只初始化一次，崩溃时不再走这步（它要建符号表和文件映射）。
     SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
-    /* fInvadeProcess = TRUE：枚举已加载模块，StackWalk64 才拿得到 unwind 信息 */
+    // fInvadeProcess = TRUE: enumerate loaded modules so StackWalk64 can get unwind info.
+    // fInvadeProcess = TRUE：枚举已加载模块，StackWalk64 才拿得到 unwind 信息
     g_sym_ok = SymInitializeW(GetCurrentProcess(), NULL, TRUE) ? 1 : 0;
 
     SetUnhandledExceptionFilter(crash_filter);
@@ -507,7 +533,8 @@ int crash_read_last(char *out, int cap)
     best[0] = 0;
     do
     {
-        /* 文件名带时间戳，字典序最大 = 最新 */
+        // Filenames carry a timestamp; the lexicographically largest is the newest.
+        // 文件名带时间戳，字典序最大 = 最新
         if(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
         if(!best[0] || wcscmp(fd.cFileName, best) > 0)
             wcsncpy(best, fd.cFileName, MAX_PATH - 1);
@@ -542,8 +569,9 @@ const char *crash_dir(void)
 
 void crash_notice_gui(const char *name)
 {
-    /* 窗口态没有控制台，stderr 那行用户看不见——这里补一个原生对话框。
-     * 只弹一次（调用方在 load_page 里已经做了"每进程一次"的闸门）。 */
+    // Windowed mode has no console, so users cannot see the stderr line -- add a native dialog here. Show it once (the caller already gates once per process in load_page).
+    // 窗口态没有控制台，stderr 那行用户看不见——这里补一个原生对话框。
+    // 只弹一次（调用方在 load_page 里已经做了"每进程一次"的闸门）。
     WCHAR name_w[MAX_PATH];
     utf8_to_wide(name && name[0] ? name : "crash-*.txt", name_w, MAX_PATH);
 
@@ -562,7 +590,10 @@ void crash_notice_gui(const char *name)
 
 void crash_test_null(void)
 {
-    /* 写地址 0x10：必崩（ACCESS_VIOLATION 写），且不会被编译器优化掉 */
+    // Write address 0x10: guaranteed crash (ACCESS_VIOLATION on write), and the compiler cannot optimize it away.
+    // 写地址 0x10：必崩（ACCESS_VIOLATION 写），且不会被编译器优化掉
     *(volatile int *)(ULONG_PTR) 0x10 = 0x1E11E;
-    for(;;) Sleep(1); /* 真崩了不会走到这里；写了 noreturn 免得编译告警 */
+    // A real crash never reaches here; noreturn avoids a compiler warning.
+    // 真崩了不会走到这里；写了 noreturn 免得编译告警
+    for(;;) Sleep(1);
 }
