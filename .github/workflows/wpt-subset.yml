@@ -30,6 +30,13 @@ jobs:
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWEBGLANCE_WAMR_SIMD=ON -DWEBGLANCE_WAMR_GC=ON
           cmake --build build --target webglance_glanceasy
+      - name: Test dynamic table rebuild
+        shell: pwsh
+        run: |
+          $output = & ./build/webglance_glanceasy.exe --html tests/table_dynamic_rebuild.html --dump build/table-rebuild.png --dump-text result --settle 250
+          if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'REBUILD_OK') {
+            throw 'Dynamic table rebuild regression failed'
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: wpt-windows-engine

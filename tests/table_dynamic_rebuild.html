@@ -1,0 +1,19 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Dynamic table rebuild</title></head>
+<body>
+<div id="result">pending</div>
+<table id="table"><tbody id="valid"><tr><td>retained</td></tr></tbody></table>
+<script>
+setTimeout(function () {
+    var row = document.createElement('tr');
+    var cell = document.createElement('td');
+    cell.textContent = 'direct row';
+    row.appendChild(cell);
+    document.getElementById('table').appendChild(row);
+    document.getElementById('result').textContent = 'REBUILD_OK';
+}, 50);
+setTimeout(function () {
+    document.getElementById('valid').setAttribute('data-tick', '2');
+}, 100);
+</script>
+</body></html>

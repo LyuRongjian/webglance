@@ -48,6 +48,7 @@ extern "C"
 #include <cstring>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace mini_ele
@@ -83,6 +84,8 @@ static void collect_text(lxb_dom_node_t* node, std::string& out)
 namespace
 {
 using namespace litehtml;
+
+using pending_element_map = std::vector<std::pair<std::weak_ptr<element>, lxb_dom_node_t*>>;
 
 // Align litehtml's document_mode with Lexbor's compat_mode:
 // Both have the same semantics (standard/quirky/limited quirky). Not mapping them will cause rules like table/percentage width to go down the wrong branch.
@@ -484,7 +487,7 @@ void append_text_node(lxb_dom_node_t* node, const document::ptr& doc, element::p
 // Recursive construction: Convert the child nodes of Lexbor's parent node into litehtml child elements and attach them to lite_parent
 // 递归构建：把 Lexbor 的 parent 节点的子节点翻成 litehtml 子元素，挂到 lite_parent 上
 void build_children(lxb_dom_node_t* lex_parent, const document::ptr& doc, element::ptr lite_parent,
-                    document_container* container, bool split, element_node_map* map,
+                    document_container* container, bool split, pending_element_map* map,
                     const std::string& base_url)
 {
     for(lxb_dom_node_t* child = lex_parent->first_child; child; child = child->next)
@@ -512,7 +515,7 @@ void build_children(lxb_dom_node_t* lex_parent, const document::ptr& doc, elemen
 
                 // Add to the lookup table: After obtaining the litehtml element through a hit test, it should be possible to retrieve the Lexbor node.
                 // 记进对照表：命中测试拿到 litehtml 元素后要能找回 Lexbor 节点
-                if(map) map->emplace_back(created.get(), child);
+                if(map) map->emplace_back(created, child);
 
                 // <style>: The entire paragraph CSS When a text node is given to litehtml, first expand the`inset`abbreviation.
                 // Cannot go with split_text – CSS will be split into a bunch of words, and the complete statement string cannot be obtained.
@@ -587,6 +590,7 @@ litehtml::document::ptr lexbor_build_document(lxb_html_document_t* lex_doc, lite
 {
     if(!lex_doc || !container) return nullptr;
     if(map) map->clear();
+    pending_element_map pending;
 
     document::ptr doc = std::make_shared<document>(container);
 
@@ -613,8 +617,8 @@ litehtml::document::ptr lexbor_build_document(lxb_html_document_t* lex_doc, lite
         element::ptr created = doc->create_element(tag.c_str(), attrs);
         if(created)
         {
-            if(map) map->emplace_back(created.get(), child);
-            build_children(child, doc, created, container, true, map, base_url);
+            if(map) pending.emplace_back(created, child);
+            build_children(child, doc, created, container, true, map ? &pending : nullptr, base_url);
             // The later one overrides the earlier one, consistent with gumbo's back()
             // 后出现的覆盖先出现的，与 gumbo 取 back() 一致
             root = created;
@@ -628,6 +632,26 @@ litehtml::document::ptr lexbor_build_document(lxb_html_document_t* lex_doc, lite
     }
 
     doc->finalize_from_external_root(root, master_styles, user_styles + "\n" + ant_compat_css());
+    if(map)
+    {
+        // Some litehtml parents reject or consume children; only retain mappings for the final tree.
+        // 部分 litehtml 父节点会拒绝或消耗子节点；只保留最终树中元素的映射。
+        std::unordered_set<const element*> reachable;
+        std::vector<element::ptr> stack{root};
+        while(!stack.empty())
+        {
+            element::ptr current = std::move(stack.back());
+            stack.pop_back();
+            if(!reachable.insert(current.get()).second) continue;
+            for(const auto& child : current->children()) stack.push_back(child);
+        }
+        map->reserve(pending.size());
+        for(const auto& entry : pending)
+        {
+            auto el = entry.first.lock();
+            if(el && reachable.count(el.get())) map->emplace_back(el.get(), entry.second);
+        }
+    }
     return doc;
 }
 
