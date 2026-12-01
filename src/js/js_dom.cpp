@@ -1564,8 +1564,15 @@ JSValue wrap_element(JSContext* ctx, lxb_dom_node_t* node)
     //     equal to `document` (WPT compares the event path with ===).
     // 文档节点的包装对象就是全局 document：事件派发到 document 时，监听器里
     //     的 currentTarget 必须与 `document` 严格相等（WPT 用 === 比对事件路径）。
-    if(node->type == LXB_DOM_NODE_TYPE_DOCUMENT && g_engine && !JS_IsUndefined(g_engine->document_obj))
-        return JS_DupValue(ctx, g_engine->document_obj);
+    // The cache must belong to the engine that owns ctx, not to whichever engine g_engine points at: with child frames a stray g_engine would store this runtime's objects in another runtime's cache and free them there at destroy.
+    // 缓存必须归 ctx 所属引擎，而不是 g_engine 当前碰巧指着的那台：有子帧时 g_engine 可能是另一台，
+    // 这个运行时的对象会被存进别家的缓存，销毁时在别家的 runtime 里释放。
+    // engine_for_ctx falls back to g_engine for contexts it does not know (an engine is registered late in js_engine_create); never cache into an engine whose context is a different one.
+    // engine_for_ctx 对不认识的 ctx 会回落到 g_engine（js_engine_create 里引擎较晚才登记）；绝不往 ctx 不同的引擎里缓存。
+    js_engine* owner = engine_for_ctx(ctx);
+    if(owner && owner->ctx != ctx) owner = nullptr;
+    if(node->type == LXB_DOM_NODE_TYPE_DOCUMENT && owner && !JS_IsUndefined(owner->document_obj))
+        return JS_DupValue(ctx, owner->document_obj);
 
     // Stage 12, part 2: the same node must yield the **same** JS object;
     //     otherwise comparisons such as `document.activeElement === el` are always
@@ -1583,10 +1590,10 @@ JSValue wrap_element(JSContext* ctx, lxb_dom_node_t* node)
     // 只缓存“还挂在树上”的节点（parent 非空）：被 removeChild 拆下来的节点
     //     指针可能失效，缓存它等于留一个悬空指针；重建时 js_purge_wrappers 会再
     //     清一次。
-    if(g_engine)
+    if(owner)
     {
-        auto it = g_engine->wrappers.find(node);
-        if(it != g_engine->wrappers.end()) return JS_DupValue(ctx, it->second);
+        auto it = owner->wrappers.find(node);
+        if(it != owner->wrappers.end()) return JS_DupValue(ctx, it->second);
     }
 
     JSValue obj = JS_NewObjectProtoClass(ctx, JS_GetClassProto(ctx, g_element_class), g_element_class);
@@ -1608,7 +1615,7 @@ JSValue wrap_element(JSContext* ctx, lxb_dom_node_t* node)
         JS_SetPropertyStr(ctx, obj, "systemId", JS_NewStringLen(ctx, (const char*) sys, slen));
     }
 
-    if(g_engine) g_engine->wrappers.emplace(node, JS_DupValue(ctx, obj));
+    if(owner) owner->wrappers.emplace(node, JS_DupValue(ctx, obj));
     return obj;
 }
 
@@ -4331,8 +4338,6 @@ JSValue element_get_root_node(JSContext* ctx, JSValueConst this_val, int, JSValu
     lxb_dom_node_t* node = this_element(ctx, this_val);
     if(!node) return JS_NULL;
     while(node->parent) node = node->parent;
-    if(node->type == LXB_DOM_NODE_TYPE_DOCUMENT && g_engine && !JS_IsUndefined(g_engine->document_obj))
-        return JS_DupValue(ctx, g_engine->document_obj);
     return wrap_element(ctx, node);
 }
 
