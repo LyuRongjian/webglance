@@ -1,15 +1,18 @@
-/*
- * page_litehtml.cpp —— 唯一的 C++ 编译单元（规矩 R2）
- * 职责：实现 litehtml::document_container，把布局结果翻译成 render_olive 的绘制调用。
- * 规矩 R3：颜色字节序转换只在本文件的 cvt_color() 里做，其它地方一律用 0xAABBGGRR。
- */
+// page_litehtml.cpp -- the only C++ translation unit (rule R2).
+// Responsibility: implement litehtml::document_container and translate layout results into render_olive draw calls.
+// Rule R3: color byte-order conversion happens only in cvt_color() in this file; everywhere else uses 0xAABBGGRR.
+// page_litehtml.cpp —— 唯一的 C++ 编译单元（规矩 R2）
+// 职责：实现 litehtml::document_container，把布局结果翻译成 render_olive 的绘制调用。
+// 规矩 R3：颜色字节序转换只在本文件的 cvt_color() 里做，其它地方一律用 0xAABBGGRR。
 
 #include "page.h"
 #include "storage_win.h"
 #include "net_win.h"
 #include "js_dom.h"
 #include "canvas_host.h" /* 闃舵14锛?canvas> 浣嶅浘娉ㄥ唽琛紙page 灞備笉 include canvas_ity.hpp锛?*/
-#include "svg_host.h"    /* 阶段17 第二十六片：内联 SVG 图标光栅化 */
+// Stage 17, part 26: rasterize inline SVG icons.
+// 阶段17 第二十六片：内联 SVG 图标光栅化
+#include "svg_host.h"
 #include "lexbor_bridge.h"
 #include "render_olive.h"
 #include "eruda_asset.h" /* 闃舵24锛氬唴宓岀殑 Eruda 3.4.3锛圖evTools 闈㈡澘锛?*/
@@ -17,10 +20,9 @@
 #include "sri.h"         /* 闃舵47锛氬閾捐祫婧?SRI 鏍￠獙 */
 #include "text_encoding.h" /* 闃舵49锛歩frame 瀛愭枃妗ｅ瓧绗﹂泦瑙ｇ爜 */
 
-/*
- * 阶段17 第二十六片：SVG 图标要把 DOM 子树序列化回独立 SVG。这里直接读 Lexbor 的
- * 公开 C API（只读，不碰第三方源码）。
- */
+// Stage 17, part 26: an SVG icon must serialize its DOM subtree back into standalone SVG. Read the public Lexbor C API directly here (read-only; do not touch third-party sources).
+// 阶段17 第二十六片：SVG 图标要把 DOM 子树序列化回独立 SVG。这里直接读 Lexbor 的
+// 公开 C API（只读，不碰第三方源码）。
 #include <lexbor/dom/dom.h>
 #include <lexbor/html/html.h>
 
@@ -51,13 +53,12 @@ using namespace litehtml;
 
 namespace {
 
-/*
- * 明确支持子集：Element Plus / pure-admin 的颜色与间距大量走 CSS 变量
- * （`--el-color-primary`、`var(--el-menu-bg-color)`），上游 litehtml 不认 `var()`，
- * 不展开就会把整条声明当非法值丢掉（选中态、菜单图标颜色、主题色全丢）。
- * 这里在 CSS 进入 litehtml 之前把默认档（第一份定义）的变量展开；`.dark` 等后置覆盖
- * 不参与，因为本引擎只承诺浅色桌面档。
- */
+// Supported subset: Element Plus / pure-admin colors and spacing rely heavily on CSS variables (`--el-color-primary`, `var(--el-menu-bg-color)`), and upstream litehtml does not understand `var()`. Without expansion the whole declaration is dropped as invalid (selected state, menu icon colors and theme colors all disappear). Expand variables from the default layer (first definition) before CSS enters litehtml; later overrides such as `.dark` do not participate, because this engine only promises the light desktop profile.
+// 明确支持子集：Element Plus / pure-admin 的颜色与间距大量走 CSS 变量
+// （`--el-color-primary`、`var(--el-menu-bg-color)`），上游 litehtml 不认 `var()`，
+// 不展开就会把整条声明当非法值丢掉（选中态、菜单图标颜色、主题色全丢）。
+// 这里在 CSS 进入 litehtml 之前把默认档（第一份定义）的变量展开；`.dark` 等后置覆盖
+// 不参与，因为本引擎只承诺浅色桌面档。
 inline std::string trim_copy(const std::string &s)
 {
     size_t b = s.find_first_not_of(" \t\r\n");
@@ -66,10 +67,9 @@ inline std::string trim_copy(const std::string &s)
     return s.substr(b, e - b + 1);
 }
 
-/*
- * 从 CSS 文本里收集 `--name: value`。同一变量只认第一次出现：默认档在前，
- * `.dark` / 组件局部覆盖在后，避免把深色主题的值套到浅色页面上。
- */
+// Collect `--name: value` from CSS text. Only the first occurrence of a variable counts: the default layer comes first, `.dark` / component-local overrides come later, so dark-theme values never leak onto light pages.
+// 从 CSS 文本里收集 `--name: value`。同一变量只认第一次出现：默认档在前，
+// `.dark` / 组件局部覆盖在后，避免把深色主题的值套到浅色页面上。
 void collect_css_vars(const std::string &css, std::map<std::string, std::string> &vars)
 {
     size_t i = 0;
@@ -106,9 +106,8 @@ void collect_css_vars(const std::string &css, std::map<std::string, std::string>
     }
 }
 
-/*
- * 把 `var(--x)` / `var(--x, fallback)` 展开。嵌套值靠多轮展开（最多 8 轮）。
- */
+// Expand `var(--x)` / `var(--x, fallback)`. Nested values need several rounds (at most 8).
+// 把 `var(--x)` / `var(--x, fallback)` 展开。嵌套值靠多轮展开（最多 8 轮）。
 bool expand_css_vars_once(std::string &text, const std::map<std::string, std::string> &vars)
 {
     bool   changed = false;
@@ -150,18 +149,16 @@ void resolve_css_vars(std::string &text, std::map<std::string, std::string> &var
         if(!expand_css_vars_once(text, vars)) break;
 }
 
-/*
- * web_color → 内部统一格式（规矩 R3 的唯一转换点）
- */
+// web_color -> internal uniform format (the only conversion point for rule R3).
+// web_color → 内部统一格式（规矩 R3 的唯一转换点）
 inline uint32_t cvt_color(const web_color &c)
 {
     return MKE_RGBA(c.red, c.green, c.blue, c.alpha);
 }
 
-/*
- * text-shadow 的第一条：x / y / blur / color。返回值表示是否可用；
- * use_current 表示颜色写了 currentColor，由调用方填正文颜色。
- */
+// First text-shadow entry: x / y / blur / color. The return value says whether it is usable; use_current means the color was currentColor and the caller fills in the body color.
+// text-shadow 的第一条：x / y / blur / color。返回值表示是否可用；
+// use_current 表示颜色写了 currentColor，由调用方填正文颜色。
 inline bool parse_text_shadow(const std::string &shadow, int &dx, int &dy, float &blur,
                               web_color &color, bool &use_current)
 {
@@ -249,9 +246,8 @@ inline bool parse_text_shadow(const std::string &shadow, int &dx, int &dy, float
     return true;
 }
 
-/*
- * background_layer 的四个圆角 → 光栅层需要的 render_corner[4]（顺序：左上/右上/右下/左下）
- */
+// background_layer's four radii -> render_corner[4] for the raster layer (order: top-left / top-right / bottom-right / bottom-left).
+// background_layer 的四个圆角 → 光栅层需要的 render_corner[4]（顺序：左上/右上/右下/左下）
 inline void layer_corners(const background_layer &layer, render_corner cs[4])
 {
     cs[0].rx = (float) layer.border_radius.top_left_x.value();
@@ -279,13 +275,15 @@ bool file_exists(const std::string &path)
     return f.is_open();
 }
 
-/*
- * 阶段49：iframe 的布局替身。
- * litehtml 上游只有标签识别，没有 iframe 元素；这里补一个"替换元素"：
- * - 默认 300x150，width/height 属性能映射成 CSS 尺寸；
- * - 本身不画子内容，真正的子文档由 page 层渲染到这个内容盒里。
- * 不改 deps/litehtml：通过 document_container::create_element 返回我们自己的类。
- */
+// Stage 49: the iframe layout stand-in. Upstream litehtml only recognizes the tag and has no iframe element; add a replaced element here:
+// - default 300x150, with width/height attributes mapped to CSS sizes;
+// - it draws no children itself; the page layer renders the real child document into this content box.
+// Do not modify deps/litehtml: return our own class from document_container::create_element.
+// 阶段49：iframe 的布局替身。
+// litehtml 上游只有标签识别，没有 iframe 元素；这里补一个"替换元素"：
+// - 默认 300x150，width/height 属性能映射成 CSS 尺寸；
+// - 本身不画子内容，真正的子文档由 page 层渲染到这个内容盒里。
+// 不改 deps/litehtml：通过 document_container::create_element 返回我们自己的类。
 class el_iframe : public html_tag
 {
   public:
@@ -338,30 +336,25 @@ class olive_container : public document_container
     std::string    font_path;
     std::string    font_family = "Microsoft YaHei";
     int            default_font_size = 16;
-    /*
- * 阶段4：文档级滚动偏移。litehtml 的 on_scroll 只管 overflow 滚动容器，
- * 整页滚动得自己做——所以绘制时统一把文档坐标抬上去，命中测试时再加回来。
- */
+    // Stage 4: document-level scroll offset. litehtml's on_scroll only handles overflow scroll containers, so whole-page scrolling is ours -- shift document coordinates up while drawing and add them back during hit testing.
+    // 阶段4：文档级滚动偏移。litehtml 的 on_scroll 只管 overflow 滚动容器，
+    // 整页滚动得自己做——所以绘制时统一把文档坐标抬上去，命中测试时再加回来。
     int            scroll_y = 0;
-    /*
- * 阶段34：`<a href>` 点击转给 JS 层（解析相对地址、判同文档）；空 = 页面还没建引擎
- */
+    // Stage 34: `<a href>` clicks are forwarded to the JS layer (resolve relative addresses, detect same-document); empty = the page has no engine yet.
+    // 阶段34：`<a href>` 点击转给 JS 层（解析相对地址、判同文档）；空 = 页面还没建引擎
     mini_ele::js_engine *js = nullptr;
-    /*
- * litehtml 通过 set_cursor 告诉我们当前 CSS cursor，主循环据此换鼠标形状
- */
+    // litehtml tells us the current CSS cursor through set_cursor; the main loop switches the mouse shape accordingly.
+    // litehtml 通过 set_cursor 告诉我们当前 CSS cursor，主循环据此换鼠标形状
     std::string    cursor;
 
     std::map<std::string, render_font_t *>  fonts;
     std::map<std::string, render_image_t *> images;
-    /*
- * 同一页面的多份样式表共用一份变量表：默认档第一次定义为准。
- */
+    // Multiple stylesheets on the same page share one variable table: the first definition in the default layer wins.
+    // 同一页面的多份样式表共用一份变量表：默认档第一次定义为准。
     std::map<std::string, std::string> css_vars;
-    /*
- * 阶段47：<link integrity> 校验要回到 Lexbor 树上找对应 link 节点；
- * 由 page_create 在解析完成后挂进来，不在 container 里 own。
- */
+    // Stage 47: `<link integrity>` verification must find the corresponding link node back in the Lexbor tree; page_create attaches it after parsing, and the container does not own it.
+    // 阶段47：<link integrity> 校验要回到 Lexbor 树上找对应 link 节点；
+    // 由 page_create 在解析完成后挂进来，不在 container 里 own。
     lxb_html_document_t *lex_doc = nullptr;
 
     ~olive_container() override
@@ -376,11 +369,10 @@ class olive_container : public document_container
         }
     }
 
-    /*
- * 阶段25：字体缓存键从"字号:字重"扩成"family 列表:字号:字重:注册代"。
- * 注册代（font_face_generation）一变，说明页面又登记了新的 @font-face，
- * 老的键自然失效，不需要挨个去清。
- */
+    // Stage 25: the font cache key grows from `size:weight` to `family list:size:weight:registration generation`. When the generation (font_face_generation) changes, the page registered new @font-face faces and old keys expire naturally, with no need to clear them one by one.
+    // 阶段25：字体缓存键从"字号:字重"扩成"family 列表:字号:字重:注册代"。
+    // 注册代（font_face_generation）一变，说明页面又登记了新的 @font-face，
+    // 老的键自然失效，不需要挨个去清。
     render_font_t *font_for(const char *family, int size_px, int bold)
     {
         std::string fam = family ? family : "";
@@ -392,9 +384,8 @@ class olive_container : public document_container
 
         render_font_t *f = nullptr;
 
-        /*
- * family 列表从前到后试：命中 @font-face 就用内存字体，没有就走系统字体
- */
+        // Try the family list front to back: use an in-memory font when @font-face matches, otherwise fall back to a system font.
+        // family 列表从前到后试：命中 @font-face 就用内存字体，没有就走系统字体
         size_t start = 0;
         while(start <= fam.size() && !f)
         {
@@ -423,10 +414,9 @@ class olive_container : public document_container
     {
         if(!src) return std::string();
         std::string s(src);
-        /*
- * 阶段17 第三十六片：URL.createObjectURL 给本地 File 的 object URL。
- * 不实现 blob 注册表，直接把 mini-file:///C:/... 还原成本地路径。
- */
+        // Stage 17, part 36: URL.createObjectURL for a local File. Do not implement a blob registry; map mini-file:///C:/... straight back to a local path.
+        // 阶段17 第三十六片：URL.createObjectURL 给本地 File 的 object URL。
+        // 不实现 blob 注册表，直接把 mini-file:///C:/... 还原成本地路径。
         if(s.rfind("mini-file:///", 0) == 0)
         {
             std::string path = s.substr(13);
@@ -446,10 +436,9 @@ class olive_container : public document_container
             if(slash != std::string::npos) dir = b.substr(0, slash);
         }
         if(dir.empty()) return s;
-        /*
- * 阶段37：HTTP 文档里的根路径要拼回 origin，而不是拼到当前目录后。
- * 例：页面 http://host/a/b.html + "/x.png" → http://host/x.png。
- */
+        // Stage 37: a root path in an HTTP document must be joined back to the origin, not to the current directory. Example: page http://host/a/b.html + "/x.png" -> http://host/x.png.
+        // 阶段37：HTTP 文档里的根路径要拼回 origin，而不是拼到当前目录后。
+        // 例：页面 http://host/a/b.html + "/x.png" → http://host/x.png。
         const bool http_dir = dir.compare(0, 7, "http://") == 0 || dir.compare(0, 8, "https://") == 0;
         if(http_dir)
         {
@@ -499,9 +488,8 @@ class olive_container : public document_container
 
     void delete_font(uint_ptr) override
     {
-        /*
- * 字体由 container 缓存并在析构时统一释放（规矩 R11）
- */
+        // Fonts are cached by the container and released together in its destructor (rule R11).
+        // 字体由 container 缓存并在析构时统一释放（规矩 R11）
     }
 
     pixel_t text_width(const char *text, uint_ptr hFont) override
@@ -527,9 +515,8 @@ class olive_container : public document_container
         render_font_metrics m{};
         render_font_get_metrics(f, &m);
 
-        /*
- * 规矩 R4：litehtml 给的是行盒顶边，基线 = 顶边 + ascent
- */
+        // Rule R4: litehtml gives the line box top edge; baseline = top edge + ascent.
+        // 规矩 R4：litehtml 给的是行盒顶边，基线 = 顶边 + ascent
         int baseline = (int) pos.y - scroll_y + m.ascent;
         int x        = (int) pos.x;
         render_draw_text(c, f, text, x, baseline, cvt_color(color));
@@ -566,9 +553,8 @@ class olive_container : public document_container
                     int   r = (int) (blur * 0.5f);
                     if(r < 1) r = 1;
                     uint32_t base = cvt_color(sc);
-                    /*
- * 9 点近似软阴影：中心重、外圈轻，避免整块硬边
- */
+                    // 9-point approximation for soft shadows: heavy in the center, light on the outer rings, avoiding a hard-edged block.
+                    // 9 点近似软阴影：中心重、外圈轻，避免整块硬边
                     for(int j = -1; j <= 1; j++)
                         for(int i = -1; i <= 1; i++)
                         {
@@ -602,9 +588,8 @@ class olive_container : public document_container
         int h = (int) layer.border_box.height;
         if(w <= 0 || h <= 0) return;
 
-        /*
- * 排查用：设 WEBGLANCE_TRACE_FILL=1 打印每次实心填充的盒子与颜色
- */
+        // Diagnostics: set WEBGLANCE_TRACE_FILL=1 to print the box and color of every solid fill.
+        // 排查用：设 WEBGLANCE_TRACE_FILL=1 打印每次实心填充的盒子与颜色
         if(std::getenv("WEBGLANCE_TRACE_FILL"))
         {
             std::fprintf(stderr, "[fill] box=(%d,%d %dx%d) clip=(%d,%d %dx%d) color=%02X%02X%02X%02X\n", x, y, w, h,
@@ -631,10 +616,9 @@ class olive_container : public document_container
                          (int) layer.border_box.x, (int) layer.border_box.y - scroll_y,
                          (int) layer.border_box.width, (int) layer.border_box.height);
 
-        /*
- * 只做外阴影的第一条：x / y / blur / spread + 颜色。逗号多阴影、inset 跳过。
- * blur 用 8 层同心圆角矩形近似：中心叠满 8 层，边缘逐层减少。
- */
+        // Only the first outer shadow entry: x / y / blur / spread + color. Comma-separated multiple shadows and inset are skipped. Approximate blur with 8 concentric rounded rectangles: 8 layers stacked in the center, tapering outward.
+        // 只做外阴影的第一条：x / y / blur / spread + 颜色。逗号多阴影、inset 跳过。
+        // blur 用 8 层同心圆角矩形近似：中心叠满 8 层，边缘逐层减少。
         std::vector<std::string> tokens;
         std::string              cur;
         int                      depth = 0;
@@ -723,10 +707,9 @@ class olive_container : public document_container
         uint32_t rgb = ((unsigned) color.blue << 16) | ((unsigned) color.green << 8) | (unsigned) color.red;
         float    base_alpha = color.alpha * layer.opacity;
 
-        /*
- * 只画盒子外侧的环带：真实 box-shadow 的整块阴影会被元素背景盖住，
- * 而我们没有离屏层，画整块会在透明元素（如 tab）上留下灰块。
- */
+        // Draw only the ring outside the box: a real box-shadow's full block would be covered by the element background, and without an offscreen layer the full block would leave gray patches on transparent elements such as tabs.
+        // 只画盒子外侧的环带：真实 box-shadow 的整块阴影会被元素背景盖住，
+        // 而我们没有离屏层，画整块会在透明元素（如 tab）上留下灰块。
         int rings = blur > 0.0f ? 8 : 1;
         for(int i = rings - 1; i >= 0; i--)
         {
