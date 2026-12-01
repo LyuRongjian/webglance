@@ -4204,33 +4204,63 @@ JSValue element_get_element_sibling(JSContext* ctx, JSValueConst this_val, int, 
     return wrap_element(ctx, target);
 }
 
-/* 阶段17 第十六片：节点级包含 / 同一节点 / 根节点。Floating UI（Element Plus 弹层）
- * 的 `contains` 与 `isSameNode` 是硬依赖，缺一个整个 tooltip/dialog 定位链就抛 not a function。 */
-/* 阶段17 第十七片：`parentElement`。浏览器语义：没有父元素（或父链只剩文档）就是 null。
- * 早期为了 Element Plus 在 Teleport 完成前写 `dialogRef.parentElement.scrollTop` 回落成
- * body，但这个"善意"的回落骗过了 React Portal：rc-portal 用
- * `if (!ele.parentElement) document.body.appendChild(ele)` 判断新建容器是否已挂载，
- * 回落 body 让它以为已挂载，portal 容器永远进不了 DOM，Ant Modal / Drawer / Tooltip 全部
- * 静默不出现。这里改回标准语义，拿不到节点也给 null。 */
+// Stage 17, part 16: node-level contains / isSameNode / root node. Floating UI
+// (Element Plus popper) hard-depends on `contains` and `isSameNode`; missing
+// either one makes the whole tooltip/dialog positioning chain throw
+// "not a function".
+// 阶段17 第十六片：节点级包含 / 同一节点 / 根节点。Floating UI（Element Plus 弹层）
+// 的 `contains` 与 `isSameNode` 是硬依赖，缺一个整个 tooltip/dialog 定位链就抛
+// not a function。
+// Stage 17, part 17: `parentElement`. Browser semantics: null when there is no
+// parent element, including when the parent chain reaches only the document.
+// An earlier fallback returned body so Element Plus could read
+// `dialogRef.parentElement.scrollTop` before Teleport completed. That kindness
+// fooled React Portal: rc-portal uses `if (!ele.parentElement)
+// document.body.appendChild(ele)` to decide whether a new container is mounted,
+// and the body fallback made it believe it was mounted. The portal container
+// never entered the DOM, so Ant Modal / Drawer / Tooltip silently never appeared.
+// This version restores the standard semantics and returns null when no node is
+// available.
+// 阶段17 第十七片：`parentElement`。浏览器语义：没有父元素（或父链只剩文档）就是 null。
+// 早期为了 Element Plus 在 Teleport 完成前写 `dialogRef.parentElement.scrollTop` 回落成
+// body，但这个"善意"的回落骗过了 React Portal：rc-portal 用
+// `if (!ele.parentElement) document.body.appendChild(ele)` 判断新建容器是否已挂载，
+// 回落 body 让它以为已挂载，portal 容器永远进不了 DOM，Ant Modal / Drawer / Tooltip 全部
+// 静默不出现。这里改回标准语义，拿不到节点也给 null。
 JSValue element_get_parent_element(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
     if(!node)
     {
-        /* Vue 的模板 ref 可能拿到元素的 reactive 代理，`this_element` 解不出节点。
-         * 对这类非元素对象回落到 body（Element Plus 只读 scrollTop）；真正的
-         * 新建元素仍走下面的 auto-attach，不会骗过 rc-portal。 */
+        // Vue template refs can hold an element's reactive proxy, and
+        // `this_element` cannot resolve a node from it. For such non-element
+        // objects fall back to body because Element Plus only reads scrollTop.
+        // Genuinely new elements still go through the auto-attach path below and
+        // do not fool rc-portal.
+        // Vue 的模板 ref 可能拿到元素的 reactive 代理，`this_element` 解不出节点。
+        // 对这类非元素对象回落到 body（Element Plus 只读 scrollTop）；真正的
+        // 新建元素仍走下面的 auto-attach，不会骗过 rc-portal。
         lxb_dom_node_t* html = document_element();
         lxb_dom_node_t* body = html ? query_by_tag(html, "body") : nullptr;
         return body ? wrap_element(ctx, body) : JS_NULL;
     }
     lxb_dom_node_t* parent = node->parent;
-    /* 阶段24：回到浏览器语义——父是 null / Document 就给 null，**绝不**顺手把节点挂到 body。
-     * 早先这里有一段"自动接到 body"的兼容层（为了让 Element Plus 在 Teleport 完成前读
-     * dialogRef.parentElement.scrollTop 不炸）。实测代价太大：luna-dom-viewer 构建节点树时
-     * 大量读 parentElement，每读一次就把游离节点搬进 body，每次搬动都触发一遍整棵子树的
-     * insertion-steps 遍历 —— elements 面板一点就"挂死"（栈里永远停在同一个文本节点）。
-     * 浏览器里这些调用本来拿到的是 null，库自己会走 else 分支，所以这里给 null 才是对的。 */
+    // Stage 24: restore browser semantics. A null parent or a Document parent yields
+    // null, and the node is never attached to body as a side effect. An earlier
+    // auto-attach compatibility layer existed so Element Plus could read
+    // `dialogRef.parentElement.scrollTop` before Teleport completed. The measured
+    // cost was too high: luna-dom-viewer reads parentElement many times while
+    // building its node tree, every read moved a detached node into body, and every
+    // move triggered an insertion-steps walk of the whole subtree. The elements
+    // panel then hung on a click with the stack stuck on the same text node.
+    // Browsers return null for these calls and the libraries take their else branch,
+    // so null is the correct result.
+    // 阶段24：回到浏览器语义——父是 null / Document 就给 null，**绝不**顺手把节点挂到 body。
+    // 早先这里有一段"自动接到 body"的兼容层（为了让 Element Plus 在 Teleport 完成前读
+    // dialogRef.parentElement.scrollTop 不炸）。实测代价太大：luna-dom-viewer 构建节点树时
+    // 大量读 parentElement，每读一次就把游离节点搬进 body，每次搬动都触发一遍整棵子树的
+    // insertion-steps 遍历 —— elements 面板一点就"挂死"（栈里永远停在同一个文本节点）。
+    // 浏览器里这些调用本来拿到的是 null，库自己会走 else 分支，所以这里给 null 才是对的。
     if(!parent || parent->type == LXB_DOM_NODE_TYPE_DOCUMENT) return JS_NULL;
     return wrap_element(ctx, parent);
 }
@@ -4277,8 +4307,11 @@ JSValue element_get_child_list(JSContext* ctx, JSValueConst this_val, int, JSVal
     return arr;
 }
 
-/* 阶段17 第十四片：isConnected（浏览器标准属性）。Lexbor 的节点没有这个缓存位，
- * 沿 parent 往上走到文档节点即可；detached 子树返回 false。 */
+// Stage 17, part 14: isConnected, a standard browser property. Lexbor nodes do
+// not carry this cached bit, so walk up the parent chain to the document node;
+// a detached subtree returns false.
+// 阶段17 第十四片：isConnected（浏览器标准属性）。Lexbor 的节点没有这个缓存位，
+// 沿 parent 往上走到文档节点即可；detached 子树返回 false。
 JSValue element_get_is_connected(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
@@ -4316,15 +4349,21 @@ JSValue element_get_node_name(JSContext* ctx, JSValueConst this_val, int, JSValu
     if(!node) return JS_NewString(ctx, "");
     size_t            len  = 0;
     const lxb_char_t* name = lxb_dom_node_name(node, &len);
-    std::string       s    = to_std(name, len); /* 元素给大写标签名、文本给 #text、注释给 #comment */
+    // nodeName: elements return an uppercase tag name, text returns #text,
+    // comments return #comment.
+    // 元素给大写标签名、文本给 #text、注释给 #comment。
+    std::string s = to_std(name, len);
     if(node->type == LXB_DOM_NODE_TYPE_ELEMENT)
         for(char& c : s)
             if(c >= 'a' && c <= 'z') c = (char) (c - 'a' + 'A');
     return JS_NewStringLen(ctx, s.c_str(), s.size());
 }
 
-/* nodeValue：文本/注释读原文、写换数据（Lexbor 的 text_content_set 对 TEXT/COMMENT 走
- * character_data_replace，正是浏览器 nodeValue 的语义）。 */
+// nodeValue: text and comment nodes read their raw data; writes replace the data.
+// Lexbor's `text_content_set` routes TEXT/COMMENT through
+// `character_data_replace`, which is exactly browser nodeValue semantics.
+// nodeValue：文本/注释读原文、写换数据（Lexbor 的 text_content_set 对 TEXT/COMMENT 走
+// character_data_replace，正是浏览器 nodeValue 的语义）。
 JSValue element_get_node_value(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
@@ -4353,9 +4392,12 @@ JSValue element_set_node_value(JSContext* ctx, JSValueConst this_val, int, JSVal
     return JS_UNDEFINED;
 }
 
-/* ---- CharacterData：data / length / appendData 等 ---- *
- * 偏移口径沿用本工程既有的"码点"约定（不是 UTF-16 码元）；BMP 内两者一致，
- * 只有代理对字符会与浏览器差 1。 */
+// CharacterData: data / length / appendData and friends. Offsets follow this
+// project's existing codepoint convention, not UTF-16 code units. The two agree
+// inside the BMP; only surrogate-pair characters differ from browsers by one.
+// CharacterData：data / length / appendData 等。
+// 偏移口径沿用本工程既有的"码点"约定（不是 UTF-16 码元）；BMP 内两者一致，
+// 只有代理对字符会与浏览器差 1。
 static int utf8_cp_len(const std::string& s)
 {
     int n = 0;
