@@ -1,3 +1,5 @@
+# JIT Page loading A/ B: same page, same binary, toggle WEBGLANCE_JIT_JS.
+# Usage: pwsh-file tools\ bench_jit_page.ps1 - Runs 5
 # JIT 页面加载 A/B：同一页面、同一二进制，仅切换 WEBGLANCE_JIT_JS。
 # 用法：pwsh -File tools\bench_jit_page.ps1 -Runs 5
 param(

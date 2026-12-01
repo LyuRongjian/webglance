@@ -57,7 +57,8 @@ int components_of(const std::string &t)
     return 0;
 }
 
-/* 极简声明扫描：够用来喂 bind_stage，不做真实语法分析 */
+// Very simple statement scan: enough to feed bind_stage without authentic grammatical analysis
+// 极简声明扫描：够用来喂 bind_stage，不做真实语法分析
 std::vector<Decl> scan_decls(const std::string &src, bool vertex)
 {
     std::vector<Decl> out;
@@ -97,7 +98,9 @@ std::vector<Decl> scan_decls(const std::string &src, bool vertex)
             if(n.empty()) continue;
             if(vertex && q == "in") q = "attribute";
             if(!vertex && q == "in") q = "varying";
-            if(!vertex && q == "out") continue;   /* fs 的 out 会被规范化成 gl_FragColor */
+            // Fs out will be standardized into gl_FragColor
+            // fs 的 out 会被规范化成 gl_FragColor
+            if(!vertex && q == "out") continue;
             d.qualifier = q;
             d.type = t;
             d.name = n;

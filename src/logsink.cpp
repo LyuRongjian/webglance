@@ -8,7 +8,9 @@
 
 namespace {
 
-const long long kRotateAt = 1024 * 1024;   /* 1 MiB */
+// 1 MiB
+// 1个小米B
+const long long kRotateAt = 1024 * 1024;
 const char *kBaseName  = "webglance.log";
 
 std::mutex  g_mu;
@@ -44,7 +46,8 @@ bool ensure_dir_w(const wchar_t *dir)
     return true;
 }
 
-/* 1 MiB 到了就把当前文件往下推一位：.1 → .2，当前 → .1，然后重开。 */
+// 1 MiB When it arrives, push the current file down one position: .1 →.2, current →.1, then reopen.
+// 1 MiB 到了就把当前文件往下推一位：.1 → .2，当前 → .1，然后重开。
 void rotate_locked(const wchar_t *dir)
 {
     if(g_fp) { fclose(g_fp); g_fp = nullptr; }
@@ -123,7 +126,8 @@ void log_sink_line(int level, const char *text)
     std::lock_guard<std::mutex> lk(g_mu);
     if(!g_fp || !text) return;
 
-    /* 一条日志占一行：异常栈里的换行折成 " ↵ "，否则按行读日志的人会被续行绊住。 */
+    // One log entry per line: Line breaks in the exception stack are replaced with"↵", otherwise people reading the log line by line will be tripped up by the line continuation.
+    // 一条日志占一行：异常栈里的换行折成 " ↵ "，否则按行读日志的人会被续行绊住。
     std::string line;
     for(const char *p = text; *p; p++)
     {

@@ -1,18 +1,24 @@
-/*
- * canvas_host.cpp —— 阶段14：<canvas> 位图 + 字体 + 注册表（唯一 include canvas_ity 的 TU）
- *
- * 这里不做任何 JS 语义：颜色字符串怎么解析、ctx.save/restore 的语义、getImageData 的形状，
- * 全在 js_dom.cpp。这一层只回答三件事：
- *   1. 这个节点有没有画布？没有就建一块 w×h 的；
- *   2. 画布现在长什么样（RGBA8），渲染侧要来拿；
- *   3. 文字用哪个字体（canvas_ity 只吃单个 TTF 的字节）。
- */
+// Canvas_host.cpp —— Stage 14: <canvas>Bitmap + Font + Registry (only include canvas_ity of TU)
+// No semantics are defined here for JS: how to parse the color string, the semantics of ctx.save/restore, and the shape of get ImageData.
+// It's all on js_dom.cpp. This level only answers three things:
+// 1. Does this node have a canvas? If not, create a w×h canvas;
+// 2. What does the canvas look like now (RGBA8)? The rendering team will come to collect it.
+// 3. Which font is used for the text (canvas_ity only takes single TTF bytes).
+// canvas_host.cpp —— 阶段14：<canvas> 位图 + 字体 + 注册表（唯一 include canvas_ity 的 TU）
+// 这里不做任何 JS 语义：颜色字符串怎么解析、ctx.save/restore 的语义、getImageData 的形状，
+// 全在 js_dom.cpp。这一层只回答三件事：
+// 1. 这个节点有没有画布？没有就建一块 w×h 的；
+// 2. 画布现在长什么样（RGBA8），渲染侧要来拿；
+// 3. 文字用哪个字体（canvas_ity 只吃单个 TTF 的字节）。
 #include "canvas_host.h"
 #include "webgl_host.h"
 
-/* canvas_ity 是"单头文件 + 宏开启实现"的库：声明随处 include，**实现必须只有一处**
- * 打开这个宏，否则要么重复定义、要么全工程都找不到符号。这里就是那唯一一处。
- * js_dom.cpp 也 include 了同一个头（只为拿到 canvas 类的声明），但**没有**开这个宏。 */
+// Canvas_ity is a"single-header + macro-enabled implementation"library: Declarations can be included anywhere, but **the implementation must be in only one place**.
+// Enable this macro, otherwise there will either be duplicate definitions or the symbol will not be found in the entire project. This is the only place.
+// Js_dom.cpp also includes the same header (only to get the declaration of the canvas class), but **does not** enable this macro.
+// canvas_ity 是"单头文件 + 宏开启实现"的库：声明随处 include，**实现必须只有一处**
+// 打开这个宏，否则要么重复定义、要么全工程都找不到符号。这里就是那唯一一处。
+// js_dom.cpp 也 include 了同一个头（只为拿到 canvas 类的声明），但**没有**开这个宏。
 #define CANVAS_ITY_IMPLEMENTATION 1
 #include "canvas_ity.hpp"
 
@@ -31,7 +37,9 @@ namespace
 std::vector<canvas_entry *>                  g_entries;
 std::unordered_map<lxb_dom_node_t *, canvas_entry *> g_by_node;
 
-std::vector<unsigned char> g_font;      /* 字体原始字节（全局一份） */
+// Font raw bytes (one global copy)
+// 字体原始字节（全局一份）
+std::vector<unsigned char> g_font;
 bool                       g_font_tried = false;
 char                       g_font_path[512] = {0};
 
@@ -59,22 +67,37 @@ bool read_file_bytes(const char *path, std::vector<unsigned char> &out)
     return true;
 }
 
-/* canvas_ity 的 set_font 只认"带 glyf 表的 TrueType"：msyh.ttc 这类集合、CFF 轮廓的 OTF
- * 会解析失败。所以按候选列表逐个试，第一个 set_font 返回 true 的留下。 */
+// Canvas_ity 's set_font only recognizes"TrueType with glyf table": msyh.ttc sets like this, CFF outlines of OTF
+// Parsing will fail. So, try each one in the candidate list, and keep the first set_font that returns true.
+// canvas_ity 的 set_font 只认"带 glyf 表的 TrueType"：msyh.ttc 这类集合、CFF 轮廓的 OTF
+// 会解析失败。所以按候选列表逐个试，第一个 set_font 返回 true 的留下。
 bool load_font()
 {
     if(g_font_tried) return !g_font.empty();
     g_font_tried = true;
 
-    /* 顺序按"中文可读"优先：页面上 fillText 写中文的场景比纯英文多得多，
-     * 而 Deng/simhei 这类中文字体同时带完整的拉丁字母。seg/ui 之流只能画豆腐块，
-     * 放在最后只当兜底（某些精简版 Windows 上没有等线/黑体）。 */
+    // The order prioritizes"Chinese readability": On the page, there are many more instances of fillText writing Chinese than just English.
+    // Chinese fonts like Deng/simhei also include the full Latin alphabet. Fonts like seg/ui can only render square blocks.
+    // Place it at the end only as a fallback (some lightweight versions of Windows do not have Simsun/SimHei).
+    // 顺序按"中文可读"优先：页面上 fillText 写中文的场景比纯英文多得多，
+    // 而 Deng/simhei 这类中文字体同时带完整的拉丁字母。seg/ui 之流只能画豆腐块，
+    // 放在最后只当兜底（某些精简版 Windows 上没有等线/黑体）。
     static const char *kCandidates[] = {
-        "C:\\Windows\\Fonts\\Deng.ttf",    /* 等线：中文 + 拉丁，字形最接近页面用的雅黑 */
-        "C:\\Windows\\Fonts\\simhei.ttf",  /* 黑体 */
-        "C:\\Windows\\Fonts\\simsun.ttc",  /* 宋体（集合，canvas_ity 可能不认） */
-        "C:\\Windows\\Fonts\\msyh.ttc",    /* 微软雅黑（集合，canvas_ity 可能不认） */
-        "C:\\Windows\\Fonts\\segoeui.ttf", /* Segoe UI：纯拉丁兜底 */
+        // Kai Ti: Chinese + Latin, the typeface most closely resembles the Microsoft YaHei used on the page
+        // 等线：中文 + 拉丁，字形最接近页面用的雅黑
+        "C:\\Windows\\Fonts\\Deng.ttf",
+        // Bold
+        // 黑体
+        "C:\\Windows\\Fonts\\simhei.ttf",
+        // Songti (collection, canvas_ity may not recognize)
+        // 宋体（集合，canvas_ity 可能不认）
+        "C:\\Windows\\Fonts\\simsun.ttc",
+        // Microsoft YaHei (set, canvas_ity may not recognize)
+        // 微软雅黑（集合，canvas_ity 可能不认）
+        "C:\\Windows\\Fonts\\msyh.ttc",
+        // Segoe UI: Pure Latin fallback
+        // Segoe UI：纯拉丁兜底
+        "C:\\Windows\\Fonts\\segoeui.ttf",
         "C:\\Windows\\Fonts\\arial.ttf",
     };
 

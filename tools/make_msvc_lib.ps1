@@ -1,4 +1,12 @@
 ﻿<#!
+  Generate an MSVC-linkable import library (x64, C ABI) from webglance.dll.
+
+  Usage:
+    powershell -ExecutionPolicy Bypass -File tools\make_msvc_lib.ps1 `
+        -Dll build\webglance.dll -OutLib build\dist\embed\webglance.lib
+
+  It uses the bundled MinGW gendef and llvm-dlltool, so no MSVC toolchain is required.
+
   从 webglance.dll 生成 MSVC 可链接的导入库（x64，C ABI）。
   用法：
     powershell -ExecutionPolicy Bypass -File tools\make_msvc_lib.ps1 `

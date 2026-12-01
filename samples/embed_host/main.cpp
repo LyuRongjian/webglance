@@ -1,20 +1,29 @@
-/*
- * webglance 嵌入宿主示例。
- *
- * 普通运行：显示一个父窗口，把 webglance.dll 创建的子窗口铺满客户区，并加载 index.html。
- * --selftest：不显示窗口，加载页面、跑一小段消息循环、读标题并执行 document.title，成功退出 0。
- * --selftest-url：同上，但走 webglance_navigate 抓 HTTP 文档。
- * --selftest-url-async：走 webglance_navigate_async，等到 is_loading 清零再检查。
- * --selftest-url-cancel：对慢响应启动异步导航后立刻取消，验证错误回到 UI 线程。
- * --selftest-url-progress：抓 256 KB 响应，验证 LOAD_PROGRESS 收到 100%。
- * --selftest-input：向子窗口发鼠标/字符消息，验证点选聚焦、输入和按钮点击。
- * --selftest-cookie：验证 document.cookie 与网络层共享 jar、HttpOnly、302 跳转和删除。
- * --selftest-cookie-read：另起进程只读回显，验证 cookie 跨进程落盘。
- * --capture：不显示窗口，把子窗口当前帧保存为 BMP；--capture-url 走 HTTP。
- *
- * 这个文件只依赖 include/webglance.h 的 C ABI；它证明“外部宿主 + DLL + 子 HWND”这条路径，
- * 不是 webglance.exe 自己启动的浏览器窗口。
- */
+// Example of webglance embedded in a host.
+// Normal Operation: Displays a parent window, fills the client area with the child window created by webglance.dll, and loads index.html.
+// --selftest: Does not display the window, loads the page, runs a short message loop, reads the title and executes document.title, and exits with 0 on success.
+// --selftest-url: Same as above, but use webglance_navigate to fetch HTTP document.
+// --selftest-url-async: Go to webglance_navigate_async and wait until is_loading is cleared before checking.
+// --selftest-url-cancel: Immediately cancel after starting asynchronous navigation for slow responses, and verify that the error returns to the UI thread.
+// --selftest-url-progress: Capture 256 KB responses and verify that LOAD_PROGRESS receives 100%.
+// --selftest-input: Sends mouse/character messages to the child window to verify point-and-click focus, input, and button clicks.
+// --selftest-cookie: Verify that document.cookie shares jars, HttpOnly, 302 redirects, and deletions with the network layer.
+// --selftest-cookie-read: Read-only echo in a separate process to verify that the cookie is written to disk across processes.
+// --capture: Do not display the window, save the current frame of the child window as BMP; --capture-url goes to HTTP.
+// This file only depends on the C ABI in include/webglance.h; it proves the path"external host + DLL + sub- HWND",
+// Not a browser window launched by webglance.exe itself.
+// webglance 嵌入宿主示例。
+// 普通运行：显示一个父窗口，把 webglance.dll 创建的子窗口铺满客户区，并加载 index.html。
+// --selftest：不显示窗口，加载页面、跑一小段消息循环、读标题并执行 document.title，成功退出 0。
+// --selftest-url：同上，但走 webglance_navigate 抓 HTTP 文档。
+// --selftest-url-async：走 webglance_navigate_async，等到 is_loading 清零再检查。
+// --selftest-url-cancel：对慢响应启动异步导航后立刻取消，验证错误回到 UI 线程。
+// --selftest-url-progress：抓 256 KB 响应，验证 LOAD_PROGRESS 收到 100%。
+// --selftest-input：向子窗口发鼠标/字符消息，验证点选聚焦、输入和按钮点击。
+// --selftest-cookie：验证 document.cookie 与网络层共享 jar、HttpOnly、302 跳转和删除。
+// --selftest-cookie-read：另起进程只读回显，验证 cookie 跨进程落盘。
+// --capture：不显示窗口，把子窗口当前帧保存为 BMP；--capture-url 走 HTTP。
+// 这个文件只依赖 include/webglance.h 的 C ABI；它证明“外部宿主 + DLL + 子 HWND”这条路径，
+// 不是 webglance.exe 自己启动的浏览器窗口。
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -181,7 +190,8 @@ static bool save_bmp(const char *path, int width, int height, const uint32_t *pi
     fh.size = 54 + ih.size_image;
     fwrite(&fh, sizeof(fh), 1, f);
     fwrite(&ih, sizeof(ih), 1, f);
-    /* BMP 默认 bottom-up；DIB 是 top-down，所以倒着写行。 */
+    // BMP Default is bottom-up; DIB is top-down, so write the lines in reverse order.
+    // BMP 默认 bottom-up；DIB 是 top-down，所以倒着写行。
     for(int y = height - 1; y >= 0; y--)
         fwrite(pixels + (size_t) y * width, sizeof(uint32_t), (size_t) width, f);
     fclose(f);
@@ -408,8 +418,10 @@ onclick='document.getElementById(&quot;out&quot;).textContent=&quot;child-click&
         "Math.round(r.left)+' '+Math.round(r.top)+' '+Math.round(r.width)+' '+Math.round(r.height)",
         &left, &top);
 
-    /* 阶段50：eval_rect 内部会把 left/top 换成中心点，单独再取一次原始几何，
-     * 防止以后又把 220,170 误判成偏移。iframe CSS left/top=20，width/height=400/300。 */
+    // Stage 50: eval_rect Internally, left/top will be changed to the center point, and the original geometry will be retrieved separately again.
+    // Prevent future misidentification of 220,170 as an offset. iframe CSS left/top=20, width/height=400/300.
+    // 阶段50：eval_rect 内部会把 left/top 换成中心点，单独再取一次原始几何，
+    // 防止以后又把 220,170 误判成偏移。iframe CSS left/top=20，width/height=400/300。
     char raw_rect[128] = {0};
     char raw_err[128]  = {0};
     webglance_eval(g_page,
@@ -435,8 +447,10 @@ onclick='document.getElementById(&quot;out&quot;).textContent=&quot;child-click&
     }
 
     HWND child = (HWND) webglance_hwnd(g_page);
-    /* iframe 在 CSS 里固定 left/top=20，frame_at 也按这个盒子命中；不要用
-     * getBoundingClientRect 的 iframe 结果，它和渲染盒子在早期阶段并不可靠。 */
+    // The iframe is fixed at left/top=20 in CSS. frame_at is also targeted based on this box; do not use it.
+    // Get the iframe result of BoundingClientRect, which is not reliable at an early stage with the rendering box.
+    // iframe 在 CSS 里固定 left/top=20，frame_at 也按这个盒子命中；不要用
+    // getBoundingClientRect 的 iframe 结果，它和渲染盒子在早期阶段并不可靠。
     if(rect_ok) click_child(child, 20 + cl + cw / 2, 20 + ct + ch / 2);
     pump_for(200);
 
@@ -450,7 +464,8 @@ onclick='document.getElementById(&quot;out&quot;).textContent=&quot;child-click&
     std::printf("frame-rect=%s click=1 child-out=%s\n", rect_ok ? "ok" : "FAIL", rc == 0 ? text : err);
     int ok = geom_ok && rect_ok && rc == 0 && std::strcmp(text, "child-click") == 0;
 
-    /* 子帧输入：点 input（子帧本地 20,70，200×30），再发两个 WM_CHAR。 */
+    // Subframe input: Click"Input"(subframe local 20, 70, 200×30), then send two WM_CHAR.
+    // 子帧输入：点 input（子帧本地 20,70，200×30），再发两个 WM_CHAR。
     char ivalue[256] = {0};
     if(rect_ok)
     {
@@ -507,7 +522,8 @@ static int run_selftest_frame_dynamic(void)
     char err[256] = {0};
     int  ok = 1;
 
-    /* 动态新增：srcdoc 子帧。 */
+    // Dynamic addition: srcdoc iframe.
+    // 动态新增：srcdoc 子帧。
     webglance_eval(g_page,
         R"JS(var f=document.createElement('iframe');f.id='d1';f.setAttribute('width','300');
         f.setAttribute('height','200');f.setAttribute('srcdoc','<body><div id="x">one</div></body>');
@@ -520,7 +536,8 @@ static int run_selftest_frame_dynamic(void)
     std::printf("dynamic-create=%s\n", out);
     ok = ok && std::strcmp(out, "one") == 0;
 
-    /* 动态改 srcdoc：同一个 iframe 记录保留，子 page 重载。 */
+    // Dynamically change srcdoc: The same iframe record is retained, and the sub-page is reloaded.
+    // 动态改 srcdoc：同一个 iframe 记录保留，子 page 重载。
     webglance_eval(g_page,
         R"JS(var f=document.getElementById('d1');f.setAttribute('srcdoc','<body><div id="x">two</div></body>');'changed')JS",
         out, (int) sizeof(out), err, (int) sizeof(err));
@@ -531,7 +548,8 @@ static int run_selftest_frame_dynamic(void)
     std::printf("dynamic-srcdoc=%s\n", out);
     ok = ok && std::strcmp(out, "two") == 0;
 
-    /* 动态移除：子 page 销毁，window.length 回到 0。 */
+    // Dynamic removal: Child page destroyed, window.length back to 0.
+    // 动态移除：子 page 销毁，window.length 回到 0。
     webglance_eval(g_page, "document.getElementById('d1').remove();'removed'", out, (int) sizeof(out), err,
                    (int) sizeof(err));
     tick_for(300);
@@ -540,8 +558,10 @@ static int run_selftest_frame_dynamic(void)
     std::printf("dynamic-remove=%s\n", out);
     ok = ok && std::strcmp(out, "0|0") == 0;
 
-    /* sandbox 无 allow-same-origin：contentDocument 必须是 null；
-     * 带 allow-same-origin 时才可读。 */
+    // Sandbox without allow-same-origin: contentDocument must be null;
+    // Readable only with allow-same-origin.
+    // sandbox 无 allow-same-origin：contentDocument 必须是 null；
+    // 带 allow-same-origin 时才可读。
     webglance_eval(g_page,
         R"JS(var f=document.createElement('iframe');f.id='s1';f.setAttribute('sandbox','allow-scripts');
         f.setAttribute('srcdoc','<body><div id="x">opaque</div></body>');document.body.appendChild(f);'s1')JS",
@@ -564,8 +584,10 @@ static int run_selftest_frame_dynamic(void)
     std::printf("sandbox-same-origin=%s\n", out);
     ok = ok && std::strcmp(out, "same") == 0;
 
-    /* sandbox 脚本闸门：空 sandbox 的 <script> 不执行，allow-scripts 才执行。
-     * 子页不能读父 DOM，所以用 postMessage 把"我执行了"送回父页。 */
+    // Sandbox script gate: The<script>in an empty sandbox does not execute; it only executes with allow-scripts.
+    // The child page cannot read the parent DOM, so it uses postMessage to send"I executed"back to the parent page.
+    // sandbox 脚本闸门：空 sandbox 的 <script> 不执行，allow-scripts 才执行。
+    // 子页不能读父 DOM，所以用 postMessage 把"我执行了"送回父页。
     webglance_eval(g_page,
         "window.__sb='';window.addEventListener('message',function(e){window.__sb=String(e.data);});'armed'",
         out, (int) sizeof(out), err, (int) sizeof(err));
@@ -589,8 +611,10 @@ static int run_selftest_frame_dynamic(void)
     std::printf("sandbox-allow-scripts=%s\n", out);
     ok = ok && std::strcmp(out, "ran") == 0;
 
-    /* window.open 的 WindowProxy：顶层页永不为 null；没有 allow-popups 的
-     * sandbox 子帧里必须为 null。 */
+    // Window.open 's WindowProxy: Top-level page is never null; without allow-popups
+    // Must be null in the sandbox subframe.
+    // window.open 的 WindowProxy：顶层页永不为 null；没有 allow-popups 的
+    // sandbox 子帧里必须为 null。
     webglance_eval(g_page, "var p=window.open();String(p)+'|'+String(p&&p.closed)", out, (int) sizeof(out), err,
                    (int) sizeof(err));
     std::printf("window-open-proxy=%s\n", out);
@@ -607,8 +631,10 @@ static int run_selftest_frame_dynamic(void)
     std::printf("sandbox-no-popups=%s\n", out);
     ok = ok && std::strcmp(out, "null") == 0;
 
-    /* 子帧独立滚动条：造一个 300x200 的 iframe，内容 1200px 高；
-     * 把父页鼠标按在 iframe 右侧 overlay 滚动条上拖到底，读子帧 scrollY。 */
+    // Subframe independent scrollbar: Create a 300x200 iframe with content 1200px high;
+    // Press the mouse on the parent page and drag it to the bottom on the overlay scrollbar on the right side of the iframe, then read the scrollY of the sub-frame.
+    // 子帧独立滚动条：造一个 300x200 的 iframe，内容 1200px 高；
+    // 把父页鼠标按在 iframe 右侧 overlay 滚动条上拖到底，读子帧 scrollY。
     webglance_eval(g_page,
         R"JS(var f=document.createElement('iframe');f.id='fsc';f.setAttribute('width','300');
         f.setAttribute('height','200');
@@ -695,13 +721,16 @@ static int run_selftest(const char *path)
     std::printf("eval=%s\n", eval_ok == 0 ? result : error);
     std::printf("child=%p\n", webglance_hwnd(g_page));
 
-    /* build/index.html 没有 <title>，标题为空是正常的；必须有非空正文，才能证明
-     * HTML 已解析、DOM 已建立、QuickJS 能读到 document.body。 */
+    // Build/index.html does not have<title>. It is normal for the title to be empty. The body must be non-empty to be verified.
+    // HTML has been resolved, DOM has been established, QuickJS can read document.body.
+    // build/index.html 没有 <title>，标题为空是正常的；必须有非空正文，才能证明
+    // HTML 已解析、DOM 已建立、QuickJS 能读到 document.body。
     int body_ok = eval_ok == 0 && result[0] && std::strstr(result, "\"body\":0") == nullptr;
     int ok = body_ok ? 0 : 5;
     std::printf("check body-text=%s\n", body_ok ? "ok" : "FAIL");
 
-    /* 求值返回值：数字必须能拿回来。 */
+    // Evaluation return value: The number must be retrievable.
+    // 求值返回值：数字必须能拿回来。
     char num[64] = {0};
     char nerr[256] = {0};
     int  num_ok = webglance_eval(g_page, "1+1", num, (int) sizeof(num), nerr, (int) sizeof(nerr));
@@ -709,7 +738,8 @@ static int run_selftest(const char *path)
     std::printf("check eval-number=%s (%s)\n", num_good ? "ok" : "FAIL", num_ok == 0 ? num : nerr);
     if(!num_good) ok = 5;
 
-    /* 异常必须返回 -1 且 err 非空，不能被吞成空字符串。 */
+    // Exceptions must return -1 and err must not be empty; it cannot be swallowed as an empty string.
+    // 异常必须返回 -1 且 err 非空，不能被吞成空字符串。
     char throw_err[256] = {0};
     int  throw_rc = webglance_eval(g_page, "throw new Error('embed-boom')", nullptr, 0,
                                    throw_err, (int) sizeof(throw_err));
@@ -717,7 +747,8 @@ static int run_selftest(const char *path)
     std::printf("check eval-error=%s (%s)\n", throw_good ? "ok" : "FAIL", throw_err);
     if(!throw_good) ok = 5;
 
-    /* 缩放后页面视口必须跟着变。 */
+    // The page viewport must change after zooming.
+    // 缩放后页面视口必须跟着变。
     webglance_resize(g_page, 800, 600);
     pump_for(60);
     char dims[128] = {0};
@@ -729,7 +760,8 @@ static int run_selftest(const char *path)
     std::printf("check resize=%s (%s)\n", dim_good ? "ok" : "FAIL", dim_rc == 0 ? dims : derr);
     if(!dim_good) ok = 5;
 
-    /* 内存 HTML + 标题必须走同一条页面路径。 */
+    // Memory HTML + Title must follow the same page path.
+    // 内存 HTML + 标题必须走同一条页面路径。
     const char *inline_html =
         "<!doctype html><html><head><title>inline-title</title></head>"
         "<body><p id=\"x\">inline-body</p></body></html>";
@@ -871,7 +903,8 @@ static int run_selftest_cookie(const char *url)
     DWORD started = GetTickCount();
     while(webglance_is_loading(g_page) && GetTickCount() - started < 6000) pump_for(50);
 
-    /* 页面脚本里串了三次 fetch：Set-Cookie -> 302 Set-Cookie -> 回显。给 Promise 链留时间。 */
+    // The page script contains three consecutive fetches: Set-Cookie -> 302 Set-Cookie -> Echo. Allow time for the Promise chain.
+    // 页面脚本里串了三次 fetch：Set-Cookie -> 302 Set-Cookie -> 回显。给 Promise 链留时间。
     pump_for(3000);
 
     char doc[2048] = {0};
@@ -883,7 +916,9 @@ static int run_selftest_cookie(const char *url)
                                   derr, (int) sizeof(derr));
 
     int doc_js    = doc_rc == 0 && std::strstr(doc, "client=js") != nullptr;
-    int doc_auth  = doc_rc == 0 && std::strstr(doc, "auth=server") != nullptr; /* HttpOnly 不该暴露 */
+    // HttpOnly Should not be exposed
+    // HttpOnly 不该暴露
+    int doc_auth  = doc_rc == 0 && std::strstr(doc, "auth=server") != nullptr;
     int echo_js   = echo_rc == 0 && std::strstr(echo, "client=js") != nullptr;
     int echo_auth = echo_rc == 0 && std::strstr(echo, "auth=server") != nullptr;
     int echo_hop  = echo_rc == 0 && std::strstr(echo, "hop=one") != nullptr;
@@ -898,7 +933,8 @@ static int run_selftest_cookie(const char *url)
 
     int ok = doc_js && !doc_auth && echo_js && echo_auth && echo_hop;
 
-    /* HttpOnly cookie 不能被 document.cookie 覆盖；脚本写同名应被拒绝。 */
+    // HttpOnly cookie cannot be overwritten by document.cookie; scripts with the same name should be rejected.
+    // HttpOnly cookie 不能被 document.cookie 覆盖；脚本写同名应被拒绝。
     char protect_err[512] = {0};
     webglance_eval(g_page, "document.cookie='auth=evil; Path=/'", nullptr, 0,
                    protect_err, (int) sizeof(protect_err));
@@ -914,7 +950,8 @@ static int run_selftest_cookie(const char *url)
     std::printf("check cookie-httponly-protect=%s\n", protected_ok ? "ok" : "FAIL");
     if(!protected_ok) ok = 0;
 
-    /* 普通 cookie 的同 key 覆盖应当生效（theme dark -> light）。 */
+    // The same-key overwrite of regular cookies should take effect (theme dark -> light).
+    // 普通 cookie 的同 key 覆盖应当生效（theme dark -> light）。
     char theme_err[512] = {0};
     webglance_eval(g_page, "document.cookie='theme=light; Path=/'", nullptr, 0,
                    theme_err, (int) sizeof(theme_err));
@@ -930,7 +967,8 @@ static int run_selftest_cookie(const char *url)
     std::printf("check cookie-replace=%s\n", theme_ok ? "ok" : "FAIL");
     if(!theme_ok) ok = 0;
 
-    /* 删除路径也验一次：document.cookie 写 Max-Age=0 后，读与后续请求都不该再有 client。 */
+    // Also check the delete path: After writing Max-Age=0, neither the read nor subsequent requests should have a client.
+    // 删除路径也验一次：document.cookie 写 Max-Age=0 后，读与后续请求都不该再有 client。
     char delerr[512] = {0};
     webglance_eval(g_page, "document.cookie='client=; Max-Age=0; Path=/'", nullptr, 0,
                    delerr, (int) sizeof(delerr));
@@ -1074,7 +1112,8 @@ static int run_selftest_url(const char *url, const char *expect_href,
         "document.getElementById('pic')?document.getElementById('pic').src:''",
         image, (int) sizeof(image), err, (int) sizeof(err));
 
-    /* 相对 fetch 是 base_dir 的直接证据；只有页面里真的有相对图片时才跑。 */
+    // Relative fetch is direct evidence of base_dir; it only runs when there is actually a relative image on the page.
+    // 相对 fetch 是 base_dir 的直接证据；只有页面里真的有相对图片时才跑。
     char relfetch[256] = {0};
     int relfetch_rc = 0;
     if(image_rc == 0 && image[0])
@@ -1099,7 +1138,8 @@ static int run_selftest_url(const char *url, const char *expect_href,
     int title_ok = title_rc == 0 && title[0] != '\0';
     if(expect_title && expect_title[0] && std::strstr(title, expect_title) == nullptr)
         title_ok = 0;
-    /* img.src 是 URL 属性：浏览器返回绝对 URL，getAttribute 才是原文。 */
+    // Img.src is URL attribute: The browser returns the absolute URL, and getAttribute is the original text.
+    // img.src 是 URL 属性：浏览器返回绝对 URL，getAttribute 才是原文。
     int image_ok = image_rc == 0 &&
                    (image[0] == '\0' ||
                     (std::strncmp(image, "http", 4) == 0 && std::strstr(image, "pixel.png") != nullptr));

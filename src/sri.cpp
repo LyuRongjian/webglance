@@ -1,9 +1,11 @@
-/* 阶段47：Subresource Integrity。
- *
- * 解析与 base64/常数时间比较是平台无关的；哈希后端：
- *   - Windows：BCrypt（CNG），零依赖系统库；
- *   - Android/其它：BearSSL 的 SHA-256/384/512（MIT，只取哈希模块）。
- */
+// Stage 47: Subresource Information.
+// The analysis of the base64 constant time is irrelevant to the platform; Hashi backend:
+// - Windows: BCrypt (CNG), zero-dependent system library;
+// - Android/Other: SHA -256/384/512 (MIT, only Hashi module).
+// 阶段47：Subresource Integrity。
+// 解析与 base64/常数时间比较是平台无关的；哈希后端：
+// - Windows：BCrypt（CNG），零依赖系统库；
+// - Android/其它：BearSSL 的 SHA-256/384/512（MIT，只取哈希模块）。
 #include "sri.h"
 
 #include <algorithm>
@@ -24,7 +26,9 @@ namespace
 {
 struct token
 {
-    int         bits = 0; /* 256 / 384 / 512 */
+    // 256 / 384 / 512
+    // 256/384/512 (中文(简体) ).
+    int         bits = 0;
     std::string b64;
 };
 
@@ -41,7 +45,8 @@ size_t digest_size(int bits)
     return (size_t) bits / 8;
 }
 
-/* 标准 base64（SRI 使用 RFC 4648，允许 = 填充；不接受 URL-safe 字符）。 */
+// Standard Base64 (SRI uses RFC 4648, allows = fill; does not accept URL -safe characters).
+// 标准 base64（SRI 使用 RFC 4648，允许 = 填充；不接受 URL-safe 字符）。
 bool base64_decode(const std::string& in, std::vector<unsigned char>& out)
 {
     static const signed char tbl[256] = {
@@ -65,7 +70,9 @@ bool base64_decode(const std::string& in, std::vector<unsigned char>& out)
     out.clear();
     if(in.empty()) return false;
     size_t n = in.size();
-    if(n % 4 != 0) n -= n % 4; /* SRI 的 base64 一般带填充；多余尾字符忽略 */
+    // SRI base64 General fill; redundant tail characters ignored
+    // SRI 的 base64 一般带填充；多余尾字符忽略
+    if(n % 4 != 0) n -= n % 4;
     for(size_t i = 0; i < n; i += 4)
     {
         int v[4] = {0, 0, 0, 0};
@@ -79,7 +86,9 @@ bool base64_decode(const std::string& in, std::vector<unsigned char>& out)
                 v[j] = 0;
                 continue;
             }
-            if(pad) return false; /* = 之后不允许再有有效字符 */
+            // = No valid words are allowed after Arguments
+            // = 之后不允许再有有效字符
+            if(pad) return false;
             int d = tbl[c];
             if(d < 0) return false;
             v[j] = d;
@@ -176,7 +185,8 @@ extern "C" int mini_ele_sri_verify(const char* data, int len, const char* integr
         if(dash == std::string::npos || dash == 0 || dash + 1 >= item.size()) continue;
         std::string alg = item.substr(0, dash);
         std::string val = item.substr(dash + 1);
-        /* 允许 token 带 ?options（SRI 规范里保留给未来）。 */
+        // Allows ?options (SRI in future).
+        // 允许 token 带 ?options（SRI 规范里保留给未来）。
         size_t q = val.find('?');
         if(q != std::string::npos) val.resize(q);
         int bits = hash_bits(alg);

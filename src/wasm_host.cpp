@@ -29,7 +29,8 @@ struct wasm_host {
     JSClassID  global_class = 0;
 };
 
-/* raw native 回调在 WAMR 注册表里用 C 链接。 */
+// Raw native returns the C link in WAMR registration form.
+// raw native 回调在 WAMR 注册表里用 C 链接。
 extern "C" void js_import_trampoline(wasm_exec_env_t exec_env, uint64_t* args);
 
 namespace {
@@ -40,13 +41,18 @@ struct import_desc {
     std::string        module_name;
     std::string        name;
     wasm_import_export_kind_t kind = WASM_IMPORT_EXPORT_KIND_FUNC;
-    uint32_t           kind_index = 0;   /* 同类导入里的序号 */
+    // Serial number in the same import
+    // 同类导入里的序号
+    uint32_t           kind_index = 0;
     std::vector<wasm_valkind_t> params;
     std::vector<wasm_valkind_t> results;
-    std::string        signature;   /* WAMR raw native："(ii)i" 这种 */
+    // WAMR Raw native:"(ii)i"this
+    // WAMR raw native："(ii)i" 这种
+    std::string        signature;
     bool               registered = false;
 
-    /* memory/table limits，单位分别是页/元素 */
+    // Other Organiser
+    // memory/table limits，单位分别是页/元素
     uint32_t           min_count = 0;
     uint32_t           max_count = 0;
     bool               has_max = false;
@@ -72,17 +78,24 @@ struct instance_box {
     wasm_exec_env_t           env  = nullptr;
     JSValue                   module_obj = JS_UNDEFINED;
     std::map<const import_desc*, JSValue> bindings;
-    /* 导出函数包装：function index -> JS 函数，table.get 用 */
+    // Export function packaging: function index-> JS, table.get to use
+    // 导出函数包装：function index -> JS 函数，table.get 用
     std::map<uint32_t, JSValue> func_wrappers;
 };
 
-/* 导出的 WebAssembly.Memory / 导入后绑定的 Memory：
- * - standalone：自己 malloc 一块，buffer 是外部 ArrayBuffer；
- * - bound：指向 WAMR 的 memory，buffer 是 WAMR 线性内存；
- * grow 时 detach 旧 buffer，和浏览器语义一致。 */
+// Export WebAssembly.Memory / Import bound memory:
+// -Standalone: One piece of yourself, butffer is external ArrayBuffer;
+// - sound: memory, buffer pointing to WAMR is WAMR linear memory;
+// Grow while detach old buffer, consistent with browser syntax.
+// 导出的 WebAssembly.Memory / 导入后绑定的 Memory：
+// - standalone：自己 malloc 一块，buffer 是外部 ArrayBuffer；
+// - bound：指向 WAMR 的 memory，buffer 是 WAMR 线性内存；
+// grow 时 detach 旧 buffer，和浏览器语义一致。
 struct memory_box {
     JSContext*   ctx = nullptr;
-    JSValue      owner_obj = JS_UNDEFINED; /* Instance 对象，保证实例活着 */
+    // Instance Object, make sure the example is alive
+    // Instance 对象，保证实例活着
+    JSValue      owner_obj = JS_UNDEFINED;
     std::string  name;
     JSValue      buffer = JS_UNDEFINED;
     wasm_memory_inst_t mem = nullptr;
@@ -93,28 +106,39 @@ struct memory_box {
     bool         shared = false;
 };
 
-/* WebAssembly.Table：standalone 是 JS 数组；导入后绑定到 WAMR table。
- * WAMR 2.4.5 的 table 元素是本模块函数索引，不是任意 JS 函数，所以
- * bound 模式下 set 只接受本实例的导出函数包装。 */
+// WebAssembly.Table : Standalone is JS array; bound after import to WAMR table.
+// WAMR 2.4.5 table elements are indexed to this module function, not any JS function, so
+// Base mode. Set accepts only the export function packaging for this instance.
+// WebAssembly.Table：standalone 是 JS 数组；导入后绑定到 WAMR table。
+// WAMR 2.4.5 的 table 元素是本模块函数索引，不是任意 JS 函数，所以
+// bound 模式下 set 只接受本实例的导出函数包装。
 struct table_box {
     JSContext*   ctx = nullptr;
     JSValue      owner_obj = JS_UNDEFINED;
     std::string  name;
-    std::vector<JSValue> elems; /* standalone 用 */
+    // Standalone
+    // standalone 用
+    std::vector<JSValue> elems;
     wasm_table_inst_t view{};
     bool         bound = false;
     uint32_t     max_size = 0;
     bool         has_max = false;
 };
 
-/* WebAssembly.Global：standalone 保存 JS 值；导入/导出后指向 WAMR
- * global_data，get/set 直接读写那块内存。 */
+// WebAssembly.Global :standalone save JS values; after import/ export point WAMR
+// Global_data Get/set read and write the memory directly.
+// WebAssembly.Global：standalone 保存 JS 值；导入/导出后指向 WAMR
+// global_data，get/set 直接读写那块内存。
 struct global_box {
     JSContext*   ctx = nullptr;
     JSValue      owner_obj = JS_UNDEFINED;
     std::string  name;
-    JSValue      value = JS_UNDEFINED; /* standalone 用 */
-    void*        data = nullptr;       /* bound：WAMR global_data */
+    // Standalone
+    // standalone 用
+    JSValue      value = JS_UNDEFINED;
+    // bound：WAMR global_data
+    // 绑定: WAMR 全局数据
+    void*        data = nullptr;
     wasm_valkind_t kind = WASM_I32;
     bool         mutable_ = false;
     bool         bound = false;
@@ -130,21 +154,27 @@ struct module_box {
     uint32_t        size  = 0;
     wasm_module_t   module = nullptr;
     std::vector<import_desc*> imports;
-    /* 函数索引 -> 类型索引，供 GC 模式重建 table 里的函数引用 */
+    // Function Index -> Type Index for function references in GC mode recreate table
+    // 函数索引 -> 类型索引，供 GC 模式重建 table 里的函数引用
     std::vector<uint32_t> func_type_indices;
     std::vector<export_desc>  exports;
     std::vector<data_segment> data_segments;
 };
 
-/* WAMR 的 native 注册表是进程级的：同一个 (module,name) 只注册一次，
- * NativeSymbol 数组与字符串必须一直活到进程结束。这里有意保留。 */
+// WAMR native registration forms are process-level: the same (module, name) only once,
+// NativeSymbol The array and string shall live until the end of the process. Here it is intended to be.
+// WAMR 的 native 注册表是进程级的：同一个 (module,name) 只注册一次，
+// NativeSymbol 数组与字符串必须一直活到进程结束。这里有意保留。
 std::map<std::string, import_desc*> g_imports;
 
-/* 当前正在 instantiate 的实例盒：start 段里调用导入函数时，module_inst
- * 可能还没有进入映射表，用它兜底。单线程，足够。 */
+// Currently in the instantiate instance box: start call the import function, module_inst
+// Probably hasn't gone into the map yet, using it to go to the bottom. One-way, enough.
+// 当前正在 instantiate 的实例盒：start 段里调用导入函数时，module_inst
+// 可能还没有进入映射表，用它兜底。单线程，足够。
 instance_box* g_pending_instance = nullptr;
 
-/* module_inst → instance_box 反查表 */
+// Module_inst → instance_box Counter-checklist
+// module_inst → instance_box 反查表
 std::map<wasm_module_inst_t, instance_box*> g_instance_map;
 
 JSClassID g_module_class = 0;
@@ -154,7 +184,8 @@ JSClassID g_table_class = 0;
 JSClassID g_global_class = 0;
 bool g_wamr_runtime_inited = false;
 
-/* WAMR 在 GC=0 时的 table 空引用值，见 wasm.h 的 NULL_REF。 */
+// WAMR table empty reference value at GC = 0, see wasm.h NULL_REF.
+// WAMR 在 GC=0 时的 table 空引用值，见 wasm.h 的 NULL_REF。
 constexpr uintptr_t NULL_REF_VALUE = static_cast<uintptr_t>(0xFFFFFFFFu);
 
 wasm_host* host_of(JSContext* ctx)
@@ -321,13 +352,18 @@ bool get_bytes(JSContext* ctx, JSValueConst value, std::vector<uint8_t>* out, st
 
 /* ------------------------------------------------------------------ 模块描述 */
 
-/* --------------------------------------------------------------- wasm 导入预扫描
- *
- * WAMR 在 wasm_runtime_load 阶段就尝试把导入函数绑到 native 注册表；
- * 如果等到 load 之后再注册，模块会被标成 unlinked，实例化后一调用就抛
- * "failed to call unlinked import function"。所以必须先读 wasm 二进制的
- * type/import 两节，把 native 提前注册，再 load。这里只做最小解析，
- * 坏模块仍交给 WAMR 报错。 */
+// ------------------------------------ -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- asm import pre scan
+// WAMR Try to tie the import function to the native registration form at the wasm_runtime_load stage;
+// If you wait until you register, the module will be marked unlinked.
+// "failed to call unlinked effect fire."So we have to read the binary first.
+// Type/import, two sections, pre-registered native, then load. It's just a minimal analysis.
+// Bad module is still submitted to WAMR for error reporting.
+// --------------------------------------------------------------- wasm 导入预扫描
+// WAMR 在 wasm_runtime_load 阶段就尝试把导入函数绑到 native 注册表；
+// 如果等到 load 之后再注册，模块会被标成 unlinked，实例化后一调用就抛
+// "failed to call unlinked import function"。所以必须先读 wasm 二进制的
+// type/import 两节，把 native 提前注册，再 load。这里只做最小解析，
+// 坏模块仍交给 WAMR 报错。
 
 struct import_spec {
     std::string module_name;
@@ -382,9 +418,12 @@ bool valkind_from_byte(uint8_t b, wasm_valkind_t* out)
     }
 }
 
-/* GC 的类型节不只含 0x60 函数类型，还有 0x5f struct、0x5e array 和
- * 0x50/0x4e 的 sub/rec 包装。这里只做“跳过并保持类型索引对齐”，
- * 真正的语义仍交给 WAMR；函数类型仍按原路径解析。 */
+// GC Type sections include not only 0x60 function types, but also 0x5f struct, 0x5e aray and
+// Sub/rec packaging for 0x50/0x4e. Here only do"jump and keep type index alignment".
+// The true semantic is still given to WAMR; the function type is still parsed by the original path.
+// GC 的类型节不只含 0x60 函数类型，还有 0x5f struct、0x5e array 和
+// 0x50/0x4e 的 sub/rec 包装。这里只做“跳过并保持类型索引对齐”，
+// 真正的语义仍交给 WAMR；函数类型仍按原路径解析。
 bool skip_sleb(const uint8_t* b, size_t end, size_t* pos)
 {
     for(int i = 0; i < 5; i++)
@@ -400,7 +439,9 @@ bool skip_valtype(const uint8_t* b, size_t end, size_t* pos)
     if(*pos >= end) return false;
     uint8_t t = b[(*pos)++];
     if(t == 0x7f || t == 0x7e || t == 0x7d || t == 0x7c || t == 0x7b) return true;
-    if(t == 0x78 || t == 0x77) return true; /* packed i8 / i16（array/struct 字段） */
+    // Packed i8 / i16 (array/strutt field)
+    // packed i8 / i16（array/struct 字段）
+    if(t == 0x78 || t == 0x77) return true;
     if(t == 0x70 || t == 0x6f || t == 0x6e || t == 0x6d || t == 0x6c ||
        t == 0x6b || t == 0x6a || t == 0x71 || t == 0x72 || t == 0x73) return true;
     if(t == 0x63 || t == 0x64) return skip_sleb(b, end, pos);
@@ -472,7 +513,9 @@ bool read_limits(const uint8_t* b, size_t end, size_t* pos, import_spec* spec)
     {
         if(!read_u32(b, end, pos, &max)) return false;
     }
-    if((flags & 4u) != 0) return false; /* memory64/table64：当前构建没开 */
+    // Memory64: Current construction is not open
+    // memory64/table64：当前构建没开
+    if((flags & 4u) != 0) return false;
     spec->min_count = min;
     spec->max_count = max;
     return true;
@@ -584,7 +627,8 @@ bool parse_import_section(const uint8_t* b, size_t len, std::vector<import_spec>
                 }
                 else if(kind == 1)
                 {
-                    /* table：elem type + limits。当前只接受 funcref(0x70)。 */
+                    // Table: elem type + reports. Only funcref (0x70) is currently accepted.
+                    // table：elem type + limits。当前只接受 funcref(0x70)。
                     if(p >= end || b[p++] != 0x70)
                     {
                         *err = "暂不支持非 funcref 的 table 导入";
@@ -682,9 +726,12 @@ bool read_s32(const uint8_t* b, size_t len, size_t* pos, int32_t* out)
     return false;
 }
 
-/* 主动数据段（memory 0）在 host memory 绑定后需要重放一次，否则宿主预填的
- * 字节会把模块 data 段覆盖掉。这里只收 flags=0/2 的主动段；passive 段留给
- * 模块自己用 memory.init。 */
+// Active 0 will need to be replayed once after the host binds
+// Byte will overwrite the module data segment. Only flags=0/2 active segment here; passive segment Here.
+// The module is for its own use memory.init.
+// 主动数据段（memory 0）在 host memory 绑定后需要重放一次，否则宿主预填的
+// 字节会把模块 data 段覆盖掉。这里只收 flags=0/2 的主动段；passive 段留给
+// 模块自己用 memory.init。
 bool parse_data_segments(const uint8_t* b, size_t len, std::vector<data_segment>* out,
                          std::string* err)
 {
@@ -895,8 +942,10 @@ JSValue compile_bytes(JSContext* ctx, JSValueConst input, std::string* err)
     }
     uint32_t size = static_cast<uint32_t>(bytes.size());
 
-    /* 先按 wasm 二进制预扫描导入，把 native 注册到 WAMR，再 load——
-     * WAMR 在 load 阶段就会尝试 link，晚注册的模块会变成 unlinked。 */
+    // Scan it pre-scan first, register the native to WAMR, then load...
+    // WAMR The link will be tried at the load stage and the late-registered module will become unlinked.
+    // 先按 wasm 二进制预扫描导入，把 native 注册到 WAMR，再 load——
+    // WAMR 在 load 阶段就会尝试 link，晚注册的模块会变成 unlinked。
     std::vector<import_spec> specs;
     std::vector<uint32_t> func_type_indices;
     if(!parse_import_section(bytes.data(), bytes.size(), &specs, &func_type_indices, err))
@@ -931,9 +980,12 @@ JSValue compile_bytes(JSContext* ctx, JSValueConst input, std::string* err)
         return JS_EXCEPTION;
     }
 
-    /* WAMR 2.4.5 对 memory/table 导入只认内置模块名；把非函数导入改成
-     * env 后它会按 limits 自己分配。global 还需要 instantiate 前写入链接值，
-     * 这一步在 instantiate_module 里做。 */
+    // WAMR 2.4.5 The import of memory/tables is only an internal module name; the non-functional import is changed to
+    // After an env it'll be assigned by its own choices. Global also needs an instantiate before writing a link value.
+    // This step is done in instantiate_module.
+    // WAMR 2.4.5 对 memory/table 导入只认内置模块名；把非函数导入改成
+    // env 后它会按 limits 自己分配。global 还需要 instantiate 前写入链接值，
+    // 这一步在 instantiate_module 里做。
     if(!miniwasm_prepare_imports(module))
     {
         free_module_box(box);
@@ -1025,7 +1077,8 @@ JSValue wasm_to_js(wasm_valkind_t kind, JSContext* ctx, const uint64_t* args)
 
 }  // namespace
 
-/* 真正的导入回调。 */
+// Real import callback.
+// 真正的导入回调。
 extern "C" void js_import_trampoline(wasm_exec_env_t exec_env, uint64_t* args)
 {
     wasm_module_inst_t inst = wasm_runtime_get_module_inst(exec_env);
@@ -1311,7 +1364,8 @@ JSValue memory_grow(JSContext* ctx, JSValueConst this_val, int argc, JSValueCons
         mb->own_pages = static_cast<uint32_t>(next);
     }
 
-    /* 浏览器语义：grow 之后旧 buffer 被 detach，下次取 buffer 得到新视图。 */
+    // Browser syntax: the old buffer after the grow is detach, next time take buffer get a new view.
+    // 浏览器语义：grow 之后旧 buffer 被 detach，下次取 buffer 得到新视图。
     if(!JS_IsUndefined(mb->buffer))
     {
         JS_DetachArrayBuffer(ctx, mb->buffer);
@@ -1710,8 +1764,10 @@ bool bind_import_memory(JSContext* ctx, JSValueConst instance_obj, instance_box*
         mb->own_pages = 0;
     }
 
-    /* WAMR instantiate 时已经把 data 段写进它自己的导入 memory；宿主内存
-     * 后拷贝会覆盖这些字节，所以按模块的主动 data 段再重放一次。 */
+    // WAMR Instantiate has written the data segment into its own import memory; host memory
+    // The late copy will cover these bytes, so replay them by the active data segment of the module.
+    // WAMR instantiate 时已经把 data 段写进它自己的导入 memory；宿主内存
+    // 后拷贝会覆盖这些字节，所以按模块的主动 data 段再重放一次。
     module_box* mod = module_of(box->module_obj);
     uint8_t* target_base = static_cast<uint8_t*>(wasm_memory_get_base_address(mem));
     if(mod && target_base)
@@ -1844,8 +1900,10 @@ JSValue build_exports(JSContext* ctx, JSValueConst instance_obj, instance_box* b
                 JS_FreeValue(ctx, obj);
                 return fn;
             }
-            /* table.get/set 需要一个稳定的函数索引；导出函数可能不在 table，
-             * 但记下来仍然有用。 */
+            // Table.get /set needs a stable function index; export functions may not be on table,
+            // But it still works.
+            // table.get/set 需要一个稳定的函数索引；导出函数可能不在 table，
+            // 但记下来仍然有用。
             uint32_t func_index = 0;
             if(miniwasm_get_export_function_index(box->inst, d.name.c_str(), &func_index))
             {
@@ -1854,7 +1912,8 @@ JSValue build_exports(JSContext* ctx, JSValueConst instance_obj, instance_box* b
                                           JS_PROP_CONFIGURABLE);
                 box->func_wrappers[func_index] = JS_DupValue(ctx, fn);
             }
-            /* JS_NewCFunctionData2 接管 data 的所有权。 */
+            // JS_NewCFunctionData2 Take over the ownership of the Data.
+            // JS_NewCFunctionData2 接管 data 的所有权。
             JS_SetPropertyStr(ctx, obj, d.name.c_str(), fn);
         }
         else if(d.kind == WASM_IMPORT_EXPORT_KIND_MEMORY)
@@ -1993,8 +2052,10 @@ JSValue instantiate_module(JSContext* ctx, JSValueConst module_obj, JSValueConst
             return JS_EXCEPTION;
         }
 
-        /* 先在 instantiate 前校验/写入 global；memory/table 的 limits 也在
-         * 这里先挡一次，避免 WAMR 分配到一半才报错。 */
+        // Validation/writing of global; memoory/table's reports before instantiate
+        // Here's to block it for once and avoid the distribution of WAMR to half to report errors.
+        // 先在 instantiate 前校验/写入 global；memory/table 的 limits 也在
+        // 这里先挡一次，避免 WAMR 分配到一半才报错。
         if(d->kind == WASM_IMPORT_EXPORT_KIND_GLOBAL)
         {
             global_box* gb = global_of(value);
@@ -2046,14 +2107,18 @@ JSValue instantiate_module(JSContext* ctx, JSValueConst module_obj, JSValueConst
             }
         }
 
-        box->bindings[d] = value; /* 接管所有权 */
+        // Taking over ownership
+        // 接管所有权
+        box->bindings[d] = value;
     }
     JS_FreeValue(ctx, imports_obj);
 
     g_pending_instance = box;
     char wamr_err[256] = {0};
-    /* host-managed heap 传 0：WAMR 会把 host heap 拼进 linear memory，
-     * 导出的 memory.buffer 就会凭空多出几页，跟浏览器语义不符。 */
+    // Most-managed heap.
+    // The exported memory.buffer will add several pages to the space, which does not correspond to the browser syntax.
+    // host-managed heap 传 0：WAMR 会把 host heap 拼进 linear memory，
+    // 导出的 memory.buffer 就会凭空多出几页，跟浏览器语义不符。
     box->inst = wasm_runtime_instantiate(mod->module, 64 * 1024, 0,
                                          wamr_err, sizeof(wamr_err));
     g_pending_instance = nullptr;
@@ -2084,9 +2149,12 @@ JSValue instantiate_module(JSContext* ctx, JSValueConst module_obj, JSValueConst
     }
     JS_SetOpaque(obj, box);
 
-    /* 实例已经创建：把 WAMR 自己分配的导入 memory/table/global 绑定到
-     * JS 包装对象。memory/table 由 WAMR 持有，JS 只是视图；global 指向
-     * 实例的 global_data，读写是活引用。 */
+    // Example created: binding import of WAMR to memoory/table/global
+    // JS Packaging objects. memory/table by WAMR, JS only view; global pointing
+    // Example global_data, reading and writing is a live reference.
+    // 实例已经创建：把 WAMR 自己分配的导入 memory/table/global 绑定到
+    // JS 包装对象。memory/table 由 WAMR 持有，JS 只是视图；global 指向
+    // 实例的 global_data，读写是活引用。
     for(auto& kv : box->bindings)
     {
         import_desc* d = const_cast<import_desc*>(kv.first);
@@ -2455,10 +2523,14 @@ JSValue instantiate_fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* arg
     return p;
 }
 
-/* instantiateStreaming(response, imports)：只做最常见的 Response/Promise<Response>
- * 路径。本项目的 fetch 是同步实现，Promise 在 fetch() 返回时已经 fulfilled，
- * 所以这里可以逐个检查 Promise 状态；尚未结算就返回一个 rejected Promise，
- * 而不是假装已经读过字节。 */
+// InstantiateStreaming (response, reports): Only most common
+// Path. The setch of this project is synchronized, Promise has been filled at fetch() return,
+// So here you can check the Promise state on a case-by-case basis; return to one project pending settlement,
+// Instead of pretending to have read bytes.
+// instantiateStreaming(response, imports)：只做最常见的 Response/Promise<Response>
+// 路径。本项目的 fetch 是同步实现，Promise 在 fetch() 返回时已经 fulfilled，
+// 所以这里可以逐个检查 Promise 状态；尚未结算就返回一个 rejected Promise，
+// 而不是假装已经读过字节。
 JSValue instantiate_streaming_fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     if(argc < 1)
@@ -2700,7 +2772,8 @@ wasm_host* wasm_host_create(JSContext* ctx)
 void wasm_host_destroy(wasm_host* host)
 {
     if(!host) return;
-    /* JS 对象由 JS_FreeContext 的 finalizer 释放；这里只放 host 自身。 */
+    // JS Object is released by JS_FreeContext Finalizer; here only the host itself.
+    // JS 对象由 JS_FreeContext 的 finalizer 释放；这里只放 host 自身。
     if(host->ctx) JS_SetContextOpaque(host->ctx, nullptr);
     delete host;
 }

@@ -21,6 +21,7 @@ EXCLUDED_PARTS = {
     "deps",
     "build",
     "assets",
+    "vendor",
     "visual-out",
     "patch",
     "wptcache",

@@ -1,14 +1,21 @@
-/* 阶段25/45：@font-face（内联 data URI + 外部 URL）的最小实现。
- *
- * 为什么需要它：eruda 的九个图标字体（luna-dom-viewer-icon、luna-icon 等）都是
- * `<style>` 里的 `@font-face { src: url(data:application/x-font-woff;base64,...) }`。
- * 引擎不认 @font-face 时，带 `font-family:luna-dom-viewer-icon` 的箭头就退化成
- * 系统字体的豆腐块（实测宽 6px），既不好看、命中区也只剩 6px，点不动树。
- *
- * 范围：data URI 与外部 url(...)（http/https、file:///、相对路径），格式支持
- * ttf/otf（sfnt 原样）、woff（zlib 表）与 woff2（阶段44，复用 Google woff2 + Brotli）。
- * 外部字体按 URL 缓存，DOM 重建不会重复下载；不做 unicode-range、变体字体。
- * 遇到不支持的来源一律打一条 stderr 后跳过，绝不把坏字节塞给 stb_truetype。 */
+// Phase 25/45: @font-face (interconnected data URI + external URL ]
+// Why it is needed: nine icon fonts for eruda (luna-dom-viewer-icon, luna-icon, etc.)
+// `<style>` In `@font-face { src: url(data:application/x-font-woff;base64,...) }`.
+// When the engine fails to recognize @font-face, the arrows with the `font-family:luna-dom-viewer-icon` turn into
+// The tofu block of the system font (real width 6px) is neither good looking nor short of 6px, and does not move trees.
+// 范围：data URI 与外部 url(...)（http/https、file:///、相对路径），格式支持
+// Ttf/otf (sft), woff (zlib table) and woff2 (phase 44, reuse Google woff2 + Brotli).
+// External font press URL cache, DOM Rebuild does not repeat downloads; uncode-range, variant font is not done.
+// Always click a stderr after encountering unsupported sources, and never insert a bad byte to stb_truetype.
+// 阶段25/45：@font-face（内联 data URI + 外部 URL）的最小实现。
+// 为什么需要它：eruda 的九个图标字体（luna-dom-viewer-icon、luna-icon 等）都是
+// `<style>` 里的 `@font-face { src: url(data:application/x-font-woff;base64,...) }`。
+// 引擎不认 @font-face 时，带 `font-family:luna-dom-viewer-icon` 的箭头就退化成
+// 系统字体的豆腐块（实测宽 6px），既不好看、命中区也只剩 6px，点不动树。
+// 范围：data URI 与外部 url(...)（http/https、file:///、相对路径），格式支持
+// ttf/otf（sfnt 原样）、woff（zlib 表）与 woff2（阶段44，复用 Google woff2 + Brotli）。
+// 外部字体按 URL 缓存，DOM 重建不会重复下载；不做 unicode-range、变体字体。
+// 遇到不支持的来源一律打一条 stderr 后跳过，绝不把坏字节塞给 stb_truetype。
 
 #include "font_face.h"
 #include "net_win.h"
@@ -30,13 +37,21 @@ namespace {
 
 struct face_entry
 {
-    std::string                family;   /* 已归一化：小写、去引号、压空白 */
-    std::string                source;   /* 人看的来源标记：ttf/otf/woff + 字节数 */
-    std::vector<unsigned char> bytes;    /* 可直接喂 stb_truetype 的 sfnt */
+    // Normalized: lowercase, no quotation marks, no spaces
+    // 已归一化：小写、去引号、压空白
+    std::string                family;
+    // Human-readable source tag: ttf/otf/woff + number of bytes
+    // 人看的来源标记：ttf/otf/woff + 字节数
+    std::string                source;
+    // Sfnt that can directly feed stb_truetype
+    // 可直接喂 stb_truetype 的 sfnt
+    std::vector<unsigned char> bytes;
 };
 
 std::map<std::string, face_entry> g_faces;
-std::map<std::string, std::vector<unsigned char>> g_external_cache; /* key = base|url */
+// key = base|url
+// 键 = base url
+std::map<std::string, std::vector<unsigned char>> g_external_cache;
 std::set<std::string>                             g_external_failed;
 int                                               g_generation = 0;
 int                                               g_registered = 0;
@@ -60,7 +75,8 @@ std::string trim(const std::string &in)
     return in.substr(b, e - b);
 }
 
-/* family 归一化：去引号、小写、把连续空白压成一个空格 */
+// Family normalization: Remove quotation marks, lowercase, and compress consecutive spaces into a single space.
+// family 归一化：去引号、小写、把连续空白压成一个空格
 std::string normalize_family(const std::string &raw)
 {
     std::string s = trim(raw);
@@ -115,9 +131,12 @@ bool is_http_url(const std::string &s)
     return has_prefix_ci(s, "http://") || has_prefix_ci(s, "https://");
 }
 
-/* 把 base 归一成目录：base 可以是目录，也可以是 HTML/CSS 文件 URL。
- * 判断依据只看最后一段是否带 '.'（style.css / page.html），带就取父目录。
- * 这样 <style> 传 base_dir、import_css 传完整 CSS URL 都能用同一套解析。 */
+// Normalize base to a directory: base can be a directory or a HTML/CSS file URL.
+// The determination is based solely on whether the last segment contains '.'(style.css/page.html), if it does, take the parent directory.
+// This way,<style>transmissions base_dir, import_css complete transmissions CSS URL can all be parsed using the same set.
+// 把 base 归一成目录：base 可以是目录，也可以是 HTML/CSS 文件 URL。
+// 判断依据只看最后一段是否带 '.'（style.css / page.html），带就取父目录。
+// 这样 <style> 传 base_dir、import_css 传完整 CSS URL 都能用同一套解析。
 std::string base_directory(const std::string &base)
 {
     std::string b = trim(base);
@@ -126,8 +145,10 @@ std::string base_directory(const std::string &base)
     size_t cut = b.find_first_of("?#");
     std::string path = cut == std::string::npos ? b : b.substr(0, cut);
 
-    /* URL 只有 origin、没有路径（http://host:port）时本身就是目录，
-     * 不能按“最后一段带点”判成文件，否则会把端口里的点当成扩展名。 */
+    // URL 只有 origin、没有路径（http://host:port）时本身就是目录，
+    // A document cannot be determined by the last point, otherwise the point in the port will be considered an extension.
+    // URL 只有 origin、没有路径（http://host:port）时本身就是目录，
+    // 不能按“最后一段带点”判成文件，否则会把端口里的点当成扩展名。
     if(is_http_url(path))
     {
         size_t scheme_end = path.find("://");
@@ -138,7 +159,8 @@ std::string base_directory(const std::string &base)
     size_t slash = path.find_last_of("/\\");
     if(slash == std::string::npos)
     {
-        /* 没有路径分隔符：`style.css` 在当前目录，`fonts` 是当前目录本身 */
+        // No path separator: `style.css`is in the current directory,`fonts`is the current directory itself
+        // 没有路径分隔符：`style.css` 在当前目录，`fonts` 是当前目录本身
         return path.find('.') == std::string::npos ? path : std::string();
     }
 
@@ -158,10 +180,12 @@ std::string join_url_path(const std::string &dir, const std::string &rel)
     return out;
 }
 
-/* 处理 `../` / `./`：只对 http(s) 用；本地路径交给 mini_ele_file_request 解析。 */
+// Handle`../`/`./`: Only used for http(s); local paths are handed over to mini_ele_file_request for resolution.
+// 处理 `../` / `./`：只对 http(s) 用；本地路径交给 mini_ele_file_request 解析。
 std::string normalize_http_path(const std::string &url)
 {
-    /* 查询串/片段原样保留：CDN 字体常靠 ?v= / 签名参数区分资源。 */
+    // Query string/fragment retained as is: CDN Font is often distinguished from resources by the ?v=/signature parameter.
+    // 查询串/片段原样保留：CDN 字体常靠 ?v= / 签名参数区分资源。
     size_t suffix_at = url.find_first_of("?#");
     std::string url_path = suffix_at == std::string::npos ? url : url.substr(0, suffix_at);
     std::string suffix   = suffix_at == std::string::npos ? std::string() : url.substr(suffix_at);
@@ -198,7 +222,8 @@ std::string normalize_http_path(const std::string &url)
     return out + suffix;
 }
 
-/* 外部字体 URL → 可请求的绝对 URL。本地相对路径返回空，由 file_request 用 base 拼。 */
+// External font URL → Requestable absolute URL. The local relative path returns empty and is concatenated with the base by file_request.
+// 外部字体 URL → 可请求的绝对 URL。本地相对路径返回空，由 file_request 用 base 拼。
 std::string resolve_external_url(const std::string &raw, const std::string &base)
 {
     std::string v = trim(raw);
@@ -214,7 +239,8 @@ std::string resolve_external_url(const std::string &raw, const std::string &base
     }
     if(v[0] == '/' && v.size() > 1 && v[1] != '/' && is_http_url(base))
     {
-        /* 根相对路径：/fonts/a.woff2 取 origin，不是拼到当前目录。 */
+        // Root relative path: /fonts/a.woff2 Take origin, not append to the current directory.
+        // 根相对路径：/fonts/a.woff2 取 origin，不是拼到当前目录。
         size_t scheme = base.find("://");
         size_t host_end = base.find('/', scheme + 3);
         std::string origin = host_end == std::string::npos ? base : base.substr(0, host_end);
@@ -222,10 +248,13 @@ std::string resolve_external_url(const std::string &raw, const std::string &base
     }
     if(is_http_url(base))
         return normalize_http_path(join_url_path(base_directory(base), v));
-    return std::string(); /* 本地路径 */
+    // Local Path
+    // 本地路径
+    return std::string();
 }
 
-/* base64 → 字节（忽略空白；遇非法字符即失败） */
+// Base64 → bytes (ignore whitespace; fail on invalid characters)
+// base64 → 字节（忽略空白；遇非法字符即失败）
 bool base64_decode(const std::string &in, std::vector<unsigned char> &out)
 {
     static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -262,8 +291,10 @@ uint32_t be32(const unsigned char *p)
     return ((uint32_t) p[0] << 24) | ((uint32_t) p[1] << 16) | ((uint32_t) p[2] << 8) | (uint32_t) p[3];
 }
 
-/* WOFF 1.0 → sfnt（每张表的 zlib 流交给 zlib，再按 sfnt 目录重排）。
- * WOFF 结构：44 字节头 + numTables × 20 字节目录；compLength < origLength 的表是压缩的。 */
+// WOFF 1.0 → sfnt (The zlib stream of each table is handed over to zlib, and then rearranged according to the sfnt directory).
+// WOFF Structure: 44-byte header + numTables × 20-byte directory; tables with compLength < origLength are compressed.
+// WOFF 1.0 → sfnt（每张表的 zlib 流交给 zlib，再按 sfnt 目录重排）。
+// WOFF 结构：44 字节头 + numTables × 20 字节目录；compLength < origLength 的表是压缩的。
 bool woff_to_sfnt(const unsigned char *woff, size_t len, std::vector<unsigned char> &out)
 {
     if(len < 44 || memcmp(woff, "wOFF", 4) != 0) return false;
@@ -275,7 +306,8 @@ bool woff_to_sfnt(const unsigned char *woff, size_t len, std::vector<unsigned ch
     const unsigned char *dir = woff + 44;
     if(len < 44 + (size_t) num_tables * 20) return false;
 
-    /* 每张表的解压结果与目录项 */
+    // Decompression results and directory entries for each table
+    // 每张表的解压结果与目录项
     struct tbl
     {
         uint32_t tag, checksum, offset, length;
@@ -298,8 +330,10 @@ bool woff_to_sfnt(const unsigned char *woff, size_t len, std::vector<unsigned ch
         data[i].resize(orig_len);
         if(comp_len < orig_len)
         {
-            /* 阶段47：WOFF 表本身是完整的 zlib 流，直接用 zlib 的 uncompress，
-             * 不再手工剥两字节头喂 puff。 */
+            // Stage 47: The WOFF table itself is a complete zlib stream. Use zlib's uncompress directly,
+            // No more manually stripping two-byte headers to feed puff.
+            // 阶段47：WOFF 表本身是完整的 zlib 流，直接用 zlib 的 uncompress，
+            // 不再手工剥两字节头喂 puff。
             unsigned long dest_len = orig_len;
             int           rc       = uncompress(data[i].data(), &dest_len, woff + off, comp_len);
             if(rc != Z_OK || dest_len != orig_len)
@@ -310,12 +344,15 @@ bool woff_to_sfnt(const unsigned char *woff, size_t len, std::vector<unsigned ch
             }
         } else
         {
-            if(comp_len != orig_len) return false; /* 存原始又长度不等：坏文件 */
+            // Stored original and different lengths: Corrupted file
+            // 存原始又长度不等：坏文件
+            if(comp_len != orig_len) return false;
             memcpy(data[i].data(), woff + off, orig_len);
         }
     }
 
-    /* 组 sfnt：12 字节头 + n×16 目录 + 4 字节对齐的表数据 */
+    // Group sfnt: 12-byte header + n×16 directory + 4-byte aligned table data
+    // 组 sfnt：12 字节头 + n×16 目录 + 4 字节对齐的表数据
     uint16_t entry_selector = 0;
     while((1u << (entry_selector + 1)) <= num_tables) entry_selector++;
     uint16_t search_range = (uint16_t) ((1u << entry_selector) * 16u);
@@ -331,7 +368,8 @@ bool woff_to_sfnt(const unsigned char *woff, size_t len, std::vector<unsigned ch
     p[1] = (unsigned char) (flavor >> 16);
     p[2] = (unsigned char) (flavor >> 8);
     p[3] = (unsigned char) (flavor);
-    /* numTables / searchRange / entrySelector / rangeShift */
+    // numTables / searchRange / entrySelector / rangeShift
+    // 数字表 / 搜索区域 / 条目 选择器 / 范围 Shift
     p[4]  = (unsigned char) (num_tables >> 8);
     p[5]  = (unsigned char) (num_tables);
     p[6]  = (unsigned char) (search_range >> 8);
@@ -368,8 +406,10 @@ bool woff_to_sfnt(const unsigned char *woff, size_t len, std::vector<unsigned ch
     return true;
 }
 
-/* 阶段44：WOFF2 → sfnt。用 Google woff2 的解码器（Brotli 由它内部调用），
- * 不自己实现 woff2 的 glyf/loca 变换。上限 64 MB，防止压缩炸弹。 */
+// Stage 44: WOFF2 → sfnt. Using Google's woff2 decoder (Brotli is called internally by it),
+// Do not implement woff2's glyf/loca transformation yourself. Maximum 64 MB to prevent compression bombs.
+// 阶段44：WOFF2 → sfnt。用 Google woff2 的解码器（Brotli 由它内部调用），
+// 不自己实现 woff2 的 glyf/loca 变换。上限 64 MB，防止压缩炸弹。
 bool woff2_to_sfnt(const unsigned char *data, size_t len, std::vector<unsigned char> &out)
 {
     if(len < 4 || memcmp(data, "wOF2", 4) != 0) return false;
@@ -385,11 +425,13 @@ bool woff2_to_sfnt(const unsigned char *data, size_t len, std::vector<unsigned c
     return true;
 }
 
-/* 从 `url(...)` 的值里取 data URI 的字节；返回 0=不是内联、1=成功、-1=不支持 */
+// Take the bytes of data URI from the value of`url(...)`; return 0=not inline, 1=success, -1=not supported
+// 从 `url(...)` 的值里取 data URI 的字节；返回 0=不是内联、1=成功、-1=不支持
 int data_uri_to_bytes(const std::string &url_value, std::vector<unsigned char> &bytes, std::string &kind)
 {
     std::string v = trim(url_value);
-    /* 去掉包裹的引号 */
+    // Remove the enclosing quotation marks
+    // 去掉包裹的引号
     if(v.size() >= 2 && (v.front() == '"' || v.front() == '\'') && v.back() == v.front()) v = v.substr(1, v.size() - 2);
     if(v.size() < 5 || lower_ascii(v.substr(0, 5)) != "data:") return 0;
 
@@ -428,7 +470,8 @@ bool looks_like_sfnt(const std::vector<unsigned char> &b)
            tag == 0x74797031u /* typ1 */;
 }
 
-/* 外部字体文件的格式以字节头为准，不看 URL 后缀（CDN 经常用无后缀地址）。 */
+// The format of the external font file is determined by the byte header, regardless of the URL extension (CDN often uses addresses without extensions).
+// 外部字体文件的格式以字节头为准，不看 URL 后缀（CDN 经常用无后缀地址）。
 std::string font_kind_from_magic(const std::vector<unsigned char> &b)
 {
     if(b.size() >= 4 && memcmp(b.data(), "wOF2", 4) == 0) return "woff2";
@@ -437,8 +480,10 @@ std::string font_kind_from_magic(const std::vector<unsigned char> &b)
     return std::string();
 }
 
-/* 取外部字体字节：http(s) 走 WinHTTP，其余交给 file_request（支持 file:/// 与相对路径）。
- * 成功返回 1；失败返回 0 并写 why。结果按 base|url 缓存，DOM 重建不会重复下载。 */
+// Fetch external font bytes: http(s) via WinHTTP, and leave the rest to file_request (supports file: ///and relative paths).
+// Returns 1 on success; returns 0 and writes why on failure. The results are cached by base|url. DOM Rebuilding will not result in duplicate downloads.
+// 取外部字体字节：http(s) 走 WinHTTP，其余交给 file_request（支持 file:/// 与相对路径）。
+// 成功返回 1；失败返回 0 并写 why。结果按 base|url 缓存，DOM 重建不会重复下载。
 int load_external_font(const std::string &raw, const std::string &base,
                        std::vector<unsigned char> &bytes, std::string &why)
 {
@@ -530,9 +575,12 @@ int font_face_scan_css_with_base(const char *css, size_t len, const char *base_u
     {
         size_t at = lower_ascii(text.substr(pos)).find("@font-face");
         if(at == std::string::npos) break;
-        pos = pos + at + 10; /* "@font-face" 是 10 个字符 */
+        // @font-face"is 10 characters
+        // "@font-face" 是 10 个字符
+        pos = pos + at + 10;
 
-        /* 到 '{' 与配对的 '}'（@font-face 的块里不会有嵌套花括号） */
+        // To the '{' with a matching '}' (there will be no nested curly braces in the block of@font-face)
+        // 到 '{' 与配对的 '}'（@font-face 的块里不会有嵌套花括号）
         size_t open = text.find('{', pos);
         if(open == std::string::npos) break;
         size_t close = text.find('}', open + 1);
@@ -541,9 +589,12 @@ int font_face_scan_css_with_base(const char *css, size_t len, const char *base_u
         std::string block = text.substr(open + 1, close - open - 1);
         pos               = close + 1;
 
-        /* 逐条声明取 font-family / src。
-         * 注意不能按裸 ';' 切：data URI 里就带分号（`data:...;charset=utf-8;base64,`），
-         * 一刀切下去 src 只剩半截，url() 根本没进去。按括号深度切。 */
+        // Take font-family/src from the item-by-item declaration.
+        // Note that you cannot press the bare ';': data URI already contains a semicolon (`data: ...;charset=utf-8;base64,`),
+        // After one cut, only half of src remains, and url()didn't enter at all. Cut according to the depth of the parentheses.
+        // 逐条声明取 font-family / src。
+        // 注意不能按裸 ';' 切：data URI 里就带分号（`data:...;charset=utf-8;base64,`），
+        // 一刀切下去 src 只剩半截，url() 根本没进去。按括号深度切。
         std::string family_raw, src_raw;
         size_t      d = 0;
         while(d < block.size())
@@ -584,7 +635,8 @@ int font_face_scan_css_with_base(const char *css, size_t len, const char *base_u
             if(key == "font-family")
             {
                 family_raw = val;
-                /* `font-family:xxx!important` 也会出现在样式表里，去掉 */
+                // `font-family: xxx!important`will also appear in the stylesheet. Remove it.
+                // `font-family:xxx!important` 也会出现在样式表里，去掉
                 size_t bang = lower_ascii(family_raw).find("!important");
                 if(bang != std::string::npos) family_raw = family_raw.substr(0, bang);
                 family_raw = trim(family_raw);
@@ -600,7 +652,8 @@ int font_face_scan_css_with_base(const char *css, size_t len, const char *base_u
         }
 
         std::string family = normalize_family(family_raw);
-        /* family 可能是列表，取第一个 */
+        // Family may be a list, take the first one
+        // family 可能是列表，取第一个
         size_t comma = family.find(',');
         if(comma != std::string::npos) family = normalize_family(family.substr(0, comma));
 
@@ -610,7 +663,8 @@ int font_face_scan_css_with_base(const char *css, size_t len, const char *base_u
             continue;
         }
 
-        /* src 可能有多个 url(...) 候选（woff2 在前、woff 在后很常见），逐个试 */
+        // The src may have multiple url(...) candidates (it is common for woff2 to come first and woff to come later), try them one by one.
+        // src 可能有多个 url(...) 候选（woff2 在前、woff 在后很常见），逐个试
         bool ok = false;
         size_t u = 0;
         while(!ok)
@@ -679,8 +733,10 @@ int font_face_scan_css_with_base(const char *css, size_t len, const char *base_u
                        std::to_string((unsigned long long) sfnt.size()) + " 字节 → sfnt";
             e.bytes.swap(sfnt);
 
-            /* 同一份 CSS 每次重建都会再扫一遍：字节一样就别动注册表，
-             * 否则 generation 每重建一次就跳一格，字体缓存全被作废。 */
+            // The same CSS is scanned again each time it is rebuilt: If the bytes are the same, don't touch the registry.
+            // Otherwise, the generation number will increase by one each time it is rebuilt, and the entire font cache will be invalidated.
+            // 同一份 CSS 每次重建都会再扫一遍：字节一样就别动注册表，
+            // 否则 generation 每重建一次就跳一格，字体缓存全被作废。
             auto prev = g_faces.find(family);
             if(prev != g_faces.end() && prev->second.bytes == e.bytes)
             {
@@ -734,7 +790,9 @@ void font_face_stats(int *registered, int *skipped)
     if(skipped) *skipped = g_skipped;
 }
 
-} /* extern "C" */
+// extern "C"
+// 外观 C
+}
 
 
 

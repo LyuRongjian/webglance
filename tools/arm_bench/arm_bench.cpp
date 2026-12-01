@@ -2,10 +2,14 @@
 // 目的：在没有整套浏览器的情况下，验证 glanceasy 能在 ARMv7 + NEON 上编译、出图，
 // 并给出「每片元 / 每 texel tap」的真实耗时，供桌面数据做交叉验证。
 //
+// Usage: arm_bench [mode] [frames]
+// Smoke Clear + Read pixels for correctness check
+// Tex full-screen quadrilateral + texture2D (trilineal mip) main cycle
+// Flat Full Screen Quadrilateral + normalize/dot/power (no texture, spectrochromatic)
 // 用法：arm_bench [mode] [frames]
-//   smoke  只清屏 + 读回像素做正确性检查
-//   tex    全屏四边形 + texture2D（三线性 mip）主循环
-//   flat   全屏四边形 + normalize/dot/pow（无纹理，测片元着色本体）
+// smoke  只清屏 + 读回像素做正确性检查
+// tex    全屏四边形 + texture2D（三线性 mip）主循环
+// flat   全屏四边形 + normalize/dot/pow（无纹理，测片元着色本体）
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -198,7 +202,9 @@ int main(int argc, char** argv) {
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    glanceasyGetStats(&stats);  // 触发 flush，与宿主侧一致
+    // Trigger flush, consistent with host side
+    // 触发 flush，与宿主侧一致
+    glanceasyGetStats(&stats);
   }
   const double elapsed = NowMs() - start;
   glanceasyGetStats(&stats);
@@ -232,6 +238,7 @@ int main(int argc, char** argv) {
            (double)jit.texture_ns / 1e6 / per, (double)jit.builtin_ns / 1e6 / per);
   }
 
+  // Optional: Write the last frame in PPM for desktop/boardend pixel matching.
   // 可选：把最后一帧写成 PPM，供桌面/板端做逐像素比对。
   if (argc > 3 && pixels && w > 0 && h > 0) {
     FILE* fp = fopen(argv[3], "wb");

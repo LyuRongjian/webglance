@@ -1,9 +1,9 @@
-/*
- * text_encoding.cpp —— libiconv 适配层（阶段48）
- *
- * 只做一件事：把任意声明字符集的字节流转成 UTF-8。Windows 与 Android 都走
- * 同一份 libiconv（deps/libiconv），避免再依赖 WideCharToMultiByte 的代码页表。
- */
+// Text_encoding.cpp — libiconv Compatible Layer (Phase 48)
+// Just do one thing: turn any byte of the char set of statements into UTF -8. Windows and Android go.
+// The same libiconv (deps/libiconv) avoids reliance on WideCharToMultiByte code pages.
+// text_encoding.cpp —— libiconv 适配层（阶段48）
+// 只做一件事：把任意声明字符集的字节流转成 UTF-8。Windows 与 Android 都走
+// 同一份 libiconv（deps/libiconv），避免再依赖 WideCharToMultiByte 的代码页表。
 
 #include "text_encoding.h"
 
@@ -40,8 +40,10 @@ std::string trim_label(const char *label)
     return out;
 }
 
-/* 常见网页别名归一到 libiconv 认识的编码名。
- * 注意 iso-8859-1/latin1 按 WHATWG 口径视为 windows-1252。 */
+// Common web-page aliases are assigned to code names known in libiconv.
+// Note iso-8859-1/latin1 to be considered Windows-1252 by WHATWG calibre.
+// 常见网页别名归一到 libiconv 认识的编码名。
+// 注意 iso-8859-1/latin1 按 WHATWG 口径视为 windows-1252。
 std::string canonical_name(const std::string &label)
 {
     if(label.empty() || label == "utf-8" || label == "utf8" || label == "unicode-1-1-utf-8") return "UTF-8";
@@ -192,7 +194,8 @@ extern "C" char *webglance_text_to_utf8(const char *src, int len, const char *ch
                 oleft = next - used;
                 cap  = next;
             }
-            /* 非法/截断字节替换成 U+FFFD；EILSEQ 跳过一个字节继续。 */
+            // Illegal/interrupted bytes replaced by U+ FFFD; EILSEQ Skipping one byte to continue.
+            // 非法/截断字节替换成 U+FFFD；EILSEQ 跳过一个字节继续。
             std::memcpy(op, "\xEF\xBF\xBD", 3);
             op += 3;
             oleft -= 3;
@@ -213,7 +216,8 @@ extern "C" char *webglance_text_to_utf8(const char *src, int len, const char *ch
         break;
     }
 
-    /* 冲掉有状态编码的尾部 shift 序列；失败也不影响已解出的正文。 */
+    // Smuggles the tail shift sequence with the state code; failure does not affect the text that has been solved.
+    // 冲掉有状态编码的尾部 shift 序列；失败也不影响已解出的正文。
     if(!failed) iconv(cd, nullptr, nullptr, &op, &oleft);
     iconv_close(cd);
 

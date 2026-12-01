@@ -1,15 +1,17 @@
-/*
- * net_win.cpp —— 阶段13 第二片：fetch 的取字节层（WinHTTP + 本地文件）
- *
- * 只做两件事：把 http(s) 的响应体/状态/头取回来，把本地文件读成字节。
- * 不解析 JSON、不建 Response、不知道调用者是谁——那些在 js_dom.cpp。
- *
- * 体积账（构建前实测）：WinHTTP 是系统 DLL，静态链接只多出导入表与几十行代码，
- * 探针程序 21,504 → 22,016 字节，**+512 字节**。所以不引入 libcurl（那是几百 KB）。
- *
- * 规矩 R12：**同步**请求，没有线程、没有自己的循环。代价是请求期间 UI 冻住，
- * 由调用方给的 timeout_ms 兜底（默认 10 秒）。
- */
+// Net_win.cpp - Phase 13, second piece: bytes (WinHTTP + local files)
+// Only two things: take back the response/state/head of http(s) and read local files into bytes.
+// Do not parse JSON, do not build Response, do not know who calls -- those in js_dom.cpp.
+// Volume accounts (pre-construction measurements): WinHTTP are systems DLL, static links only add import tables and dozens of lines of codes,
+// Probe 21,504 → 22,016 bytes,** +512 bytes**. So libcurl is not introduced.
+// R12:** Synchronize** request, no thread, no cycle. The price is freezing during the request.
+// From the caller to the timeout_ms pocket bottom (default 10 seconds).
+// net_win.cpp —— 阶段13 第二片：fetch 的取字节层（WinHTTP + 本地文件）
+// 只做两件事：把 http(s) 的响应体/状态/头取回来，把本地文件读成字节。
+// 不解析 JSON、不建 Response、不知道调用者是谁——那些在 js_dom.cpp。
+// 体积账（构建前实测）：WinHTTP 是系统 DLL，静态链接只多出导入表与几十行代码，
+// 探针程序 21,504 → 22,016 字节，**+512 字节**。所以不引入 libcurl（那是几百 KB）。
+// 规矩 R12：**同步**请求，没有线程、没有自己的循环。代价是请求期间 UI 冻住，
+// 由调用方给的 timeout_ms 兜底（默认 10 秒）。
 
 #include "net_win.h"
 #include "native_win.h"
@@ -38,13 +40,20 @@
 
 namespace
 {
-const int kMaxResponseBytes = 8 * 1024 * 1024; /* 单个响应体上限，防止一个坏 URL 把内存吃光 */
+// Single responder cap, prevent a bad one URL and eat all the memory.
+// 单个响应体上限，防止一个坏 URL 把内存吃光
+const int kMaxResponseBytes = 8 * 1024 * 1024;
 const int kMaxFileBytes     = 8 * 1024 * 1024;
-const long long kMaxDownloadBytes = 512LL * 1024 * 1024; /* 流式下载上限，防无限写盘 */
+// Fluid download limit, limitless disk
+// 流式下载上限，防无限写盘
+const long long kMaxDownloadBytes = 512LL * 1024 * 1024;
 
-/* 阶段47：HTTP 响应的 gzip 解压改用 zlib 的 gzip 窗口（16 + MAX_WBITS）。
- * zlib 已经在树里（IXWebSocket permessage-deflate 用同一份），不再维护
- * puff 这套“剥 gzip 头 + 裸 inflate + 对 ISIZE”的手写路径。 */
+// Phase 47: HTTP Responds to gzip decompression instead of gzip window (16 + MAX_WBITS).
+// Zlib is already in the tree (IXWebSocket permessage-deflate with the same), no longer maintained
+// Puff handwritten path for"gzip head skin + naked inflate + pairs ISIZE".
+// 阶段47：HTTP 响应的 gzip 解压改用 zlib 的 gzip 窗口（16 + MAX_WBITS）。
+// zlib 已经在树里（IXWebSocket permessage-deflate 用同一份），不再维护
+// puff 这套“剥 gzip 头 + 裸 inflate + 对 ISIZE”的手写路径。
 bool gunzip_body(const std::string &in, std::string &out, std::string &why)
 {
     if(in.size() < 18)
@@ -117,7 +126,8 @@ std::string trim_http_space(const std::string &s)
     return s.substr(b, e - b);
 }
 
-/* 从 WinHTTP 的 CRLF 原始头里取某个头的值；同名头出现多次时用逗号拼起来。 */
+// Takes the value of a head from the original head of the WinHTTP; encodes it with commas when it appears repeatedly.
+// 从 WinHTTP 的 CRLF 原始头里取某个头的值；同名头出现多次时用逗号拼起来。
 std::string http_header_value(const std::string &raw_headers, const char *name)
 {
     std::string want = ascii_lower(name);
@@ -159,8 +169,10 @@ bool request_has_header(const std::string &headers, const char *name)
     return false;
 }
 
-/* deflate：优先按 zlib 头（CMF/FLG）解；失败再按裸 deflate 解。
- * 阶段47 换成 libdeflate（MIT，比 puff 快且同样纯 C，Windows/Android 通用）。 */
+// Deflate: priority is given to zlib head(CMF / FLG; failure is then deflate.
+// Stage 47 is changed to libdeflate (MIT, faster and as pure as puff C, Windows/Android generic).
+// deflate：优先按 zlib 头（CMF/FLG）解；失败再按裸 deflate 解。
+// 阶段47 换成 libdeflate（MIT，比 puff 快且同样纯 C，Windows/Android 通用）。
 bool inflate_body(const std::string &in, std::string &out, std::string &why)
 {
     if(in.size() < 2)
@@ -193,7 +205,8 @@ bool inflate_body(const std::string &in, std::string &out, std::string &why)
     }
     if(rc != LIBDEFLATE_SUCCESS)
     {
-        /* 有些服务端把裸 deflate 错标成 zlib，回退一次。 */
+        // Some of the services mislabeled nudity as zlib, back again.
+        // 有些服务端把裸 deflate 错标成 zlib，回退一次。
         dest_len = 0;
         rc = libdeflate_deflate_decompress(decomp, src, src_len, dest.data(), dest.size(), &dest_len);
     }
@@ -223,7 +236,8 @@ bool brotli_body(const std::string &in, std::string &out, std::string &why)
     return true;
 }
 
-/* Content-Encoding 可能是逗号分隔的多层（按从后往前解）。 */
+// Content-Encoding may be a comma-separated layer (by pressing backwards).
+// Content-Encoding 可能是逗号分隔的多层（按从后往前解）。
 bool decode_content_encoding(const std::string &encoding, const std::string &in, std::string &out,
                              std::string &why)
 {
@@ -267,10 +281,14 @@ bool decode_content_encoding(const std::string &encoding, const std::string &in,
     return true;
 }
 
-/* ---------------- HTTP 内存缓存 ----------------
- * 只缓存 GET 200、可公开缓存且不带 Set-Cookie 的响应。带 ETag / Last-Modified
- * 的资源过期后先发条件请求，304 时复用缓存正文。正文是解压后的字节，所以缓存
- * 头里的 Content-Encoding / Content-Length 必须剥掉。 */
+// - - HTTP memory caches - -
+// Only cache GET 200, open cache without Set-Cookie response. Belt ETag / Last-Modified
+// The request is made after the resources have expired and the cache is used when 304. The text is byte after depression, so it's cached.
+// The head of the Content-Encoding/Content-Length must be stripped.
+// ---------------- HTTP 内存缓存 ----------------
+// 只缓存 GET 200、可公开缓存且不带 Set-Cookie 的响应。带 ETag / Last-Modified
+// 的资源过期后先发条件请求，304 时复用缓存正文。正文是解压后的字节，所以缓存
+// 头里的 Content-Encoding / Content-Length 必须剥掉。
 struct http_cache_entry
 {
     std::string body;
@@ -347,8 +365,10 @@ bool cacheable_response(const std::string &headers, int status, size_t body_size
     if(!http_header_value(headers, "Set-Cookie").empty()) return false;
     std::string vary = ascii_lower(http_header_value(headers, "Vary"));
     if(vary == "*" || vary.find("cookie") != std::string::npos) return false;
-    /* 缓存键只有 URL；带 Accept-Encoding 之外的 Vary 维度时宁可放弃缓存，
-     * 避免把按语言/UA 变体的正文发给另一个上下文。 */
+    // Cache keys are only URL; Vary dimensions other than Accept-Encoding prefer to give up the cache
+    // Avoid sending the text of the variant to another context.
+    // 缓存键只有 URL；带 Accept-Encoding 之外的 Vary 维度时宁可放弃缓存，
+    // 避免把按语言/UA 变体的正文发给另一个上下文。
     if(!vary.empty() && vary != "accept-encoding") return false;
     if(!http_header_value(headers, "Content-Range").empty()) return false;
     std::string etag = http_header_value(headers, "ETag");
@@ -441,8 +461,10 @@ void set_err(char *err, int cap, const std::string &msg)
     std::snprintf(err, (size_t) cap, "%s", msg.c_str());
 }
 
-/* 把 Win32 错误码变成一句话。只翻译最常撞到的几个，其余带码原样给出去——
- * 比"未知错误"有用，也省得为一张完整的错误表付体积。 */
+// Turn Win32 wrong code into a sentence. Only the most commonly hit ones, and the rest with the original code.
+// It's more useful than an"unknown error"and saves the volume for a complete error schedule.
+// 把 Win32 错误码变成一句话。只翻译最常撞到的几个，其余带码原样给出去——
+// 比"未知错误"有用，也省得为一张完整的错误表付体积。
 std::string http_error_text(const char *stage, DWORD code)
 {
     std::string why;
@@ -485,7 +507,8 @@ bool starts_with_ci(const std::string &s, const char *prefix)
     return true;
 }
 
-/* 下载用的文件名：只保留最后一段，去掉 ?/#，替换 Windows 非法字符。 */
+// Filename used for download: Only last paragraph is retained, delete? / #, replaces an invalid Windows character.
+// 下载用的文件名：只保留最后一段，去掉 ?/#，替换 Windows 非法字符。
 std::string sanitize_filename(std::string name)
 {
     size_t q = name.find_first_of("?#");
@@ -509,7 +532,8 @@ std::string url_basename(const std::string &url)
     return sanitize_filename(u);
 }
 
-/* Content-Disposition 的 filename / filename*。 */
+// Contact-Disposition filename / filename*.
+// Content-Disposition 的 filename / filename*。
 std::string decode_percent(const std::string &s)
 {
     std::string out;
@@ -544,7 +568,9 @@ std::string filename_from_disposition(const std::wstring &hdr)
     size_t star = lower.find("filename*=");
     if(star != std::string::npos)
     {
-        size_t pos = star + 10; /* filename 8 个字符，再加 `*` 和 `=`，共 10 个 */
+        // Filename 8 characters, plus `*` and `=`, for 10 characters
+        // filename 8 个字符，再加 `*` 和 `=`，共 10 个
+        size_t pos = star + 10;
         if(lower.compare(pos, 5, "utf-8") == 0 && h.size() > pos + 5 && h[pos + 5] == '\'')
         {
             size_t q1 = h.find('\'', pos);
@@ -560,7 +586,9 @@ std::string filename_from_disposition(const std::wstring &hdr)
     size_t plain = lower.find("filename=");
     if(plain != std::string::npos)
     {
-        size_t pos = plain + 9; /* 不是 8：`filename=` 本身就有 9 个字符，少一格会把等号当文件名开头 */
+        // No. 8: `filename=` It's nine characters in itself, and a smaller cell opens the equal number as a file name. Head
+        // 不是 8：`filename=` 本身就有 9 个字符，少一格会把等号当文件名开头
+        size_t pos = plain + 9;
         while(pos < h.size() && (h[pos] == ' ' || h[pos] == '\t')) pos++;
         if(pos < h.size() && (h[pos] == '"' || h[pos] == '\''))
         {
@@ -577,7 +605,8 @@ std::string filename_from_disposition(const std::wstring &hdr)
     return std::string();
 }
 
-/* 把页面里的相对路径/本地路径折成绝对 Windows 路径；http(s) 不在这里处理。 */
+// Turns the relative/local path on the page into an absolute Windows path; http(s) is not processed here.
+// 把页面里的相对路径/本地路径折成绝对 Windows 路径；http(s) 不在这里处理。
 bool resolve_local_path(const char *base_dir, const char *url, std::string &path, std::string &err)
 {
     if(!url || !url[0])
@@ -643,11 +672,16 @@ struct handle_closer
 using handle_ptr = std::unique_ptr<void, handle_closer>;
 
 /* ------------------------------------------------------------------ WinHTTP */
-/* 阶段40：进程级共享 WinHTTP session。WinHTTP 自己维护会话级 cookie jar，
- * 同一 session 内的 302 链和后续请求都会自动带上 Set-Cookie 的结果。
- * 以前每个请求 WinHttpOpen 一次，等于每次把 jar 扔掉，登录态无法跨资源保持。
- * 应用现在有异步导航线程，函数内 static 的初始化由 C++11 magic static 保证线程安全；
- * 这个 handle 不关，随进程退出回收。 */
+// Stage 40: Process level sharing WinHTTP session. WinHTTP Maintenance of session level cookies jar,
+// The 302 chain and subsequent requests in the same session will automatically bring the results of Set-Cookie.
+// Each previous request WinHttpOpen is equal to every time jar is thrown away and login cannot be maintained across resources.
+// Application of the current aniso navigator route, within which the initialization of static is secured by C++11 magic static;
+// This handle doesn't close, exit recovery with process.
+// 阶段40：进程级共享 WinHTTP session。WinHTTP 自己维护会话级 cookie jar，
+// 同一 session 内的 302 链和后续请求都会自动带上 Set-Cookie 的结果。
+// 以前每个请求 WinHttpOpen 一次，等于每次把 jar 扔掉，登录态无法跨资源保持。
+// 应用现在有异步导航线程，函数内 static 的初始化由 C++11 magic static 保证线程安全；
+// 这个 handle 不关，随进程退出回收。
 HINTERNET http_session()
 {
     static HINTERNET session = []() {
@@ -709,11 +743,16 @@ int do_http_once(const char *url, const char *method, const char *headers, const
     if(uc.dwExtraInfoLength > 0) path += std::wstring(uc.lpszExtraInfo, uc.dwExtraInfoLength);
     if(path.empty()) path = L"/";
 
-    /* 代理：优先"跟随系统代理设置"（AUTO = 用 WinINET/PAC 那一套，和浏览器一致），
-     * 老系统上这个类型不被支持时退回 WinHTTP 自己的默认配置。
-     * 不能直接用 DEFAULT_PROXY：它读的是 `netsh winhttp` 那套机器级代理，
-     * 与用户浏览器的代理设置常常不一致（本机就是"WinHTTP 指着一个死端口、WinINET 直连"，
-     * 用 DEFAULT 会把所有 https 请求都撞成 12029）。 */
+    // Agent: Prioritize"following the system agent settings"(AUTO = with WinINET / PAC that set, consistent with browser),
+    // Returns WinHTTP your default configuration when this type of system is not supported.
+    // Can't just use DEFAULT_PROXY : It reads `netsh winhttp` that machine-size agent,
+    // It's often inconsistent with the proxy settings of the user browser.
+    // Use DEFAULT to crash all https requests into 12029.
+    // 代理：优先"跟随系统代理设置"（AUTO = 用 WinINET/PAC 那一套，和浏览器一致），
+    // 老系统上这个类型不被支持时退回 WinHTTP 自己的默认配置。
+    // 不能直接用 DEFAULT_PROXY：它读的是 `netsh winhttp` 那套机器级代理，
+    // 与用户浏览器的代理设置常常不一致（本机就是"WinHTTP 指着一个死端口、WinINET 直连"，
+    // 用 DEFAULT 会把所有 https 请求都撞成 12029）。
     HINTERNET session = http_session();
     if(!session)
     {
@@ -746,9 +785,12 @@ int do_http_once(const char *url, const char *method, const char *headers, const
         return -1;
     }
 
-    /* 阶段43：cookie 由本工程的 cookie_jar.cpp 统一管理，WinHTTP 的自动 jar 关掉，
-     * 避免“服务端 Set-Cookie 与 document.cookie 两套”。重定向也由 do_http 外层手动
-     * 跟随，才能在每一跳正确带上新 cookie。 */
+    // Stage 43: Cookie is managed by cookie_jar.cpp of this project, WinHTTP Auto jar shuts down,
+    // Avoid"Set-Cookie and document.cookie sets of services". Redirection is also manual from the outer layer.
+    // Follow so you can bring a new cookie on every jump.
+    // 阶段43：cookie 由本工程的 cookie_jar.cpp 统一管理，WinHTTP 的自动 jar 关掉，
+    // 避免“服务端 Set-Cookie 与 document.cookie 两套”。重定向也由 do_http 外层手动
+    // 跟随，才能在每一跳正确带上新 cookie。
     DWORD disable_features = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS;
     WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &disable_features, sizeof disable_features);
 
@@ -769,8 +811,10 @@ int do_http_once(const char *url, const char *method, const char *headers, const
         }
         if(jar_cookie) mini_ele_bytes_free(jar_cookie);
     }
-    /* 阶段42：没有显式要求编码时向服务器声明 gzip。只影响 do_http（文档 / 脚本 /
-     * fetch）；流式下载仍用 identity，避免把 .zip 之类当文本解压。 */
+    // Stage 42: Declare gzip to the server when no explicit code is required. Only affect do_http (document/ script/
+    // Fetch; current downloads are still used to remove text like.zip.
+    // 阶段42：没有显式要求编码时向服务器声明 gzip。只影响 do_http（文档 / 脚本 /
+    // fetch）；流式下载仍用 identity，避免把 .zip 之类当文本解压。
     if(!request_has_header(headers ? headers : "", "Accept-Encoding"))
     {
         if(!wheaders.empty() && wheaders.compare(wheaders.size() - 2, 2, L"\r\n") != 0) wheaders += L"\r\n";
@@ -780,8 +824,10 @@ int do_http_once(const char *url, const char *method, const char *headers, const
     std::string method_upper = method ? method : "GET";
     for(auto &c : method_upper) c = (char) ::toupper((unsigned char) c);
 
-    /* 请求体按**字节**发出去（UTF-8 原样），不转宽字符：WinHTTP 发的是原始字节，
-     * 转成 UTF-16 只会把内容发错。头是另一回事——WinHTTP 的头确实要宽字符。 */
+    // The request is sent in ** bytes** (UTF -8 as it is), without a wide character: WinHTTP The original bytes are sent,
+    // Turn to UTF -16 only misdirects content. The head is something else -- WinHTTP The head really needs broad characters.
+    // 请求体按**字节**发出去（UTF-8 原样），不转宽字符：WinHTTP 发的是原始字节，
+    // 转成 UTF-16 只会把内容发错。头是另一回事——WinHTTP 的头确实要宽字符。
     bool        has_body = body && body_len > 0 && method_upper != "GET" && method_upper != "HEAD";
     if(is_canceled && is_canceled(cancel_ctx))
     {
@@ -825,7 +871,8 @@ int do_http_once(const char *url, const char *method, const char *headers, const
                         WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_len, WINHTTP_NO_HEADER_INDEX);
     *out_status = (int) status;
 
-    /* 原始响应头：先问长度，再取内容 */
+    // Original response header: First ask length, then take content
+    // 原始响应头：先问长度，再取内容
     DWORD hdr_len = 0;
     WinHttpQueryHeaders(request, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX, nullptr, &hdr_len,
                         WINHTTP_NO_HEADER_INDEX);
@@ -842,7 +889,8 @@ int do_http_once(const char *url, const char *method, const char *headers, const
     std::string body_text;
     if(method_upper != "HEAD")
     {
-        /* 进度只统计网络层收到的字节；gzip 的 total 是压缩后长度。 */
+        // Progress is byte only received at the statistical network level; the gzip total is the compression length.
+        // 进度只统计网络层收到的字节；gzip 的 total 是压缩后长度。
         DWORD content_length = 0;
         DWORD content_length_size = sizeof content_length;
         WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
@@ -893,7 +941,8 @@ int do_http_once(const char *url, const char *method, const char *headers, const
         }
     }
 
-    /* Content-Encoding 可能是 gzip / deflate / br 或多层；先解压，再交给页面层按 charset 解码。 */
+    // Content-Encoding may be gzip / defile / br or multiple layers; depress first, then decode by charset on the page level.
+    // Content-Encoding 可能是 gzip / deflate / br 或多层；先解压，再交给页面层按 charset 解码。
     if(!body_text.empty())
     {
         std::string encoding = ascii_lower(http_header_value(*out_headers ? *out_headers : "", "Content-Encoding"));
@@ -915,8 +964,10 @@ int do_http_once(const char *url, const char *method, const char *headers, const
         }
     }
 
-    /* 跟随重定向后的最终 URL。WinHTTP 在 WinHttpReceiveResponse 之后才把
-     * WINHTTP_OPTION_URL 更新到最后一跳；失败时留空，调用方退回原始 URL。 */
+    // Follow the end of redirection URL. One after the other
+    // WINHTTP_OPTION_URL Update to last jump; leave empty when failure and caller returns original URL.
+    // 跟随重定向后的最终 URL。WinHTTP 在 WinHttpReceiveResponse 之后才把
+    // WINHTTP_OPTION_URL 更新到最后一跳；失败时留空，调用方退回原始 URL。
     if(out_final_url)
     {
         DWORD url_len = 0;
@@ -961,7 +1012,8 @@ static std::string normalize_url_path(const std::string &path)
         {
             if(cur.empty() || cur == ".")
             {
-                /* 跳过 */
+                // Skip
+                // 跳过
             } else if(cur == "..")
             {
                 if(!segs.empty()) segs.pop_back();
@@ -1107,7 +1159,8 @@ int do_http(const char *url, const char *method, const char *headers, const char
 
         if(status == 304 && has_cached)
         {
-            /* 304 也可以带 Set-Cookie（例如续期），先按原始头写 jar，再换回缓存正文。 */
+            // You can also bring Set-Cookie (e.g., renewal) first by initial jar and then back to the cache.
+            // 304 也可以带 Set-Cookie（例如续期），先按原始头写 jar，再换回缓存正文。
             if(head_out) store_response_cookies(current, head_out);
             std::free(body_out);
             std::free(head_out);
@@ -1136,7 +1189,8 @@ int do_http(const char *url, const char *method, const char *headers, const char
                 set_err(err, errcap, "fetch：重定向 Location 解析失败");
                 return -1;
             }
-            /* 303 与 301/302 的 POST 按浏览器语义降成 GET；307/308 保留方法和请求体。 */
+            // 303 with POST of 301/302 by browser syntax to GET; 307/308 retention method and request body.
+            // 303 与 301/302 的 POST 按浏览器语义降成 GET；307/308 保留方法和请求体。
             std::string m = method_cur;
             for(auto& c : m) c = (char) ::toupper((unsigned char) c);
             if(status == 303 || ((status == 301 || status == 302) && m != "GET" && m != "HEAD"))
@@ -1216,7 +1270,8 @@ int do_http_download(const char *url, const char *base_dir, const char *default_
     }
     if(timeout_ms <= 0) timeout_ms = 30000;
 
-    /* 本地文件也走同一个入口：按页面目录解析，复制到用户选的位置。 */
+    // Local files follow the same entry: parsing by page directory, copying to the user ' s selected location.
+    // 本地文件也走同一个入口：按页面目录解析，复制到用户选的位置。
     if(!starts_with_ci(url, "http://") && !starts_with_ci(url, "https://"))
     {
         std::string src;

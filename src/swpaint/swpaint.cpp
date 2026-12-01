@@ -140,7 +140,8 @@ void Painter::line_px(const Target& target, const Line& l) const
         float t = (float) i / (float) steps;
         int x = (int) std::lround(l.x0 + dx * t);
         int y = (int) std::lround(l.y0 + dy * t);
-        /* 先画线、后填面：线只会在轮廓外露，内部对角线会被平涂盖住。 */
+        // The line is drawn first, then the surface is filled: the line will only be exposed outside the contours and the internal diagonal line will be covered flatly.
+        // 先画线、后填面：线只会在轮廓外露，内部对角线会被平涂盖住。
         put(target, x, y, l.r, l.g, l.b, l.a);
         put(target, x + 1, y, l.r, l.g, l.b, l.a);
         put(target, x, y + 1, l.r, l.g, l.b, l.a);
@@ -229,9 +230,12 @@ void Painter::add_triangle(const Target& target, const float model[3][3],
         return true;
     };
 
-    /* 近平面裁剪：原实现只要有一个顶点 w<=0 就丢掉整个三角形，
-     * 镜头贴近/掠过物体时会让水塘、树冠整块消失。这里在齐次空间
-     * 对 w=eps 做 Sutherland-Hodgman，再把多边形扇形拆回三角形。 */
+    // Near-level cut: the whole triangle is thrown away with a single vertex.
+    // When the lens closes to/vails the object, the pond, the tree crown will disappear. It's in full space.
+    // W=eps do Sutherland-Hodgman, then take the polygon fan back to the triangle.
+    // 近平面裁剪：原实现只要有一个顶点 w<=0 就丢掉整个三角形，
+    // 镜头贴近/掠过物体时会让水塘、树冠整块消失。这里在齐次空间
+    // 对 w=eps 做 Sutherland-Hodgman，再把多边形扇形拆回三角形。
     const float eps = 1e-5f;
     bool inside[3];
     for(int i = 0; i < 3; ++i) inside[i] = clip[i][3] > eps;

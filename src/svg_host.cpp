@@ -6,8 +6,10 @@
 #include <cstdlib>
 #include <cstring>
 
-/* nanosvg 是 zlib 许可的单头文件库，放在 deps/nanosvg 下逐字节原样引入（R1）。
- * 实现宏只能在一个编译单元里定义一次，所以统一收在这里。 */
+// Nanosvg is a single-head file library licensed by zlib and is introduced in bytes (R1) under deps/naosvg.
+// The realization of macros can only be defined once in a compiler, so they are collected here.
+// nanosvg 是 zlib 许可的单头文件库，放在 deps/nanosvg 下逐字节原样引入（R1）。
+// 实现宏只能在一个编译单元里定义一次，所以统一收在这里。
 #define NANOSVG_IMPLEMENTATION
 #include "nanosvg.h"
 #define NANOSVGRAST_IMPLEMENTATION
@@ -58,8 +60,10 @@ bool svg_rasterize(const std::string& svg, int out_w, int out_h, std::vector<uns
 }
 }
 
-/* C 侧图片加载器的入口（render_olive.c 用）：把磁盘上的 .svg 光栅化成 RGBA8。
- * 自然尺寸按 viewBox 取，超过 512 等比缩到 512 内；返回 0 成功，rgba 由 free() 释放。 */
+// C side image loader portal (render_olive.c : transform the.svg raster on disk into RGBA8.
+// Natural dimensions are taken by VewBox and shrink to within 512; returns 0 succeeded, rgba released by free().
+// C 侧图片加载器的入口（render_olive.c 用）：把磁盘上的 .svg 光栅化成 RGBA8。
+// 自然尺寸按 viewBox 取，超过 512 等比缩到 512 内；返回 0 成功，rgba 由 free() 释放。
 extern "C" int mini_ele_svg_rasterize_file(const char* path, int max_w, int max_h,
                                            unsigned char** out_rgba, int* out_w, int* out_h)
 {
@@ -83,7 +87,8 @@ extern "C" int mini_ele_svg_rasterize_file(const char* path, int max_w, int max_
 
     std::vector<unsigned char> rgba;
     {
-        /* svg_rasterize 只收字符串；这里重新按目标尺寸解析一次。 */
+        // Svg_rasterize Strings only; here the object size is again analysed.
+        // svg_rasterize 只收字符串；这里重新按目标尺寸解析一次。
         NSVGimage* img = nsvgParseFromFile(path, "px", 96.0f);
         if(!img) return -5;
         if(w > img->width || h > img->height)
@@ -115,7 +120,8 @@ extern "C" int mini_ele_svg_rasterize_file(const char* path, int max_w, int max_
     return 0;
 }
 
-/* data URI / 内存里的 SVG。max_w/max_h 只用于限幅，调用方给 512。 */
+// Data URI / memory SVG. max_w / max_h For limited bands only, call to 512.
+// data URI / 内存里的 SVG。max_w/max_h 只用于限幅，调用方给 512。
 extern "C" int mini_ele_svg_rasterize_memory(const char* data, int len, int max_w, int max_h,
                                              unsigned char** out_rgba, int* out_w, int* out_h)
 {

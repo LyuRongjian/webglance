@@ -1,7 +1,7 @@
-/*
- * 阶段20：WAMR 内部访问层。
- * 只给 src/wasm_host.cpp 用，不暴露给主程序其它 TU。
- */
+// Stage 20: WAMR Internal Access Layer.
+// Only for src/wasm_host.cpp use, not exposed to other TU of the main program.
+// 阶段20：WAMR 内部访问层。
+// 只给 src/wasm_host.cpp 用，不暴露给主程序其它 TU。
 
 #include "wasm_host_access.h"
 
@@ -52,7 +52,8 @@ miniwasm_prepare_imports(wasm_module_t module)
     if (!m)
         return false;
 
-    /* 只改非函数导入。函数导入的 module_name 还要给 native 注册表用。 */
+    // Only change non-function imports. The module_name imported by the function is also used by the native registry.
+    // 只改非函数导入。函数导入的 module_name 还要给 native 注册表用。
     for (i = 0; i < m->import_table_count; i++)
         m->import_tables[i].u.table.module_name = (char *)"env";
     for (i = 0; i < m->import_memory_count; i++)

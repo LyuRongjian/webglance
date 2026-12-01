@@ -1,16 +1,21 @@
-/*
- * 阶段51：把 QuickJS 的 libregexp 解释器包一层，兼容子集走 SLJIT 的
- * Thompson NFA 正则 JIT（deps/sljit/regex_src/regexJIT.c）。
- *
- * 关键点：不改 deps/quickjs/libregexp.c 的任何字节。CMake 只对那一份 TU
- * 定义 lre_compile=lre_compile_interp / lre_exec=lre_exec_interp，本文件
- * 提供原来的公共符号，于是 quickjs.c 的调用会落到这里。
- *
- * 正则 JIT 不是“另一个完整 JS 正则引擎”：只接住 capture_count==1、
- * 8-bit 输入、无 multiline/unicode/named groups/unicode sets 的 ASCII pattern。
- * 在 ASCII 子集内把 \d/\w/\s 和 i flag 改写成 regexJIT 能直接吃的形式；
- * 其余（\b、lookaround、捕获组、反斜杠引用、lazy quantifier）一律回退。
- */
+// Stage 51: Wrap the libregexp interpreter of QuickJS and make the compatible subset use SLJIT
+// Thompson NFA regex JIT (deps/sljit/regex_src/regexJIT.c).
+// Key point: Do not change any bytes in deps/quickjs/libregexp.c. CMake Only for that one TU
+// Definition lre_compile = lre_compile_interp/lre_exec = lre_exec_interp, this document
+// Provide the original public symbol, so the call to quickjs.c will land here.
+// The regex JIT is not"another complete JS regex engine": only captures capture_count ==1,
+// 8-bit input, ASCII pattern without multiline/unicode/named groups/unicode sets.
+// In the ASCII subset, rewrite \d/\w/\s and the i flag into a form that regex JIT can directly accept;
+// The rest (\b, lookaround, capturing groups, backslash references, lazy quantifiers) are all rolled back.
+// 阶段51：把 QuickJS 的 libregexp 解释器包一层，兼容子集走 SLJIT 的
+// Thompson NFA 正则 JIT（deps/sljit/regex_src/regexJIT.c）。
+// 关键点：不改 deps/quickjs/libregexp.c 的任何字节。CMake 只对那一份 TU
+// 定义 lre_compile=lre_compile_interp / lre_exec=lre_exec_interp，本文件
+// 提供原来的公共符号，于是 quickjs.c 的调用会落到这里。
+// 正则 JIT 不是“另一个完整 JS 正则引擎”：只接住 capture_count==1、
+// 8-bit 输入、无 multiline/unicode/named groups/unicode sets 的 ASCII pattern。
+// 在 ASCII 子集内把 \d/\w/\s 和 i flag 改写成 regexJIT 能直接吃的形式；
+// 其余（\b、lookaround、捕获组、反斜杠引用、lazy quantifier）一律回退。
 
 #include "jit_common.h"
 
@@ -49,12 +54,20 @@ const char kSpaceClass[] = "[ \t\r\n\f\v]";
 
 struct alt_branch
 {
-    std::string pattern;       /* 改写后的分支，已去掉首 ^、尾 $ */
-    std::string prefix;        /* 该分支 >=2 字节字面量起点 */
+    // Rewritten branch, with the leading ^ and trailing $ removed
+    // 改写后的分支，已去掉首 ^、尾 $
+    std::string pattern;
+    // Start of >=2-byte literal for this branch
+    // 该分支 >=2 字节字面量起点
+    std::string prefix;
     uint64_t mask[4] = {0, 0, 0, 0};
     bool has_mask = false;
-    bool begin_only = false;   /* 分支以 ^ 开头：只能在输入绝对起点命中 */
-    bool end_anchor = false;   /* 分支以 $ 结尾：用 MATCH_END 强制到末尾 */
+    // Branch starts with ^: Only hits when the absolute start point is entered
+    // 分支以 ^ 开头：只能在输入绝对起点命中
+    bool begin_only = false;
+    // Branch ends with $: Force to end with MATCH_END
+    // 分支以 $ 结尾：用 MATCH_END 强制到末尾
+    bool end_anchor = false;
     bool empty_match = false;
     regex_machine *machine = nullptr;
     regex_match *match = nullptr;
@@ -65,10 +78,18 @@ struct regex_entry
     const uint8_t *bc = nullptr;
     size_t total_len = 0;
     uint64_t fingerprint = 0;
-    std::string pattern;       /* 已经改写、可直接交给 regexJIT 的 pattern */
-    std::string prefix;        /* 匹配起点必须是这个字面量前缀；空表示不用 */
-    std::vector<std::string> prefix_alts; /* 顶层分支各有 >=2 字节字面量前缀 */
-    uint64_t first_mask[4] = {0, 0, 0, 0}; /* 匹配首字节必须是这些字节之一 */
+    // Pattern that has been rewritten and can be directly passed to regex JIT
+    // 已经改写、可直接交给 regexJIT 的 pattern
+    std::string pattern;
+    // The matching start point must be this literal prefix; empty indicates not used
+    // 匹配起点必须是这个字面量前缀；空表示不用
+    std::string prefix;
+    // Each top-level branch has a literal prefix of >=2 bytes
+    // 顶层分支各有 >=2 字节字面量前缀
+    std::vector<std::string> prefix_alts;
+    // The first byte to be matched must be one of these bytes
+    // 匹配首字节必须是这些字节之一
+    uint64_t first_mask[4] = {0, 0, 0, 0};
     bool has_first_mask = false;
     int flags = 0;
     int capture_count = 1;
@@ -77,12 +98,16 @@ struct regex_entry
     bool has_end_anchor = false;
     bool has_alt = false;
     bool alt_safe = false;
-    bool anchor_only = false;  /* 去掉首尾锚点后 pattern 为空：/^/、/$/、/^$/ */
+    // The pattern is empty after removing the leading and trailing anchors: /^/,/$/,/^$/
+    // 去掉首尾锚点后 pattern 为空：/^/、/$/、/^$/
+    bool anchor_only = false;
     bool space_sensitive = false;
     bool machine_failed = false;
     regex_machine *machine = nullptr;
     regex_match *match = nullptr;
-    std::vector<alt_branch> branches; /* has_alt && !alt_safe 时逐分支编译 */
+    // Compile branch by branch when has_alt && ! alt_safe
+    // has_alt && !alt_safe 时逐分支编译
+    std::vector<alt_branch> branches;
 };
 
 std::mutex g_mu;
@@ -118,7 +143,8 @@ bool is_alpha(unsigned char c)
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
 
-/* 只接受“去掉反斜杠后仍是字面量”的转义，避免把 \n 当 n、把 \d 当 d。 */
+// Only accept escapes that"remain literals after removing the backslash"to avoid treating \n as n and \d as d.
+// 只接受“去掉反斜杠后仍是字面量”的转义，避免把 \n 当 n、把 \d 当 d。
 bool escaped_literal(unsigned char c)
 {
     switch(c)
@@ -240,7 +266,8 @@ bool parse_class_atom(const std::string &p, size_t &i, class_token &t)
     return true;
 }
 
-/* 把 [ ... ] 改写成 regexJIT 能解析的 class；同时完成 i 的 ASCII 大小写展开。 */
+// Rewrite [...] as a class that regex JIT can parse; at the same time, complete the ASCII case expansion of i.
+// 把 [ ... ] 改写成 regexJIT 能解析的 class；同时完成 i 的 ASCII 大小写展开。
 bool append_class(const std::string &p, size_t &i, std::string &out, bool ci,
                   bool &space_sensitive)
 {
@@ -324,7 +351,8 @@ bool append_class(const std::string &p, size_t &i, std::string &out, bool ci,
     return true;
 }
 
-/* 处理 class 外的反斜杠转义。 */
+// Handle backslash escapes outside of classes.
+// 处理 class 外的反斜杠转义。
 bool append_escape(const std::string &p, size_t &i, std::string &out, bool ci,
                    bool &space_sensitive)
 {
@@ -374,10 +402,10 @@ struct build_info
     bool space_sensitive = false;
 };
 
-/*
- * 返回 true 表示当前 pattern 可以直接交给 regexJIT；同时把 \d/\w/\s、i flag
- * 展开成 regexJIT 的语法。false 只表示“别冒险”，调用方回退解释器。
- */
+// Return true to indicate that the current pattern can be directly passed to regex JIT; at the same time, \d/\w/\s, i flag
+// Expand to the syntax of regex JIT. false only means"don't take any chances", and the caller falls back to the interpreter.
+// 返回 true 表示当前 pattern 可以直接交给 regexJIT；同时把 \d/\w/\s、i flag
+// 展开成 regexJIT 的语法。false 只表示“别冒险”，调用方回退解释器。
 bool build_jit_pattern(const std::string &p, int flags, int capture_count,
                        build_info &info)
 {
@@ -441,7 +469,8 @@ bool build_jit_pattern(const std::string &p, int flags, int capture_count,
         }
         if(c == '|')
         {
-            /* 空分支（开头/结尾、||、(|a)）在 regexJIT 里语义不保证，回退。 */
+            // The semantics of empty branches (start/end, ||, (|a)) are not guaranteed in regex JIT. Rollback.
+            // 空分支（开头/结尾、||、(|a)）在 regexJIT 里语义不保证，回退。
             if(i == 0 || i + 1 == p.size() || p[i - 1] == '|' ||
                p[i - 1] == '(' || p[i - 1] == '^' ||
                p[i + 1] == '|' || p[i + 1] == ')' || p[i + 1] == '$')
@@ -511,10 +540,10 @@ bool is_literal_meta(unsigned char c)
     }
 }
 
-/*
- * 只收“每个匹配起点都必然出现”的连续字面量。分支、分组、class、可选量词
- * 都截断；短于 2 字节不启用，避免 memchr 反而更贵。
- */
+// Only consecutive literals where"each matching start point must appear"are accepted. Branches, groups, classes, optional quantifiers
+// All are truncated; if shorter than 2 bytes, it is not enabled to avoid making memchr more expensive.
+// 只收“每个匹配起点都必然出现”的连续字面量。分支、分组、class、可选量词
+// 都截断；短于 2 字节不启用，避免 memchr 反而更贵。
 std::string collect_prefix(const std::string &p)
 {
     std::string prefix;
@@ -576,7 +605,8 @@ std::string collect_prefix(const std::string &p)
     return prefix;
 }
 
-/* 顶层 `|` 切分；class / 转义 / 分组内部的 `|` 不算。 */
+// Top-level`|`split;`|`within class/escape/group does not count.
+// 顶层 `|` 切分；class / 转义 / 分组内部的 `|` 不算。
 std::vector<std::string> split_top_level_alts(const std::string &p)
 {
     std::vector<std::string> alts;
@@ -626,9 +656,12 @@ bool ends_with_unescaped_dollar(const std::string &s)
     return (bs % 2) == 0;
 }
 
-/* 顶层分支全是纯字面量、且长度非递增时，regexJIT 的“最长优先”与 JS 的
-   “最左分支优先”结果一致（Octane 的 qqqq|qqq|qq|q 就是这种形状）。
-   其余分支形状（class/量词/分组/i flag）一律不让 JIT 接手。 */
+// When the top-level branches are all pure literals and the lengths are not increasing, the"longest first"of regex JIT and that of JS
+// The"leftmost branch first"results are consistent (Octane's qqqq|qqq|qq|q is of this shape).
+// The remaining branch shapes (class/quantifier/group/i flag) are all not allowed to be taken over by JIT.
+// 顶层分支全是纯字面量、且长度非递增时，regexJIT 的“最长优先”与 JS 的
+// “最左分支优先”结果一致（Octane 的 qqqq|qqq|qq|q 就是这种形状）。
+// 其余分支形状（class/量词/分组/i flag）一律不让 JIT 接手。
 bool literal_alts_descending(const std::string &p)
 {
     std::vector<std::string> alts = split_top_level_alts(p);
@@ -680,7 +713,8 @@ void mask_not(uint64_t mask[4])
     mask[3] = ~mask[3];
 }
 
-/* 解析已改写的 class（只用于首字节预过滤；解析不了就放弃该优化）。 */
+// Parse the overridden class (only used for first-byte pre-filtering; if it cannot be parsed, abandon this optimization).
+// 解析已改写的 class（只用于首字节预过滤；解析不了就放弃该优化）。
 bool class_mask(const std::string &p, size_t &i, uint64_t mask[4])
 {
     if(i >= p.size() || p[i] != '[') return false;
@@ -769,7 +803,8 @@ bool class_mask(const std::string &p, size_t &i, uint64_t mask[4])
     return false;
 }
 
-/* 分支首字符集合；首 token 可选（* / ? / {0,...}）时无法预过滤。 */
+// Set of branch leading characters; leading token is optional (*/?/{0,...}), pre-filtering is not possible.
+// 分支首字符集合；首 token 可选（* / ? / {0,...}）时无法预过滤。
 bool branch_first_mask(const std::string &branch, uint64_t mask[4])
 {
     size_t i = 0;
@@ -811,7 +846,8 @@ bool branch_first_mask(const std::string &branch, uint64_t mask[4])
         ++i;
     }
 
-    /* 首 token 后接 * 或 ? 表示可缺席；{0,...} 同理。 */
+    // The first token is followed by * or ? Indicates that it can be omitted; {0,...} is the same.
+    // 首 token 后接 * 或 ? 表示可缺席；{0,...} 同理。
     if(i < branch.size())
     {
         if(branch[i] == '*' || branch[i] == '?') return false;
@@ -872,8 +908,10 @@ void collect_start_filter(const std::string &p, start_filter &f)
 }
 
 
-/* 把一个顶层分支整理成可独立编译的 pattern：剥掉首 ^ / 尾 $，记下锚点语义，
-   并预计算该分支的起点过滤（>=2 字节字面量前缀，或首字节集合）。 */
+// Organize a top-level branch into a pattern that can be compiled independently: Remove the leading ^ and trailing $, and note the anchor semantics.
+// And pre-calculate the start filtering of the branch (>=2-byte literal prefix, or first-byte set).
+// 把一个顶层分支整理成可独立编译的 pattern：剥掉首 ^ / 尾 $，记下锚点语义，
+// 并预计算该分支的起点过滤（>=2 字节字面量前缀，或首字节集合）。
 void prepare_branch(alt_branch &b, const std::string &src)
 {
     std::string p = src;
@@ -896,7 +934,8 @@ void prepare_branch(alt_branch &b, const std::string &src)
     if(!f.single.empty()) b.prefix = std::move(f.single);
     else if(!f.alts.empty())
     {
-        /* 分支内部不应再有顶层 |（split 已切开）；保守起见只取首字节集合。 */
+        // There should be no more top-level | (split) within the branch; only the first byte set is taken to be conservative.
+        // 分支内部不应再有顶层 |（split 已切开）；保守起见只取首字节集合。
         std::string lit = f.alts.front();
         b.prefix = std::move(lit);
     }
@@ -973,8 +1012,10 @@ void note_compile_locked(const uint8_t *bc, size_t total_len, const std::string 
         }
         else
         {
-            /* 分支选择器列表：只有每条分支都有 >=2 字节字面量起点时才预过滤；
-               否则首字节集合仍可能覆盖所有分支。 */
+            // Branch selector list: Pre-filtering is only performed when each branch has a literal start point of >=2 bytes;
+            // Otherwise, the first byte set may still cover all branches.
+            // 分支选择器列表：只有每条分支都有 >=2 字节字面量起点时才预过滤；
+            // 否则首字节集合仍可能覆盖所有分支。
             start_filter filter;
             collect_start_filter(e->pattern, filter);
             if(!filter.alts.empty()) e->prefix_alts = std::move(filter.alts);
@@ -1047,8 +1088,10 @@ bool ensure_machine(regex_entry &e)
     }
 
     if(e.machine) return true;
-    /* regexJIT 在 pattern 里同时出现 ^ 与 $ 时会丢掉末尾约束（/^a$/ 能在 "ab" 上命中）。
-       锚点一律不写进 pattern，只由编译标志表达，命中后再校验终点。 */
+    // Regex JIT When both ^ and $ appear in the pattern, the end constraint is dropped (/^a$/can match"ab").
+    // Anchors are never written into the pattern, but are only expressed by compilation flags, and the end point is verified after a hit.
+    // regexJIT 在 pattern 里同时出现 ^ 与 $ 时会丢掉末尾约束（/^a$/ 能在 "ab" 上命中）。
+    // 锚点一律不写进 pattern，只由编译标志表达，命中后再校验终点。
     std::string p = e.pattern;
     if(e.has_begin_anchor && !p.empty() && p[0] == '^') p.erase(0, 1);
     if(e.has_end_anchor && !p.empty() && p.back() == '$') p.pop_back();
@@ -1087,7 +1130,8 @@ const uint8_t *find_prefix_bmh(const uint8_t *start, const uint8_t *end,
     if(n == 1)
         return (const uint8_t *) std::memchr(start, (unsigned char) prefix[0], (size_t) (end - start));
 
-    /* n 很小时 memchr+memcmp 通常更快；BMH 只在较长前缀上摊薄建表成本。 */
+    // When n is very small, memchr+memcmp is usually faster; BMH only amortizes the cost of building the table on longer prefixes.
+    // n 很小时 memchr+memcmp 通常更快；BMH 只在较长前缀上摊薄建表成本。
     if(n < 4)
     {
         const uint8_t *last = end - n;
@@ -1154,8 +1198,10 @@ const uint8_t *find_any_prefix(const uint8_t *start, const uint8_t *end,
     return nullptr;
 }
 
-/* 顶层分支的左优先执行：先找“最早可能有分支命中”的起点，再在该点按
-   分支书写顺序逐个试。JS 正是这个语义，regexJIT 的“最长优先”不再参与。 */
+// Left-priority execution of the top-level branch: First find the starting point of the"earliest possible branch hit", and then execute at that point according to
+// Try the branches one by one in the order they are written. JS It is precisely this semantic that causes the"longest-first"of regex JIT to no longer apply.
+// 顶层分支的左优先执行：先找“最早可能有分支命中”的起点，再在该点按
+// 分支书写顺序逐个试。JS 正是这个语义，regexJIT 的“最长优先”不再参与。
 int exec_branches(regex_entry &e, uint8_t **capture, const uint8_t *cbuf, int cindex,
                   int clen)
 {
@@ -1279,14 +1325,16 @@ extern "C" int lre_exec(uint8_t **capture,
         return fallback_exec(capture, bc_buf, cbuf, cindex, clen, cbuf_type, opaque);
     }
 
-    /* JS 的 $ 允许命中末尾换行符之前；MATCH_END 只认绝对末尾，这种输入回退。 */
+    // $ in JS allows matches before the newline character at the end; MATCH_END only recognizes the absolute end, and this input is rolled back.
+    // JS 的 $ 允许命中末尾换行符之前；MATCH_END 只认绝对末尾，这种输入回退。
     if(e->has_end_anchor && clen > cindex &&
        (cbuf[clen - 1] == '\n' || cbuf[clen - 1] == '\r'))
     {
         wg_jit_note_fallback(WG_JIT_REGEX);
         return fallback_exec(capture, bc_buf, cbuf, cindex, clen, cbuf_type, opaque);
     }
-    /* 顶层 | 由逐分支 machine 模拟 JS 的左优先语义。 */
+    // Top Level | Simulates the left-precedence semantics of JS using a branch-by-branch machine.
+    // 顶层 | 由逐分支 machine 模拟 JS 的左优先语义。
     if(e->has_alt && !e->alt_safe)
     {
         if(!ensure_machine(*e))
@@ -1296,7 +1344,8 @@ extern "C" int lre_exec(uint8_t **capture,
         }
         return exec_branches(*e, capture, cbuf, cindex, clen);
     }
-    /* 纯锚点 pattern（/^/、/$/、/^$/）：空 machine 的结果不可靠，直接按语义给空匹配。 */
+    // Pure anchor pattern (/^/,/$/,/^$/): The results of an empty machine are unreliable; directly provide an empty match based on semantics.
+    // 纯锚点 pattern（/^/、/$/、/^$/）：空 machine 的结果不可靠，直接按语义给空匹配。
     if(e->anchor_only)
     {
         const uint8_t *target = e->has_end_anchor ? cbuf + clen : cbuf + cindex;
@@ -1311,14 +1360,17 @@ extern "C" int lre_exec(uint8_t **capture,
         }
         return 1;
     }
-    /* ^ 在 QuickJS 里只认整个输入开头，子串起点不能冒充 ^ 的锚点。 */
+    // ^ Only recognizes the beginning of the entire input in QuickJS. The start of a substring cannot act as the anchor for ^.
+    // ^ 在 QuickJS 里只认整个输入开头，子串起点不能冒充 ^ 的锚点。
     if(e->has_begin_anchor && cindex > 0)
     {
         wg_jit_note_fallback(WG_JIT_REGEX);
         return fallback_exec(capture, bc_buf, cbuf, cindex, clen, cbuf_type, opaque);
     }
-    /* \s 在 JS 里还包括 U+00A0；regexJIT 的 8-bit class 对高位字节按有符号处理，
-       这里直接用 NBSP 探测回退，保证语义。 */
+    // \s in JS also includes U+00A0; the 8-bit class of regex JIT treats the high-order byte as signed,
+    // Here, NBSP is used directly to detect backtracking, ensuring semantic accuracy.
+    // \s 在 JS 里还包括 U+00A0；regexJIT 的 8-bit class 对高位字节按有符号处理，
+    // 这里直接用 NBSP 探测回退，保证语义。
     if(e->space_sensitive && clen > cindex &&
        std::memchr(cbuf + cindex, 0xA0, (size_t) (clen - cindex)) != nullptr)
     {
@@ -1338,7 +1390,8 @@ extern "C" int lre_exec(uint8_t **capture,
 
     if(!e->prefix.empty())
     {
-        /* 锚定/粘滞只能从 cindex 开始，先做一次 memcmp 快速否决。 */
+        // Anchoring/stickiness can only start from cindex, with a memcmp quick rejection first.
+        // 锚定/粘滞只能从 cindex 开始，先做一次 memcmp 快速否决。
         if(anchored)
         {
             if((size_t) (end - start) < e->prefix.size() ||
@@ -1377,7 +1430,8 @@ extern "C" int lre_exec(uint8_t **capture,
     int begin = regex_get_result(e->match, &result_end, &id);
     (void) id;
     if(begin < 0) return no_match(capture);
-    /* 防御：MATCH_END 之外再核一次终点，regexJIT 对 ^...$ 组合并不可靠。 */
+    // Defense: Double-check the endpoint beyond MATCH_END. The regex JIT is not reliable for the ^...$ combination.
+    // 防御：MATCH_END 之外再核一次终点，regexJIT 对 ^...$ 组合并不可靠。
     if(e->has_end_anchor && start + result_end != end) return no_match(capture);
 
     wg_jit_note_hit(WG_JIT_REGEX);

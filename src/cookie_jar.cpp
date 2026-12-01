@@ -1,13 +1,17 @@
-/* cookie_jar.cpp —— 进程内 cookie jar（RFC 6265 的最小子集）。
- *
- * 为什么单独一个 TU：WinHTTP 的自动 cookie 只能自己用，页面 JS 的
- * `document.cookie` 看不到它；要让“登录后台 + 接口鉴权”成立，网络层和 JS 必须
- * 共用同一份 jar。这里不碰 DOM/JS，只提供按 URL 读写 Cookie 头的纯数据接口。
- *
- * 范围：host-only / Domain / Path / Expires / Max-Age / Secure / HttpOnly。
- * 不做：SameSite 策略、Public Suffix List、分区 cookie、跨进程并发锁。
- * 持久化文件：%LOCALAPPDATA%\webglance\cookies.dat，字段做百分号转义。
- */
+// Cookie_jar.cpp —— In-process cookie jar (RFC minimal subset of 6265).
+// Why can only a single TU: WinHTTP automatic cookie be used on its own, on page JS ?
+// `document.cookie`cannot see it; for"Backend Login + Interface Authentication"to work, the network layer and JS must
+// Share the same jar. DOM/JS is not touched here. Only a pure data interface for reading and writing Cookie headers according to URL is provided.
+// Scope: Host-Only/Domain/Path/Expires/Max-Age/Secure/HttpOnly.
+// Don'ts: SameSite Policies, Public Suffix List, partitioned cookies, cross-process concurrency locks.
+// Persistent file: % LOCALAPPDATA %\webglance\ cookies.dat, fields are escaped with percent signs.
+// cookie_jar.cpp —— 进程内 cookie jar（RFC 6265 的最小子集）。
+// 为什么单独一个 TU：WinHTTP 的自动 cookie 只能自己用，页面 JS 的
+// `document.cookie` 看不到它；要让“登录后台 + 接口鉴权”成立，网络层和 JS 必须
+// 共用同一份 jar。这里不碰 DOM/JS，只提供按 URL 读写 Cookie 头的纯数据接口。
+// 范围：host-only / Domain / Path / Expires / Max-Age / Secure / HttpOnly。
+// 不做：SameSite 策略、Public Suffix List、分区 cookie、跨进程并发锁。
+// 持久化文件：%LOCALAPPDATA%\webglance\cookies.dat，字段做百分号转义。
 
 #include "net_win.h"
 
@@ -43,13 +47,19 @@ struct cookie_entry
 {
     std::string name;
     std::string value;
-    std::string domain; /* 小写、无前导点 */
+    // Lowercase, no leading dot
+    // 小写、无前导点
+    std::string domain;
     std::string path;
     bool        host_only = true;
     bool        secure    = false;
     bool        http_only = false;
-    int         same_site = SAME_SITE_LAX; /* 现代浏览器默认 Lax */
-    long long   expires   = 0; /* 0 = 会话 cookie；否则 epoch 秒 */
+    // Modern browsers default to Lax
+    // 现代浏览器默认 Lax
+    int         same_site = SAME_SITE_LAX;
+    // 0 = Session cookie; otherwise, epoch seconds
+    // 0 = 会话 cookie；否则 epoch 秒
+    long long   expires   = 0;
     unsigned long long seq = 0;
 };
 
@@ -66,8 +76,10 @@ std::vector<cookie_entry> g_cookies;
 bool                     g_loaded = false;
 unsigned long long       g_seq    = 0;
 
-/* 阶段47：SameSite 需要“发起请求的文档”上下文。网络层在同步调用链上跑，
- * 用 thread_local 传递，避免改所有 HTTP C ABI；异步导航线程由调用方设置。 */
+// Stage 47: SameSite The"Document Initiating the Request"context is required. The network layer runs on the synchronous call chain,
+// Use thread_local to pass, avoiding changing all HTTP C ABI. The asynchronous navigation thread is set by the caller.
+// 阶段47：SameSite 需要“发起请求的文档”上下文。网络层在同步调用链上跑，
+// 用 thread_local 传递，避免改所有 HTTP C ABI；异步导航线程由调用方设置。
 thread_local std::string t_top_level_url;
 thread_local std::string t_method = "GET";
 thread_local bool        t_is_navigation = false;
@@ -95,7 +107,8 @@ bool ieq(const std::string& a, const char* b)
     return true;
 }
 
-/* 百分号转义只用于落盘；cookie 名/值本身保持原样。 */
+// Percent sign escaping is only used for disk writes; the cookie name/value itself remains unchanged.
+// 百分号转义只用于落盘；cookie 名/值本身保持原样。
 std::string pct_encode(const std::string& s)
 {
     std::string out;
@@ -128,7 +141,8 @@ std::string pct_decode(const std::string& s)
     return out;
 }
 
-/* days from 1970-01-01（Howard Hinnant 的 civil_from_days 逆运算）。 */
+// Days from 1970-01-01 (Howard Hinnant's civil_from_days inverse operation).
+// days from 1970-01-01（Howard Hinnant 的 civil_from_days 逆运算）。
 long long days_from_civil(int y, int m, int d)
 {
     y -= m <= 2;
@@ -143,7 +157,8 @@ bool parse_expires(const std::string& raw, long long* out)
 {
     int  y = 0, m = 0, d = 0, hh = 0, mm = 0, ss = 0;
     char mon[16] = {0};
-    /* 常见两种：Wdy, 01 Jan 1970 00:00:00 GMT / Wdy, 01-Jan-1970 00:00:00 GMT */
+    // Two common formats: Wdy, 01 Jan 1970 00: 00: 00 GMT/Wdy, 01-Jan-1970 00: 00: 00 GMT
+    // 常见两种：Wdy, 01 Jan 1970 00:00:00 GMT / Wdy, 01-Jan-1970 00:00:00 GMT
     if(std::sscanf(raw.c_str(), "%*3s, %d %3s %d %d:%d:%d", &d, mon, &y, &hh, &mm, &ss) == 6 ||
        std::sscanf(raw.c_str(), "%*3s, %d-%3s-%d %d:%d:%d", &d, mon, &y, &hh, &mm, &ss) == 6)
     {
@@ -173,7 +188,8 @@ bool parse_url(const std::string& raw, cookie_url& u)
     std::string hostport = s.substr(host_start, host_end == std::string::npos ? std::string::npos : host_end - host_start);
     if(hostport.empty()) return false;
 
-    /* IPv6：[::1]:8080；普通 host:port。 */
+    // IPv6: [: : 1]: 8080; Standard host: port.
+    // IPv6：[::1]:8080；普通 host:port。
     std::string host;
     if(hostport[0] == '[')
     {
@@ -219,8 +235,10 @@ bool domain_match(const std::string& host, const std::string& domain, bool host_
                                                        "." + domain) == 0;
 }
 
-/* 阶段47：PSL。libpsl 的数据已编译进二进制（ENABLE_BUILTIN），
- * Windows / Android 共用同一份纯 C 实现，不依赖系统 DNS 或 ICU。 */
+// Stage 47: PSL. The data of libpsl has been compiled into a binary (ENABLE_BUILTIN),
+// Windows/Android share the same pure C implementation and do not depend on the system DNS or ICU.
+// 阶段47：PSL。libpsl 的数据已编译进二进制（ENABLE_BUILTIN），
+// Windows / Android 共用同一份纯 C 实现，不依赖系统 DNS 或 ICU。
 const psl_ctx_t* psl_ctx()
 {
     static const psl_ctx_t* ctx = psl_builtin();
@@ -244,7 +262,8 @@ bool cookie_domain_ok(const std::string& host, const std::string& domain)
     if(domain.empty()) return false;
     if(ip_literal(host)) return host == domain;
     if(domain == "localhost") return host == "localhost";
-    /* libpsl 同时拒绝公共后缀（com / com.cn / github.io 等）和跨站域。 */
+    // Libpsl rejects both public suffixes (com/com.cn/github.io, etc.) and cross-domain names.
+    // libpsl 同时拒绝公共后缀（com / com.cn / github.io 等）和跨站域。
     return psl_is_cookie_domain_acceptable(psl_ctx(), host.c_str(), domain.c_str()) != 0;
 }
 
@@ -263,8 +282,10 @@ std::string site_of_url(const std::string& raw)
     return registrable_site(u.scheme, u.host);
 }
 
-/* SameSite 只按“可注册站点 + scheme”比较；没有 top-level 上下文时保持旧行为，
- * 避免非浏览器调用（测试宿主、内部请求）突然丢 cookie。 */
+// SameSite Only compare"Registrable Sites + Scheme"; keep the old behavior when there is no top-level context,
+// Avoid sudden cookie loss from non-browser calls (test host, internal requests).
+// SameSite 只按“可注册站点 + scheme”比较；没有 top-level 上下文时保持旧行为，
+// 避免非浏览器调用（测试宿主、内部请求）突然丢 cookie。
 bool same_site_allow(const cookie_entry& c, const cookie_url& req, const std::string& top_url,
                      const std::string& method, bool is_navigation)
 {
@@ -273,7 +294,8 @@ bool same_site_allow(const cookie_entry& c, const cookie_url& req, const std::st
     bool same = site_of_url(top_url) == registrable_site(req.scheme, req.host);
     if(same) return true;
     if(c.same_site == SAME_SITE_STRICT) return false;
-    /* Lax：跨站只允许顶层导航的 GET/HEAD。 */
+    // Lax: Cross-site requests only allow top-level navigation GET/HEAD.
+    // Lax：跨站只允许顶层导航的 GET/HEAD。
     return is_navigation && (method == "GET" || method == "HEAD");
 }
 
@@ -308,10 +330,14 @@ bool valid_name(const std::string& name)
 
 std::filesystem::path cookie_file()
 {
-    /* 存储位置按平台抽象：
-     * - WEBGLANCE_DATA_DIR 最高优先级（Android 宿主 / 嵌入式调用方可传 filesDir）；
-     * - Windows 用 LOCALAPPDATA；
-     * - 其他平台用 XDG_DATA_HOME 或 $HOME/.local/share。 */
+    // Storage locations are abstracted by platform:
+    // - WEBGLANCE_DATA_DIR Highest priority (Android host/embedded caller can pass filesDir);
+    // - LOCALAPPDATA for Windows;
+    // - For other platforms, use XDG_DATA_HOME or $ HOME/.local/share.
+    // 存储位置按平台抽象：
+    // - WEBGLANCE_DATA_DIR 最高优先级（Android 宿主 / 嵌入式调用方可传 filesDir）；
+    // - Windows 用 LOCALAPPDATA；
+    // - 其他平台用 XDG_DATA_HOME 或 $HOME/.local/share。
     std::filesystem::path dir;
     const char* override_dir = std::getenv("WEBGLANCE_DATA_DIR");
     if(override_dir && *override_dir)
@@ -428,7 +454,8 @@ void erase_cookie(const std::string& name, const std::string& domain, const std:
                     g_cookies.end());
 }
 
-/* 解析 Set-Cookie / document.cookie 的一行。from_script 时忽略 HttpOnly。 */
+// Parse a line of Set-Cookie/document.cookie. Ignore HttpOnly when from_script.
+// 解析 Set-Cookie / document.cookie 的一行。from_script 时忽略 HttpOnly。
 int store_cookie(const std::string& url, const std::string& raw, bool from_script)
 {
     cookie_url u;
@@ -443,7 +470,8 @@ int store_cookie(const std::string& url, const std::string& raw, bool from_scrip
     std::string name  = trim(pair.substr(0, eq));
     std::string value = trim(pair.substr(eq + 1));
     if(!valid_name(name)) return -1;
-    /* 头注入防线：值里不许有换行。 */
+    // Header injection defense: No line breaks allowed in the value.
+    // 头注入防线：值里不许有换行。
     if(value.find_first_of("\r\n") != std::string::npos) return -1;
 
     bool        host_only = true;
@@ -471,9 +499,12 @@ int store_cookie(const std::string& url, const std::string& raw, bool from_scrip
             if(av[0] == '.') av.erase(0, 1);
             av = lower_ascii(av);
             while(!av.empty() && av.back() == '.') av.pop_back();
-            /* 阶段47：Domain 必须通过 Public Suffix List 校验。
-             * Domain=com / Domain=com.cn / Domain=github.io 一律拒绝；
-             * 同时仍要求 cookie 域是当前 host 的后缀。 */
+            // Stage 47: The domain must pass the Public Suffix List validation.
+            // Domain=com/Domain= com.cn/Domain= github.io All rejected;
+            // At the same time, the cookie domain is still required to be a suffix of the current host.
+            // 阶段47：Domain 必须通过 Public Suffix List 校验。
+            // Domain=com / Domain=com.cn / Domain=github.io 一律拒绝；
+            // 同时仍要求 cookie 域是当前 host 的后缀。
             if(!cookie_domain_ok(u.host, av)) return -1;
             domain    = av;
             host_only = false;
@@ -492,11 +523,14 @@ int store_cookie(const std::string& url, const std::string& raw, bool from_scrip
             if(sv == "lax") same_site = SAME_SITE_LAX;
             else if(sv == "strict") same_site = SAME_SITE_STRICT;
             else if(sv == "none") same_site = SAME_SITE_NONE;
-            /* 未知 SameSite 值按浏览器语义忽略，保留默认 Lax。 */
+            // Unknown SameSite value is ignored according to browser semantics, and the default Lax is retained.
+            // 未知 SameSite 值按浏览器语义忽略，保留默认 Lax。
         } else if(an == "max-age")
         {
             long long sec = std::atoll(av.c_str());
-            if(sec <= 0) expires = 1; /* 过去时间，下面按删除处理 */
+            // Past time, delete as follows
+            // 过去时间，下面按删除处理
+            if(sec <= 0) expires = 1;
             else expires = (long long) std::time(nullptr) + sec;
         } else if(an == "expires")
         {
@@ -505,14 +539,17 @@ int store_cookie(const std::string& url, const std::string& raw, bool from_scrip
         }
     }
 
-    /* SameSite=None 必须与 Secure 同时出现，否则按浏览器语义拒绝整条 cookie。 */
+    // SameSite =None must appear at the same time as Secure, otherwise the entire cookie will be rejected according to browser semantics.
+    // SameSite=None 必须与 Secure 同时出现，否则按浏览器语义拒绝整条 cookie。
     if(same_site == SAME_SITE_NONE && !secure) return -1;
-    /* 按浏览器语义：Secure cookie 不允许从 http 文档写入。 */
+    // According to browser semantics: Secure cookies are not allowed to be written from http documents.
+    // 按浏览器语义：Secure cookie 不允许从 http 文档写入。
     if(from_script && secure && !u.secure) return -1;
 
     std::lock_guard<std::mutex> lk(g_mu);
     ensure_loaded();
-    /* RFC 6265 5.3：脚本不能覆盖/删除同 key 的 HttpOnly cookie。 */
+    // RFC 6265 5.3: Scripts cannot overwrite/delete HttpOnly cookies with the same key.
+    // RFC 6265 5.3：脚本不能覆盖/删除同 key 的 HttpOnly cookie。
     if(from_script)
     {
         for(const auto& c : g_cookies)
@@ -625,4 +662,6 @@ void mini_ele_cookie_clear(void)
     save_locked();
 }
 
-} /* extern "C" */
+// extern "C"
+// 外观 C
+}

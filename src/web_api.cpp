@@ -153,7 +153,8 @@ struct WebApiState
     JSValue                           tick_fn = JS_UNDEFINED;
 };
 
-/* 前置声明：Worker 在文件后半段定义 */
+// Pre-declaration: Worker defines in the second half of the document
+// 前置声明：Worker 在文件后半段定义
 struct Worker;
 
 struct WebApiImpl : WebApiState
@@ -720,8 +721,10 @@ static JSValue idb_count_c(JSContext* ctx, JSValueConst, int argc, JSValueConst*
 
 /* ---------------------------------------------------------------- Worker */
 
-/* Blob URL：Blob 内容存在主 JS 上下文，Worker 线程通过这张进程内表读取。
-   键是 blob:webglance/<序号>，revoke 时删除。 */
+// Blob URL : Blob content exists in the main JS context, and the Worker thread is read through the inside of this process.
+// , delete.
+// Blob URL：Blob 内容存在主 JS 上下文，Worker 线程通过这张进程内表读取。
+// 键是 blob:webglance/<序号>，revoke 时删除。
 static std::mutex g_blob_mutex;
 static std::unordered_map<std::string, std::pair<std::string, std::string>> g_blobs;
 static std::atomic<unsigned long long> g_blob_seq{1};
@@ -953,12 +956,18 @@ static void worker_enqueue(Worker* w, const std::string& message)
     w->out.push_back(message);
 }
 
-/* Worker 消息的结构化克隆：浏览器 postMessage 走结构化克隆，ArrayBuffer / TypedArray
- * 原样过桥。过去这里只做 JSON.stringify，ArrayBuffer 直接变成 {}，Worker 收到的整包
- * 输入全是空对象（electroShock 的 RaycasterWorker 因此一条消息都不回、页面停在
- * “Initializing workers.”）。QuickJS 自带的对象序列化支持 TypedArray / ArrayBuffer /
- * Date / RegExp / Map / Set，可以直接拿来当结构化克隆；序列化失败（例如带 DOM 引用的
- * 对象）再退回 JSON 文本模式。消息首字节标记编码方式：1=序列化二进制，0=JSON 文本。 */
+// Worker message structured cloning: browser postmessage walk structured cloning, ArrayBuffer / TypedArray
+// Right across the bridge. Only JSON.stringify, ArrayBuffer used to be the whole package received by Worker
+// Enter RaycasterWorker of all empty objects (electroShock) so no message is returned and the page is stopped
+// "Initializing workers."QuickJS Sequenced object support with belt TypedArray / ArrayBuffer /
+// Date / RegExp / Map / Set, which can be used directly as structured cloning; serialization failed (e.g. with DOM quoted
+// Object) returns JSON text mode. Message First byte tag encoding: 1=Sequenced binary, 0= JSON text.
+// Worker 消息的结构化克隆：浏览器 postMessage 走结构化克隆，ArrayBuffer / TypedArray
+// 原样过桥。过去这里只做 JSON.stringify，ArrayBuffer 直接变成 {}，Worker 收到的整包
+// 输入全是空对象（electroShock 的 RaycasterWorker 因此一条消息都不回、页面停在
+// “Initializing workers.”）。QuickJS 自带的对象序列化支持 TypedArray / ArrayBuffer /
+// Date / RegExp / Map / Set，可以直接拿来当结构化克隆；序列化失败（例如带 DOM 引用的
+// 对象）再退回 JSON 文本模式。消息首字节标记编码方式：1=序列化二进制，0=JSON 文本。
 static std::string worker_encode(JSContext* ctx, JSValueConst v)
 {
     std::string out;
@@ -1021,8 +1030,10 @@ static JSValue worker_post_c(JSContext* ctx, JSValueConst, int argc, JSValueCons
     return JS_UNDEFINED;
 }
 
-/* Worker 里的 console.log 过去也接到 postMessage，会把日志当成一条 message 派发给主页。
- * 单独开一个只写 stderr 的实现。 */
+// Console.log from Worker has also received postmessage in the past, which will use the log as a message sent to the home page.
+// Open a single scripter for realization.
+// Worker 里的 console.log 过去也接到 postMessage，会把日志当成一条 message 派发给主页。
+// 单独开一个只写 stderr 的实现。
 static JSValue worker_console_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     std::fprintf(stderr, "[wk-log]");
@@ -1213,22 +1224,28 @@ static void worker_main(Worker* w, std::string code)
                       JS_NewCFunction(w->ctx, worker_import_scripts_c, "importScripts", 1));
     JS_SetPropertyStr(w->ctx, global, "close", JS_NewCFunction(w->ctx, worker_close_c, "close", 0));
 
-    /* self 必须就是全局对象本身：真实 Worker 里 self === globalThis，
-     * 大量 UMD 包（cannon.js 等）走 `f = self; f.CANNON = factory()` 这条分支，
-     * 以前 self 是个独立普通对象，CANNON 就挂到了那个对象上，全局永远看不见
-     * （WorkerImport.js 里 THREE 有、CANNON 没，PhysicsWorker/RaycasterWorker 全挂）。 */
+    // Self must be the global object itself: the real worker's self = = global This.
+    // A large number of UMD bags (cannon.js, etc.) go `f = self; f.CANNON = factory()` this branch,
+    // Once upon a time, self was an independent, ordinary object, CANNON hung on to that object and was never seen at all.
+    // (WorkerImport.js in THREE yes, CANNON no, PhysicsWorker / RaycasterWorker all hung).
+    // self 必须就是全局对象本身：真实 Worker 里 self === globalThis，
+    // 大量 UMD 包（cannon.js 等）走 `f = self; f.CANNON = factory()` 这条分支，
+    // 以前 self 是个独立普通对象，CANNON 就挂到了那个对象上，全局永远看不见
+    // （WorkerImport.js 里 THREE 有、CANNON 没，PhysicsWorker/RaycasterWorker 全挂）。
     JS_SetPropertyStr(w->ctx, global, "self", JS_DupValue(w->ctx, global));
     JS_SetPropertyStr(w->ctx, global, "onmessage", JS_NULL);
     JS_FreeValue(w->ctx, post);
 
-    /* 极小的 console，避免 worker 脚本因为 console 未定义直接抛错。 */
+    // Very small console, avoid working scripts because console does not define direct error.
+    // 极小的 console，避免 worker 脚本因为 console 未定义直接抛错。
     JSValue console = JS_NewObject(w->ctx);
     JS_SetPropertyStr(w->ctx, console, "log", JS_NewCFunction(w->ctx, worker_console_c, "log", 1));
     JS_SetPropertyStr(w->ctx, console, "error", JS_NewCFunction(w->ctx, worker_console_c, "error", 1));
     JS_SetPropertyStr(w->ctx, console, "warn", JS_NewCFunction(w->ctx, worker_console_c, "warn", 1));
     JS_SetPropertyStr(w->ctx, global, "console", console);
 
-    /* worker 里也常常读 navigator（cannon/three 的兼容分支），给个最小壳。 */
+    // Worker also often reads navigator, giving a minimum shell.
+    // worker 里也常常读 navigator（cannon/three 的兼容分支），给个最小壳。
     JSValue nav = JS_NewObject(w->ctx);
     JS_SetPropertyStr(w->ctx, nav, "userAgent",
                       JS_NewString(w->ctx, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) webglance"));
@@ -1418,7 +1435,8 @@ static JSValue worker_post_message_c(JSContext* ctx, JSValueConst, int argc, JSV
     return JS_UNDEFINED;
 }
 
-/* 没有待取消息时返回 undefined（不是 null），因为 null 本身是合法消息体。 */
+// Returns undefined (not nuld) when there is no pending message because nuld is itself a legitimate source.
+// 没有待取消息时返回 undefined（不是 null），因为 null 本身是合法消息体。
 static JSValue worker_poll_c(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     WebApiImpl* st = state_of(ctx);

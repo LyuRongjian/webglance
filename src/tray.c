@@ -8,16 +8,18 @@
 #include <stdio.h>
 #include <string.h>
 
-/*
- * 托盘图标：独立线程 + 一个不显示的窗口收消息。
- *
- * 和 SDL 的关系：**没有关系**。SDL3 不带托盘 API，托盘只能走 Shell_NotifyIcon，
- * 而托盘的回调消息必须发给一个属于我们自己窗口过程的 HWND。于是这里起一个线程，
- * 自己 RegisterClassEx / CreateWindowEx（WS_POPUP，从不 ShowWindow），自己 GetMessage，
- * 主线程只在主循环里读三个原子标志。两边不共享任何指针（R20 分层纪律）。
- *
- * 体积代价：只用系统 user32/shell32，exe 只多几十字节导入表，不进任何第三方源码（R1）。
- */
+// Tray icon: Independent thread + a non-showable window receives messages.
+// And SDL relationship:** not relevant**. [ ] Without trays API, trays can only go Shell_NotifyIcon,
+// And the flashback of the tray must be sent to a process that belongs to our own window. So here's a line.
+// RegisterClassEx / CreateWindowEx (WS_POPUP, never ShowWindow), yourself GetMessage,
+// The main thread only reads three atoms in the main cycle. No pointer (R20 layer discipline) is shared.
+// Volume cost: only systems user32/shell32, exe only dozens more bytes of imported tables without any third-party source code (R1).
+// 托盘图标：独立线程 + 一个不显示的窗口收消息。
+// 和 SDL 的关系：**没有关系**。SDL3 不带托盘 API，托盘只能走 Shell_NotifyIcon，
+// 而托盘的回调消息必须发给一个属于我们自己窗口过程的 HWND。于是这里起一个线程，
+// 自己 RegisterClassEx / CreateWindowEx（WS_POPUP，从不 ShowWindow），自己 GetMessage，
+// 主线程只在主循环里读三个原子标志。两边不共享任何指针（R20 分层纪律）。
+// 体积代价：只用系统 user32/shell32，exe 只多几十字节导入表，不进任何第三方源码（R1）。
 
 #define TRAY_CB_MSG (WM_APP + 1)
 #define TRAY_UID    1
@@ -30,16 +32,25 @@ static volatile LONG g_want_show = 0;
 static volatile LONG g_want_hide = 0;
 static volatile LONG g_want_quit = 0;
 
-static volatile LONG g_add_ok = 0; /* 0 = 还没结果；1 = 成功；-1 = 失败 */
+// 0 = Unfinished; 1 = Success; 1 = Failed
+// 0 = 还没结果；1 = 成功；-1 = 失败
+static volatile LONG g_add_ok = 0;
 
 static HANDLE g_thread   = NULL;
-static HWND   g_msg_hwnd = NULL; /* 跨线程 PostMessage 用；线程退出前保持有效 */
-static HICON  g_icon     = NULL; /* 阶段15 第四片：自绘图标，线程建、线程销毁 */
+// Cross-lined range PostMessage used; valid until thread exits
+// 跨线程 PostMessage 用；线程退出前保持有效
+static HWND   g_msg_hwnd = NULL;
+// Phase 15: Self-drawing markers, linear construction, linear destruction
+// 阶段15 第四片：自绘图标，线程建、线程销毁
+static HICON  g_icon     = NULL;
 static int    g_inited   = 0;
 
-/* 用自绘像素做一个 HICON：DIB section（32bpp、自顶向下）+ CreateIconIndirect。
- * 不落盘、不编资源、不改第三方源码；尺寸按系统小图标指标取，120%/150% DPI 下
- * 直接画 20/24 像素，而不是把 32 硬缩下去。 */
+// A HICON : DIB section (32bpp, topdown) + CreateIconIndirect.
+// No pallets, no resources, no changes to third-party source codes; sizes by system small icon indicator, 120/150% DPI
+// Directly paints 20/24 pixels, instead of condensing 32 hard.
+// 用自绘像素做一个 HICON：DIB section（32bpp、自顶向下）+ CreateIconIndirect。
+// 不落盘、不编资源、不改第三方源码；尺寸按系统小图标指标取，120%/150% DPI 下
+// 直接画 20/24 像素，而不是把 32 硬缩下去。
 static HICON tray_make_icon(void)
 {
     int size = (int) GetSystemMetrics(SM_CXSMICON);
@@ -53,7 +64,9 @@ static HICON tray_make_icon(void)
     memset(&bi, 0, sizeof bi);
     bi.bmiHeader.biSize        = sizeof bi.bmiHeader;
     bi.bmiHeader.biWidth       = size;
-    bi.bmiHeader.biHeight      = -size; /* 负数 = 自顶向下，和 tray_icon_rgba 的行序一致 */
+    // Negative number = line order from top down, consistent with tray_icon_rgba
+    // 负数 = 自顶向下，和 tray_icon_rgba 的行序一致
+    bi.bmiHeader.biHeight      = -size;
     bi.bmiHeader.biPlanes      = 1;
     bi.bmiHeader.biBitCount    = 32;
     bi.bmiHeader.biCompression = BI_RGB;
@@ -76,7 +89,8 @@ static HICON tray_make_icon(void)
         dst[i * 4 + 3] = rgba[i * 4 + 3]; /* A */
     }
 
-    /* 掩码全 0：透明度全部交给 alpha 通道（Vista 之后的 shell 都认） */
+    // Mask All 0: Transparency to Alpha Channel (shell after Vista)
+    // 掩码全 0：透明度全部交给 alpha 通道（Vista 之后的 shell 都认）
     HBITMAP mask = CreateBitmap(size, size, 1, 1, NULL);
 
     ICONINFO ii;
@@ -100,17 +114,24 @@ static void tray_build_nid(NOTIFYICONDATAW *nid, HWND hwnd)
     nid->uID              = TRAY_UID;
     nid->uFlags           = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid->uCallbackMessage = TRAY_CB_MSG;
-    /* 阶段15 第四片：自绘图标；万一建不起来才退回系统默认 IDI_APPLICATION */
+    // Stage 15: Self-drawing markers; return system default in case of failure IDI_APPLICATION
+    // 阶段15 第四片：自绘图标；万一建不起来才退回系统默认 IDI_APPLICATION
     nid->hIcon = g_icon ? g_icon : LoadIconW(NULL, (LPCWSTR) IDI_APPLICATION);
-    /* szTip 最长 128 个 wchar（含 0），这里留够余量 */
+    // SzTip Maximum 128 wchar(includes 0), leave enough here
+    // szTip 最长 128 个 wchar（含 0），这里留够余量
     wcsncpy(nid->szTip, L"webglance（litehtml + olive.c）", 127);
 }
 
-/* 抢前台：托盘菜单"看得见、点不动"的唯一原因就是这里。
- * 两个前提缺一不可——
- *   1) 窗口必须是"可见"的（哪怕只是屏幕外 1x1）：隐藏窗口 SetForegroundWindow 一定失败；
- *   2) 要借前台线程的输入队列（AttachThreadInput），否则 Windows 拒绝把前台交给本进程。
- * 实测症状：窗口在前台时点菜单有效；窗口隐藏/失焦后再点，项高亮但不执行（R22 补充条）。 */
+// The only reason to rob the front desk: the tray menu"see, do not move"is here.
+// We can't do this without two preconditions.
+// 1) The window must be"visible"(even if only 1x1 outside the screen): hidden window SetForegroundWindow must fail;
+// 2) If you want to borrow input queues (AttachThreadInput) of the front line, Windows refuses to hand over the front desk to this process.
+// Test symptoms: The window is valid at the front desk Timepoint menu; the window hides/de-focused later, the item is highlighted but not executed (R22 Supplement).
+// 抢前台：托盘菜单"看得见、点不动"的唯一原因就是这里。
+// 两个前提缺一不可——
+// 1) 窗口必须是"可见"的（哪怕只是屏幕外 1x1）：隐藏窗口 SetForegroundWindow 一定失败；
+// 2) 要借前台线程的输入队列（AttachThreadInput），否则 Windows 拒绝把前台交给本进程。
+// 实测症状：窗口在前台时点菜单有效；窗口隐藏/失焦后再点，项高亮但不执行（R22 补充条）。
 static void tray_grab_foreground(HWND hwnd)
 {
     HWND  fg     = GetForegroundWindow();
@@ -123,7 +144,8 @@ static void tray_grab_foreground(HWND hwnd)
     SetForegroundWindow(hwnd);
     BringWindowToTop(hwnd);
 
-    /* 只在抢失败时留一行日志：成功了不出声，失败就是"菜单看得见、点不动"的现场 */
+    // Leave a line of logs only when the robbery fails: the success is silent, the failure is the scene where the menu can see and do nothing.
+    // 只在抢失败时留一行日志：成功了不出声，失败就是"菜单看得见、点不动"的现场
     HWND after = GetForegroundWindow();
     if(after != hwnd)
         fprintf(stderr, "[tray] 抢前台失败（attached=%d，抢之后 fg=%p，本窗口 %p）：菜单可能点不动\n", attached,
@@ -141,9 +163,12 @@ static void tray_popup_menu(HWND hwnd)
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出 webglance");
 
-    /* 弹菜单的位置：用光标实际位置。
-     * 不能用 GetMessagePos——托盘回调是 explorer 转发的，消息队列里存的坐标可能是 (0,0)，
-     * 实测菜单会弹到屏幕左上角。GetCursorPos 在右键那一刻就是图标位置，最稳。 */
+    // The location of the bullet menu: the actual position of the cursor.
+    // Can't use GetMessagePos - Trayback is sent by expler, the coordinates stored in the message queue may be (0,0),
+    // The field menu will go to the top left corner of the screen. GetCursorPos At the right moment is the icon position, the most steady.
+    // 弹菜单的位置：用光标实际位置。
+    // 不能用 GetMessagePos——托盘回调是 explorer 转发的，消息队列里存的坐标可能是 (0,0)，
+    // 实测菜单会弹到屏幕左上角。GetCursorPos 在右键那一刻就是图标位置，最稳。
     POINT pt;
     if(!GetCursorPos(&pt))
     {
@@ -154,7 +179,9 @@ static void tray_popup_menu(HWND hwnd)
 
     tray_grab_foreground(hwnd);
     int cmd = (int) TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
-    PostMessageW(hwnd, WM_NULL, 0, 0); /* 历史遗留的焦点补丁：让菜单彻底散掉 */
+    // Focus patch from history: Disperse the menu completely
+    // 历史遗留的焦点补丁：让菜单彻底散掉
+    PostMessageW(hwnd, WM_NULL, 0, 0);
 
     if(cmd == IDM_SHOW)
     {
@@ -183,7 +210,9 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case TRAY_CB_MSG:
         if(LOWORD(lp) == WM_LBUTTONUP)
         {
-            InterlockedExchange(&g_want_show, 1); /* 左键点图标 = 叫出窗口 */
+            // Left Point Icon = Call out the window
+            // 左键点图标 = 叫出窗口
+            InterlockedExchange(&g_want_show, 1);
             return 0;
         }
         if(LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU)
@@ -222,7 +251,9 @@ static DWORD WINAPI tray_thread(LPVOID arg)
 
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof wc);
-    wc.cbSize        = sizeof wc; /* 不填 cbSize RegisterClassEx 直接返回 ERROR_INVALID_PARAMETER(87) */
+    // Return directly without cbSize RegisterClassEx ERROR_INVALID_PARAMETER (87)
+    // 不填 cbSize RegisterClassEx 直接返回 ERROR_INVALID_PARAMETER(87)
+    wc.cbSize        = sizeof wc;
     wc.lpfnWndProc   = tray_wndproc;
     wc.hInstance     = GetModuleHandleW(NULL);
     wc.lpszClassName = L"mini_ele_tray_wnd";
@@ -234,9 +265,12 @@ static DWORD WINAPI tray_thread(LPVOID arg)
         return 1;
     }
 
-    /* 不显示的顶层窗口：托盘对 HWND_MESSAGE（纯消息窗口）支持不稳定，普通窗口最稳。
-     * 但必须"可见"——放到屏幕外 1x1（WS_EX_TOOLWINDOW 不进任务栏、不进 Alt-Tab），
-     * 否则 SetForegroundWindow 永远失败，托盘菜单会变成"看得见、点不动"。 */
+    // Do not show top-level windows: Tray pairs HWND_MESSAGE (pure message windows) support instability, normal windows are the most stable.
+    // But it has to be"visible"- 1x1 (WS_EX_TOOLWINDOW not in taskbar, not in Alt-Tab), and it has to be on screen.
+    // Otherwise, SetForegroundWindow will fail forever and the tray menu will become"see, do not move".
+    // 不显示的顶层窗口：托盘对 HWND_MESSAGE（纯消息窗口）支持不稳定，普通窗口最稳。
+    // 但必须"可见"——放到屏幕外 1x1（WS_EX_TOOLWINDOW 不进任务栏、不进 Alt-Tab），
+    // 否则 SetForegroundWindow 永远失败，托盘菜单会变成"看得见、点不动"。
     HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"webglance tray", WS_POPUP, -100, -100, 1, 1,
                                 NULL, NULL, wc.hInstance, NULL);
     if(!hwnd)
@@ -245,10 +279,13 @@ static DWORD WINAPI tray_thread(LPVOID arg)
         InterlockedExchange(&g_add_ok, -1);
         return 1;
     }
-    ShowWindow(hwnd, SW_SHOWNOACTIVATE); /* 屏幕外 1x1，用户看不到；只是拿"可见"这个身份 */
+    // 1x1 outside the screen. Users can't see; just take the"visible"identity.
+    // 屏幕外 1x1，用户看不到；只是拿"可见"这个身份
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     g_msg_hwnd = hwnd;
 
-    /* 阶段15 第四片：图标在这条线程里建、也在这条线程里销毁（同线程建删 GDI 对象最省心） */
+    // Stage 15, part four: icons built in this thread and destroyed in this thread (coline deletion of GDI object most economical)
+    // 阶段15 第四片：图标在这条线程里建、也在这条线程里销毁（同线程建删 GDI 对象最省心）
     g_icon = tray_make_icon();
     if(g_icon)
         fprintf(stderr, "[tray] 自绘托盘图标：%dx%d 已生成（CreateIconIndirect）\n", (int) GetSystemMetrics(SM_CXSMICON),
@@ -317,7 +354,8 @@ int tray_init(void)
     }
     g_inited = 1;
 
-    /* 等图标注册的结果，避免"看着起来了其实没加上" */
+    // And when the icons are registered, avoid,"I don't really see them."
+    // 等图标注册的结果，避免"看着起来了其实没加上"
     for(int i = 0; i < 25; ++i)
     {
         if(InterlockedCompareExchange(&g_add_ok, 0, 0) != 0) break;
@@ -358,8 +396,10 @@ int tray_poll(int *want_show, int *want_hide, int *want_quit)
     return any;
 }
 
-/* 自绘图标的 ICO 容器自检：结构逐字段验一遍，并落盘一份 build\webglance.ico 取证。
- * 只验我们写出来的字节（不依赖任何 Win32 解析器），所以 headless 也能跑。 */
+// The ICO container from the drawing is self-checked: the structure is field-by-field, and a collection of build\ webglance.ico evidence is dropped.
+// Just check the bytes we wrote (without any Win32 solver), so headless can run.
+// 自绘图标的 ICO 容器自检：结构逐字段验一遍，并落盘一份 build\webglance.ico 取证。
+// 只验我们写出来的字节（不依赖任何 Win32 解析器），所以 headless 也能跑。
 static int tray_selftest_ico(void)
 {
     unsigned char buf[24 * 1024];
@@ -410,7 +450,8 @@ static int tray_selftest_ico(void)
                  bpp, len, off);
         ICO_CHECK(bw == sizes[i] && bh == sizes[i] && pl == 1 && bpp == 32 && off == cursor && (int) len > 0, what);
 
-        /* DIB 头逐字段（BITMAPINFOHEADER）：biHeight 必须是 2×边长（XOR + AND 合在一张图里） */
+        // DIB Head by field (BITMAPINFOHEADER): biHeight must be 2x long (XOR + AND combined in a chart)
+        // DIB 头逐字段（BITMAPINFOHEADER）：biHeight 必须是 2×边长（XOR + AND 合在一张图里）
         const unsigned char *hdr = buf + off;
         unsigned bi_size   = (unsigned) hdr[0] | ((unsigned) hdr[1] << 8) | ((unsigned) hdr[2] << 16) | ((unsigned) hdr[3] << 24);
         int      bi_w      = (int) ((unsigned) hdr[4] | ((unsigned) hdr[5] << 8) | ((unsigned) hdr[6] << 16) | ((unsigned) hdr[7] << 24));
@@ -423,13 +464,15 @@ static int tray_selftest_ico(void)
     }
     ICO_CHECK(cursor == n, "各条目首尾相接，总长 = 文件长（没有空洞也没有截断）");
 
-    /* 像素层验一眼：48 那张的中心（页眉蓝）和不透明角（深色底） */
+    // Pixels: 48 Centers and Opaque Angles
+    // 像素层验一眼：48 那张的中心（页眉蓝）和不透明角（深色底）
     {
         const unsigned char *e   = buf + 6 + 16 * 3;
         int off = (int) ((unsigned) e[12] | ((unsigned) e[13] << 8) | ((unsigned) e[14] << 16) | ((unsigned) e[15] << 24));
         const unsigned char *px  = buf + off + 40;
         int s = 48;
-        /* DIB 行序自下而上：自顶向下第 36 行（v≈0.75，白色页面里、不压文本线）= DIB 第 48-1-36 行 */
+        // DIB Lines up from top: Line 36 (v≈0.75, white page, no text line) = DIB Line 48-1-36
+        // DIB 行序自下而上：自顶向下第 36 行（v≈0.75，白色页面里、不压文本线）= DIB 第 48-1-36 行
         int top_row = 36;
         int dib_row = s - 1 - top_row;
         const unsigned char *p = px + ((size_t) dib_row * (size_t) s + 24) * 4;

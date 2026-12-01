@@ -7,8 +7,10 @@
 
 #include "image_win.h"
 
-/* 阶段17 第三十二片：stb_image 不认 WebP，欢迎页头像实际是 WebP 字节（标签写
- * data:image/jpeg）。这里用系统 WIC 兜底，不引入新的第三方库。 */
+// Stage 17, Part 32: stb_image Not recognized WebP. The welcome page avatar is actually WebP bytes (the label says
+// Data: image/jpeg). The system WIC is used as a fallback here, and no new third-party libraries are introduced.
+// 阶段17 第三十二片：stb_image 不认 WebP，欢迎页头像实际是 WebP 字节（标签写
+// data:image/jpeg）。这里用系统 WIC 兜底，不引入新的第三方库。
 int mini_ele_wic_decode(const unsigned char *bytes, int len, unsigned char **rgba, int *w, int *h)
 {
     if(!bytes || len <= 0 || !rgba || !w || !h) return -1;

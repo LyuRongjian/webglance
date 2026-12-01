@@ -1,17 +1,25 @@
 # 阶段27：把崩溃报告里的 `webglance.exe+0x偏移` 翻成函数名。
+# 阶段27：把崩溃报告里的 `webglance.exe+0x偏移` 翻成函数名。
 #
+# Why it is needed: product exe without symbol table, addr2line cannot ask anything.
+# But each build will leave a link-period symbol list -- each symbol has a link address,
+# The size, and from which.obj. This script is to take the Map as the symbol server:
 # 为什么需要它：产品 exe 不带符号表（Release + 剥离），addr2line 是问不出东西的。
 # 但每次构建都会留一张链接期符号表 build\webglance.map——里面有每个符号的链接地址、
 # 大小、以及它来自哪个 .obj（也就知道是哪个 .cpp）。这个脚本就是拿 map 当"符号服务器"：
 #
-#   1. 从报告里读「主模块基址」，把 `+0x偏移` 还原成链接期地址；
-#   2. 在 map 里找区间 `[地址, 地址+大小)` 覆盖它的那个符号；
-#   3. 用 c++filt 把 mangled 名字还原成人话。
+# 1. 从报告里读「主模块基址」，把 `+0x偏移` 还原成链接期地址；
+# 2. Find a room in the Map to cover that symbol;
+# 3. Returning the name Mangled to adult language with c++filt.
+# 1. 从报告里读「主模块基址」，把 `+0x偏移` 还原成链接期地址；
+# 2. 在 map 里找区间 `[地址, 地址+大小)` 覆盖它的那个符号；
+# 3. 用 c++filt 把 mangled 名字还原成人话。
 #
 # 用法：
 #   .\tools\crash_symbolize.ps1 -Report "$env:LOCALAPPDATA\webglance\crash\crash-20261117-130538-22848.txt"
 #   .\tools\crash_symbolize.ps1 -Report ... -Map D:\old-build\webglance.map   # 换一次构建的 map
 #
+# Read only, don't change the report, don't touch exe.
 # 只读，不改报告，不碰 exe。
 
 param(
@@ -53,6 +61,7 @@ $lineNo = 0
 foreach ($line in [IO.File]::ReadLines($Map)) {
     $lineNo++
     if ($line -match '^\s+\.?([^\s].*)$' -and $line -notmatch '0x[0-9a-fA-F]{8}') {
+        # Like".text$ ZL12crash_filterP19_EXCEPTION_POINTERS"
         # 形如 " .text$_ZL12crash_filterP19_EXCEPTION_POINTERS"
         $pendingName = $line.Trim()
         continue
@@ -64,6 +73,7 @@ foreach ($line in [IO.File]::ReadLines($Map)) {
         if ($null -ne $pendingName -and $size -gt 0) {
             $name = $pendingName
             if ($name.StartsWith('.')) { $name = $name.Substring(1) }
+            # .text$ <mangled> /.data$ <mangled> : remove prefix and leave only symbols
             # .text$<mangled> / .data$<mangled>：去掉节前缀，只留符号
             $dollar = $name.IndexOf('$')
             if ($dollar -ge 0) { $name = $name.Substring($dollar + 1) }
@@ -74,6 +84,9 @@ foreach ($line in [IO.File]::ReadLines($Map)) {
 }
 Write-Host ("map 条目: {0}" -f $entries.Count)
 
+# Map addresses are ** link period VA ** (with PE) and in report RVA
+# (run base address + RVA = running time address). So"Link period address = ImageBase + RVA."
+# ImageBase Direct reading of exe ' s PE head is the most accurate -- alignment with the minimum symbol address is offset by the absolute symbol.
 # map 里的地址是**链接期 VA**（含 PE 的 ImageBase），报告里给的是 RVA
 # （运行基址 + RVA = 运行时地址）。所以「链接期地址 = ImageBase + RVA」。
 # ImageBase 直接读 exe 的 PE 头最准——用最小符号地址下取整会被绝对符号带偏。
@@ -94,6 +107,7 @@ if ($imageBase -eq 0) { $imageBase = [UInt64]0x140000000 }
 $linkBase = $imageBase
 Write-Host ("链接基址: 0x{0:X}（运行基址 0x{1:X}）" -f $linkBase, $base)
 
+# Address Query: Sort by address and find the last ddr < = target in half, then see if it covers
 # 地址查询：先按地址排序，二分找最后一个 addr <= 目标，再看它是否覆盖
 $sorted = $entries | Sort-Object Addr
 $addrs  = New-Object 'System.Collections.Generic.List[UInt64]'
@@ -106,6 +120,7 @@ function Find-Symbol([UInt64]$vma) {
         if ($addrs[$mid] -le $vma) { $best = $mid; $lo = $mid + 1 } else { $hi = $mid - 1 }
     }
     if ($best -lt 0) { return $null }
+    # Backwards: Map may have multiple addresses (alias/ header) to cover the smallest
     # 往回退几格：map 里同一地址可能有多条（别名 / 节头），取覆盖且大小最小的
     $cand = $null
     for ($i = $best; $i -ge 0 -and $i -ge $best - 8; $i--) {
@@ -117,6 +132,7 @@ function Find-Symbol([UInt64]$vma) {
     return $cand
 }
 
+# C++filt: MinGW with
 # c++filt：MinGW 自带的那个
 $cxxfilt = Join-Path (Split-Path $PSScriptRoot -Parent) "codeblocks-25.03mingw-nosetup\MinGW\bin\c++filt.exe"
 if (-not (Test-Path -LiteralPath $cxxfilt)) { $cxxfilt = $null }
@@ -148,6 +164,7 @@ foreach ($line in ($reportText -split "`r?`n")) {
     }
 }
 
+# The line on the abnormal address went through once.
 # 异常地址那一行也翻一次（它常常就是崩在的那条指令）
 $em = [regex]::Match($reportText, '异常地址: 0x([0-9A-Fa-f]+) \(webglance\.exe\+0x([0-9A-Fa-f]+)\)')
 if ($em.Success) {

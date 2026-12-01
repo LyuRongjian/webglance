@@ -1,3 +1,6 @@
+# Regular / Selector JIT A/B: same page, same binary.
+# WEBGLANCE_JIT_JS = 0 on both sides, avoiding JS value JIT interference; and WEBGLANCE_JIT = 0 on the off side.
+# Usage: pwsh-file tools\ bench_jit_regex_selector.ps1 - Runs 5
 # 正则 / 选择器 JIT 分别 A/B：同一页面、同一二进制。
 # 两侧都设 WEBGLANCE_JIT_JS=0，避免 JS 数值 JIT 干扰；off 侧再加 WEBGLANCE_JIT=0。
 # 用法：pwsh -File tools\bench_jit_regex_selector.ps1 -Runs 5

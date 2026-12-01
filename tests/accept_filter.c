@@ -1,11 +1,13 @@
-/* 第四十四片：accept -> lpstrFilter 的纯函数验收。不弹对话框。 */
+// Film 44: Accept-> lpstrFilter's Pure Function Acceptance. Do not play the dialogue box.
+// 第四十四片：accept -> lpstrFilter 的纯函数验收。不弹对话框。
 #include "../src/native_win.h"
 #include <stdio.h>
 #include <string.h>
 
 static int pass = 0, fail = 0;
 
-/* native_win.c 里有一个托盘通知转发，单测不链 tray.c，给个空桩。 */
+// Native_win.c There is a tray notification forwarded, unconnected tray.c, for an empty stake.
+// native_win.c 里有一个托盘通知转发，单测不链 tray.c，给个空桩。
 int tray_notify(const char *title, const char *body) { (void) title; (void) body; return 0; }
 
 static void ok(const char *name, int cond, const char *detail)

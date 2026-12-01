@@ -1,11 +1,15 @@
-/* WebSocket 客户端：阶段47 起用 IXWebSocket（BSD-3-Clause）替换 WinHTTP 高层 API。
- *
- * 原因：WinHttpWebSocket* 不透传 RSV1 / Sec-WebSocket-Extensions，服务端回
- * permessage-deflate 时 CompleteUpgrade 直接失败；IXWebSocket 自带 RFC7692
- * 压缩（zlib）与 mbedTLS，Windows/Android 同一套代码。
- *
- * 接收仍在 IXWebSocket 自己的线程里回调，消息进本文件的队列，页面 JS 每 30 ms
- * poll 一次，不阻塞 UI。 */
+// WebSocket Client: Phase 47 starts with IXWebSocket (BSD -3-Clause) to replace WinHTTP upper level API.
+// Reason: WinHttpWebSocket * Not passed RSV1 / Sec- WebSocket -Extensions, service-end Back
+// Direct failure when permessage-deflate CompleteUpgrade; IXWebSocket self-band RFC7692
+// Compression (zlib) is the same code as mbed TLS, Windows/Android.
+// Receiving is still in IXWebSocket on your own thread, message to queue in this document, page JS per 30 ms
+// Poll once, without blocking UI.
+// WebSocket 客户端：阶段47 起用 IXWebSocket（BSD-3-Clause）替换 WinHTTP 高层 API。
+// 原因：WinHttpWebSocket* 不透传 RSV1 / Sec-WebSocket-Extensions，服务端回
+// permessage-deflate 时 CompleteUpgrade 直接失败；IXWebSocket 自带 RFC7692
+// 压缩（zlib）与 mbedTLS，Windows/Android 同一套代码。
+// 接收仍在 IXWebSocket 自己的线程里回调，消息进本文件的队列，页面 JS 每 30 ms
+// poll 一次，不阻塞 UI。
 
 #include "ws_win.h"
 
@@ -27,7 +31,9 @@ namespace
 struct ws_message
 {
     std::string data;
-    int         type = 0; /* 1 文本、2 二进制、3 close */
+    // 1 Text, 2 Binary, 3 close
+    // 1 文本、2 二进制、3 close
+    int         type = 0;
     int         code = 1000;
     std::string reason;
 };
@@ -83,8 +89,10 @@ void *mini_ele_ws_open(const char *url, const char *protocols, const char *origi
     c->socket.setHandshakeTimeout(5);
     c->socket.enablePerMessageDeflate();
 
-    /* Android 没有系统根证书库；宿主可用 WEBGLANCE_TLS_CA_FILE 指向 PEM。
-     * Windows/其它有系统库的平台保持默认 SYSTEM。 */
+    // Android does not have a system root certificate library; the host can use WEBGLANCE_TLS_CA_FILE to point to PEM.
+    // Windows/ other platforms with a system library maintain default SYSTEM.
+    // Android 没有系统根证书库；宿主可用 WEBGLANCE_TLS_CA_FILE 指向 PEM。
+    // Windows/其它有系统库的平台保持默认 SYSTEM。
     if(raw.compare(0, 6, "wss://") == 0)
     {
         ix::SocketTLSOptions tls;
@@ -101,7 +109,8 @@ void *mini_ele_ws_open(const char *url, const char *protocols, const char *origi
         {
             size_t comma = list.find(',', pos);
             std::string item = list.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
-            /* trim ASCII 空格 */
+            // Trim ASCII Space
+            // trim ASCII 空格
             size_t a = 0, b = item.size();
             while(a < b && item[a] == ' ') ++a;
             while(b > a && item[b - 1] == ' ') --b;
@@ -159,13 +168,16 @@ void *mini_ele_ws_open(const char *url, const char *protocols, const char *origi
                 break;
             }
             default:
-                break; /* Ping/Pong/Fragment 由 IXWebSocket 内部处理 */
+                // Ping/Pong/Fragment processed internally by IXWebSocket
+                // Ping/Pong/Fragment 由 IXWebSocket 内部处理
+                break;
         }
     });
 
     c->socket.start();
 
-    /* start() 是异步的；等 Open 或 Error 再返回，保持旧 C API 的同步语义。 */
+    // Start() is stept; wait until Open or Error returns and maintains the old C API sync syntax.
+    // start() 是异步的；等 Open 或 Error 再返回，保持旧 C API 的同步语义。
     std::unique_lock<std::mutex> lock(c->mutex);
     bool ready = c->cv.wait_for(lock, std::chrono::seconds(6), [c] { return c->opened || c->stop; });
     if(!ready || !c->opened)
@@ -205,7 +217,9 @@ int mini_ele_ws_poll(void *handle, int timeout_ms, char **out_data, int *out_len
     ws_conn *c = (ws_conn *) handle;
     if(!c) return -1;
 
-    (void) timeout_ms; /* IXWebSocket 接收线程已经在跑，这里只取队列快照。 */
+    // IXWebSocket Receiving threads are already running, only queued snapshots are taken.
+    // IXWebSocket 接收线程已经在跑，这里只取队列快照。
+    (void) timeout_ms;
     std::unique_lock<std::mutex> lock(c->mutex);
     if(c->queue.empty())
     {
@@ -262,4 +276,6 @@ void mini_ele_ws_close(void *handle, int code, const char *reason)
 
 void mini_ele_ws_free(char *p) { free(p); }
 
-} /* extern "C" */
+// extern "C"
+// 外观 C
+}

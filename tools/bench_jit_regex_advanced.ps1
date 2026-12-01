@@ -1,3 +1,5 @@
+# The A/B benchmark for the regular security subset extension (\d/w/\s, i, prefix prefiltration).
+# Usage: pwsh-file tools\ bench_jit_regex_advanced.ps1 - Runs 5
 # 正则安全子集扩展（\d/\w/\s、i、前缀预过滤）的 A/B 基准。
 # 用法：pwsh -File tools\bench_jit_regex_advanced.ps1 -Runs 5
 param(

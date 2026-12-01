@@ -1,23 +1,33 @@
-/*
- * webgl_host_glanceasy.cpp —— WebGL 1/2 宿主的 Glanceasy 后端。
- *
- * 与 webgl_host.cpp（PortableGL + 软件画家后端）导出同一套 webgl_* API。底层直接调用
- * Glanceasy —— 一个纯 CPU 的 OpenGL ES 3.0 实现
- * （https://github.com/LyuRongjian/glanceasy）。因此：
- *
- *  - 对象句柄仍是 GL 名字，语义与 GLES 一致；shader/program 的源码与 info log
- *    另存一份，服务 getShaderSource / getShaderInfoLog；
- *  - buffer 另存 CPU 影子，只服务 WebGL2 的 getBufferSubData（Glanceasy 没有这个
- *    非 ES 入口）；
- *  - 每个 canvas 一个 GlanceasyContext；切 canvas 用 glanceasyMakeCurrent()，
- *    与软件画家的 zglMakeCurrent 同构；
- *  - 绘制是立即模式（没有帧级命令缓冲），所以 is_immediate_sw 走 "每帧首 draw 标脏" 的
- *    分支，frame_empty 恒为 1。
- *
- * 像素格式：RGBA8、非预乘、行优先、stride=w*4、原点在左上。glanceasyGetPixels()
- * 返回的就是 top row first，不需要再做一次行翻转（软件画家那边要翻，因为它的
- * glReadPixels 是 GL 的 bottom-up 语义）。
- */
+// Webgl_host_glanceasy.cpp — WebGL 1/2 Host's Glanceasy Backend.
+// Export the same set of webgl * API with webgl_host.cpp (PortableGL + software painter backend). Bottom Direct Call
+// Glanceasy - a pure CPU OpenGL ES 3.0
+// （https://github.com/LyuRongjian/glanceasy）。因此：
+// - Object handle remains GL name, semantic consistent with GLES; source code for shadow/program and informationinfo log
+// Save one copy, service get ShaderSource / get ShaderInfoLog;
+// - Buffer Save CPU Shadow, only get WebGL2
+// Not ES entrances;
+// - Each canvas one GlanceasyContext; cut canvas with glanceasyMakeCurrent(),
+// Composed with zgl MakeCurrent of software painters;
+// - Drawing is an immediate mode (no frame command buffer), so is_immediate_sw go"Draw mark per frame"
+// Branch, frame_empty constant to 1.
+// Pixels format: RGBA8, non-pre-plication, line priority, stride=w*4, origin above left. glanceasyGetPixels()
+// It's a top-row first, no need to flip again.
+// Gl ReadPixels is the bottom-up syntax of GL.
+// webgl_host_glanceasy.cpp —— WebGL 1/2 宿主的 Glanceasy 后端。
+// 与 webgl_host.cpp（PortableGL + 软件画家后端）导出同一套 webgl_* API。底层直接调用
+// Glanceasy —— 一个纯 CPU 的 OpenGL ES 3.0 实现
+// （https://github.com/LyuRongjian/glanceasy）。因此：
+// - 对象句柄仍是 GL 名字，语义与 GLES 一致；shader/program 的源码与 info log
+// 另存一份，服务 getShaderSource / getShaderInfoLog；
+// - buffer 另存 CPU 影子，只服务 WebGL2 的 getBufferSubData（Glanceasy 没有这个
+// 非 ES 入口）；
+// - 每个 canvas 一个 GlanceasyContext；切 canvas 用 glanceasyMakeCurrent()，
+// 与软件画家的 zglMakeCurrent 同构；
+// - 绘制是立即模式（没有帧级命令缓冲），所以 is_immediate_sw 走 "每帧首 draw 标脏" 的
+// 分支，frame_empty 恒为 1。
+// 像素格式：RGBA8、非预乘、行优先、stride=w*4、原点在左上。glanceasyGetPixels()
+// 返回的就是 top row first，不需要再做一次行翻转（软件画家那边要翻，因为它的
+// glReadPixels 是 GL 的 bottom-up 语义）。
 #include "webgl_host.h"
 #include "canvas_host.h"
 
@@ -57,8 +67,10 @@ struct program_rec
 
 constexpr int kMaxUnits = 8;
 
-/* 宿主自己记账的绑定状态。Glanceasy 是 ES3，glGetIntegerv 基本都能查，但
- * viewport/scissor/clearColor 这类每帧都读的常量走缓存更省。 */
+// Hosts keep their own accounts tied. Glanceasy is ES3, gl GetIntegerv almost all available, but
+// A constant of this type, which is readable on each frame, is much less.
+// 宿主自己记账的绑定状态。Glanceasy 是 ES3，glGetIntegerv 基本都能查，但
+// viewport/scissor/clearColor 这类每帧都读的常量走缓存更省。
 struct gl_cache
 {
     GLuint current_program = 0;
@@ -91,12 +103,18 @@ struct gl_cache
 
 } /* namespace */
 
-/* 诊断用（WEBGLANCE_FBO_STATS=1）：每个 FBO 的附件尺寸与实际绘制量。
- * 目的是回答“离屏 pass 到底跑在多少分辨率上、占了多少 draw”。 */
+// Diagnosis (WEBGLANCE_FBO_STATS = 1): Annex sizes per FBO and actual drawings.
+// The goal is to answer"how much resolution did you run off the screen pass and how much drew?"
+// 诊断用（WEBGLANCE_FBO_STATS=1）：每个 FBO 的附件尺寸与实际绘制量。
+// 目的是回答“离屏 pass 到底跑在多少分辨率上、占了多少 draw”。
 struct fbo_stat
 {
-    int tw = -1, th = -1;   /* 颜色附件（纹理）实际尺寸 */
-    int rw = -1, rh = -1;   /* 深度/模板附件（renderbuffer）实际尺寸 */
+    // Colour attachment (texture) actual dimensions
+    // 颜色附件（纹理）实际尺寸
+    int tw = -1, th = -1;
+    // Depth/template attachment (renderbuffer)
+    // 深度/模板附件（renderbuffer）实际尺寸
+    int rw = -1, rh = -1;
     unsigned long long draws = 0, verts = 0;
 };
 
@@ -104,9 +122,13 @@ struct webgl_ctx
 {
     canvas_entry *owner = nullptr;
     GlanceasyContext *ctx = nullptr;
-    int w = 0;             /* drawingBuffer（可能是缩过的） */
+    // Drawing Buffer
+    // drawingBuffer（可能是缩过的）
+    int w = 0;
     int h = 0;
-    int canvas_w = 0;      /* 页面看到的逻辑尺寸 */
+    // Logical dimensions seen on page
+    // 页面看到的逻辑尺寸
+    int canvas_w = 0;
     int canvas_h = 0;
     float render_scale = 1.0f;
     int version = 0;
@@ -121,13 +143,18 @@ struct webgl_ctx
     std::unordered_map<GLuint, shader_rec> shaders;
     std::unordered_map<GLuint, program_rec> programs;
     std::unordered_map<GLuint, std::vector<unsigned char>> buffers;
-    /* 跟着 drawingBuffer 一起缩过的纹理/渲染缓冲/FBO，用来决定 viewport 要不要按比例缩。 */
+    // Shrink texture/render buffer/ FBO with drawing Buffer to determine whether the view should be scaled down.
+    // 跟着 drawingBuffer 一起缩过的纹理/渲染缓冲/FBO，用来决定 viewport 要不要按比例缩。
     std::unordered_map<GLuint, char> tex_scaled;
     std::unordered_map<GLuint, char> rb_scaled;
     std::unordered_map<GLuint, char> fbo_scaled;
 
-    std::unordered_map<GLuint, int> tex_w, tex_h;   /* 纹理 level0 实际尺寸 */
-    std::unordered_map<GLuint, int> rb_w, rb_h;     /* renderbuffer 实际尺寸 */
+    // Texture level 0
+    // 纹理 level0 实际尺寸
+    std::unordered_map<GLuint, int> tex_w, tex_h;
+    // Renderbuffer Actual Size
+    // renderbuffer 实际尺寸
+    std::unordered_map<GLuint, int> rb_w, rb_h;
     std::unordered_map<GLuint, fbo_stat> fbo_stats;
 };
 
@@ -140,7 +167,8 @@ static void make_current(webgl_ctx *gl)
     if(glanceasyGetCurrentContext() != gl->ctx) glanceasyMakeCurrent(gl->ctx);
 }
 
-/* 按“当前绑定的 FBO”累计绘制次数与提交的顶点数（诊断用）。 */
+// The number of times cumulatively drawn and the number of points submitted (diagnostic use) by the currently bound FBO.
+// 按“当前绑定的 FBO”累计绘制次数与提交的顶点数（诊断用）。
 static void note_draw(webgl_ctx *gl, unsigned long long verts)
 {
     fbo_stat &f = gl->fbo_stats[gl->c.bound_framebuffer];
@@ -189,8 +217,10 @@ static program_rec *program_at(webgl_ctx *gl, unsigned program)
     return it == gl->programs.end() ? nullptr : &it->second;
 }
 
-/* uniform 调用必须作用在拥有该 location 的 program 上。页面按 WebGL 的顺序
- * 先 useProgram 再传 uniform，所以这里通常不触发切换；真触发了就同步缓存。 */
+// Uniform calls must be made on the program that owns this localization. Order in which page to press WebGL
+// First use programm and then pass uniform, so this usually doesn't trigger the switch; when it does, it syncs the cache.
+// uniform 调用必须作用在拥有该 location 的 program 上。页面按 WebGL 的顺序
+// 先 useProgram 再传 uniform，所以这里通常不触发切换；真触发了就同步缓存。
 static void bind_program(webgl_ctx *gl, unsigned program)
 {
     if(!gl || !program) return;
@@ -210,15 +240,19 @@ static void update_limits(webgl_ctx *gl)
     if(v > 0) gl->max_vertex_attribs = v;
     glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &v);
     if(v > 0) gl->max_texture_units = std::min((int) v, kMaxUnits);
-    /* 把初始化期间可能产生的 error 吃掉，免得页面第一次 getError 就拿到它。 */
+    // Eat what may have happened during initialization before the page gets Error to get it for the first time.
+    // 把初始化期间可能产生的 error 吃掉，免得页面第一次 getError 就拿到它。
     while(glGetError() != GL_NO_ERROR) {}
 }
 
 } /* namespace */
 
-/* GLANCEASY_PIXEL_BUDGET：把 drawingBuffer 压到像素预算内（等比，长宽比不变）。
- * 0 表示不限制（桌面默认全分辨率）。画布贴图时上层会把这块小图放大回 CSS 尺寸，
- * 因此这档就是“能近似就近似”的第一个旋钮。 */
+// GLANCEASY_PIXEL_BUDGET : Drawing Buffer into the pixel budget (equilibria, no change in width).
+// 0 means unlimited (the desktop default full resolution). The upper part of the canvas will zoom back into the CSS dimensions.
+// So this is the first knob to be close to it.
+// GLANCEASY_PIXEL_BUDGET：把 drawingBuffer 压到像素预算内（等比，长宽比不变）。
+// 0 表示不限制（桌面默认全分辨率）。画布贴图时上层会把这块小图放大回 CSS 尺寸，
+// 因此这档就是“能近似就近似”的第一个旋钮。
 static void apply_pixel_budget(int &width, int &height)
 {
     static const long long s_budget = [](void) -> long long {
@@ -299,8 +333,10 @@ void webgl_set_immediate_sw(webgl_ctx *gl, int) { (void) gl; }
 int webgl_is_immediate_sw(const webgl_ctx *) { return 1; }
 int webgl_frame_empty(const webgl_ctx *) { return 1; }
 
-/* GLANCEASY_PROF=1：按调用类别累计耗时，用来定位一帧里到底花在 draw、clear、
- * 纹理上传还是 readPixels 上。 */
+// GLANCEASY_PROF = 1: Accumulated time-consuming by type of call, used to locate the exact amount spent in a frame in drawing, clear,
+// Texture Uploading or ReadPixels.
+// GLANCEASY_PROF=1：按调用类别累计耗时，用来定位一帧里到底花在 draw、clear、
+// 纹理上传还是 readPixels 上。
 namespace
 {
 struct prof_slot
@@ -341,7 +377,8 @@ static bool fbo_stats_on()
     return s_on;
 }
 
-/* 每 10 帧打一次快照并清零计数，读到的 draws/verts 就是“这 10 帧合计”。 */
+// For every 10 frames, a snapshot and a zero count, the read drews/verts are"this 10 frames total".
+// 每 10 帧打一次快照并清零计数，读到的 draws/verts 就是“这 10 帧合计”。
 static void fbo_stats_dump(webgl_ctx *gl)
 {
     if(!gl) return;
@@ -949,10 +986,14 @@ void webgl_uniform_matrix4(webgl_ctx *gl, unsigned program, int location, int tr
     glUniformMatrix4fv(location, 1, transpose ? GL_TRUE : GL_FALSE, v);
 }
 
-/* mat2/mat3 必须用对应的 glUniformMatrix2fv/3fv。把它们扩成 4×4 再调
- * glUniformMatrix4fv 会作用在 mat2/mat3 的 location 上，GL 直接给
- * INVALID_OPERATION，uniform 保持全零（halo 的 view_transform 就是这样
- * 把顶点全压到原点，整页只剩黑屏）。 */
+// Matt2/mat3 must use the corresponding gl UniformMatrix2fv /3fv. I'll expand them to 4x4 and then adjust them.
+// Gl UniformMatrix4fv acts directly on the status of mat2/mat3, GL Here.
+// INVALID_OPERATION, uniform maintains zero.
+// Presses the vertex to its original point, leaving the entire page with a black screen.
+// mat2/mat3 必须用对应的 glUniformMatrix2fv/3fv。把它们扩成 4×4 再调
+// glUniformMatrix4fv 会作用在 mat2/mat3 的 location 上，GL 直接给
+// INVALID_OPERATION，uniform 保持全零（halo 的 view_transform 就是这样
+// 把顶点全压到原点，整页只剩黑屏）。
 void webgl_uniform_matrix3(webgl_ctx *gl, unsigned program, int location, int transpose, const float *v)
 {
     if(!gl || location < 0 || !v) return;
@@ -1367,7 +1408,9 @@ int webgl_get_parameter_int(webgl_ctx *gl, unsigned pname, int fallback)
         case 0x8872: return gl->max_texture_units;     /* MAX_TEXTURE_IMAGE_UNITS */
         case 0x8B4C: return 4;                         /* MAX_VERTEX_TEXTURE_IMAGE_UNITS */
         case 0x8B4D: return gl->max_texture_units;     /* MAX_COMBINED_TEXTURE_IMAGE_UNITS */
-        case 0x8DFC: return 8;                         /* MAX_DRAW_BUFFERS（Glanceasy 上限 4，这里保守按 8 暴露） */
+        // MAX_DRAW_BUFFERS
+        // MAX_DRAW_BUFFERS（Glanceasy 上限 4，这里保守按 8 暴露）
+        case 0x8DFC: return 8;
         case 0x8DFB: return 64;
         case 0x8DFD: return 64;
         case 0x851C: return gl->max_texture_size;      /* MAX_CUBE_MAP_TEXTURE_SIZE */
@@ -1399,7 +1442,9 @@ int webgl_get_parameter_int(webgl_ctx *gl, unsigned pname, int fallback)
         case 0x0B44: return gl->c.cull_face ? 1 : 0;
         case 0x0C11: return gl->c.scissor_test ? 1 : 0;
         case 0x0B72: return gl->c.depth_mask ? 1 : 0;
-        case 0x0B70: return 2;                         /* DEPTH_RANGE 的长度，页面一般不用 */
+        // DEPTH_RANGE Length, page is usually not used
+        // DEPTH_RANGE 的长度，页面一般不用
+        case 0x0B70: return 2;
         default: return fallback;
     }
 }
@@ -1467,9 +1512,12 @@ const char *webgl_get_string(webgl_ctx *gl, unsigned pname)
 
 /* ---------------------------------------------------------------- pixels/textures */
 
-/* WebGL1 的 WEBGL_depth_texture 用不带宽度的 GL_DEPTH_COMPONENT(0x1902) 做
- * internalformat，ES3 只认带位宽的 DEPTH_COMPONENT16/24/32F。这里按 type 补位宽，
- * 免得 tdj/tdl 这类库的 FBO 直接判 INCOMPLETE_ATTACHMENT 把整页 JS 打断。 */
+// WebGL1 of WEBGL_depth_texture done without width GL_DEPTH_COMPONENT (0x1902)
+// Internalformat, ES3 only for bandwidth DEPTH_COMPONENT16 /24/32F. Here you press type to fill the width,
+// Tdj/tdl such library FBO direct sentence INCOMPLETE_ATTACHMENT interrupts the entire page JS.
+// WebGL1 的 WEBGL_depth_texture 用不带宽度的 GL_DEPTH_COMPONENT(0x1902) 做
+// internalformat，ES3 只认带位宽的 DEPTH_COMPONENT16/24/32F。这里按 type 补位宽，
+// 免得 tdj/tdl 这类库的 FBO 直接判 INCOMPLETE_ATTACHMENT 把整页 JS 打断。
 static int map_internal_format(int internal_format, unsigned type)
 {
     if(internal_format == 0x1902) /* GL_DEPTH_COMPONENT */
@@ -1504,8 +1552,10 @@ void webgl_tex_image2d(webgl_ctx *gl, unsigned target, int level, int internal_f
     prof_scope prof(g_prof_tex);
     int tw = w, th = h;
     bool cube_face = (target >= 0x8515 && target <= 0x851A);
-    /* 允许损失精度：把所有空数据（即渲染目标）纹理一并按 render_scale 缩小，
-     * 这样离屏 bloom / 折射 / 阴影等整屏 pass 也跟着降分辨率。 */
+    // Allows loss of precision: to reduce the texture of all empty data (i.e., rendering the target) by render_scale,
+    // This way the whole screen pass like bloom/ reflect/ shadow also follows down resolution.
+    // 允许损失精度：把所有空数据（即渲染目标）纹理一并按 render_scale 缩小，
+    // 这样离屏 bloom / 折射 / 阴影等整屏 pass 也跟着降分辨率。
     static int s_scale_targets = -1;
     if(s_scale_targets < 0)
     {

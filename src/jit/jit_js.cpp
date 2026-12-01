@@ -1,10 +1,16 @@
 // Stage 52: QuickJS baseline JIT on the shared SLJIT backend.
+// 第52阶段:共享SLJIT后端上的快速JS基线JIT.
 //
 // The interpreter still owns the frame.  This layer only compiles functions
 // whose bytecode stays inside a side-effect-free numeric/local subset.  Every
 // compiled function is treated as a guarded baseline template: a helper does
 // one bytecode operation at a time, and any unsupported runtime value bails
 // back to the interpreter after restoring the frame snapshot.
+// 译者仍自有框架. 此图层只汇编函数
+// 其字节代码保留在一个无副作用的数值/局部子集中. 每个
+// 编译的函数作为守护基线模板处理:
+// 一次操作一个字节代码, 以及任何不支持的运行时间值保释
+// 恢复帧快照后返回解释器。
 
 #include "jit_js.h"
 #include "jit_common.h"
@@ -31,6 +37,7 @@ extern "C" {
 #include "sljitLir.h"
 
 // Reuse QuickJS opcode numbering without including its private declarations.
+// 重新使用QuickJS opcode编号而不包含其私人声明.
 enum {
 #define FMT(f)
 #define DEF(id, size, n_pop, n_push, f) OP_ ## id,
@@ -55,7 +62,9 @@ struct JitCtx {
     int cpool_count = 0;
 
     std::vector<JSValue> stack;
-    JSValue *stack_data = nullptr; /* stable after stack construction */
+    // stable after stack construction
+    // 堆栈构造后稳定
+    JSValue *stack_data = nullptr;
     int sp = 0;
     int fuel = 0;
     int bail = 0;
@@ -64,10 +73,14 @@ struct JitCtx {
     std::vector<JSValue> arg_snap;
     std::vector<JSValue> var_snap;
 
-    /* P2/P4: an unboxed numeric frame.  Locals, arguments and the expression
-       stack live as raw doubles; the JSValue frame is only used at entry and
-       at a bail/return boundary.  The vectors are sized once in
-       wg_jsjit_numeric_enter and never reallocated while generated code runs. */
+    // P2/P4: an unboxed numeric frame.  Locals, arguments and the expression
+    // stack live as raw doubles; the JSValue frame is only used at entry and
+    // at a bail/return boundary.  The vectors are sized once in
+    // wg_jsjit_numeric_enter and never reallocated while generated code runs.
+    // P2/P4:一个无框数字框架. 本地、参数和表达式
+    // 堆栈活化为原始双倍; JSValue 框架仅在条目和
+    // 在保释/遣返边界。 矢量大小一次在
+    // wg jsjit numberic enter 在生成代码运行时从未重排 。
     std::vector<double> fstack;
     std::vector<double> fvar;
     std::vector<double> farg;
@@ -75,7 +88,9 @@ struct JitCtx {
     double *fstack_data = nullptr;
     double *fvar_data = nullptr;
     double *farg_data = nullptr;
-    double *fsp = nullptr; /* numeric operand-stack top, kept in sync across helpers */
+    // numeric operand-stack top, kept in sync across helpers
+    // 数字操作- 顶部, 保持各助手同步
+    double *fsp = nullptr;
     uint8_t *fdef_data = nullptr;
 
     JitCtx(const wg_js_jit_frame *f)
@@ -126,6 +141,8 @@ bool value_to_double(JSContext *ctx, JSValue v, double *out)
         return false;
     // The unboxed comparison path uses ordered conditions; a NaN argument
     // must stay in the interpreter to preserve JS comparison semantics.
+    // 无框比较路径使用命令条件; 一个 NaN 参数
+    // 必须留在口译部门,以保留JS比较语义。
     return (*out == *out);
 }
 
@@ -133,6 +150,10 @@ bool value_to_double(JSContext *ctx, JSValue v, double *out)
 // are inspected on the numeric path; after it returns, generated code operates
 // exclusively on doubles.  A non-number argument/local makes the function
 // stay in the interpreter, which keeps the fast path semantically conservative.
+// 准备未装箱的数字框 。 这是JSVALUES唯一的地方
+// 在数字路径上检查;返回后,生成代码运行
+// 双份的 非数字参数/ 本地函数
+// 保持快速路径的保守
 extern "C" int wg_jsjit_numeric_enter(JitCtx *c, int arg_count, int var_count)
 {
     c->fstack.resize(static_cast<size_t>(c->stack_size > 0 ? c->stack_size : 1));
@@ -181,19 +202,24 @@ extern "C" void wg_jsjit_numeric_return_undef(JitCtx *c)
     c->out = JS_UNDEFINED;
 }
 
-/* ECMAScript ToInt32 for an already-unboxed double. */
+// ECMAScript ToInt32 for an already-unboxed double.
+// ECMAScript ToInt32 对于一个已经取消的双人.
 static int32_t js_double_to_int32(double x)
 {
     if(!isfinite(x) || x == 0.0) return 0;
     double t = trunc(x);
-    double m = fmod(t, 4294967296.0); /* 2^32 */
+    // 2^32
+    // 2^32 (韩语).
+    double m = fmod(t, 4294967296.0);
     if(m < 0) m += 4294967296.0;
     uint32_t u = static_cast<uint32_t>(m);
     return static_cast<int32_t>(u);
 }
 
-/* Numeric binary helpers that read/write the unboxed operand stack.
-   Generated code leaves S2 in c->fsp around the call; no JSValue is touched. */
+// Numeric binary helpers that read/write the unboxed operand stack.
+// Generated code leaves S2 in c->fsp around the call; no JSValue is touched.
+// 读/写未框操作堆栈的数字二进制帮助器 。
+// 生成的代码在c->fsp中留下S2围绕呼叫;没有JSValue被触动.
 extern "C" int wg_jsjit_numeric_binary(JitCtx *c, int op)
 {
     double *sp = c->fsp;
@@ -231,7 +257,9 @@ extern "C" int wg_jsjit_numeric_unary(JitCtx *c, int op)
     if(!sp) { c->bail = 1; return 1; }
     double x = sp[-1];
     if(op == OP_lnot)
-        sp[-1] = (x == 0.0) ? 1.0 : 0.0; /* NaN is truthy in JS */
+        // NaN is truthy in JS
+        // NaN在联署材料中是真实的
+        sp[-1] = (x == 0.0) ? 1.0 : 0.0;
     else if(op == OP_not)
         sp[-1] = static_cast<double>(~js_double_to_int32(x));
     else
@@ -303,7 +331,9 @@ struct Instr {
     int off;
     int op;
     int size;
-    int target; // -1 when not a branch
+    // -1 when not a branch
+    // -1 当不是分支时
+    int target;
 };
 
 int read_u8(const uint8_t *p)
@@ -479,7 +509,9 @@ struct JitEntry {
     int calls = 0;
     int bails = 0;
     int numeric_rejects = 0;
-    int bail_reason = 0; // 1 entry guard, 2 fuel, 3 generated bail
+    // 1 entry guard, 2 fuel, 3 generated bail
+    // 1名入境警卫、2名燃料、3名保释金
+    int bail_reason = 0;
     bool failed = false;
     std::vector<uint8_t> bytes;
     int (*code)(JitCtx *) = nullptr;
@@ -494,18 +526,27 @@ struct JitEntry {
 
 std::mutex g_cache_mu;
 std::unordered_map<const uint8_t *, std::shared_ptr<JitEntry>> g_cache;
-/* Compiling only pays off for functions that get called again and again.  The
- * cold-init pages here (columns) call almost every function once or twice, so
- * a low threshold just charges compile time to code that never runs again;
- * measured with WEBGLANCE_JIT_JS=0 on columns: 42.9-44.9s vs 51.7-75.0s. */
+// Compiling only pays off for functions that get called again and again.  The
+// cold-init pages here (columns) call almost every function once or twice, so
+// a low threshold just charges compile time to code that never runs again;
+// measured with WEBGLANCE_JIT_JS=0 on columns: 42.9-44.9s vs 51.7-75.0s.
+// 编译只为反复被调用的职能支付报酬. 那个
+// *这里的冷闪页(列)调用几乎每个函数一两次,所以
+// 低阈值只是电荷 编译时间到代码 不再运行;
+// * 栏内用WEBGLANCE JIT JS=0测量:42.9-44.9s对51.7-75.0s.
 const int kHotCalls = 8;
 const size_t kMaxEntries = 64;
 
-/* The generic entry path takes a global mutex, hashes the bytecode pointer and
- * memcmps the ENTIRE bytecode on every JS call.  A page that re-enters the same
- * function millions of times pays that three times per call even though the
- * entry never changes.  A thread-local last-hit cache skips all of it; the
- * 32-byte prefix compare still guards against a recycled bytecode pointer. */
+// The generic entry path takes a global mutex, hashes the bytecode pointer and
+// memcmps the ENTIRE bytecode on every JS call.  A page that re-enters the same
+// function millions of times pays that three times per call even though the
+// entry never changes.  A thread-local last-hit cache skips all of it; the
+// 32-byte prefix compare still guards against a recycled bytecode pointer.
+// 通用条目路径使用全局的 mutex, 将字节代码指针和
+// * 在联署材料的每通电话中都记着ENTIRE字节码。 重新输入相同的页面
+// * 数以百万计的函数每次支付3次,即使
+// * 条目不变。 线程本地最后撞击缓存跳过全部;
+// * 32字节前缀与回收的字节代码指针相比仍为卫士.
 static thread_local const uint8_t *g_tls_bc = nullptr;
 static thread_local std::shared_ptr<JitEntry> g_tls_entry;
 
@@ -992,6 +1033,11 @@ void emit_call(sljit_compiler *cc, sljit_sw fn, bool with_arg, sljit_sw arg)
 // a machine-code fast path; only the uncommon tag/overflow/capacity case goes
 // through the old helper.  This is deliberately still a guarded baseline, not
 // an optimizing compiler.
+// 每个字节码调用一个C帮助的基线JIT比QuickJS慢
+// 直线翻译。 因此,热数/局部操作得到
+// 机器码快速路径;只有不寻常的标记/流/容量大小写
+// 通过老帮手。 这还是个防守的基线 不是
+// 优化编译器。
 
 static_assert(sizeof(JSValue) == 16, "QuickJS JSValue layout changed");
 static_assert(offsetof(JSValue, tag) == 8, "QuickJS JSValue tag offset changed");
@@ -1031,6 +1077,9 @@ static void store_i32(sljit_compiler *cc, sljit_s32 src, sljit_sw off)
 // dst = &stack[0] + delta slots; SLJIT_S1 is the stack base, S2 the current
 // stack pointer.  Keeping these in callee-saved registers removes the
 // repeated "load sp / shift / load base" sequence from every bytecode.
+// dst = &stack [0] + 三角槽; SLJIT  S1 是堆栈基, S2 是电流
+// 堆栈指针。 保存在被调用保存的登记册中可以删除
+// 从每个字节代码中重复“ load sp / shift / load base” 序列 。
 static void stack_slot(sljit_compiler *cc, sljit_s32 dst, int delta)
 {
     sljit_emit_op1(cc, SLJIT_MOV, dst, 0, SLJIT_S2, 0);
@@ -1104,11 +1153,13 @@ static void emit_get_buf_fast(sljit_compiler *cc, int idx, sljit_sw buf_off, slj
     std::vector<sljit_jump *> slow;
 
     // count <= idx -> slow
+    // QQ idx - > 缓慢
     load_i32(cc, SLJIT_R1, count_off);
     cmp_to(cc, SLJIT_LESS_EQUAL, SLJIT_R1, 0, SLJIT_IMM, idx, slow, failed);
     if(failed) return;
 
     // sp >= stack_size -> slow
+    // sp QQ 堆栈  大小 - > 缓慢
     load_i32(cc, SLJIT_R1, OFF_STACK_SIZE);
     sljit_emit_op2(cc, SLJIT_SHL, SLJIT_R1, 0, SLJIT_R1, 0, SLJIT_IMM, 4);
     sljit_emit_op2(cc, SLJIT_ADD, SLJIT_R2, 0, SLJIT_S1, 0, SLJIT_R1, 0);
@@ -1118,6 +1169,7 @@ static void emit_get_buf_fast(sljit_compiler *cc, int idx, sljit_sw buf_off, slj
     load_ptr(cc, SLJIT_R3, buf_off);
     sljit_emit_op2(cc, SLJIT_ADD, SLJIT_R3, 0, SLJIT_R3, 0, SLJIT_IMM, idx * 16);
     // Ref-counted values need JS_DupValue, so only non-ref tags copy inline.
+    // 复数值需要JS DupValue,所以只有非复数标记复制内线.
     sljit_emit_op1(cc, SLJIT_MOV_S32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R3), 8);
     cmp_to(cc, SLJIT_LESS, SLJIT_R0, 0, SLJIT_IMM, 0, slow, failed);
     if(failed) return;
@@ -1151,6 +1203,8 @@ static void emit_put_buf_fast(sljit_compiler *cc, int idx, sljit_sw buf_off, slj
 
     // Both old destination and source must be non-ref-counted; otherwise the
     // helper has to free/dup correctly.
+    // 旧目的地和来源都必须不重新计算;否则
+    // 帮助者必须正确释放/ dup 。
     sljit_emit_op1(cc, SLJIT_MOV_S32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R3), 8);
     cmp_to(cc, SLJIT_LESS, SLJIT_R0, 0, SLJIT_IMM, 0, slow, failed);
     if(failed) return;
@@ -1307,6 +1361,7 @@ static void emit_compare_int_fast(sljit_compiler *cc, int op,
     else if(op == OP_gte) cond = SLJIT_SIG_GREATER_EQUAL;
 
     // Produce a 0/1 boolean without SLJIT's conditional-select path.
+    // 没有 SLJIT 的有条件选择路径, 生产0/1布尔 。
     sljit_jump *true_j = sljit_emit_cmp(cc, cond, SLJIT_R1, 0, SLJIT_R2, 0);
     if(!true_j) { failed = true; return; }
     sljit_emit_op1(cc, SLJIT_MOV, SLJIT_R0, 0, SLJIT_IMM, 0);
@@ -1337,6 +1392,7 @@ static void emit_if_fast(sljit_compiler *cc, const Instr &ii,
     stack_slot(cc, SLJIT_R3, -1);
     sljit_emit_op1(cc, SLJIT_MOV_S32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R3), 8);
     // JS_TAG_INT (0) or JS_TAG_BOOL (1) are safe inline truthiness inputs.
+    // JS TAG INT(0)或JS TAG BOOL(1)是安全的内在真实性输入.
     cmp_to(cc, SLJIT_GREATER, SLJIT_R0, 0, SLJIT_IMM, 1, slow_jumps, failed);
     if(failed) return;
     cmp_to(cc, SLJIT_LESS, SLJIT_R0, 0, SLJIT_IMM, 0, slow_jumps, failed);
@@ -1380,15 +1436,27 @@ static void emit_if_fast(sljit_compiler *cc, const Instr &ii,
 // the same tag check, so a template cannot win on arithmetic loops.  The
 // second tier below compiles a numeric-only function into raw double
 // operations:
+// 上面的模板仍然支付一个16字节的JSValue,一个标记检查,并且经常是
+// 帮助者调用每个热数字节代码 。 QuickJS 的自译自审
+// 相同的标记检查,因此模板无法在算术循环上获胜。 这个
+// 下面的第二层将一个仅数函数编译成原始的双数
+// 操作 :
 //
-//   * locals/arguments are doubles in a private frame (P2)
-//   * the hottest three locals stay in floating-point registers (P4)
-//   * comparison + if_false/if_true becomes one compare + branch (P3)
-//   * add_loc / inc_loc / dec_loc are direct register arithmetic (P3)
-//   * a loop back-edge decrements a register-held fuel counter, not memory
+// * locals/arguments are doubles in a private frame (P2)
+// * the hottest three locals stay in floating-point registers (P4)
+// * comparison + if_false/if_true becomes one compare + branch (P3)
+// * add_loc / inc_loc / dec_loc are direct register arithmetic (P3)
+// * a loop back-edge decrements a register-held fuel counter, not memory
+// * 本地人/参数在私人框架(P2)中为双倍
+// * 最热的三名当地人留在浮点登记册(P4)
+// * 比较 + 如果  假/ if  true 变成一个比较 + 分支 (P3)
+// * 添加 loc / inc loc / dec loc 是直接注册算术(P3)
+// * 一个循环的后端减速器 一个寄存器持有的燃料计数器,而不是内存
 //
 // A non-number argument/local or an unsupported opcode simply leaves the
 // function in the interpreter; generated code never speculates past a guard.
+// 非数字参数/ 本地或不支持的 opcode 只需离开
+// 函数在解释器中;生成的代码从不猜测过一个守护符。
 
 static sljit_s32 numeric_local_freg(int idx)
 {
@@ -1399,6 +1467,8 @@ static void emit_numeric_tick(sljit_compiler *cc, std::vector<sljit_jump *> &bai
 {
     // Fuel is checked once every 1024 backedges, matching quickjs-jit's
     // LOOP_POLL_INTERVAL.  S4 holds the remaining ticks in this chunk.
+    // 每1024个后缘检查一次燃料 匹配快速JJT
+    // LOOP POLL INTERVAL (英语). S4把剩下的虱子放在这里
     sljit_emit_op2(cc, SLJIT_SUB | SLJIT_SET_Z, SLJIT_S4, 0, SLJIT_S4, 0, SLJIT_IMM, 1);
     sljit_jump *skip = sljit_emit_jump(cc, SLJIT_NOT_ZERO);
     if(!skip)
@@ -1629,6 +1699,10 @@ static void emit_numeric_compare_branch(sljit_compiler *cc, int cmp_op, int bran
     // All four JS comparisons are therefore lowered to "x < y" (optionally
     // with the operands swapped) plus an unconditional jump, so no unsupported
     // odd float condition reaches sljit_emit_jump.
+    // UCOMISD的旗帜布局仅通过无订单安全曝光.
+    // 因此,所有四个联署材料的比较都降为“x < y”(可选)。
+    // 加上无条件跳动,所以没有不支持
+    // 奇数浮点条件达到sljit emit 跳.
     bool want_true = (branch_op == OP_if_true || branch_op == OP_if_true8);
     bool less_branch = (cmp_op == OP_lt && want_true) ||
                        (cmp_op == OP_lte && !want_true) ||
@@ -1828,6 +1902,9 @@ static bool numeric_validate(const wg_js_jit_frame *f, const std::vector<Instr> 
             // Arguments are not written back to the QuickJS frame.  Reject a
             // function that mutates them so a later bail can never lose a
             // mutation when the interpreter restarts from the function entry.
+            // 参数不写回QuickJS框架. 拒绝 a
+            // 功能使其变异 这样以后的保释 永远不会失去一个
+            // 当解释器从函数条目中重新启动时变换。
             if(ii.op != OP_get_arg)
                 return false;
             break;
@@ -1946,6 +2023,9 @@ static bool build_numeric_code(const wg_js_jit_frame *f, JitEntry *entry)
     // Entry guard: all arguments and already-initialized locals must be
     // numbers.  This is the P1 type-feedback gate: a function with strings or
     // objects stays in the interpreter instead of being blindly compiled.
+    // 条目守护:所有参数和已初始化的本地人必须
+    // 数字。 这是 P1 类型反馈门: 有字符串或
+    // 对象留在解释器中,而不是盲目编译。
     sljit_emit_op1(cc, SLJIT_MOV, SLJIT_R0, 0, SLJIT_S0, 0);
     sljit_emit_op1(cc, SLJIT_MOV, SLJIT_R1, 0, SLJIT_IMM, f->arg_count);
     sljit_emit_op1(cc, SLJIT_MOV, SLJIT_R2, 0, SLJIT_IMM, f->var_count);
@@ -1996,6 +2076,10 @@ static bool build_numeric_code(const wg_js_jit_frame *f, JitEntry *entry)
         // add/sub/mul into a single push.  This also hoists constant-only
         // expressions out of loops, because they become a literal at compile
         // time.  Skipped instructions must not be branch targets.
+        // P4 Tier2 升: 折叠两个相邻的数值常数供养一个
+        // 将/sub/mul添加到一个单推。 也只能举起手来
+        // 循环的表达式,因为它们在编译时成为文字
+        // 时间 跳过的指示不能成为分支目标 。
         if(n + 2 < ins.size() &&
            targets.find(ins[n + 1].off) == targets.end() &&
            targets.find(ins[n + 2].off) == targets.end())
@@ -2202,6 +2286,7 @@ static bool build_numeric_code(const wg_js_jit_frame *f, JitEntry *entry)
         case OP_gte:
         {
             // Superinstruction: compare + conditional branch in one operation.
+            // 超级指令:在一个操作中比较+条件分支.
             if(n + 1 < ins.size())
             {
                 const Instr &next = ins[n + 1];
@@ -2285,6 +2370,7 @@ static bool build_numeric_code(const wg_js_jit_frame *f, JitEntry *entry)
     for(auto &it : forward_jumps)
     {
         // Any target that never appeared is a malformed function.
+        // 任何从未出现的目标都是一种畸形函数.
         if(labels.find(it.first) == labels.end())
         {
             sljit_free_compiler(cc);
@@ -2331,6 +2417,12 @@ bool build_code(const wg_js_jit_frame *f, JitEntry *entry)
     // tag-checking template is kept behind an opt-in switch for diagnostics;
     // enabling it by default made string/object functions slower than the
     // interpreter.
+    // P1:只编译数值稳定的函数. 翻译运行
+    // ,然后无框级的进入守卫 双检查所有
+    // 在任何机器代码运行之前,参数和初始化本地化。 旧的
+    // 标记检查模板保存在诊断的选入开关之后;
+    // 允许它默认使字符串/对象函数比
+    // 翻译。
     if(build_numeric_code(f, entry))
         return true;
     entry->numeric_rejects++;
@@ -2671,6 +2763,8 @@ bool build_code(const wg_js_jit_frame *f, JitEntry *entry)
     {
         // Falling off the end of valid bytecode is invalid; send it to the
         // bail block instead of inventing a return value.
+        // 关闭有效字节代码的结尾无效; 发送到
+        // 而不是创造回报值
         sljit_jump *j = sljit_emit_jump(cc, SLJIT_JUMP);
         if(!j) failed = true;
         else bail_jumps.push_back(j);
@@ -2692,6 +2786,8 @@ bool build_code(const wg_js_jit_frame *f, JitEntry *entry)
         sljit_set_label(j, bail_label);
     // A jump to bytecode_len must land at the end label; if that label does
     // not exist, send it to the bail block instead.
+    // 跳转到字节码 len 必须在结尾标签上降落;如果标签是
+    // 不存在,把它送到保释区
     for(auto &bj : branch_jumps)
     {
         auto it = labels.find(bj.second);
@@ -2728,8 +2824,10 @@ extern "C" int wg_js_jit_try_run(const wg_js_jit_frame *f, void *out_value)
     static int enabled = -1;
     if(enabled < 0)
     {
-        /* 阶段53 起数值 tier 默认开启；旧的 tag-checking 模板仍默认关闭。
-           WEBGLANCE_JIT_JS=0 可单独关掉 JS JIT，WEBGLANCE_JIT=0 关掉全部 JIT。 */
+        // Starting from phase 53, the tier value is enabled by default; the old tag-checking template is still disabled by default.
+        // WEBGLANCE_JIT_JS =0 to turn off JS JIT separately, WEBGLANCE_JIT =0 to turn off all JIT.
+        // 阶段53 起数值 tier 默认开启；旧的 tag-checking 模板仍默认关闭。
+        // WEBGLANCE_JIT_JS=0 可单独关掉 JS JIT，WEBGLANCE_JIT=0 关掉全部 JIT。
         const char *s = getenv("WEBGLANCE_JIT_JS");
         enabled = (!s || s[0] != '0') ? 1 : 0;
     }
@@ -2754,6 +2852,8 @@ extern "C" int wg_js_jit_try_run(const wg_js_jit_frame *f, void *out_value)
             e = it->second;
             // A stale byte_code_buf allocation may be reused for a different
             // function with the same length.  Never trust the pointer alone.
+            // 一个 stale 字节  code  buf 分配可以重复用于不同的
+            // 函数的长度相同。 永远不要独自相信指针。
             if(e->len != f->bytecode_len ||
                e->bytes.size() != static_cast<size_t>(f->bytecode_len) ||
                memcmp(e->bytes.data(), f->bytecode, static_cast<size_t>(f->bytecode_len)) != 0)
@@ -2805,6 +2905,8 @@ extern "C" int wg_js_jit_try_run(const wg_js_jit_frame *f, void *out_value)
 
     // The generated code calls wg_jsjit_bail before returning 0, which
     // restores the snapshot and frees temporaries.
+    // 生成的代码在返回 0 之前调用 wg jsjit bail, 而 0
+    // 恢复快照并释放临时者。
     e->bails++;
     e->bail_reason = c.bail ? 1 : 3;
     if(getenv("WEBGLANCE_JIT_JS_DEBUG"))

@@ -51,7 +51,9 @@ struct shader_obj
 struct buffer_obj
 {
     unsigned gl_id = 0;
-    std::vector<unsigned char> data; /* WebGL2 getBufferSubData 的 CPU 副本 */
+    // WebGL2 get BufferSubData copy CPU
+    // WebGL2 getBufferSubData 的 CPU 副本
+    std::vector<unsigned char> data;
 };
 
 struct texture_level
@@ -70,7 +72,8 @@ struct texture_obj
     int      height   = 0;
     unsigned format   = 0x1908u;
     unsigned type     = 0x1401u;
-    /* 软件画家 自有纹理内容；非 软件画家 仍由 PortableGL 持有。 */
+    // Software painters own texture content; non-software painters are still held by PortableGL.
+    // 软件画家 自有纹理内容；非 软件画家 仍由 PortableGL 持有。
     std::map<int, texture_level> levels;
     int      min_filter = 0x2601; /* GL_LINEAR */
     int      mag_filter = 0x2601;
@@ -85,8 +88,10 @@ struct renderbuffer_obj
     int      width  = 0;
     int      height = 0;
     unsigned format = 0;
-    /* 软件画家 CPU renderbuffer。当前近似实现只保留一份 RGBA8 大小的占位存储，
-     * 深度/模板附件不参与像素运算。 */
+    // Software painter CPU renderbuffer. The current approximation achieves the retention of only one RGBA8 -sized placeholder storage,
+    // Depth/template attachments are not involved in pixel operations.
+    // 软件画家 CPU renderbuffer。当前近似实现只保留一份 RGBA8 大小的占位存储，
+    // 深度/模板附件不参与像素运算。
     std::vector<unsigned char> data;
 };
 
@@ -99,7 +104,8 @@ struct framebuffer_obj
     unsigned depth_renderbuffer_key = 0;
     int      width       = 0;
     int      height      = 0;
-    /* 软件画家 直接把绘制结果落在自己的 FBO 像素上，避免再向 PortableGL 借 backbuf。 */
+    // Software painters directly lower the drawing results on their FBO pixels and avoid borrowing backbuf again.
+    // 软件画家 直接把绘制结果落在自己的 FBO 像素上，避免再向 PortableGL 借 backbuf。
     swpaint::Framebuffer zfb;
 };
 
@@ -114,12 +120,19 @@ struct uniform_info
 {
     std::string name;
     std::string type;
-    int         offset = -1; /* 在 uniform_data[] 里的 float 下标 */
-    int         size   = 0;  /* float 个数 */
-    int         sampler_slot = -1; /* sampler2D 的槽位，0..3；-1 表示非采样器 */
+    // Subscript for float in uniform_data
+    // 在 uniform_data[] 里的 float 下标
+    int         offset = -1;
+    // Float Number
+    // float 个数
+    int         size   = 0;
+    // Sampler2D slot, 0.3;-1 for non-sampler
+    // sampler2D 的槽位，0..3；-1 表示非采样器
+    int         sampler_slot = -1;
 };
 
-/* C 侧 shader 函数拿到的 uniform 块。布局必须稳定，别塞 std::string。 */
+// C side shadow gets uniform blocks. The layout has to be stable.
+// C 侧 shader 函数拿到的 uniform 块。布局必须稳定，别塞 std::string。
 struct webgl_uniforms
 {
     pgl_mat4 mat0;
@@ -127,20 +140,29 @@ struct webgl_uniforms
     pgl_vec4 color;
     int      pos_loc   = 0;
     int      pos_size  = 3;
-    int      mat_mode  = 0; /* 0=不乘矩阵，1=一个 MVP，2=projection * modelview */
+    // 0 = non-multiple matrix, 1 = one MVP, 2 = prevention * modelview
+    // 0=不乘矩阵，1=一个 MVP，2=projection * modelview
+    int      mat_mode  = 0;
     int      color_loc = -1;
     int      tex_loc   = -1;
     int      out_color = 0;
     int      out_tex   = 0;
-    int      frag_mode = 0; /* 0=常量色，1=varying 色，2=纯纹理，3=色 * 纹理 */
+    // 0 = constant colour, 1 = varying colour, 2 = pure texture, 3 = colour* texture
+    // 0=常量色，1=varying 色，2=纯纹理，3=色 * 纹理
+    int      frag_mode = 0;
     int      tex_unit  = 0;
     unsigned tex_name  = 0;
-    /* 有限多纹理：最多 4 个 sampler2D，共用同一组 texcoord varying。 */
+    // Limited Multiple Textures: Up to 4 sampler2D, shared with textor varying.
+    // 有限多纹理：最多 4 个 sampler2D，共用同一组 texcoord varying。
     int      sampler_count = 0;
     int      sampler_units[4] = {0, 0, 0, 0};
     unsigned sampler_tex[4]   = {0, 0, 0, 0};
-    void    *glsl        = nullptr; /* mini_ele::GlslProgram*，解释器路径 */
-    void    *glsl_ctx    = nullptr; /* webgl_ctx*，纹理采样用 */
+    // Mini_ele *, interpreter path
+    // mini_ele::GlslProgram*，解释器路径
+    void    *glsl        = nullptr;
+    // Webgl_ctx *, texture sampling
+    // webgl_ctx*，纹理采样用
+    void    *glsl_ctx    = nullptr;
     float    data[128];
 };
 
@@ -325,7 +347,8 @@ static std::string strip_preprocessor(const std::string &src)
         while(first < line.size() && std::isspace((unsigned char) line[first])) ++first;
         if(first < line.size() && line[first] == '#')
         {
-            /* 预处理器行整行丢掉；#version / #ifdef GL_ES 对 shim 没意义 */
+            // Preprocessor line whole line lost;#version / #ifdef GL_ES
+            // 预处理器行整行丢掉；#version / #ifdef GL_ES 对 shim 没意义
         }
         else
             out.append(line).push_back('\n');
@@ -500,13 +523,16 @@ struct sw_attrib_binding
     size_t   offset = 0;
     bool     normalized = false;
     unsigned divisor = 0;
-    /* 未被 vertexAttribPointer 覆盖时，WebGL 使用常量顶点属性。 */
+    // When not covered by vertex AttribPointer, WebGL uses constant vertex properties.
+    // 未被 vertexAttribPointer 覆盖时，WebGL 使用常量顶点属性。
     float    constant[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     bool     has_pointer = false;
 };
 
-/* WebGL2 VAO 的最小 CPU 状态：attribute 指针、enable 位、实例 divisor 和
- * ELEMENT_ARRAY_BUFFER 绑定都随 VAO 切换。0 号 VAO 是默认状态。 */
+// WebGL2 VAO Minimum CPU status: attribute pointer, enable position, instance and
+// ELEMENT_ARRAY_BUFFER Tie with VAO switch. 0 VAO is the default status.
+// WebGL2 VAO 的最小 CPU 状态：attribute 指针、enable 位、实例 divisor 和
+// ELEMENT_ARRAY_BUFFER 绑定都随 VAO 切换。0 号 VAO 是默认状态。
 struct sw_vao_state
 {
     std::unordered_map<unsigned, sw_attrib_binding> attribs;
@@ -525,14 +551,18 @@ struct webgl_ctx
     int           version = 0;
     std::vector<unsigned char> rgba;
     std::vector<unsigned char> flip;
-    bool          sw_paint = false; /* 阶段68：C 侧 软件画家 画家后端，近似接管 WebGL */
+    // Stage 68:C side, software painter, painter back end, close to taking over WebGL
+    // 阶段68：C 侧 软件画家 画家后端，近似接管 WebGL
+    bool          sw_paint = false;
     swpaint::Painter sw_painter;
     sw_vao_state sw_default_vao;
     std::unordered_map<unsigned, sw_vao_state> sw_vaos;
 
     unsigned next_id = 1;
     std::unordered_map<unsigned, shader_obj>  shaders;
-    std::map<unsigned, program_obj> programs; /* std::map：program_obj 地址必须稳定（uniform 指针挂在这里） */
+    // Std::map: program_obj Address must be stable (uniform pointer hanging here)
+    // std::map：program_obj 地址必须稳定（uniform 指针挂在这里）
+    std::map<unsigned, program_obj> programs;
     std::unordered_map<unsigned, buffer_obj>  buffers;
     std::unordered_map<unsigned, texture_obj> textures;
     std::map<unsigned, framebuffer_obj> framebuffers;
@@ -559,7 +589,8 @@ struct webgl_ctx
     GLint    max_vertex_attribs = 8;
     GLint    max_texture_units = 8;
 
-    /* 阶段63：状态查询与像素打包状态 */
+    // Stage 63: Status query and pixel package status
+    // 阶段63：状态查询与像素打包状态
     int      viewport[4] = {0, 0, 0, 0};
     int      scissor[4] = {0, 0, 0, 0};
     float    clear_color[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -598,14 +629,16 @@ static framebuffer_obj *sw_bound_framebuffer(webgl_ctx *gl)
 
 static webgl_ctx *g_current = nullptr;
 
-/* 软件画家 只认自己的 32 位打包像素：0xAARRGGBB，和 PortableGL 的默认格式解耦。 */
+// Software painters recognize their 32-bit packaged pixels: 0x AARRGGBB, and PortableGL default formatting decoupling.
+// 软件画家 只认自己的 32 位打包像素：0xAARRGGBB，和 PortableGL 的默认格式解耦。
 static swpaint::Target sw_target(webgl_ctx *gl)
 {
     swpaint::Target t;
     if(!gl) return t;
     t.width = gl->w;
     t.height = gl->h;
-    /* 软件画家 走自己的 32 位帧缓冲；backbuf 只服务 legacy PortableGL 路径。 */
+    // Software painters take their 32-bit frame buffer; Backbuf only serves legacy PortableGL paths.
+    // 软件画家 走自己的 32 位帧缓冲；backbuf 只服务 legacy PortableGL 路径。
     t.pixels = gl->sw_paint ? gl->sw_fb.pixels.data() : nullptr;
     if(gl->sw_paint && gl->bound_framebuffer)
     {
@@ -619,7 +652,8 @@ static swpaint::Target sw_target(webgl_ctx *gl)
         }
         else
         {
-            /* 不完整 FBO 不能回落到默认帧缓冲，否则 clear/draw 会污染画布。 */
+            // Incomplete FBO cannot fall back to the default frame buffer, otherwise clear/draw will contaminate the canvas.
+            // 不完整 FBO 不能回落到默认帧缓冲，否则 clear/draw 会污染画布。
             t.width = 0;
             t.height = 0;
             t.pixels = nullptr;
@@ -634,7 +668,8 @@ static swpaint::Target sw_target(webgl_ctx *gl)
     return t;
 }
 
-/* 画布贴图永远读默认帧缓冲，不能因为当前绑定了 FBO 就把 FBO 内容当成画布。 */
+// The canvas can always read the default frame buffer and cannot be used as a canvas for the current binding of FBO.
+// 画布贴图永远读默认帧缓冲，不能因为当前绑定了 FBO 就把 FBO 内容当成画布。
 static swpaint::Target sw_default_target(webgl_ctx *gl)
 {
     swpaint::Target t;
@@ -666,9 +701,12 @@ static void sw_alloc_backbuf(webgl_ctx *gl, int width, int height)
     gl->sw_painter.release_depth();
 }
 
-/* WebGL 的常量是 Khronos 标准值；PortableGL 的 GLenum 是它自己的枚举序号，
- * 两者大量不相等（例如 GL_ARRAY_BUFFER 在 PortableGL 里不是 0x8892）。
- * 所有从 JS 进来的常量都必须在这里翻译一次。 */
+// WebGL The constant is the Khronos standard value; PortableGL the GLenum is its own serial number of the count,
+// A large number of these are not identical (e.g. GL_ARRAY_BUFFER is not 0x8892 in PortableGL).
+// All constants coming in from JS must be translated here once.
+// WebGL 的常量是 Khronos 标准值；PortableGL 的 GLenum 是它自己的枚举序号，
+// 两者大量不相等（例如 GL_ARRAY_BUFFER 在 PortableGL 里不是 0x8892）。
+// 所有从 JS 进来的常量都必须在这里翻译一次。
 static GLenum pgl_target(unsigned v)
 {
     switch(v)
@@ -743,8 +781,10 @@ static GLenum pgl_format(unsigned v)
     }
 }
 
-/* WebGL2 的 sized internalformat -> PortableGL 的内部格式。
- * 只映射 PGL 真正有存储路径的几种；其余原样交给 PGL，让它在 getError 里报出来。 */
+// WebGL2 Sized internalformat-> PortableGL.
+// Only the PGL maps are really several of the storage paths; the rest is handed over to PGL so that it can be reported in getError.
+// WebGL2 的 sized internalformat -> PortableGL 的内部格式。
+// 只映射 PGL 真正有存储路径的几种；其余原样交给 PGL，让它在 getError 里报出来。
 static GLenum pgl_internal_format(unsigned v)
 {
     switch(v)
@@ -837,7 +877,8 @@ static GLenum pgl_cap(unsigned v)
         case 0x0B90: return GL_STENCIL_TEST;
         case 0x0C11: return GL_SCISSOR_TEST;
         case 0x8037: return GL_POLYGON_OFFSET_FILL;
-        /* PortableGL 没有采样覆盖率/光栅丢弃状态；不要把它当未知枚举丢给 PGL。 */
+        // PortableGL No sample coverage/ raster disposal status; do not drop it as unknown to PGL.
+        // PortableGL 没有采样覆盖率/光栅丢弃状态；不要把它当未知枚举丢给 PGL。
         case 0x809E: /* SAMPLE_ALPHA_TO_COVERAGE */
         case 0x80A0: /* SAMPLE_COVERAGE */
         case 0x8C89: /* RASTERIZER_DISCARD */
@@ -1002,7 +1043,8 @@ static program_obj *find_program(webgl_ctx *gl, unsigned id)
     return it == gl->programs.end() ? nullptr : &it->second;
 }
 
-/* JS 的 uniform* 调用不带 program（当前 program 就是目标），所以 program=0 时落到 current。 */
+// JS Uiform* calls without program (currently program is the target), so program = 0 falls to curent.
+// JS 的 uniform* 调用不带 program（当前 program 就是目标），所以 program=0 时落到 current。
 static program_obj *uniform_program(webgl_ctx *gl, unsigned program)
 {
     return find_program(gl, program ? program : gl->current_program);
@@ -1060,7 +1102,8 @@ webgl_ctx *webgl_create(canvas_entry *owner, int width, int height)
     const char *sw_env = std::getenv("WEBGLANCE_PAINTER");
     gl->sw_paint = sw_env && sw_env[0] && std::strcmp(sw_env, "0") != 0;
     const char *sw_edge = std::getenv("WEBGLANCE_EDGE");
-    /* 默认不描边，视觉上更接近浏览器原生 WebGL；需要 Zdog 风格时显式设 1。 */
+    // By default, close to browser original WebGL; visible set 1 when Zdog style is required.
+    // 默认不描边，视觉上更接近浏览器原生 WebGL；需要 Zdog 风格时显式设 1。
     bool sw_outline = sw_edge && sw_edge[0] && std::strcmp(sw_edge, "0") != 0;
     const char *sw_trace = std::getenv("WEBGLANCE_TRACE");
     bool sw_trace_on = sw_trace && sw_trace[0] && std::strcmp(sw_trace, "0") != 0;
@@ -1119,7 +1162,8 @@ int webgl_resize(webgl_ctx *gl, int width, int height)
 
     if(gl->sw_paint)
     {
-        /* 软件画家 的 framebuffer 完全归自己所有：resize 不碰 PortableGL 的 backbuf。 */
+        // The software painter's famebuffer belongs entirely to himself: reese without touching PortableGL backbuf.
+        // 软件画家 的 framebuffer 完全归自己所有：resize 不碰 PortableGL 的 backbuf。
         sw_flush(gl);
         gl->w = width;
         gl->h = height;
@@ -1207,7 +1251,8 @@ const unsigned char *webgl_pixels(webgl_ctx *gl, int *width, int *height)
     if(gl->rgba.size() != need) gl->rgba.resize(need);
     if(gl->flip.size() != need) gl->flip.resize(need);
 
-    /* 画面永远来自默认 framebuffer；JS 可能正绑着 FBO，读回后要恢复绑定。 */
+    // The image always comes from the default famebuffer; JS may be tied to FBO and read back to restore binding.
+    // 画面永远来自默认 framebuffer；JS 可能正绑着 FBO，读回后要恢复绑定。
     GLuint bound = gl->bound_framebuffer_id;
     if(bound) glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glReadPixels(0, 0, gl->w, gl->h, GL_RGBA, GL_UNSIGNED_BYTE, gl->flip.data());
@@ -1321,8 +1366,10 @@ int webgl_attach_shader(webgl_ctx *gl, unsigned program, unsigned shader)
     if(!p) return 0;
     auto s = gl->shaders.find(shader);
     if(s == gl->shaders.end()) return 0;
-    /* PortableGL 的 GL_VERTEX_SHADER 枚举值是私有序号，不是 WebGL 的 0x8B31。
-     * shader type 从 JS 进来，按 WebGL 的数值比较。 */
+    // The PortableGL GL_VERTEX_SHADER count value is a private order number, not 0x8B31 of WebGL.
+    // Shadow type enters from JS and press the value WebGL.
+    // PortableGL 的 GL_VERTEX_SHADER 枚举值是私有序号，不是 WebGL 的 0x8B31。
+    // shader type 从 JS 进来，按 WebGL 的数值比较。
     if(s->second.type == 0x8B31u) p->vs = shader;
     else if(s->second.type == 0x8B30u) p->fs = shader;
     else return 0;
@@ -1359,7 +1406,8 @@ static int compile_link_shim(webgl_ctx *gl, program_obj *p)
     p->attribs = attrs;
     p->uniforms = unis;
 
-    /* uniform 偏移分配：矩阵 16，vec4 4，其它按声明大小 */
+    // Uniform offset distribution: matrix 16,vec4 4, other by declared size
+    // uniform 偏移分配：矩阵 16，vec4 4，其它按声明大小
     int off = 0;
     for(uniform_info &u : p->uniforms)
     {
@@ -1372,7 +1420,8 @@ static int compile_link_shim(webgl_ctx *gl, program_obj *p)
         return 0;
     }
 
-    /* 位置属性：名字优先，类型 vec3/vec4 */
+    // Location Properties: Name Priority, Type vec3/vec4
+    // 位置属性：名字优先，类型 vec3/vec4
     int pos = find_attr(attrs, {"position", "vertexposition", "pos"}, "vec4", -1);
     if(pos < 0) pos = find_attr(attrs, {"position", "vertexposition", "pos"}, "vec3", -1);
     if(pos < 0) pos = find_attr(attrs, {"position", "vertexposition", "pos"}, "");
@@ -1389,7 +1438,8 @@ static int compile_link_shim(webgl_ctx *gl, program_obj *p)
     p->uni.color_loc = color >= 0 ? attrs[color].location : -1;
     p->uni.tex_loc   = tex >= 0 ? attrs[tex].location : -1;
 
-    /* gl_Position 表达式 */
+    // Gl_Position Expression
+    // gl_Position 表达式
     std::string vexpr;
     size_t gp = vsrc.find("gl_Position");
     if(gp != std::string::npos)
@@ -1414,7 +1464,8 @@ static int compile_link_shim(webgl_ctx *gl, program_obj *p)
     else
         p->uni.mat_mode = 0;
 
-    /* varying 布局：颜色在前、纹理坐标在后（PortableGL 的 mip 扫描看前两个 float） */
+    // Varying layout: colour in front, texture in back (mip scan for first two floats)
+    // varying 布局：颜色在前、纹理坐标在后（PortableGL 的 mip 扫描看前两个 float）
     std::string fs_expr;
     size_t fc = fsrc.find("gl_FragColor");
     if(fc != std::string::npos)
@@ -1430,8 +1481,10 @@ static int compile_link_shim(webgl_ctx *gl, program_obj *p)
     for(const attrib_info &v : varys)
         if(v.type == "vec4" && contains_word(fs_expr, v.name)) { fs_var_color = true; break; }
 
-    /* 有限多纹理：按 fragment 里实际出现的 sampler2D 分配 0..3 槽位。
-     * 所有采样器共用 vTex（常见 lightmap/detail map 组合），不做任意 GLSL。 */
+    // Limited multiple textures: allocate 0.3 slots by sampler2D actually appearing in fragment.
+    // All samplers share vTex (common lightmap/detail map combination), without arbitrary GLSL.
+    // 有限多纹理：按 fragment 里实际出现的 sampler2D 分配 0..3 槽位。
+    // 所有采样器共用 vTex（常见 lightmap/detail map 组合），不做任意 GLSL。
     int sampler_count = 0;
     for(uniform_info &u : p->uniforms)
         if(u.type == "sampler2D" && contains_word(fs_expr, u.name) && sampler_count < 4)
@@ -1789,7 +1842,8 @@ int webgl_link_program(webgl_ctx *gl, unsigned program)
     int ok = compile_link_glsl(gl, p);
     if(!ok)
     {
-        /* 解释器不接的形状回退到原来的固定 shim。 */
+        // The shape the interpreter does not follow back to the original fixed shim.
+        // 解释器不接的形状回退到原来的固定 shim。
         ok = compile_link_shim(gl, p);
     }
     p->linked = ok != 0;
@@ -1827,7 +1881,8 @@ int webgl_program_shader(webgl_ctx *gl, unsigned program, int fragment)
     return (int) (fragment ? p->fs : p->vs);
 }
 
-/* 把 shim 记录的 GLSL 类型字符串翻成 WebGL 的 type 枚举。 */
+// Turns the type string of the GLSL type recorded by shim into the type count of WebGL.
+// 把 shim 记录的 GLSL 类型字符串翻成 WebGL 的 type 枚举。
 static unsigned webgl_type_enum(const std::string &t)
 {
     if(t == "float") return 0x1406;
@@ -2064,7 +2119,9 @@ static size_t sw_texture_bpp(unsigned format, unsigned type)
     if(format == 0x1908u) components = 4;      /* RGBA */
     else if(format == 0x1907u) components = 3; /* RGB */
     else if(format == 0x190Au) components = 2; /* LUMINANCE_ALPHA */
-    else if(format == 0x1909u || format == 0x1906u) components = 1; /* LUMINANCE / ALPHA */
+    // LUMINANCE / ALPHA
+    // 卢森堡/阿法
+    else if(format == 0x1909u || format == 0x1906u) components = 1;
     if(!components) return 0;
     if(type == 0x1401u) return components;       /* UNSIGNED_BYTE */
     if(type == 0x1403u) return components * 2;   /* UNSIGNED_SHORT */
@@ -2084,8 +2141,10 @@ static void sw_texture_store2d(webgl_ctx *gl, unsigned target, int level, int w,
                                  unsigned format, unsigned type, const void *data)
 {
     if(!gl || level < 0 || w <= 0 || h <= 0) return;
-    /* 接受 TEXTURE_2D 与 TEXTURE_CUBE_MAP 的六个面。软件画家 没有真正的 cube 采样器，
-     * 先保留最后上传的一面作为 2D fallback，至少让 skybox 可见而不是整块空白。 */
+    // Accept TEXTURE_2D with TEXTURE_CUBE_MAP six sides. The software painter doesn't have a real cube sampler,
+    // Keep the last upload side as 2D fallback, at least to make the skybox visible instead of the whole blank.
+    // 接受 TEXTURE_2D 与 TEXTURE_CUBE_MAP 的六个面。软件画家 没有真正的 cube 采样器，
+    // 先保留最后上传的一面作为 2D fallback，至少让 skybox 可见而不是整块空白。
     if(!(target == 0x0DE1u || (target >= 0x8515u && target <= 0x851Au))) return;
     texture_obj *t = sw_bound_texture(gl);
     if(!t) return;
@@ -2184,7 +2243,9 @@ void webgl_bind_texture(webgl_ctx *gl, unsigned target, unsigned texture)
     if(!gl) return;
     if(gl->sw_paint)
     {
-        if(target == 0x0DE1u || target == 0x8513u) /* TEXTURE_2D / TEXTURE_CUBE_MAP */
+        // TEXTURE_2D / TEXTURE_CUBE_MAP
+        // 毒性 2D / 毒性  CUBE  地图
+        if(target == 0x0DE1u || target == 0x8513u)
         {
             gl->bound_textures[gl->active_unit] = texture;
             gl->bound_texture_keys[gl->active_unit] = texture;
@@ -2199,8 +2260,12 @@ void webgl_bind_texture(webgl_ctx *gl, unsigned target, unsigned texture)
     glBindTexture(t, id);
     if(t == GL_TEXTURE_2D)
     {
-        gl->bound_textures[gl->active_unit] = id;      /* PortableGL 的纹理下标 */
-        gl->bound_texture_keys[gl->active_unit] = texture; /* JS 侧对象 key */
+        // Texture subscript for PortableGL
+        // PortableGL 的纹理下标
+        gl->bound_textures[gl->active_unit] = id;
+        // Side object key
+        // JS 侧对象 key
+        gl->bound_texture_keys[gl->active_unit] = texture;
     }
 }
 
@@ -2216,8 +2281,10 @@ void webgl_active_texture(webgl_ctx *gl, unsigned unit)
 }
 
 /* ---------------------------------------------------------------- framebuffer */
-/* FBO 的颜色附件在 软件画家 下由 CPU 像素持有。为了让后续 texImage2D/采样至少拿到
- * 近似结果，解绑/删除前把 FBO 像素回写成 RGBA8 纹理 level 0。 */
+// FBO The colour attachment is held by CPU pixels under the software painter. For follow-up tex Image2D /sampling at least
+// Approximate result, write FBO pixels back into RGBA8 texture 0 before untie/delete.
+// FBO 的颜色附件在 软件画家 下由 CPU 像素持有。为了让后续 texImage2D/采样至少拿到
+// 近似结果，解绑/删除前把 FBO 像素回写成 RGBA8 纹理 level 0。
 static void sw_fbo_sync_texture(webgl_ctx *gl, framebuffer_obj *fb)
 {
     if(!gl || !fb || fb->texture_key == 0) return;
@@ -2303,7 +2370,8 @@ void webgl_bind_framebuffer(webgl_ctx *gl, unsigned target, unsigned framebuffer
     if(!gl) return;
     if(gl->sw_paint)
     {
-        /* 切换目标前先把上一目标上的命令落盘，避免三角形画到新 FBO。 */
+        // Toggle target before dropping the command on the previous target, avoiding a triangle to new FBO.
+        // 切换目标前先把上一目标上的命令落盘，避免三角形画到新 FBO。
         sw_flush(gl);
         framebuffer_obj *old = sw_bound_framebuffer(gl);
         if(old) sw_fbo_sync_texture(gl, old);
@@ -2335,7 +2403,9 @@ int webgl_framebuffer_texture2d(webgl_ctx *gl, unsigned target, unsigned attachm
     auto it = gl->textures.find(texture);
     if(gl->sw_paint)
     {
-        if(attachment != 0x8CE0u && attachment != 0x8D00u) return 0; /* COLOR / DEPTH */
+        // COLOR / DEPTH
+        // COLOR / DEPTH 软件
+        if(attachment != 0x8CE0u && attachment != 0x8D00u) return 0;
         framebuffer_obj *fb = sw_bound_framebuffer(gl);
         if(!fb) return 0;
         int w = 0, h = 0;
@@ -2395,7 +2465,9 @@ unsigned webgl_check_framebuffer_status(webgl_ctx *gl, unsigned target)
     if(gl->sw_paint)
     {
         framebuffer_obj *fb = sw_bound_framebuffer(gl);
-        if(!fb) return 0x8CD5u; /* 默认 framebuffer 永远完整 */
+        // Default famebuffer always complete
+        // 默认 framebuffer 永远完整
+        if(!fb) return 0x8CD5u;
         if(fb->width > 0 && fb->height > 0 &&
            (fb->texture_key || fb->renderbuffer_key || fb->depth_texture_key || fb->depth_renderbuffer_key))
             return 0x8CD5u;
@@ -2441,8 +2513,10 @@ void webgl_uniform_matrix4(webgl_ctx *gl, unsigned program, int location, int tr
     size_t off = 0;
     if(!v || !uniform_offset(p, location, 16, &off)) return;
     std::memcpy(p->uni.data + off, v, 16 * sizeof(float));
-    /* 矩阵 uniform 的实际读取由 shim 决定：按 gl_Position 表达式里出现的顺序，
-     * 把前两个 mat4 uniform 填进 mat0/mat1。 */
+    // The matrix is actually read by the shim: by the order in which gl_Position expressions appear,
+    // Fill in the first two mat4 unit in mat0/mat1.
+    // 矩阵 uniform 的实际读取由 shim 决定：按 gl_Position 表达式里出现的顺序，
+    // 把前两个 mat4 uniform 填进 mat0/mat1。
     std::vector<std::string> names;
     for(const uniform_info &u : p->uniforms)
         if(u.type == "mat4") names.push_back(u.name);
@@ -2555,12 +2629,16 @@ static void bind_sampler_textures(webgl_ctx *gl, program_obj *p)
     if(p->uni.sampler_count > 0) p->uni.tex_name = p->uni.sampler_tex[0];
 }
 
-/* ---------------------------------------------------------------- 软件画家
- * 阶段68：用 C 实现一个“Zdog 思路”的近似画家后端。
- * 不假装完整 WebGL：只接三角形/条带/扇，MVP 用 CPU 算，按 z 排序后平涂。
- * 目的：让简单 WebGL 页面/低模 demo 在没有真实 GPU 语义时也能“像那么回事”。
- * 明确不做：任意 GLSL、纹理采样、FBO/MRT、阴影贴图、蒙皮、真实深度缓冲。
- */
+// Software painters
+// Stage 68: C to achieve a Zdog-like painter backend.
+// Do not pretend to be complete WebGL : Only triangles/bands/ fanes, MVP count with CPU, sorted and smoothed by z.
+// Purpose: To make simple WebGL pages/low-mode demo"like that"when there is no real semantics.
+// Unequivocal: Any GLSL, texture sampling, FBO / MRT, shadow graphs, mask, real depth buffer.
+// ---------------------------------------------------------------- 软件画家
+// 阶段68：用 C 实现一个“Zdog 思路”的近似画家后端。
+// 不假装完整 WebGL：只接三角形/条带/扇，MVP 用 CPU 算，按 z 排序后平涂。
+// 目的：让简单 WebGL 页面/低模 demo 在没有真实 GPU 语义时也能“像那么回事”。
+// 明确不做：任意 GLSL、纹理采样、FBO/MRT、阴影贴图、蒙皮、真实深度缓冲。
 static std::string sw_lower(const std::string& s)
 {
     std::string r = s;
@@ -2633,7 +2711,8 @@ static bool sw_read_attrib(webgl_ctx *gl, int index, int vertex, float out[4])
     auto bit = vao.attribs.find((unsigned) index);
     if(bit == vao.attribs.end())
     {
-        /* 从未设置过的 attribute 使用默认常量 (0,0,0,1)。 */
+        // Unset attribution using default constant (0,0,1).
+        // 从未设置过的 attribute 使用默认常量 (0,0,0,1)。
         out[0] = 0.0f; out[1] = 0.0f; out[2] = 0.0f; out[3] = 1.0f;
         return true;
     }
@@ -2650,8 +2729,12 @@ static bool sw_read_attrib(webgl_ctx *gl, int index, int vertex, float out[4])
     int comp_size = 4;
     switch(b.type)
     {
-        case 0x1400: case 0x1401: comp_size = 1; break; /* BYTE / UNSIGNED_BYTE */
-        case 0x1402: case 0x1403: comp_size = 2; break; /* SHORT / UNSIGNED_SHORT */
+        // BYTE / UNSIGNED_BYTE
+        // BYTE / 未签名   BYTE
+        case 0x1400: case 0x1401: comp_size = 1; break;
+        // SHORT / UNSIGNED_SHORT
+        // 索尔特/无标志索尔特
+        case 0x1402: case 0x1403: comp_size = 2; break;
         case 0x1406: comp_size = 4; break;            /* FLOAT */
         default: return false;
     }
@@ -2845,7 +2928,8 @@ static void sw_render(webgl_ctx *gl, unsigned mode, const std::vector<int>& vert
         }
     }
 
-    /* 长帧/隐藏窗口兜底：避免命令缓冲无界增长。 */
+    // Long frame/hidden window bottom: Avoid command buffers against boundless growth.
+    // 长帧/隐藏窗口兜底：避免命令缓冲无界增长。
     if(gl->sw_painter.triangle_count() > 8192) sw_flush(gl);
 }
 
@@ -2964,7 +3048,9 @@ void webgl_vertex_attrib_divisor(webgl_ctx *gl, unsigned index, unsigned divisor
 {
     if(!gl) return;
     sw_current_vao(gl).attribs[index].divisor = divisor;
-    if(gl->sw_paint) return; /* 软件画家 的 instanced 绘制用重复几何，不消费 divisor */
+    // Software painter's instanced drawing with duplicate geometry, does not consume divisor
+    // 软件画家 的 instanced 绘制用重复几何，不消费 divisor
+    if(gl->sw_paint) return;
     make_current(gl);
     glVertexAttribDivisor(index, divisor);
 }
@@ -3024,7 +3110,9 @@ void webgl_draw_elements_instanced(webgl_ctx *gl, unsigned mode, int count, unsi
 void webgl_draw_buffers(webgl_ctx *gl, int count, const unsigned *bufs)
 {
     if(!gl || count <= 0 || !bufs) return;
-    if(gl->sw_paint) return; /* 软件画家 只保留 COLOR0，其余 draw buffer 近似忽略 */
+    // Software painters only keep COLOR0, the rest of the draw buffer almost ignored
+    // 软件画家 只保留 COLOR0，其余 draw buffer 近似忽略
+    if(gl->sw_paint) return;
     make_current(gl);
     std::vector<GLenum> mapped((size_t) count);
     for(int i = 0; i < count; ++i) mapped[(size_t) i] = pgl_color_attachment(bufs[i]);
@@ -3034,7 +3122,9 @@ void webgl_draw_buffers(webgl_ctx *gl, int count, const unsigned *bufs)
 void webgl_read_buffer(webgl_ctx *gl, unsigned)
 {
     if(!gl) return;
-    if(gl->sw_paint) return; /* 单颜色附件，READ_BUFFER 固定 COLOR0 */
+    // Single colour attachment, READ_BUFFER Fixed COLOR0
+    // 单颜色附件，READ_BUFFER 固定 COLOR0
+    if(gl->sw_paint) return;
     make_current(gl);
 }
 
@@ -3169,7 +3259,9 @@ void webgl_blit_framebuffer(webgl_ctx *gl, int sx0, int sy0, int sx1, int sy1,
     if(!gl) return;
     if(gl->sw_paint)
     {
-        if(!(mask & 0x4000u)) return; /* 软件画家 近似实现只复制 COLOR_BUFFER_BIT */
+        // Software painter close to copying only COLOR_BUFFER_BIT
+        // 软件画家 近似实现只复制 COLOR_BUFFER_BIT
+        if(!(mask & 0x4000u)) return;
         sw_flush(gl);
         framebuffer_obj *srcfb = sw_bound_framebuffer(gl);
         if(!srcfb || srcfb->zfb.pixels.empty()) return;
@@ -3320,12 +3412,15 @@ void webgl_clear(webgl_ctx *gl, unsigned mask)
     if(!gl) return;
     if(gl->sw_paint)
     {
-        /* clear 是常见的帧起点：先把上一批命令落盘，再清空 backbuf。 */
+        // Clear is the common frame starting point: drop the previous order and empty the backbuf.
+        // clear 是常见的帧起点：先把上一批命令落盘，再清空 backbuf。
         sw_flush(gl);
         swpaint::Target target = sw_target(gl);
         if(mask & 0x4000u) gl->sw_painter.clear(target, gl->clear_color); /* COLOR_BUFFER_BIT */
-        /* 软件画家 没有独立 depth attachment；每帧 clear 都重置软件 z-buffer，
-         * 避免页面只清 color 时上一帧深度把新帧整片挡掉。 */
+        // Software painters do not have an independent desktop; every frame clears the software z-buffer,
+        // Avoids the whole frame being blocked at the previous frame depth while the page is clear.
+        // 软件画家 没有独立 depth attachment；每帧 clear 都重置软件 z-buffer，
+        // 避免页面只清 color 时上一帧深度把新帧整片挡掉。
         gl->sw_painter.reset_depth(target);
         webgl_touch(gl);
         return;
@@ -3453,7 +3548,8 @@ void webgl_scissor(webgl_ctx *gl, int x, int y, int w, int h)
 void webgl_pixel_storei(webgl_ctx *gl, unsigned pname, int value)
 {
     if(!gl) return;
-    /* WebGL 私有打包状态：PortableGL 没有这两个枚举，自己存，上传 canvas 时执行 */
+    // WebGL Private packing status: PortableGL Without these two counts, save and upload canvas
+    // WebGL 私有打包状态：PortableGL 没有这两个枚举，自己存，上传 canvas 时执行
     if(pname == 0x9240) { gl->unpack_flip_y = value != 0; return; }
     if(pname == 0x9241) { gl->unpack_premultiply = value != 0; return; }
     if(pname == 0x0D05) gl->pack_alignment = value;
@@ -3486,7 +3582,9 @@ int webgl_get_parameter_int(webgl_ctx *gl, unsigned pname, int fallback)
         case 0x0D33: return gl->max_texture_size;      /* MAX_TEXTURE_SIZE */
         case 0x8869: return gl->max_vertex_attribs;    /* MAX_VERTEX_ATTRIBS */
         case 0x8872: return gl->max_texture_units;     /* MAX_TEXTURE_IMAGE_UNITS */
-        case 0x8B4C: return 4;                          /* MAX_VERTEX_TEXTURE_IMAGE_UNITS：Lite 声明 4 个槽位 */
+        // MAX_VERTEX_TEXTURE_IMAGE_UNITS : Lite Declaration 4 slots
+        // MAX_VERTEX_TEXTURE_IMAGE_UNITS：Lite 声明 4 个槽位
+        case 0x8B4C: return 4;
         case 0x8B4D: return gl->max_texture_units;     /* MAX_COMBINED_TEXTURE_IMAGE_UNITS */
         case 0x8DFC: return 8;
         case 0x8DFB: return 64;
@@ -3496,14 +3594,20 @@ int webgl_get_parameter_int(webgl_ctx *gl, unsigned pname, int fallback)
         case 0x8CDF: return 1;                          /* MAX_COLOR_ATTACHMENTS */
         case 0x8073: return gl->max_texture_size;       /* MAX_3D_TEXTURE_SIZE */
         case 0x88FF: return 256;                       /* MAX_ARRAY_TEXTURE_LAYERS */
-        case 0x8824: return 1;                          /* MAX_DRAW_BUFFERS（Lite 先只保证单颜色附件） */
-        case 0x8A2F: return 0;                          /* MAX_UNIFORM_BUFFER_BINDINGS：UBO 未实现 */
+        // MAX_DRAW_BUFFERS (Lite first only guarantee single colour attachments)
+        // MAX_DRAW_BUFFERS（Lite 先只保证单颜色附件）
+        case 0x8824: return 1;
+        // MAX_UNIFORM_BUFFER_BINDINGS : UBO Not achieved
+        // MAX_UNIFORM_BUFFER_BINDINGS：UBO 未实现
+        case 0x8A2F: return 0;
         case 0x8A30: return 0;                          /* MAX_UNIFORM_BLOCK_SIZE */
         case 0x8A2B: return 0;                          /* MAX_VERTEX_UNIFORM_BLOCKS */
         case 0x8A2D: return 0;                          /* MAX_FRAGMENT_UNIFORM_BLOCKS */
         case 0x84FD: return 0;                          /* MAX_TEXTURE_LOD_BIAS */
         case 0x8D57: return 0;                          /* MAX_SAMPLES */
-        case 0x8D6B: return -1;                         /* MAX_ELEMENT_INDEX 由 JS 侧给 2^32-1 */
+        // MAX_ELEMENT_INDEX By JS side to 2^32-1
+        // MAX_ELEMENT_INDEX 由 JS 侧给 2^32-1
+        case 0x8D6B: return -1;
         case 0x85B5: return (GLint) gl->bound_vertex_array; /* VERTEX_ARRAY_BINDING */
         case 0x8A28: return 0;                          /* UNIFORM_BUFFER_BINDING */
         case 0x88ED: return 0;                          /* PIXEL_PACK_BUFFER_BINDING */
@@ -3552,7 +3656,9 @@ void webgl_read_pixels(webgl_ctx *gl, int x, int y, int w, int h, unsigned forma
     if(gl->sw_paint)
     {
         sw_flush(gl);
-        if(format != 0x1908u || type != 0x1401u || w <= 0 || h <= 0) return; /* RGBA / UNSIGNED_BYTE */
+        // RGBA / UNSIGNED_BYTE
+        // RGBA / 无标记   BYTE
+        if(format != 0x1908u || type != 0x1401u || w <= 0 || h <= 0) return;
         unsigned char *dst = (unsigned char *) out;
         swpaint::Target target = sw_target(gl);
         if(!target.pixels || target.width <= 0 || target.height <= 0) return;
@@ -3608,8 +3714,10 @@ void webgl_tex_image2d(webgl_ctx *gl, unsigned target, int level, int internal_f
     }
 }
 
-/* 阶段63：canvas -> texture 源。canvas_pixels() 给的是自上而下的 RGBA8，
- * WebGL 的 UNPACK_FLIP_Y_WEBGL / UNPACK_PREMULTIPLY_ALPHA_WEBGL 在这里执行。 */
+// Stage 63: Canvas-> texture source. canvas_pixels() For top-down RGBA8,
+// WebGL of UNPACK_FLIP_Y_WEBGL / UNPACK_PREMULTIPLY_ALPHA_WEBGL executed here.
+// 阶段63：canvas -> texture 源。canvas_pixels() 给的是自上而下的 RGBA8，
+// WebGL 的 UNPACK_FLIP_Y_WEBGL / UNPACK_PREMULTIPLY_ALPHA_WEBGL 在这里执行。
 void webgl_tex_image2d_canvas(webgl_ctx *gl, unsigned target, int level, int internal_format,
                               int w, int h, int border, unsigned format, unsigned type,
                               const unsigned char *rgba)
@@ -3743,7 +3851,9 @@ void webgl_tex_storage3d(webgl_ctx *gl, unsigned target, int levels, unsigned in
                          int w, int h, int d)
 {
     if(!gl) return;
-    if(gl->sw_paint) return; /* 3D 纹理留到 P0-B；这里不转 PortableGL */
+    // 3D texture left to P0-B; do not rotate here PortableGL
+    // 3D 纹理留到 P0-B；这里不转 PortableGL
+    if(gl->sw_paint) return;
     make_current(gl);
     unsigned type = (internal_format == 0x8814 || internal_format == 0x881A) ? GL_FLOAT : GL_UNSIGNED_BYTE;
     glTexImage3D(pgl_target(target), 0, (GLint) pgl_internal_format(internal_format),
@@ -3755,7 +3865,9 @@ void webgl_tex_image3d(webgl_ctx *gl, unsigned target, int level, unsigned inter
                        int w, int h, int d, int border, unsigned format, unsigned type, const void *data)
 {
     if(!gl) return;
-    if(gl->sw_paint) return; /* 3D 纹理留到 P0-B；这里不转 PortableGL */
+    // 3D texture left to P0-B; do not rotate here PortableGL
+    // 3D 纹理留到 P0-B；这里不转 PortableGL
+    if(gl->sw_paint) return;
     make_current(gl);
     glTexImage3D(pgl_target(target), level, (GLint) pgl_internal_format(internal_format),
                  w, h, d, border, pgl_format(format), pgl_type(type), data);
@@ -3765,7 +3877,9 @@ void webgl_tex_sub_image3d(webgl_ctx *gl, unsigned target, int level, int x, int
                            int w, int h, int d, unsigned format, unsigned type, const void *data)
 {
     if(!gl) return;
-    if(gl->sw_paint) return; /* 3D 纹理留到 P0-B；这里不转 PortableGL */
+    // 3D texture left to P0-B; do not rotate here PortableGL
+    // 3D 纹理留到 P0-B；这里不转 PortableGL
+    if(gl->sw_paint) return;
     make_current(gl);
     glTexSubImage3D(pgl_target(target), level, x, y, z, w, h, d,
                     pgl_format(format), pgl_type(type), data);

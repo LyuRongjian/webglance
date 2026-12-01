@@ -81,7 +81,9 @@ struct attr_req
 struct pseudo_req
 {
     pseudo_kind                   kind = PSEUDO_FIRST_CHILD;
-    int                           a = 0; /* :nth-child(an+b) */
+    // :nth-child(an+b)
+    // :nth-儿童(an+b)
+    int                           a = 0;
     int                           b = 0;
     std::shared_ptr<selector_list> args;
 };
@@ -104,13 +106,16 @@ struct core_desc
 
 struct compound
 {
-    std::string              tag;      /* empty = 不限制；"*" = 任意元素 */
+    // Empty = no restriction;"*"= any element
+    // empty = 不限制；"*" = 任意元素
+    std::string              tag;
     std::string              id;
     std::vector<std::string> classes;
     std::vector<attr_req>    attrs;
     std::vector<pseudo_req>  pseudos;
 
-    /* SLJIT 代码需要的描述符。只在解析完全结束后填充，之后不再改。 */
+    // SLJIT Descriptor required by the code. Populated only after parsing is complete and not changed thereafter.
+    // SLJIT 代码需要的描述符。只在解析完全结束后填充，之后不再改。
     std::vector<class_needle> core_classes;
     core_desc                 core;
     int (*code)(const lxb_dom_node_t *) = nullptr;
@@ -119,7 +124,9 @@ struct compound
 struct chain
 {
     std::vector<compound>  parts;
-    std::vector<combinator> combs; /* combs[i] 连接 parts[i] 与 parts[i+1] */
+    // Combs[i] connects parts[i] and parts[i+1]
+    // combs[i] 连接 parts[i] 与 parts[i+1]
+    std::vector<combinator> combs;
 };
 
 struct selector_list
@@ -194,8 +201,10 @@ struct doc_index
     std::unordered_map<std::string, node_bucket> ids;
     std::unordered_map<std::string, node_bucket> tags;
     std::unordered_map<std::string, node_bucket> classes;
-    /* 阶段56：属性索引。attrs 按属性名，attr_values 按“名\x1f值”。
-       只用于 [attr] 和大小写敏感的 [attr="value"] 查询规划。 */
+    // Stage 56: Attribute index. attrs by attribute name, attr_values by"name\x1fvalue".
+    // Only used for [attr] and case-sensitive [attr="value"] query planning.
+    // 阶段56：属性索引。attrs 按属性名，attr_values 按“名\x1f值”。
+    // 只用于 [attr] 和大小写敏感的 [attr="value"] 查询规划。
     std::unordered_map<std::string, node_bucket> attrs;
     std::unordered_map<std::string, node_bucket> attr_values;
 };
@@ -224,8 +233,10 @@ bool is_name_char(unsigned char c)
     return is_name_start(c) || (c >= '0' && c <= '9') || c == '-';
 }
 
-/* 纯 `#id` 查询可以在 id 桶上直接定位，不必为每个唯一 id 重新解析/编译选择器。
-   `#n0`..`#n599` 这类批量查询在阶段56 基准里占主要开销。 */
+// Pure`#id`queries can be directly located on the id bucket without having to reparse/recompile the selector for each unique id.
+// `#n0`..`#n599`These types of bulk queries account for the majority of the overhead in the Stage 56 benchmark.
+// 纯 `#id` 查询可以在 id 桶上直接定位，不必为每个唯一 id 重新解析/编译选择器。
+// `#n0`..`#n599` 这类批量查询在阶段56 基准里占主要开销。
 bool simple_id_selector(const std::string &s, std::string &id)
 {
     if(s.size() < 2 || s[0] != '#') return false;
@@ -551,7 +562,8 @@ int nth_element_index(const lxb_dom_node_t *node, bool same_type)
 bool parse_selector_list(const std::string &s, size_t &i, selector_list &out,
                          char stop, size_t depth);
 
-/* :nth-child(an+b) / :nth-of-type(an+b)。返回 a/b，支持 odd/even、n、-n、+3。 */
+// : nth-child(an+b)/: nth-of-type(an+b). Returns a/b, supports odd/even, n, -n, +3.
+// :nth-child(an+b) / :nth-of-type(an+b)。返回 a/b，支持 odd/even、n、-n、+3。
 bool parse_nth_formula(const std::string &s, size_t &i, int &a, int &b)
 {
     size_t close = s.find(')', i);
@@ -625,7 +637,8 @@ bool parse_attr(const std::string &s, size_t &i, attr_req &out)
 
     std::string name;
     if(!read_name(s, i, name)) return false;
-    /* 允许 data-* / aria-*；冒号命名空间也先吃下，稍后按 local name 比较。 */
+    // Allow data-*/aria-*; colon namespaces are also taken in first and then compared by local name later.
+    // 允许 data-* / aria-*；冒号命名空间也先吃下，稍后按 local name 比较。
     while(i < s.size() && (s[i] == ':' || s[i] == '_'))
     {
         char sep = s[i++];
@@ -682,7 +695,9 @@ bool parse_attr(const std::string &s, size_t &i, attr_req &out)
             else value.push_back(s[i++]);
         }
         if(i >= s.size()) return false;
-        ++i; /* closing quote */
+        // closing quote
+        // 关闭引号
+        ++i;
     }
     else
     {
@@ -708,7 +723,9 @@ bool parse_attr(const std::string &s, size_t &i, attr_req &out)
 bool parse_pseudo(const std::string &s, size_t &i, pseudo_req &out, size_t depth)
 {
     if(i >= s.size() || s[i] != ':') return false;
-    if(i + 1 < s.size() && s[i + 1] == ':') return false; /* pseudo element：交给 Lexbor */
+    // Pseudo element: Hand over to Lexbor
+    // pseudo element：交给 Lexbor
+    if(i + 1 < s.size() && s[i + 1] == ':') return false;
     ++i;
     std::string name;
     if(!read_name(s, i, name)) return false;
@@ -744,7 +761,9 @@ bool parse_pseudo(const std::string &s, size_t &i, pseudo_req &out, size_t depth
     if(name == "not") kind = PSEUDO_NOT;
     else if(name == "is") kind = PSEUDO_IS;
     else if(name == "where") kind = PSEUDO_WHERE;
-    else return false; /* 未实现的伪类交给 Lexbor */
+    // Unimplemented pseudo-classes handed over to Lexbor
+    // 未实现的伪类交给 Lexbor
+    else return false;
 
     if(i >= s.size() || s[i] != '(') return false;
     if(depth >= kMaxPseudoDepth) return false;
@@ -1113,7 +1132,8 @@ bool bloom_may_have_compound(const Bloom &b, const compound &cp)
     return true;
 }
 
-/* 把 element 的 tag/id/class token 加进 Bloom；只读 Lexbor 已缓存的属性指针。 */
+// Add the tag/id/class token of the element to Bloom; read-only Lexbor cached attribute pointer.
+// 把 element 的 tag/id/class token 加进 Bloom；只读 Lexbor 已缓存的属性指针。
 void bloom_add_element(Bloom &b, const lxb_dom_node_t *node)
 {
     if(!node || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return;
@@ -1220,7 +1240,8 @@ bool match_chain_at(const chain &ch, size_t idx, const lxb_dom_node_t *node,
         return prev_node && match_chain_at(ch, idx - 1, prev_node, bloom, depth + 1);
     }
 
-    /* general sibling：从近到远回溯，保证 a ~ b 中 a 的选择有回退空间。 */
+    // General sibling: Trace back from near to far, ensuring that there is room for backtracking for the selection of a in a ~ b.
+    // general sibling：从近到远回溯，保证 a ~ b 中 a 的选择有回退空间。
     for(const lxb_dom_node_t *p = node->prev; p; p = p->prev)
         if(is_element(p) && match_chain_at(ch, idx - 1, p, bloom, depth + 1)) return true;
     return false;
@@ -1468,8 +1489,10 @@ void index_class_add(doc_index &idx, lxb_dom_node_t *node,
     }
 }
 
-/* 属性变更后只动这个节点命中的桶，不整棵文档重建。old_value 是变更前值；
-   当前值从 Lexbor 重新读。 */
+// After the attribute is changed, only the bucket hit by this node is modified, and the entire document is not rebuilt. old_value is the value before the change;
+// The current value is re-read from Lexbor.
+// 属性变更后只动这个节点命中的桶，不整棵文档重建。old_value 是变更前值；
+// 当前值从 Lexbor 重新读。
 void index_attribute_changed(doc_index &idx, lxb_dom_node_t *node,
                              const char *attr_name, const char *old_value,
                              size_t old_len)
@@ -1592,7 +1615,9 @@ bool collect_index_candidates(doc_index *idx, const compound &cp, lxb_dom_node_t
         }
     }
 
-    if(empty_set) return true; /* 确定空集 */
+    // Determine the empty set
+    // 确定空集
+    if(empty_set) return true;
     if(!best) return false;
     for(lxb_dom_node_t *node : best->nodes)
         if(node_under_root(root, node)) out.push_back(node);
@@ -1604,7 +1629,8 @@ std::string result_key(const std::string &selector, lxb_dom_node_t *root)
     return selector + "\x1f" + std::to_string((std::uintptr_t) root);
 }
 
-/* 索引桶在属性变更/节点移动后可能不再按文档顺序；只在需要时排序。 */
+// Index buckets may no longer be in document order after property changes/node movements; they are sorted only when necessary.
+// 索引桶在属性变更/节点移动后可能不再按文档顺序；只在需要时排序。
 int document_order_compare(const lxb_dom_node_t *a, const lxb_dom_node_t *b)
 {
     if(a == b) return 0;
@@ -1616,9 +1642,13 @@ int document_order_compare(const lxb_dom_node_t *a, const lxb_dom_node_t *b)
     for(const lxb_dom_node_t *n = b; n; n = n->parent) pb.push_back(n);
 
     for(const lxb_dom_node_t *n : pa)
-        if(n == b) return 1; /* b 是 a 的祖先 */
+        // B is an ancestor of a
+        // b 是 a 的祖先
+        if(n == b) return 1;
     for(const lxb_dom_node_t *n : pb)
-        if(n == a) return -1; /* a 是 b 的祖先 */
+        // A is an ancestor of b
+        // a 是 b 的祖先
+        if(n == a) return -1;
 
     std::reverse(pa.begin(), pa.end());
     std::reverse(pb.begin(), pb.end());
@@ -1672,7 +1702,9 @@ void wg_jit_selector_note_mutation(int kind, lxb_dom_node_t *target,
     if(g_generation == 0) g_generation = 1;
     g_results.clear();
 
-    if(kind == 2) return; /* characterData 不影响 tag/id/class/属性索引 */
+    // CharacterData does not affect tag/id/class/attribute indexing
+    // characterData 不影响 tag/id/class/属性索引
+    if(kind == 2) return;
 
     lxb_dom_node_t *top = document_root(target);
     if(!top) return;
@@ -1761,8 +1793,10 @@ bool wg_jit_selector_try_find(struct lxb_dom_node *root, const std::string &sele
         }
     }
 
-    /* 查询规划：选择器列表里每条链各取一个“必要约束”的最小子集；
-       所有链都有候选时，只在这些候选上做右到左匹配，避免全树扫描。 */
+    // Query planning: Take the smallest subset of"necessary constraints"from each chain in the selector list;
+    // When all chains have candidates, perform right-to-left matching only on these candidates to avoid a full tree scan.
+    // 查询规划：选择器列表里每条链各取一个“必要约束”的最小子集；
+    // 所有链都有候选时，只在这些候选上做右到左匹配，避免全树扫描。
     doc_index *idx = nullptr;
     bool have_candidates = e->list.chains.size() > 0;
     std::vector<lxb_dom_node_t *> candidates;
@@ -1787,9 +1821,12 @@ bool wg_jit_selector_try_find(struct lxb_dom_node *root, const std::string &sele
             idx = get_index_locked(root);
             if(idx && idx->valid)
             {
-                /* 候选集的节点必须可能匹配链的**最右复合选择器**：右到左匹配从这里起步。
-                   若用左端复合选择器的桶（例如 `ul > li` 选 `ul`），这些节点本身
-                   不满足链尾谓词，结果会整条链都判空。 */
+                // The nodes in the candidate set must potentially match the **rightmost compound selector** of the chain: right-to-left matching starts here.
+                // If the bucket of the left-end compound selector is used (e.g.,`ul > li`selects`ul`), these nodes themselves
+                // If the predicate at the end of the chain is not satisfied, the entire chain will be judged as empty.
+                // 候选集的节点必须可能匹配链的**最右复合选择器**：右到左匹配从这里起步。
+                // 若用左端复合选择器的桶（例如 `ul > li` 选 `ul`），这些节点本身
+                // 不满足链尾谓词，结果会整条链都判空。
                 const compound &last = ch.parts.back();
                 if(collect_index_candidates(idx, last, root, chain_candidates))
                     chain_has_candidates = true;
@@ -1808,7 +1845,8 @@ bool wg_jit_selector_try_find(struct lxb_dom_node *root, const std::string &sele
 
     if(have_candidates)
     {
-        /* 属性变更/节点移动后桶顺序可能变；多条链合并时也会有交错。 */
+        // The bucket order may change after attribute changes/node movements; there may also be interleaving when multiple chains are merged.
+        // 属性变更/节点移动后桶顺序可能变；多条链合并时也会有交错。
         if(e->list.chains.size() > 1 || (idx && idx->order_dirty))
         {
             std::sort(candidates.begin(), candidates.end());
@@ -1835,7 +1873,8 @@ bool wg_jit_selector_try_find(struct lxb_dom_node *root, const std::string &sele
     }
     else
     {
-        /* 指针式先序遍历；用 Bloom 栈维护祖先 token，不额外建 children 向量。 */
+        // Pointer-based preorder traversal; uses a Bloom stack to maintain ancestor tokens, without creating an additional children vector.
+        // 指针式先序遍历；用 Bloom 栈维护祖先 token，不额外建 children 向量。
         lxb_dom_node_t *node = root->first_child;
         Bloom bloom = root_bloom;
         std::vector<Bloom> stack;

@@ -1,4 +1,22 @@
 ﻿<#!
+  Stage 17 Part 34: Windows portable package.
+
+  Usage (from the project root or any directory):
+    powershell -ExecutionPolicy Bypass -File tools\package.ps1
+    powershell ... -File tools\package.ps1 -SkipBuild
+
+  Output:
+    build\dist\webglance.exe
+    build\dist\index.html
+    build\dist\embed\webglance.dll
+    build\dist\embed\webglance.dll.a
+    build\dist\embed\webglance.lib
+    build\dist\embed\include\webglance.h
+    build\dist\embed\webglance_embed_host.exe
+    build\dist\app\pure-admin\...
+    build\dist\README.txt
+    build\webglance-0.1.0-win64.zip
+
   阶段17 第三十四片：Windows 便携包。
   用法（在项目根或任意目录）：
     powershell -ExecutionPolicy Bypass -File tools\package.ps1
@@ -30,6 +48,7 @@ $embedHost = Join-Path $build "webglance_embed_host.exe"
 $embedHeader = Join-Path $root "include\webglance.h"
 $stage = if ([System.IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $root $OutDir }
 $version = "0.1.0"
+# Windows PowerShell 5.1 does not have an utf8 BOM count; UTF8 Take BOM in 5.1 itself, pwsh 7 with utf8 BOM.
 # Windows PowerShell 5.1 没有 utf8BOM 枚举；UTF8 在 5.1 本身就带 BOM，pwsh 7 用 utf8BOM。
 $utf8BomEnc = if ($PSVersionTable.PSVersion.Major -ge 6) { 'utf8BOM' } else { 'UTF8' }
 $zip = Join-Path $build "webglance-$version-win64.zip"
@@ -40,6 +59,8 @@ if (-not $SkipBuild) {
     $cmake = (Get-Command cmake -ErrorAction SilentlyContinue).Source
     if (-not $cmake) { $cmake = "C:\Program Files\CMake\bin\cmake.exe" }
     if (-not (Test-Path -LiteralPath $cmake)) { throw "找不到 cmake" }
+    # Windows PowerShell 5.1 treats the original exe stderr (including CMake warning) as NativeCommandError;
+    # Packing only looks at exit codes.
     # Windows PowerShell 5.1 会把原生 exe 的 stderr（含 CMake warning）当成 NativeCommandError；
     # 打包只看退出码。
     $oldEap = $ErrorActionPreference
@@ -60,6 +81,7 @@ New-Item -ItemType Directory -Path (Join-Path $stage "app") | Out-Null
 Copy-Item -LiteralPath $exe -Destination (Join-Path $stage "webglance.exe")
 Copy-Item -LiteralPath (Join-Path $root "index.html") -Destination (Join-Path $stage "index.html")
 
+# Phase 43: Distribution with package when embedded. DLL, MinGW Import library, open header file and minimum example host in embed\.
 # 阶段43：嵌入运行时随包分发。DLL、MinGW 导入库、公开头文件和最小示例宿主放在 embed\。
 if (-not (Test-Path -LiteralPath $dll)) { throw "找不到 $dll，先构建 webglance_embed" }
 if (-not (Test-Path -LiteralPath $embedHeader)) { throw "找不到 $embedHeader" }
@@ -70,6 +92,7 @@ Copy-Item -LiteralPath $embedHeader -Destination (Join-Path $embedDir "include\w
 if (Test-Path -LiteralPath $implib) {
     Copy-Item -LiteralPath $implib -Destination (Join-Path $embedDir "webglance.dll.a")
 }
+# The same DLL generated MSVC import library; C ABI does not require additional name correction on x64.
 # 同一份 DLL 再生成 MSVC 导入库；C ABI 在 x64 上不需要额外名字修饰。
 $makeLib = Join-Path $root "tools\make_msvc_lib.ps1"
 if (Test-Path -LiteralPath $makeLib) {
@@ -88,6 +111,8 @@ if (Test-Path -LiteralPath $embedHost) {
 $pure = Join-Path $root "tests\corpus\pure-admin-thin\dist"
 if (Test-Path -LiteralPath $pure) {
     Copy-Item -LiteralPath $pure -Destination (Join-Path $stage "app\pure-admin") -Recurse
+    # #/welcome is no longer kicked back to the login page.
+    # Do not change corpus per se: feed is only injected into this copy.
     # 便携包里的 demo 预置登录态，双击后 #/welcome 不再被踢回登录页。
     # 不改 corpus 本身：seed 只注入 build\dist 这一份副本。
     $demoIndex = Join-Path $stage "app\pure-admin\index.html"
@@ -187,9 +212,11 @@ webglance.exe --html page.html --dump out.png --dump-log
 "@
 $readme | Set-Content -LiteralPath (Join-Path $stage "README.txt") -Encoding $utf8BomEnc
 
+# Packed self-mounted installer; the current directory will be used as a source after depressure.
 # 便携包自带安装器；解压后 install.ps1 会把当前目录当作安装源。
 Copy-Item -LiteralPath (Join-Path $root "tools\install.ps1") -Destination (Join-Path $stage "install.ps1") -Force
 
+# Distribution takes the original third-party licence; deps/ whole package is not inserted.
 # 分发时带上第三方许可证原文；不把 deps/ 整个塞进包里。
 $licDir = Join-Path $stage "licenses"
 New-Item -ItemType Directory -Path $licDir | Out-Null
@@ -221,6 +248,7 @@ SQLite 3.54.1 -- public domain
 https://www.sqlite.org/copyright.html
 本包内为 SQLite amalgamation 的编译产物，源码来自 https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip
 '@ | Set-Content -LiteralPath (Join-Path $licDir "sqlite-NOTICE.txt") -Encoding $utf8BomEnc
+# LGPL -2.1 Static Link: Attach the libiconv corresponding source code to the package and the recipient can recompile/re-link itself.
 # LGPL-2.1 静态链接：随包附 libiconv 对应源码，收件人可自行重编译/重链接。
 $libiconvSrc = Join-Path $root "deps\libiconv"
 if (Test-Path -LiteralPath $libiconvSrc) {
@@ -306,6 +334,8 @@ webglance 自身的源代码与资源不因本包授予任何额外许可；使�
 "webglance $version`r`nWindows x64`r`nbuilt $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" |
     Set-Content -LiteralPath (Join-Path $stage "VERSION.txt") -Encoding $utf8BomEnc
 
+# Check first before packing. exe can load default pages and figure out.
+# Windows PowerShell 5.1 treats the original exe stderr as NativeCommandError, temporarily relax EAP.
 # 打包前先验一遍 exe 能加载默认页并出图
 # Windows PowerShell 5.1 会把原生 exe 的 stderr 当成 NativeCommandError，临时放宽 EAP。
 $oldEap = $ErrorActionPreference

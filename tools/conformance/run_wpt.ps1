@@ -1,8 +1,16 @@
+# Run a group of testharness cases using wpt.live (through local cache agents) to collect pass/fail for each example.
 # 用 wpt.live（经本地缓存代理）跑一批 testharness 用例，收集每个用例的 pass/fail。
 #
+# Usage:
 #   pwsh -File tools/conformance/run_wpt.ps1 -Scope tools/conformance/wpt_scope_v1.txt `
-#        -Settle 900 -Out build/_suites/wpt_accept_v1.json
+#     -Settle 900 -Out build/_suites/wpt_accept_v1.json
 #
+# 用法：
+#   pwsh -File tools/conformance/run_wpt.ps1 -Scope tools/conformance/wpt_scope_v1.txt `
+#     -Settle 900 -Out build/_suites/wpt_accept_v1.json
+#   pwsh -File tools/conformance/run_wpt.ps1 -Scope tools/conformance/wpt_scope_v1.txt `
+#
+# Dependence: tools/conformance/ wpt_proxy.py already bugged on --Port; engine built\ webglance_glanceasy.exe available.
 # 依赖：tools/conformance/wpt_proxy.py 已在 --Port 上监听；引擎 build\webglance_glanceasy.exe 可用。
 param(
   [string[]] $Dirs = @('dom/nodes'),
@@ -68,6 +76,8 @@ function Stop-Descendants([int] $procId) {
 
 function Invoke-Case([string] $dir, [string] $file) {
   $url = "http://127.0.0.1:$Port/$dir/$file"
+  # For each example, use a separate output file: the engine holds the handle if the residual process (tray/window) takes hold.
+  # Repeating the same out.txt allows all subsequent examples to be read to empty text, whole volume 0.
   # 每个用例用独立的输出文件：引擎若残留子进程（tray/窗口）会占住句柄，
   # 复用同一个 out.txt 会让后续所有用例读到空文本、整批记 0。
   $tag = [guid]::NewGuid().ToString('N')
@@ -80,12 +90,16 @@ function Invoke-Case([string] $dir, [string] $file) {
   $timedOut = $false
   if (-not $p.WaitForExit($TimeoutSec * 1000)) {
     $timedOut = $true
+    # Some of the pages (e.g. reflection-origal) are stuck to an uninterrupted native cycle.
+    # ... NET Process.Kill may be blocked for long periods of time and replaced by taskkill for forced harvesting of whole trees.
     # 某些页面（如 reflection-original）会把引擎卡在不可中断的 native 循环里，
     # .NET Process.Kill 可能长期阻塞，改用 taskkill 整棵树强制收掉。
     & taskkill /PID $p.Id /T /F 2>$null | Out-Null
     $p.WaitForExit(3000) | Out-Null
   }
   $exitCode = if ($timedOut) { $null } else { $p.ExitCode }
+  # The page may be window.open out of the subprocess, and the main process exits with the stdout handle;
+  # Take the whole subprocess tree and read the output, or else ReadAllText will get empty text.
   # 页面可能 window.open 出子进程，主进程退出后子进程仍占着 stdout 句柄；
   # 先收掉整棵子进程树，再读输出，否则 ReadAllText 会拿到空文本。
   if (-not $timedOut) { Stop-Descendants $p.Id; Start-Sleep -Milliseconds 50 }
@@ -118,6 +132,7 @@ foreach ($c in $cases) {
   if ($Repeat -gt 1) {
     $second = Invoke-Case $c.dir $c.file
     $flaky = (($first.status -eq 'pass') -ne ($second.status -eq 'pass'))
+    # Flaky's on"twice": a second result.
     # flaky 时按"两次都过才算过"：任一不过就记第二次（较差的）结果
     if ($flaky -and $second.status -ne 'pass') { $first = $second }
     elseif ($second.status -eq 'pass' -and $first.status -ne 'pass') { $first = $second }

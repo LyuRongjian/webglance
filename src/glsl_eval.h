@@ -39,25 +39,32 @@ struct GlslVaryingDesc
 {
     std::string name;
     std::string type;
-    int         offset = -1; /* 在 fs_input / vs_output 里的 float 下标 */
-    int         floats = 0;  /* 这个 varying 占几个 float */
+    // Float subscript in fs_input/vs_output
+    // 在 fs_input / vs_output 里的 float 下标
+    int         offset = -1;
+    // How many floats does this varying take up?
+    // 这个 varying 占几个 float
+    int         floats = 0;
 };
 
 struct GlslProgram;
 
-/* 采样回调：unit 是纹理单元，u/v 是纹理坐标，out 返回 RGBA。 */
+// Sample callback: unit is the texture unit, u/v are the texture coordinates, and out returns RGBA.
+// 采样回调：unit 是纹理单元，u/v 是纹理坐标，out 返回 RGBA。
 using GlslSampleFn = void (*)(void *user, int unit, float u, float v, float out[4]);
 
-/* cube 采样回调：dir 是三维方向，宿主自己选面并算 uv。 */
+// Cube sampling callback: dir is the 3D direction, and the host selects the face and calculates the UV itself.
+// cube 采样回调：dir 是三维方向，宿主自己选面并算 uv。
 using GlslSampleCubeFn = void (*)(void *user, int unit, const float dir[3], float out[4]);
 
-/* 把 ES 3.x 源码压成解释器认识的形状（见实现注释）。 */
+// Compress the ES 3.x source code into a form that the interpreter can recognize (see implementation notes).
+// 把 ES 3.x 源码压成解释器认识的形状（见实现注释）。
 std::string glsl_es3_normalize(const std::string &src, bool is_vertex);
 
-/*
- * 编译 vertex + fragment。成功返回非空，并填 out_varyings。
- * 失败返回 nullptr，info 写原因。
- */
+// Compile vertex + fragment. Return non-empty on success and fill in out_varyings.
+// Returns nullptr on failure, and info indicates the reason.
+// 编译 vertex + fragment。成功返回非空，并填 out_varyings。
+// 失败返回 nullptr，info 写原因。
 GlslProgram *glsl_compile(const std::string &vertex_src,
                           const std::string &fragment_src,
                           const std::vector<GlslAttrDesc> &attrs,
@@ -69,28 +76,34 @@ void glsl_free(GlslProgram *p);
 
 int glsl_varying_floats(const GlslProgram *p);
 int glsl_uses_discard(const GlslProgram *p);
-/* Fragment shader assigns gl_FragDepth: depth test must run after shading. */
+// Fragment shader assigns gl_FragDepth: depth test must run after shading.
+// Flagment 阴影器指定 gl  Frag 深度:深度测试必须在阴影后运行 。
 int glsl_uses_fragdepth(const GlslProgram *p);
-/* gl_PointCoord for the current point fragment (normalized, origin bottom-left). */
+// gl_PointCoord for the current point fragment (normalized, origin bottom-left).
+// 当前点片段的 gl  PointCoord( 正常化, 源头从下到左) 。
 void glsl_set_point_coord(GlslProgram *p, float u, float v);
-/* Read back the values written by the last run of the stage (for late-z / point size). */
+// Read back the values written by the last run of the stage (for late-z / point size).
+// 读回舞台最后一行所写的值( 对于 late-z / 点大小) 。
 int glsl_last_frag_depth(const GlslProgram *p, float *out);
 int glsl_last_point_size(const GlslProgram *p, float *out);
 
-/*
- * attribs 指向 pgl_vec4 数组的第一个 float，每个 attribute 固定 4 个 float。
- * uniform_data 指向宿主 webgl_uniforms::data[]，按 GlslUniformDesc.offset 读取。
- * 返回 0 表示运行时求值失败（错误可从 glsl_last_error 拿）。
- */
+// Attribs points to the first float of the pgl_vec4 array, with 4 floats for each attribute.
+// Uniform_data points to host webgl_uniforms: : data[], read by GlslUniformDesc.offset.
+// A return value of 0 indicates a runtime evaluation failure (the error can be obtained from glsl_last_error).
+// attribs 指向 pgl_vec4 数组的第一个 float，每个 attribute 固定 4 个 float。
+// uniform_data 指向宿主 webgl_uniforms::data[]，按 GlslUniformDesc.offset 读取。
+// 返回 0 表示运行时求值失败（错误可从 glsl_last_error 拿）。
 int glsl_run_vertex(GlslProgram *p, const float *attribs, const float *uniform_data,
                     float *varyings_out, float out_position[4]);
 
-/*
- * Draw boundary. Call once before the first fragment of a draw: uniform-fed
- * globals are then initialised once per draw instead of once per sample, and
- * only the varying-fed ones are refreshed per sample. A caller that never
- * calls this keeps the older per-sample behaviour.
- */
+// Draw boundary. Call once before the first fragment of a draw: uniform-fed
+// globals are then initialised once per draw instead of once per sample, and
+// only the varying-fed ones are refreshed per sample. A caller that never
+// calls this keeps the older per-sample behaviour.
+// * 划定边界。 在画图的第一个片段前打一次电话: 统一供餐
+// * 将全局化,然后每次绘制一次,而不是每次样本一次,
+// * 每个样本只刷新不同食物。 一个从不打电话的人
+// *称这保持了较老的每例行为.
 void glsl_fs_begin_draw(GlslProgram *p);
 
 int glsl_run_fragment(GlslProgram *p, const float *varyings_in, const float *uniform_data,

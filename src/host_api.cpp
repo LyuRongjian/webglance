@@ -1,13 +1,17 @@
-/*
- * webglance 嵌入宿主的最小 Windows 实现。
- *
- * 边界：
- *   - 单进程、单 UI 线程；页面渲染到父窗口里的一个子 HWND。
- *   - 异步导航会临时起一个网络线程，抓完后把结果 PostMessage 回子窗口；
- *     页面、DIB、回调和事件仍然只在 UI 线程。
- *   - 子窗口自带 16 ms 定时器，负责 JS 定时器/绘制脏区；宿主消息循环不需要知道页面。
- *   - 目前不做进程隔离、沙箱、跨进程 IPC。
- */
+// The minimal Windows implementation of the webglance embedded host.
+// Borders:
+// - Single process, single UI thread; page rendered to a child HWND in the parent window.
+// - Asynchronous navigation will temporarily start a network thread and return the results PostMessage to the sub-window after fetching;
+// Pages, DIB, callbacks, and events are still only on the UI thread.
+// - The child window comes with a 16 ms timer, which is responsible for the JS timer/drawing the dirty area; the host message loop does not need to know about the page.
+// - Currently, there is no process isolation, sandboxing, or inter-process communication IPC.
+// webglance 嵌入宿主的最小 Windows 实现。
+// 边界：
+// - 单进程、单 UI 线程；页面渲染到父窗口里的一个子 HWND。
+// - 异步导航会临时起一个网络线程，抓完后把结果 PostMessage 回子窗口；
+// 页面、DIB、回调和事件仍然只在 UI 线程。
+// - 子窗口自带 16 ms 定时器，负责 JS 定时器/绘制脏区；宿主消息循环不需要知道页面。
+// - 目前不做进程隔离、沙箱、跨进程 IPC。
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -31,7 +35,8 @@
 #include <thread>
 
 #ifndef WEBGLANCE_EMBED_EXPORTS
-/* 在 DLL 自身编译时由 CMake 定义；宿主侧走 dllimport。 */
+// Defined by CMake when DLL is compiled itself; the host side uses dllimport.
+// 在 DLL 自身编译时由 CMake 定义；宿主侧走 dllimport。
 #endif
 
 namespace
@@ -41,7 +46,8 @@ const UINT      kNavDone   = WM_APP + 1;
 const UINT      kNavProgress = WM_APP + 2;
 ATOM            g_child_class = 0;
 
-/* 异步导航的抓取结果；后台线程写，UI 线程读。 */
+// Crawling results of asynchronous navigation; background thread writes, UI thread reads.
+// 异步导航的抓取结果；后台线程写，UI 线程读。
 struct nav_job
 {
     HWND        hwnd = nullptr;
@@ -137,7 +143,9 @@ static bool ensure_backbuffer(webglance_impl *h)
     std::memset(&bi, 0, sizeof(bi));
     bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
     bi.bmiHeader.biWidth       = h->width;
-    bi.bmiHeader.biHeight      = -h->height; /* top-down，和 page_render 的行方向一致 */
+    // Top-down, consistent with the row direction of page_render
+    // top-down，和 page_render 的行方向一致
+    bi.bmiHeader.biHeight      = -h->height;
     bi.bmiHeader.biPlanes      = 1;
     bi.bmiHeader.biBitCount    = 32;
     bi.bmiHeader.biCompression = BI_RGB;
@@ -173,9 +181,12 @@ static void release_backbuffer(webglance_impl *h)
     h->full_paint  = true;
 }
 
-/* -------- 分阶段计时（WEBGLANCE_STAGE_STATS） --------
- * 帧时间到底花在 JS/定时器、页面绘制还是窗口呈现，只看 GL 侧的 raster 分不出来。
- * 这里在三个唯一出口各记一次钟，每 10 帧打一行，用来定性能预算。 */
+// -------- Split Timing (WEBGLANCE_STAGE_STATS) --------
+// Whether the frame time is spent on JS/timer, page rendering, or window rendering can only be determined by looking at the raster on the GL side.
+// Here, each of the three unique exits is clocked once, and a line is drawn every 10 frames to determine the performance budget.
+// -------- 分阶段计时（WEBGLANCE_STAGE_STATS） --------
+// 帧时间到底花在 JS/定时器、页面绘制还是窗口呈现，只看 GL 侧的 raster 分不出来。
+// 这里在三个唯一出口各记一次钟，每 10 帧打一行，用来定性能预算。
 static double    g_stage_tick  = 0.0;
 static double    g_stage_paint = 0.0;
 static double    g_stage_blit  = 0.0;
@@ -207,12 +218,14 @@ static void render(webglance_impl *h, HDC target)
     else
     {
         rc = page_render_dirty(h->page, h->pixels, h->width, h->height, h->width);
-        /* rc==1 表示没有脏区，缓冲区仍然有效；rc==0 表示已经更新。两种都 blit。 */
+        // Rc==1 indicates that there is no dirty area, and the buffer is still valid; rc==0 indicates that it has been updated. Both are blit.
+        // rc==1 表示没有脏区，缓冲区仍然有效；rc==0 表示已经更新。两种都 blit。
     }
     if(stage_stats_on()) g_stage_paint += stage_now_ms() - t0;
     if(rc != 0 && rc != 1)
     {
-        /* 渲染失败时至少把缓冲区涂成页面背景，避免显示旧帧。 */
+        // When rendering fails, at least paint the buffer with the page background to avoid displaying old frames.
+        // 渲染失败时至少把缓冲区涂成页面背景，避免显示旧帧。
         uint32_t bg = h->background ? h->background : 0xFFFFFFFFu;
         for(int i = 0; i < h->width * h->height; i++) h->pixels[i] = bg;
     }
@@ -350,7 +363,8 @@ static bool ci_word_at(const char *text, int len, int at, const char *word)
     return true;
 }
 
-/* 从响应头或 <meta> 里抠 charset。输出统一小写，找不到返回 false。 */
+// Extract the charset from the response header or<meta>. Output is uniformly lowercase; if not found, return false.
+// 从响应头或 <meta> 里抠 charset。输出统一小写，找不到返回 false。
 static bool find_charset(const char *text, int len, std::string *out)
 {
     if(!text || len <= 0 || !out) return false;
@@ -380,7 +394,8 @@ static bool find_charset(const char *text, int len, std::string *out)
     return false;
 }
 
-/* 把非 UTF-8 的文档字节转成 UTF-8；失败返回空串，调用方保留原始字节。 */
+// Convert non- UTF -8 document bytes to UTF -8; return an empty string on failure, and the caller retains the original bytes.
+// 把非 UTF-8 的文档字节转成 UTF-8；失败返回空串，调用方保留原始字节。
 static std::string decode_document_charset(const char *body, int len, const std::string &charset)
 {
     if(!body || len <= 0) return std::string();
@@ -400,7 +415,8 @@ static std::string decode_document_charset(const char *body, int len, const std:
     return result;
 }
 
-/* 文档 URL 的目录，用于相对资源基准；查询串/片段不参与。 */
+// The directory of document URL used as the relative resource base; query strings/fragments are not included.
+// 文档 URL 的目录，用于相对资源基准；查询串/片段不参与。
 static std::string url_dir(const std::string &url)
 {
     size_t end = url.find_first_of("?#");
@@ -412,13 +428,15 @@ static std::string url_dir(const std::string &url)
     return url.substr(0, end);
 }
 
-/* 后台线程只做抓取和 charset 解码；不碰 HWND、page、回调。 */
+// The background thread only performs fetching and charset decoding; it does not touch HWND, page, or callbacks.
+// 后台线程只做抓取和 charset 解码；不碰 HWND、page、回调。
 static int nav_is_canceled(void *ctx)
 {
     return static_cast<nav_job *>(ctx)->cancel.load() ? 1 : 0;
 }
 
-/* 后台线程只记录最新进度，合并成一条消息，回调仍在 UI 线程发。 */
+// The background thread only records the latest progress and merges it into a single message. The callback is still sent on the UI thread.
+// 后台线程只记录最新进度，合并成一条消息，回调仍在 UI 线程发。
 static void nav_on_progress(void *ctx, long long received, long long total)
 {
     nav_job *job = static_cast<nav_job *>(ctx);
@@ -496,7 +514,8 @@ static void perform_nav_job(std::shared_ptr<nav_job> job)
     PostMessageW(job->hwnd, kNavDone, 0, 0);
 }
 
-/* UI 线程处理抓取结果。此时 nav_thread 已经结束或已接近结束。 */
+// UI thread processes the crawl results. At this point, nav_thread has ended or is nearing its end.
+// UI 线程处理抓取结果。此时 nav_thread 已经结束或已接近结束。
 static void apply_nav_job(webglance_impl *h, const std::shared_ptr<nav_job> &job)
 {
     std::string html;
@@ -705,7 +724,8 @@ static LRESULT CALLBACK child_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
         return 0;
     }
 
-    /* 宿主抓图/打印走这里；PrintWindow(PW_CLIENTONLY) 和 WM_PRINTCLIENT 都会到。 */
+    // Host screenshots/prints go here; PrintWindow (PW_CLIENTONLY) and WM_PRINTCLIENT will both be sent.
+    // 宿主抓图/打印走这里；PrintWindow(PW_CLIENTONLY) 和 WM_PRINTCLIENT 都会到。
     case WM_PRINT:
     case WM_PRINTCLIENT:
         if(h) render(h, reinterpret_cast<HDC>(wparam));
@@ -878,7 +898,8 @@ WEBGLANCE_API void webglance_destroy(webglance_t *handle)
     if(!h) return;
     h->destroying = true;
     if(h->timer && h->hwnd) KillTimer(h->hwnd, h->timer);
-    /* 后台抓取不能碰已释放的 impl；最多等一个 http_timeout_ms。 */
+    // Background fetching cannot touch the released impl; wait for a maximum of one http_timeout_ms.
+    // 后台抓取不能碰已释放的 impl；最多等一个 http_timeout_ms。
     if(h->nav_thread.joinable()) h->nav_thread.join();
     h->nav.reset();
     if(h->hwnd) DestroyWindow(h->hwnd);
@@ -1029,8 +1050,10 @@ WEBGLANCE_API int webglance_navigate(webglance_t *handle, const char *url)
     int   len = 0;
     int   status = 0;
     char  request_error[256] = {0};
-    /* 阶段47：顶层导航也带 SameSite 上下文，否则 Strict/Lax cookie 会按
-     * “无上下文 = 全放行”处理，和不导航时行为不一致。 */
+    // Stage 47: The top-level navigation also has the SameSite context, otherwise Strict/Lax cookies will be treated as
+    // No context = full access"processing is inconsistent with behavior when not navigating.
+    // 阶段47：顶层导航也带 SameSite 上下文，否则 Strict/Lax cookie 会按
+    // “无上下文 = 全放行”处理，和不导航时行为不一致。
     mini_ele_cookie_set_context(request.c_str(), "GET", 1);
     int   rc = mini_ele_http_request(request.c_str(), "GET", nullptr, nullptr, 0,
                                      h->http_timeout_ms, &body, &len, &status, &headers,
@@ -1129,4 +1152,6 @@ WEBGLANCE_API void webglance_repaint(webglance_t *handle)
     if(h->hwnd) InvalidateRect(h->hwnd, nullptr, FALSE);
 }
 
-} // extern "C"
+// extern "C"
+// 外观 C
+}

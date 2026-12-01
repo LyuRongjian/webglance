@@ -30,9 +30,12 @@ static void wide_to_utf8(const wchar_t *src, char *dst, int cap)
     dst[cap - 1] = 0;
 }
 
-/* 第四十四片：按 <input accept> 拼 OPENFILENAMEW.lpstrFilter。
- * accept 是逗号分隔的 MIME/扩展名；这里只做 Windows 对话框能理解的扩展名映射。 */
-/* 追加一段文字，不移动过结尾的 '\0'；同一段内连续追加用它。 */
+// Component 44: Press <input accept> to spell OPENFILENAMEW.lpstrFilter.
+// Accept is a commas-separated MIME / extension; this is only an extension map that the Windows dialogue box understands.
+// 第四十四片：按 <input accept> 拼 OPENFILENAMEW.lpstrFilter。
+// accept 是逗号分隔的 MIME/扩展名；这里只做 Windows 对话框能理解的扩展名映射。
+// Adds a text that does not move past the end of '0'; adds it continuously in the same paragraph.
+// 追加一段文字，不移动过结尾的 '\0'；同一段内连续追加用它。
 static void wput(wchar_t *out, int cap, int *pos, const wchar_t *text)
 {
     int n = (int) wcslen(text);
@@ -42,7 +45,8 @@ static void wput(wchar_t *out, int cap, int *pos, const wchar_t *text)
     out[*pos] = 0;
 }
 
-/* 追加一个 '\0' 分隔的段，位置移到结尾之后；lpstrFilter 用它拼多段。 */
+// Adds a separate segment '0 ' to the end; IpstrFilter uses it to create multiple segments.
+// 追加一个 '\0' 分隔的段，位置移到结尾之后；lpstrFilter 用它拼多段。
 static void wseg(wchar_t *out, int cap, int *pos, const wchar_t *text)
 {
     wput(out, cap, pos, text);
@@ -68,7 +72,8 @@ static void add_accept_token(wchar_t *patterns, int cap, int *pos, const char *t
     memcpy(t, token, (size_t) n);
     t[n] = 0;
 
-    /* image/*、video/*、audio/*、text/*：展开成常见扩展名。 */
+    // Amage/*, video/*, audio/*, text/*: a common extension.
+    // image/*、video/*、audio/*、text/*：展开成常见扩展名。
     if(_stricmp(t, "image/*") == 0)
     {
         wadd_pattern(patterns, cap, pos, L"*.png");
@@ -107,7 +112,8 @@ static void add_accept_token(wchar_t *patterns, int cap, int *pos, const char *t
         return;
     }
 
-    /* 常见 MIME 的后缀不能只取 '/' 后面那段（text/plain -> plain 是错的）。 */
+    // Common MIME suffix cannot only take '/ ' behind (text/ plain - > plain is wrong).
+    // 常见 MIME 的后缀不能只取 '/' 后面那段（text/plain -> plain 是错的）。
     if(_stricmp(t, "text/plain") == 0)
     {
         wadd_pattern(patterns, cap, pos, L"*.txt");
@@ -144,7 +150,8 @@ static void add_accept_token(wchar_t *patterns, int cap, int *pos, const char *t
         return;
     }
 
-    /* 已经是通配符（*.png）就直接用。 */
+    // This is already a wildcard (*.png).
+    // 已经是通配符（*.png）就直接用。
     if(strchr(t, '*'))
     {
         wchar_t w[128];
@@ -152,7 +159,8 @@ static void add_accept_token(wchar_t *patterns, int cap, int *pos, const char *t
         wadd_pattern(patterns, cap, pos, w);
         return;
     }
-    /* .png / image/png / application/pdf：取最后一个 / 或 . 后的扩展名。 */
+    // .png / image/png / application/pdf: take the last / or... extension.
+    // .png / image/png / application/pdf：取最后一个 / 或 . 后的扩展名。
     const char *ext = NULL;
     if(t[0] == '.') ext = t + 1;
     else
@@ -211,7 +219,8 @@ static void build_accept_filter(const char *accept, wchar_t *out, int cap)
     wseg(out, cap, &pos, L"");
 }
 
-/* 阻塞式文件对话框。JS 的 Promise 在返回后才 resolve，调用期间 UI 不重绘。 */
+// Block file dialogue box. JS Promise does not redraw until it returns.
+// 阻塞式文件对话框。JS 的 Promise 在返回后才 resolve，调用期间 UI 不重绘。
 static int open_file_dialog_impl(int save, const char *accept, const char *default_name,
                                  char *out_path, int out_cap)
 {
@@ -254,8 +263,10 @@ int mini_ele_open_file_dialog_accept(int save, const char *accept, const char *d
     return open_file_dialog_impl(save, accept, default_name, out_path, out_cap);
 }
 
-/* 只用于测试：把 build_accept_filter 的 '\0' 分段拼成可读的 "a|b|c" 字符串，
- * 不碰任何窗口，避免无头测试被原生对话框卡住。 */
+// Only for testing: spell build_accept_filter '0 ' into a readable"a|b|c"string,
+// Do not touch any windows to avoid headless testing being stuck in the original dialogue box.
+// 只用于测试：把 build_accept_filter 的 '\0' 分段拼成可读的 "a|b|c" 字符串，
+// 不碰任何窗口，避免无头测试被原生对话框卡住。
 int mini_ele_accept_filter_preview(const char *accept, char *out, int cap)
 {
     if(!out || cap <= 0) return 0;
@@ -280,8 +291,10 @@ int mini_ele_accept_filter_preview(const char *accept, char *out, int cap)
     return used;
 }
 
-/* 第三十六片补：多选文件。GetOpenFileNameW 多选时 lpstrFile 是
- * "目录\0文件1\0文件2\0...\0\0"；这里拼成 '\n' 分隔的绝对路径。 */
+// Thirty-six: Multiple selection of documents. GetOpenFileNameW lpstrFile Yes
+// "Direct \file2...
+// 第三十六片补：多选文件。GetOpenFileNameW 多选时 lpstrFile 是
+// "目录\0文件1\0文件2\0...\0\0"；这里拼成 '\n' 分隔的绝对路径。
 int mini_ele_open_file_dialog_multi_accept(const char *accept, char *out_paths, int out_cap)
 {
     if(!out_paths || out_cap <= 0) return 0;
@@ -338,7 +351,8 @@ int mini_ele_open_file_dialog_multi(char *out_paths, int out_cap)
     return mini_ele_open_file_dialog_multi_accept(NULL, out_paths, out_cap);
 }
 
-/* 文件输入框的 File.size：句柄能打开就返回字节数，失败返回 0。 */
+// The file input box File.size : returns bytes if the handle opens, and returns 0 if you fail.
+// 文件输入框的 File.size：句柄能打开就返回字节数，失败返回 0。
 long long mini_ele_file_size(const char *path)
 {
     if(!path || !path[0]) return 0;
@@ -349,7 +363,8 @@ long long mini_ele_file_size(const char *path)
     return ((long long) data.nFileSizeHigh << 32) | (long long) data.nFileSizeLow;
 }
 
-/* 原生桥 writeFile：覆盖写。返回 1 表示写满，0 表示打开/写失败。 */
+// Original Bridge WriteFile: Overwrite. returns 1 for full writing, 0 for opening/writing failure.
+// 原生桥 writeFile：覆盖写。返回 1 表示写满，0 表示打开/写失败。
 int mini_ele_write_file(const char *path, const void *data, int len)
 {
     if(!path || !path[0] || len < 0) return 0;
@@ -364,7 +379,8 @@ int mini_ele_write_file(const char *path, const void *data, int len)
     return ok && (int) written == len;
 }
 
-/* 剪贴板纯文本。writeText/readText 走这里，不经过 SDL，避免和主窗口抢剪贴板。 */
+// Clipboard Plain Text. WriteText/readText walks here, without going through SDL, avoiding grabping the clipboard with the main window.
+// 剪贴板纯文本。writeText/readText 走这里，不经过 SDL，避免和主窗口抢剪贴板。
 int mini_ele_clipboard_set(const char *utf8)
 {
     if(!utf8) utf8 = "";
@@ -393,7 +409,9 @@ int mini_ele_clipboard_set(const char *utf8)
         CloseClipboard();
         return 0;
     }
-    CloseClipboard(); /* SetClipboardData 成功后所有权归系统 */
+    // SetClipboardData Successful ownership system
+    // SetClipboardData 成功后所有权归系统
+    CloseClipboard();
     return 1;
 }
 
@@ -434,7 +452,8 @@ int mini_ele_open_external(const char *url)
 const char *mini_ele_platform(void) { return "windows"; }
 const char *mini_ele_version(void) { return NATIVE_VERSION; }
 
-/* 窗口控制转发：真正的 SDL_Window 在 main.c，native_win 不依赖 SDL。 */
+// Window control forwarding: The real SDL_Window is in main.c, native_win does not depend SDL.
+// 窗口控制转发：真正的 SDL_Window 在 main.c，native_win 不依赖 SDL。
 static mini_ele_window_op_fn g_window_op = NULL;
 
 void mini_ele_set_window_op(mini_ele_window_op_fn fn) { g_window_op = fn; }
@@ -445,8 +464,10 @@ int mini_ele_window_op(const char *op, int a, int b, const char *text)
     return g_window_op(op, a, b, text ? text : "");
 }
 
-/* 阶段17 第四十九片：多窗口采用"一个窗口一个进程"。每扇窗有自己的
- * page_t / JS 上下文 / 渲染器，互不共享内存；子进程仍是同一个 exe。 */
+// Stage 17, 49: multiple windows with"one window, one process". Every window has its own.
+// Page_t / JS Context / Renderer, not shared memory; subprocesses remain the same exe.
+// 阶段17 第四十九片：多窗口采用"一个窗口一个进程"。每扇窗有自己的
+// page_t / JS 上下文 / 渲染器，互不共享内存；子进程仍是同一个 exe。
 static int build_spawn_command(const char *url, int width, int height,
                                wchar_t *cmd, int cap)
 {
@@ -479,7 +500,8 @@ int mini_ele_spawn_command_preview(const char *url, int width, int height, char 
 
 int mini_ele_spawn_window(const char *url, int width, int height)
 {
-    /* 一个页面最多拉 8 扇子窗，避免脚本循环 window.open 把机器打满。 */
+    // A page with a maximum of 8 windows to avoid script loops window.open fills the machine.
+    // 一个页面最多拉 8 扇子窗，避免脚本循环 window.open 把机器打满。
     static int spawned = 0;
     if(spawned >= 8) return 0;
     wchar_t cmd[8192];
@@ -490,7 +512,8 @@ int mini_ele_spawn_window(const char *url, int width, int height)
     ZeroMemory(&si, sizeof si);
     si.cb = sizeof si;
     ZeroMemory(&pi, sizeof pi);
-    /* 子进程不抢占当前进程的窗口；失败只返回 0，不弹错误框。 */
+    // Subprocesses do not grab windows of the current process; failure returns only 0 and does not click the error box.
+    // 子进程不抢占当前进程的窗口；失败只返回 0，不弹错误框。
     BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, FALSE,
                              CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT,
                              NULL, NULL, &si, &pi);
@@ -501,8 +524,10 @@ int mini_ele_spawn_window(const char *url, int width, int height)
     return 1;
 }
 
-/* 阶段60：window.open 的 WindowProxy 需要知道子进程是否还活着。
- * 保留 8 个句柄，id 从 1 开始；closed/close/focus 都按这个表查。 */
+// Phase 60: window.open WindowProxy needs to know if the subprocess is still alive.
+// Keeps 8 handles, id from 1; closed/close/focus is checked according to this table.
+// 阶段60：window.open 的 WindowProxy 需要知道子进程是否还活着。
+// 保留 8 个句柄，id 从 1 开始；closed/close/focus 都按这个表查。
 #define WG_POPUP_MAX 8
 static HANDLE g_popup_proc[WG_POPUP_MAX];
 static DWORD  g_popup_pid[WG_POPUP_MAX];

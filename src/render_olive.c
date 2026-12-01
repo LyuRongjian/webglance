@@ -6,7 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* olive.c 单文件库：在这里开实现（全工程只允许这一个 TU 包含它） */
+// Olive.c Single file library: realized here (only this one is allowed for full project TU to include it)
+// olive.c 单文件库：在这里开实现（全工程只允许这一个 TU 包含它）
 #define OLIVEC_IMPLEMENTATION
 #include "olive.c"
 
@@ -19,21 +20,26 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 
-/* 阶段17 第三十片：磁盘 .svg 图片的宿主光栅化入口（实现在 svg_host.cpp）。 */
+// Stage 17 30: host-screeching entrance for disk.svg images (achieved in svg_host.cpp).
+// 阶段17 第三十片：磁盘 .svg 图片的宿主光栅化入口（实现在 svg_host.cpp）。
 extern int mini_ele_svg_rasterize_file(const char *path, int max_w, int max_h,
                                        unsigned char **out_rgba, int *out_w, int *out_h);
 extern int mini_ele_svg_rasterize_memory(const char *data, int len, int max_w, int max_h,
                                          unsigned char **out_rgba, int *out_w, int *out_h);
 
 /* ------------------------------------------------------------------------- */
-/* 画布与裁剪                                                                  */
+// Canvas and cropping
+// 画布与裁剪
 /* ------------------------------------------------------------------------- */
 
 typedef struct {
-    int x0, y0, x1, y1; /* 半开区间 [x0,x1) [y0,y1) */
+    // Half-open space [x0, x 1] [y0, y1]
+    // 半开区间 [x0,x1) [y0,y1)
+    int x0, y0, x1, y1;
 } recti;
 
-/* 圆角几何：x0/y0/x1/y1 是盒子边界，rx/ry 是四角半径（0=左上 1=右上 2=右下 3=左下） */
+// Rounded angle geometry: x0/y0/x1/y1 is the box boundary, rx/ry is the quadrant radius (0 = top left 1 = top right 2 = bottom right 3 = bottom left)
+// 圆角几何：x0/y0/x1/y1 是盒子边界，rx/ry 是四角半径（0=左上 1=右上 2=右下 3=左下）
 typedef struct {
     float x0, y0, x1, y1;
     float rx[4], ry[4];
@@ -42,16 +48,26 @@ typedef struct {
 #define CLIP_STACK_MAX 32
 
 typedef struct {
-    recti   rect;     /* 与父级裁剪求交后的矩形 */
-    int     has_rr;   /* 本层是否带圆角 */
-    rr_geom rr;       /* 本层圆角形状（按本层原始盒子构造） */
+    // Rectangle after request with parent
+    // 与父级裁剪求交后的矩形
+    recti   rect;
+    // Whether this layer is rounded
+    // 本层是否带圆角
+    int     has_rr;
+    // Clock angle shape (formulated by original box of the layer)
+    // 本层圆角形状（按本层原始盒子构造）
+    rr_geom rr;
 } clip_entry;
 
 struct render_ctx {
     Olivec_Canvas canvas;
     clip_entry    clip[CLIP_STACK_MAX];
-    int           clip_top;     /* 当前生效的是 clip[clip_top] */
-    int           rounded_depth; /* 带圆角的裁剪层数，0 时走矩形快路径 */
+    // The current entry into force is crip[[ clip_top ]
+    // 当前生效的是 clip[clip_top]
+    int           clip_top;
+    // Number of shears with round angles, take a rectangle fast path when 0
+    // 带圆角的裁剪层数，0 时走矩形快路径
+    int           rounded_depth;
 };
 
 static void  rr_geom_build(rr_geom *g, int x, int y, int w, int h, const render_corner corners[4]);
@@ -95,7 +111,8 @@ void render_destroy(render_ctx_t *ctx)
     free(ctx);
 }
 
-/* 调试用：读回 ctx 画布上的一个像素（内存序 R,G,B,A）。 */
+// Referral: Read back a pixel on the ctx canvas (RAM R, G, B, A).
+// 调试用：读回 ctx 画布上的一个像素（内存序 R,G,B,A）。
 int render_debug_get_px(render_ctx_t *ctx, int x, int y, unsigned char out[4])
 {
     if(!ctx || !out) return 0;
@@ -109,10 +126,14 @@ int render_debug_get_px(render_ctx_t *ctx, int x, int y, unsigned char out[4])
     return 1;
 }
 
-/* 把裁剪栈恢复成"整块画布"。
- * 用于页面最后阶段的整体贴图（canvas 位图、子帧）：这些绘制不属于任何一个元素的
- * 盒子，若沿用上一轮绘制残留的裁剪（litehtml 的 push/pop 一旦不平衡就会留一层），
- * 贴图会被整块裁掉，表现为"画了但看不见"。 */
+// Turn the tailor into a whole canvas.
+// The overall stickers (canvas bitmap, frame) for the final stages of the page: These drawings are not of any one element
+// The box, if you follow the last round of drawing the residual cut (the lidehtml push/pop) will leave one layer as soon as it is unbalanced.
+// The stickers will be cut off in the whole piece, in the form of"painted but invisible."
+// 把裁剪栈恢复成"整块画布"。
+// 用于页面最后阶段的整体贴图（canvas 位图、子帧）：这些绘制不属于任何一个元素的
+// 盒子，若沿用上一轮绘制残留的裁剪（litehtml 的 push/pop 一旦不平衡就会留一层），
+// 贴图会被整块裁掉，表现为"画了但看不见"。
 void render_reset_clip(render_ctx_t *ctx)
 {
     if(!ctx) return;
@@ -128,7 +149,8 @@ void render_reset_clip(render_ctx_t *ctx)
 void render_clear(render_ctx_t *ctx, uint32_t color)
 {
     if(!ctx) return;
-    /* olive.c 要求初始 alpha 非零，否则混合会得到"视觉透明"的结果 */
+    // Olive.c Request the initial alpha not zero, otherwise the mixture will have the result of visual transparency
+    // olive.c 要求初始 alpha 非零，否则混合会得到"视觉透明"的结果
     olivec_fill(ctx->canvas, color);
 }
 
@@ -192,8 +214,10 @@ static recti ctx_clip_bounds(render_ctx_t *ctx)
     return r;
 }
 
-/* 当前裁剪栈对像素的覆盖率；矩形层由 ctx_clip_bounds 负责，这里只乘圆角层。
- * 多层圆角裁剪会逐层相乘：父容器的圆角 + 子元素的圆角同时生效。 */
+// The current calibration covers pixels; the rectangular layer is ctx_clip_bounds in charge, and this is only the rounded layer.
+// Multi-layer round corners multiply the layer by layer: the corner of the parent packaging + the corner of the sub-element is effective simultaneously.
+// 当前裁剪栈对像素的覆盖率；矩形层由 ctx_clip_bounds 负责，这里只乘圆角层。
+// 多层圆角裁剪会逐层相乘：父容器的圆角 + 子元素的圆角同时生效。
 static float ctx_clip_coverage(render_ctx_t *ctx, int x, int y)
 {
     if(ctx->rounded_depth <= 0) return 1.0f;
@@ -209,7 +233,8 @@ static float ctx_clip_coverage(render_ctx_t *ctx, int x, int y)
     return cov;
 }
 
-/* 单像素混合：cov 为覆盖率 0..1，color 为 0xAABBGGRR */
+// Single pixel mix: cov for coverage 0.1 color for 0x AABBGGRR
+// 单像素混合：cov 为覆盖率 0..1，color 为 0xAABBGGRR
 static void blend_px(render_ctx_t *ctx, int x, int y, uint32_t color, float cov)
 {
     if(cov <= 0.0f) return;
@@ -234,7 +259,8 @@ static void blend_px(render_ctx_t *ctx, int x, int y, uint32_t color, float cov)
 }
 
 /* ------------------------------------------------------------------------- */
-/* 实心矩形                                                                    */
+// Solid rectangle
+// 实心矩形
 /* ------------------------------------------------------------------------- */
 
 void render_fill_rect(render_ctx_t *ctx, int x, int y, int w, int h, uint32_t color)
@@ -254,7 +280,8 @@ void render_fill_rect(render_ctx_t *ctx, int x, int y, int w, int h, uint32_t co
 }
 
 /* ------------------------------------------------------------------------- */
-/* 抗锯齿圆角矩形 / 圆形                                                       */
+// Antagonal rectangle/ circle
+// 抗锯齿圆角矩形 / 圆形
 /* ------------------------------------------------------------------------- */
 
 static int rr_inside(const rr_geom *g, float px, float py)
@@ -263,28 +290,32 @@ static int rr_inside(const rr_geom *g, float px, float py)
     {
         return 0;
     }
-    /* 左上 */
+    // Top Left
+    // 左上
     if(g->rx[0] > 0.0f && g->ry[0] > 0.0f && px < g->x0 + g->rx[0] && py < g->y0 + g->ry[0])
     {
         float dx = (g->x0 + g->rx[0] - px) / g->rx[0];
         float dy = (g->y0 + g->ry[0] - py) / g->ry[0];
         return (dx * dx + dy * dy) <= 1.0f;
     }
-    /* 右上 */
+    // Top Right
+    // 右上
     if(g->rx[1] > 0.0f && g->ry[1] > 0.0f && px > g->x1 - g->rx[1] && py < g->y0 + g->ry[1])
     {
         float dx = (px - (g->x1 - g->rx[1])) / g->rx[1];
         float dy = (g->y0 + g->ry[1] - py) / g->ry[1];
         return (dx * dx + dy * dy) <= 1.0f;
     }
-    /* 右下 */
+    // Bottom Right
+    // 右下
     if(g->rx[2] > 0.0f && g->ry[2] > 0.0f && px > g->x1 - g->rx[2] && py > g->y1 - g->ry[2])
     {
         float dx = (px - (g->x1 - g->rx[2])) / g->rx[2];
         float dy = (py - (g->y1 - g->ry[2])) / g->ry[2];
         return (dx * dx + dy * dy) <= 1.0f;
     }
-    /* 左下 */
+    // Bottom Left
+    // 左下
     if(g->rx[3] > 0.0f && g->ry[3] > 0.0f && px < g->x0 + g->rx[3] && py > g->y1 - g->ry[3])
     {
         float dx = (g->x0 + g->rx[3] - px) / g->rx[3];
@@ -304,10 +335,12 @@ static float rr_coverage(const rr_geom *g, int px, int py)
         return 0.0f;
     }
 
-    /* 快速路径：落在中间大块区域的像素一定是不透明的 */
+    // Fast Path: The pixels that fall in the middle of a large area must be non-transparent
+    // 快速路径：落在中间大块区域的像素一定是不透明的
     if(fx >= g->x0 && fx + 1.0f <= g->x1 && fy >= g->y0 && fy + 1.0f <= g->y1)
     {
-        /* 只要像素不落在任何一个角的半径矩形内，就一定是满覆盖 */
+        // As long as pixels don't fall in a radius of any corner, they must be covered.
+        // 只要像素不落在任何一个角的半径矩形内，就一定是满覆盖
         int in_corner = 0;
         if(g->rx[0] > 0.0f && fx < g->x0 + g->rx[0] && fy < g->y0 + g->ry[0]) in_corner = 1;
         if(g->rx[1] > 0.0f && fx + 1.0f > g->x1 - g->rx[1] && fy < g->y0 + g->ry[1]) in_corner = 1;
@@ -319,7 +352,8 @@ static float rr_coverage(const rr_geom *g, int px, int py)
         }
     }
 
-    /* 边缘像素：4x4 超采样 */
+    // Marginal pixels: 4x4 Supersampling
+    // 边缘像素：4x4 超采样
     int hit = 0;
     for(int sy = 0; sy < 4; ++sy)
     {
@@ -331,7 +365,8 @@ static float rr_coverage(const rr_geom *g, int px, int py)
     return (float) hit / 16.0f;
 }
 
-/* 由矩形 + 四角半径构造几何体（半径按 CSS 规则钳到半宽/半高以内） */
+// Geometry by rectangular + quadrant radius (radio by CSS rule to within half width/half height)
+// 由矩形 + 四角半径构造几何体（半径按 CSS 规则钳到半宽/半高以内）
 static void rr_geom_build(rr_geom *g, int x, int y, int w, int h, const render_corner corners[4])
 {
     g->x0 = (float) x;
@@ -390,7 +425,8 @@ void render_fill_circle(render_ctx_t *ctx, int cx, int cy, int radius, uint32_t 
 }
 
 /* ------------------------------------------------------------------------- */
-/* 边框                                                                        */
+// Border
+// 边框
 /* ------------------------------------------------------------------------- */
 
 void render_stroke_sides(render_ctx_t *ctx, int x, int y, int w, int h, int left_w, int top_w, int right_w,
@@ -405,15 +441,18 @@ void render_stroke_sides(render_ctx_t *ctx, int x, int y, int w, int h, int left
 }
 
 /* ------------------------------------------------------------------------- */
-/* 带圆角的四边边框                                                            */
+// Four Borders with Rounded Corners
+// 带圆角的四边边框
 /* ------------------------------------------------------------------------- */
 
-/*
- * 做法：把边框看成"外圆角形状减去内圆角形状"的环带。
- * 内半径按 CSS 规则 = max(0, 外半径 - 对应边宽)，四角各自独立。
- * 颜色按像素落在哪条边的环带内决定；角上是两条边重叠区，取更靠外的那侧
- * （等宽时正好形成 45° 斜接线，与 CSS solid 的 miter join 一致）。
- */
+// Practice: Consider the border as a ring with an"outside rounded shape minus the inner rounded shape".
+// The inner radius is by the CSS rule = max (0, external radius - corresponding to the width of the edge), each of the four corners is independent.
+// Colors are determined by which pixels are placed in the ring on which side; on the corner are two overlapping areas, to take the outside. Side
+// (As long as they are wide, they form a 45° tilt line, which is consistent with CSS solid's metrjoin).
+// 做法：把边框看成"外圆角形状减去内圆角形状"的环带。
+// 内半径按 CSS 规则 = max(0, 外半径 - 对应边宽)，四角各自独立。
+// 颜色按像素落在哪条边的环带内决定；角上是两条边重叠区，取更靠外的那侧
+// （等宽时正好形成 45° 斜接线，与 CSS solid 的 miter join 一致）。
 void render_stroke_rounded_borders(render_ctx_t *ctx, int x, int y, int w, int h, int left_w, int top_w,
                                    int right_w, int bottom_w, const render_corner outer[4], uint32_t left_c,
                                    uint32_t top_c, uint32_t right_c, uint32_t bottom_c)
@@ -507,7 +546,8 @@ void render_stroke_rounded_borders(render_ctx_t *ctx, int x, int y, int w, int h
 }
 
 /* ------------------------------------------------------------------------- */
-/* 渐变：逐像素插值（规矩：不再用中间色近似）                                   */
+// Gradient: Pixels Plugin Plugin (Practical: no more medium approximation)
+// 渐变：逐像素插值（规矩：不再用中间色近似）
 /* ------------------------------------------------------------------------- */
 
 static uint32_t grad_color_at(const render_gradient_stop *stops, int n, float t)
@@ -623,7 +663,9 @@ void render_fill_conic_gradient(render_ctx_t *ctx, int x, int y, int w, int h, c
                                 const render_gradient_stop *stops, int stop_count)
 {
     if(!ctx || w <= 0 || h <= 0 || !stops || stop_count <= 0) return;
-    (void) radius; /* 目前不做 radius 裁剪：conic 默认铺满整个 background box */
+    // Do not currently radius cropping: conic default full background box
+    // 目前不做 radius 裁剪：conic 默认铺满整个 background box
+    (void) radius;
 
     rr_geom g;
     rr_geom_build(&g, x, y, w, h, corners);
@@ -642,7 +684,8 @@ void render_fill_conic_gradient(render_ctx_t *ctx, int x, int y, int w, int h, c
 
             float dx = (float) px + 0.5f - cx;
             float dy = (float) py + 0.5f - cy;
-            /* 0 度朝上、顺时针增大（屏幕 y 向下，所以用 -dy） */
+            // 0 degrees up, clockwise (screen y down, so use -dy)
+            // 0 度朝上、顺时针增大（屏幕 y 向下，所以用 -dy）
             float deg = atan2f(dx, -dy) * (180.0f / 3.14159265358979f);
             if(deg < 0.0f) deg += 360.0f;
             float t = (deg - start_angle) / 360.0f;
@@ -654,28 +697,43 @@ void render_fill_conic_gradient(render_ctx_t *ctx, int x, int y, int w, int h, c
 }
 
 /* ------------------------------------------------------------------------- */
-/* 字体                                                                        */
+// Fonts
+// 字体
 /* ------------------------------------------------------------------------- */
 
 #define ATLAS_W 1024
 #define ATLAS_H 1024
-#define GLYPH_CACHE_CAP 2048 /* 必须是 2 的幂 */
+// It has to be a two.
+// 必须是 2 的幂
+#define GLYPH_CACHE_CAP 2048
 
 typedef struct {
     int          cp;
     float        advance;
-    unsigned int gw, gh; /* 图集内位图尺寸 */
-    unsigned int gx, gy; /* 图集内左上角 */
-    int          ox, oy; /* 相对笔位/基线的偏移 */
+    // Image Inline Pixmap Size
+    // 图集内位图尺寸
+    unsigned int gw, gh;
+    // Top Left in Atlas
+    // 图集内左上角
+    unsigned int gx, gy;
+    // Relative pent/baseline deviation
+    // 相对笔位/基线的偏移
+    int          ox, oy;
     int          valid;
 } glyph_t;
 
-/* 进程级字体字节缓存：同一个字体文件只读进内存一次，多个字号/页面共享同一份字节。
- * 背景：msyh.ttc 有 18.79 MB，若每个字号各读一遍，两三个字号就白吃 40~60 MB（见 ARCHITECTURE.md §8）。
- * 引用计数归零才真正释放（R11：所有权明确，谁 acquire 谁 release）。
- * 单线程使用（R12：只有 main.c 一个事件循环），不加锁。 */
+// Process-level font byte cache: The same font file is read only once in memory and multiple bytes/pages are shared.
+// Background: msyh.ttc There is 18.79 MB, and if each word is read separately, two or three words are eaten for nothing 40~60 MB (see ARCHITECTURE.md §8).
+// The reference to count to zero is the actual release (R11: ownership is clear, who acquires who release).
+// One-way use (R12: only main.c an event cycle) without locking.
+// 进程级字体字节缓存：同一个字体文件只读进内存一次，多个字号/页面共享同一份字节。
+// 背景：msyh.ttc 有 18.79 MB，若每个字号各读一遍，两三个字号就白吃 40~60 MB（见 ARCHITECTURE.md §8）。
+// 引用计数归零才真正释放（R11：所有权明确，谁 acquire 谁 release）。
+// 单线程使用（R12：只有 main.c 一个事件循环），不加锁。
 typedef struct font_blob {
-    char              *path;  /* 实际命中的字体路径，仅用于日志 */
+    // Font paths in actual life, only for logs
+    // 实际命中的字体路径，仅用于日志
+    char              *path;
     unsigned char     *bytes;
     size_t             size;
     int                refs;
@@ -685,7 +743,9 @@ typedef struct font_blob {
 static font_blob *g_font_blobs = NULL;
 
 struct render_font {
-    font_blob     *blob; /* 共享的字体字节，不归本对象所有（acquire/release 配对） */
+    // Shared font bytes, not owned by the object (acquire/release pair)
+    // 共享的字体字节，不归本对象所有（acquire/release 配对）
+    font_blob     *blob;
     stbtt_fontinfo info;
     float          scale;
     int            size_px;
@@ -697,7 +757,9 @@ struct render_font {
     unsigned char *atlas;
     int            shelf_x, shelf_y, shelf_h;
     glyph_t       *cache[GLYPH_CACHE_CAP];
-    render_font_t *fallback; /* 主字体缺字时的回退字体（同字号/字重，归本对象所有） */
+    // Back font when main font is missing (same/reverse, all in this object)
+    // 主字体缺字时的回退字体（同字号/字重，归本对象所有）
+    render_font_t *fallback;
 };
 
 static int utf8_next(const unsigned char **p)
@@ -758,7 +820,8 @@ static unsigned char *read_whole_file(const char *path, size_t *out_size)
     return buf;
 }
 
-/* 字体字节缓存：同一路径只读一次，多字号共享。引用计数归零才释放（R11）。 */
+// Font byte cache: Read only once on the same path and share multiple characters. The citation is zero before release (R11).
+// 字体字节缓存：同一路径只读一次，多字号共享。引用计数归零才释放（R11）。
 static font_blob *font_blob_acquire(const char *path)
 {
     if(!path || !path[0]) return NULL;
@@ -802,8 +865,10 @@ static font_blob *font_blob_acquire(const char *path)
     return b;
 }
 
-/* 阶段25：@font-face 的内存字体。字节不是从文件读的，靠 key 去重
- * （key 由调用方给，形如 "face:<family>"），同样进 g_font_blobs 一套引用计数。 */
+// Phase 25: @font-face memory font. Bytes are not read from files.
+// (key given by the caller, in the form of"face: <family>"), also enter g_font_blobs set of reference counts.
+// 阶段25：@font-face 的内存字体。字节不是从文件读的，靠 key 去重
+// （key 由调用方给，形如 "face:<family>"），同样进 g_font_blobs 一套引用计数。
 static font_blob *font_blob_acquire_mem(const char *key, const unsigned char *bytes, size_t sz)
 {
     if(!key || !key[0] || !bytes || sz == 0) return NULL;
@@ -875,7 +940,8 @@ static const char *font_candidates(int bold, int idx)
     return idx < n ? regular[idx] : NULL;
 }
 
-/* 有了共享字节之后建一个"某字号某字重"的字体对象（文件与 @font-face 共用） */
+// Create a font object (files shared with @font-face) bytes after sharing
+// 有了共享字节之后建一个"某字号某字重"的字体对象（文件与 @font-face 共用）
 static render_font_t *font_from_blob(font_blob *blob, const char *label, int size_px, int bold)
 {
     if(!blob) return NULL;
@@ -920,14 +986,20 @@ static render_font_t *font_from_blob(font_blob *blob, const char *label, int siz
     return font;
 }
 
-/* 主字体不一定覆盖所有文字：微软雅黑有拉丁/CJK，但没有阿拉伯、希伯来等。
- * 回退字体只装一个对象，按**缺字**逐字切换；不改变页面 CSS 的字族选择。 */
+// The main font does not necessarily cover all text:"Latin/ CJK, but no Arabic, Hebrew, etc.
+// Revert fonts contain only one object, switching word by word **; no changes to the word family selection for page CSS.
+// 主字体不一定覆盖所有文字：微软雅黑有拉丁/CJK，但没有阿拉伯、希伯来等。
+// 回退字体只装一个对象，按**缺字**逐字切换；不改变页面 CSS 的字族选择。
 static void font_attach_fallback(render_font_t *font, const char *skip)
 {
     if(!font || font->fallback) return;
     static const char *kFallbacks[] = {
-        "C:\\Windows\\Fonts\\tahoma.ttf",  /* 阿拉伯/希伯来 */
-        "C:\\Windows\\Fonts\\segoeui.ttf", /* 拉丁扩展 */
+        // Arab/Hebron
+        // 阿拉伯/希伯来
+        "C:\\Windows\\Fonts\\tahoma.ttf",
+        // Latin Extension
+        // 拉丁扩展
+        "C:\\Windows\\Fonts\\segoeui.ttf",
         "C:\\Windows\\Fonts\\arial.ttf",
     };
     for(size_t i = 0; i < sizeof(kFallbacks) / sizeof(kFallbacks[0]); ++i)
@@ -986,7 +1058,9 @@ static void glyph_cache_put(render_font_t *font, glyph_t *g)
             return;
         }
     }
-    free(g); /* 缓存满，丢弃（下次会重新烘焙） */
+    // Cache fill, discard.
+    // 缓存满，丢弃（下次会重新烘焙）
+    free(g);
 }
 
 static int atlas_alloc(render_font_t *font, unsigned int gw, unsigned int gh, unsigned int *ax, unsigned int *ay)
@@ -1002,7 +1076,8 @@ static int atlas_alloc(render_font_t *font, unsigned int gw, unsigned int gh, un
     }
     if(font->shelf_y + (int) gh + 1 > ATLAS_H)
     {
-        /* 图集耗尽：整体重置（UI 文本量下极少发生） */
+        // Atlas depletion: whole reset (UI very rarely in text)
+        // 图集耗尽：整体重置（UI 文本量下极少发生）
         memset(font->atlas, 0, (size_t) ATLAS_W * ATLAS_H);
         glyph_cache_clear(font);
         font->shelf_x = 0;
@@ -1016,7 +1091,8 @@ static int atlas_alloc(render_font_t *font, unsigned int gw, unsigned int gh, un
     return 1;
 }
 
-/* 取字形（缺失就现场烘焙并进图集） */
+// Take fonts (facing on-site without and entering at Atlas)
+// 取字形（缺失就现场烘焙并进图集）
 static glyph_t *glyph_get(render_font_t *font, int cp)
 {
     glyph_t *cached = glyph_cache_get(font, cp);
@@ -1100,8 +1176,10 @@ render_font_t *render_font_load(const char *path, int size_px, int bold)
     return font;
 }
 
-/* 阶段25：@font-face 的字体（字节来自 font_face.cpp，不是文件）。
- * key 只用于字节缓存去重与日志，真正解析的是内存里的 sfnt。 */
+// Phase 25: @font-face fonts (bytes from font_face.cpp, not files).
+// Key is used only for bytes caches to reset and logs, and it's the sft in memory that really solves.
+// 阶段25：@font-face 的字体（字节来自 font_face.cpp，不是文件）。
+// key 只用于字节缓存去重与日志，真正解析的是内存里的 sfnt。
 render_font_t *render_font_load_memory(const char *key, const unsigned char *bytes, size_t len, int size_px, int bold)
 {
     if(size_px <= 0) size_px = 16;
@@ -1123,7 +1201,9 @@ void render_font_free(render_font_t *font)
     font->fallback = NULL;
     glyph_cache_clear(font);
     free(font->atlas);
-    font_blob_release(font->blob); /* 只是还引用，最后一个使用者才真正 free 字节 */
+    // It's just that the last user is really free bytes.
+    // 只是还引用，最后一个使用者才真正 free 字节
+    font_blob_release(font->blob);
     free(font);
 }
 
@@ -1138,7 +1218,8 @@ void render_font_get_metrics(render_font_t *font, render_font_metrics *out)
     out->height    = font->height;
     out->draw_spaces = 1;
 
-    /* x_height / ch_width 用实际字形度量 */
+    // X_height / ch_width Measured in actual font
+    // x_height / ch_width 用实际字形度量
     glyph_t *x  = glyph_get(font, 'x');
     glyph_t *z  = glyph_get(font, '0');
     out->x_height = x ? (int) (x->gh + 0.5f) : (int) (font->ascent * 0.5f);
@@ -1259,7 +1340,8 @@ void render_draw_text_spaced(render_ctx_t *ctx, render_font_t *font, const char 
 }
 
 /* ------------------------------------------------------------------------- */
-/* 图片                                                                        */
+// Picture
+// 图片
 /* ------------------------------------------------------------------------- */
 
 struct render_image {
@@ -1275,8 +1357,10 @@ render_image_t *render_image_load(const char *path)
     unsigned char *data = stbi_load(path, &w, &h, &comp, 4);
     if(!data)
     {
-        /* 阶段17 第三十片：stb_image 不认 SVG；交给 nanosvg 光栅化。
-         * 扩展名先判断，避免每个失败图片都去解析一遍。 */
+        // Stage 17 Thirty: stb_image Unrecognised SVG; handed over to nanosvg rasterization.
+        // The extension is judged first, so that every failed picture is not parsed.
+        // 阶段17 第三十片：stb_image 不认 SVG；交给 nanosvg 光栅化。
+        // 扩展名先判断，避免每个失败图片都去解析一遍。
         const char *dot = strrchr(path, '.');
         int is_svg = dot && (strcmp(dot, ".svg") == 0 || strcmp(dot, ".SVG") == 0);
         if(is_svg)
@@ -1317,7 +1401,8 @@ render_image_t *render_image_load_memory(const unsigned char *bytes, int len, co
     unsigned char *data = stbi_load_from_memory(bytes, len, &w, &h, &comp, 4);
     if(!data)
     {
-        /* data URI 里的 SVG 没有路径，先看 hint，再看开头几百字节是不是 <svg>。 */
+        // The SVG in Data URI does not have a path, look at the hint first, and see if the first few hundred bytes are <svg>.
+        // data URI 里的 SVG 没有路径，先看 hint，再看开头几百字节是不是 <svg>。
         int is_svg = 0;
         if(hint && strstr(hint, "svg")) is_svg = 1;
         if(!is_svg)
@@ -1346,7 +1431,8 @@ render_image_t *render_image_load_memory(const unsigned char *bytes, int len, co
         }
         if(!data)
         {
-            /* WebP/其它 stb 不认的格式交给系统 WIC（欢迎页头像就是 WebP 字节）。 */
+            // WebP / Other stb unrecognized formats handed over to the system WIC (welcome page headers are WebP bytes).
+            // WebP/其它 stb 不认的格式交给系统 WIC（欢迎页头像就是 WebP 字节）。
             unsigned char *rgba = NULL;
             int ww = 0, hh = 0;
             if(mini_ele_wic_decode(bytes, len, &rgba, &ww, &hh) == 0 && rgba && ww > 0 && hh > 0)
@@ -1390,14 +1476,17 @@ int render_image_height(render_image_t *img)
     return img ? img->height : 0;
 }
 
-/* 阶段64：把已解码的 RGBA8 像素借给 WebGL 纹理上传。
- * 返回内部缓存指针，生命周期跟 render_image_t 一致，调用方不得 free。 */
+// Phase 64: Loan decoded RGBA8 pixels to WebGL texture upload.
+// Returns an internal cache pointer with a life cycle consistent with render_image_t and no free caller.
+// 阶段64：把已解码的 RGBA8 像素借给 WebGL 纹理上传。
+// 返回内部缓存指针，生命周期跟 render_image_t 一致，调用方不得 free。
 const unsigned char *render_image_rgba(render_image_t *img)
 {
     return img ? img->rgba : NULL;
 }
 
-/* 双线性采样 + 裁剪 */
+// Double Linear Sample + Crop
+// 双线性采样 + 裁剪
 void render_draw_image(render_ctx_t *ctx, render_image_t *img, int x, int y, int w, int h, float opacity)
 {
     render_draw_image_rounded(ctx, img, x, y, w, h, opacity, x, y, w, h, NULL);
@@ -1452,7 +1541,8 @@ void render_draw_image_rounded(render_ctx_t *ctx, render_image_t *img, int x, in
             uint32_t c01 = MKE_RGBA(p01[0], p01[1], p01[2], p01[3]);
             uint32_t c11 = MKE_RGBA(p11[0], p11[1], p11[2], p11[3]);
 
-            /* 按通道插值 */
+            // Plugin value by channel
+            // 按通道插值
             float out[4] = {0};
             for(int ch = 0; ch < 4; ++ch)
             {
@@ -1480,12 +1570,16 @@ void render_draw_image_rounded(render_ctx_t *ctx, render_image_t *img, int x, in
 }
 
 /* ------------------------------------------------------------------------- */
-/* 阶段14：把一块 RGBA8 位图贴到画布上（<canvas> 的内容）                       */
+// Phase 14: Post a piece RGBA8 bitmap on the canvas (<canvas> content)
+// 阶段14：把一块 RGBA8 位图贴到画布上（<canvas> 的内容）
 /* ------------------------------------------------------------------------- */
 
-/* 和 render_draw_image 同一套双线性采样与裁剪口径，区别只有"像素从哪来"：
- * 那边是 render_image_t（文件解码后缓存），这边是 canvas_ity 交出的裸 RGBA。
- * alpha 走 blend_px 的同一个混合，所以 canvas 的半透明像素能正确叠在页面背景上。 */
+// And render_draw_image the same two-linear sampling and calibration, the only difference being"where pixels come from":
+// Over there is render_image_t (Cache of file decoded), this is canvas_ity handed over naked RGBA.
+// Alpha walks the same mix of blend_px so canvas' translucent pixels can be folded correctly in the page background.
+// 和 render_draw_image 同一套双线性采样与裁剪口径，区别只有"像素从哪来"：
+// 那边是 render_image_t（文件解码后缓存），这边是 canvas_ity 交出的裸 RGBA。
+// alpha 走 blend_px 的同一个混合，所以 canvas 的半透明像素能正确叠在页面背景上。
 void render_blit_rgba(render_ctx_t *ctx, const unsigned char *rgba, int iw, int ih,
                       int x, int y, int w, int h, float opacity)
 {
@@ -1510,9 +1604,12 @@ void render_blit_rgba(render_ctx_t *ctx, const unsigned char *rgba, int iw, int 
 
     const int stride = iw * 4;
 
-    /* 整数倍放大（内部按 PIXEL_BUDGET 渲染后再贴回 720p 是最常见的形态）：
-     * 双线性每像素要 4 次取点 + 12 次浮点乘加；2x/3x 用块复制在视觉上几乎等价
-     * （源本来就是低分辨率渲染），成本能降到三分之一左右。 */
+    // Integer multiplication (internally press PIXEL_BUDGET for rendering and re-advertise 720p is the most common form):
+    // Double-linear pixels with 4 take-up points + 12 floats plus; 2x/3x duplicated in a block at almost the same visual value
+    // (The source is inherently low-resolution rendering), the cost can be reduced to about one third.
+    // 整数倍放大（内部按 PIXEL_BUDGET 渲染后再贴回 720p 是最常见的形态）：
+    // 双线性每像素要 4 次取点 + 12 次浮点乘加；2x/3x 用块复制在视觉上几乎等价
+    // （源本来就是低分辨率渲染），成本能降到三分之一左右。
     if(opacity >= 0.999f && in.x0 == x && in.y0 == y && in.x1 == x + w && in.y1 == y + h &&
        w % iw == 0 && h % ih == 0 && (w / iw) == (h / ih))
     {
@@ -1539,8 +1636,10 @@ void render_blit_rgba(render_ctx_t *ctx, const unsigned char *rgba, int iw, int 
         }
     }
 
-    /* 非整数倍但整块可见的常见情形（1276x690 的窗口里放 640x360 的 drawingBuffer）：
-     * 用最近邻查表代替双线性。每像素从 4 次取点 + 12 次浮点乘加降到 1 次取点。 */
+    // Not several times the integer, but a common occurrence for the whole block (1276 x 690 window)
+    // Replace the two-linear with the recent Neighbourhood List. Each pixel is taken from 4 + 12 float points multiplied to 1 take point.
+    // 非整数倍但整块可见的常见情形（1276x690 的窗口里放 640x360 的 drawingBuffer）：
+    // 用最近邻查表代替双线性。每像素从 4 次取点 + 12 次浮点乘加降到 1 次取点。
     static int blit_nearest = -1;
     if(blit_nearest < 0)
     {
@@ -1580,9 +1679,12 @@ void render_blit_rgba(render_ctx_t *ctx, const unsigned char *rgba, int iw, int 
         return;
     }
 
-    /* 横向采样点（源列、次列、混合系数）只跟 x 映射有关，跟 py 无关：
-     * 一次算好整行复用。原来的写法每像素都要算一遍 u → sx → clamp → fx，
-     * 400×300 放大到 700×528 就是 37 万次除法和 clamp，全是重复劳动。 */
+    // Horizontal sampling points (source column, subcolumn, mixed coefficient) are only related to x maps, not py:
+    // Count it all over again. u sx clamp fx,
+    // 400x300 amplified to 700x528 is 370,000 divisions and clamms, all duplicated.
+    // 横向采样点（源列、次列、混合系数）只跟 x 映射有关，跟 py 无关：
+    // 一次算好整行复用。原来的写法每像素都要算一遍 u → sx → clamp → fx，
+    // 400×300 放大到 700×528 就是 37 万次除法和 clamp，全是重复劳动。
     int cw = in.x1 - in.x0;
     static int   *tc0 = NULL;
     static int   *tc1 = NULL;
@@ -1647,12 +1749,14 @@ void render_blit_rgba(render_ctx_t *ctx, const unsigned char *rgba, int iw, int 
     }
 }
 /* ------------------------------------------------------------------------- */
-/* 调试导出                                                                    */
+// Debug Export
+// 调试导出
 /* ------------------------------------------------------------------------- */
 
 int render_dump_png(const char *path, const uint32_t *pixels, int width, int height, int stride_px)
 {
     if(!path || !pixels || width <= 0 || height <= 0) return 0;
-    /* 内存里字节序是 R,G,B,A（见头文件说明），正好是 PNG 需要的顺序 */
+    // Memory bytes are R, G, B, A (see headline description), which is exactly the order required by PNG
+    // 内存里字节序是 R,G,B,A（见头文件说明），正好是 PNG 需要的顺序
     return stbi_write_png(path, width, height, 4, pixels, stride_px * 4);
 }

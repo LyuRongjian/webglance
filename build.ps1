@@ -1,8 +1,10 @@
+# One-click construction (MinGW g+14.2 + CMake + Ninja, tool chain from Code::Blocks package)
 # 一键构建（MinGW g++ 14.2 + CMake + Ninja，工具链来自 Code::Blocks 包）
 
 $ErrorActionPreference = 'Stop'
 
 $root    = $PSScriptRoot
+# The tool chain is not submitted with the repository: priority visible environment variable, with sub-item Code: :Blocks MinGW, and eventually back to this machine Mini-ele.
 # 工具链不随仓库提交：优先显式环境变量，其次项目内 Code::Blocks MinGW，最后回退到本机 mini-ele。
 $mingwBin = $env:WEBGLANCE_MINGW_BIN
 $localMingw = Join-Path $root "codeblocks-25.03mingw-nosetup\MinGW\bin"

@@ -92,6 +92,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_bytes(GBK_HTML.encode("gbk"), "text/html; charset=gbk")
             return
         if path == "/s38_meta_gbk.html":
+            # Deliberately not writing charset, leaving the client only to judge from <meta>.
             # 故意不写 charset，让客户端只能从 <meta> 判断。
             self.send_bytes(META_GBK_HTML.encode("gbk"), "text/html")
             return

@@ -1,9 +1,9 @@
-/*
- * storage_win.cpp —— 阶段13 第一片：localStorage 的文件那一层（唯一碰 windows.h 的 TU）
- *
- * 刻意很小：算路径、读整份、写整份。它不知道文件里是什么格式（格式归 js_dom.cpp），
- * 也不知道调用者是页面还是自检。规矩 R1：不动任何第三方库源码。
- */
+// Storage_win.cpp - Stage 13: First level: localStorage file level (only TU touch windows.h)
+// It's very small: calculating the path, reading the whole, writing the whole. It does not know what format is in the file (format to js_dom.cpp),
+// I don't know if the caller is a page or a self-check. Rule R1: Do not touch any third-party bank source code.
+// storage_win.cpp —— 阶段13 第一片：localStorage 的文件那一层（唯一碰 windows.h 的 TU）
+// 刻意很小：算路径、读整份、写整份。它不知道文件里是什么格式（格式归 js_dom.cpp），
+// 也不知道调用者是页面还是自检。规矩 R1：不动任何第三方库源码。
 
 #include "storage_win.h"
 
@@ -20,7 +20,8 @@
 
 namespace
 {
-/* FNV-1a 64 位：只用来把目录名摊成一个短文件名，不需要抗碰撞 */
+// FNV -1a 64 bit: used only to present a directory name as a short file name, without collision resistance
+// FNV-1a 64 位：只用来把目录名摊成一个短文件名，不需要抗碰撞
 uint64_t fnv1a64(const char *s)
 {
     uint64_t h = 1469598103934665603ull;
@@ -67,11 +68,14 @@ extern "C" int mini_ele_storage_path(const char *base_dir, char *out, int cap)
     if(lad && lad[0]) dir = lad;
     else
     {
-        /* 没有 LOCALAPPDATA（极端环境）：退回当前目录下的 .webglance，至少能跑 */
+        // No LOCALAPPDATA (extreme environment): return to.webglance, at least run
+        // 没有 LOCALAPPDATA（极端环境）：退回当前目录下的 .webglance，至少能跑
         dir = L".";
     }
     dir += L"\\webglance";
-    CreateDirectoryW(dir.c_str(), nullptr); /* 已存在会失败，无所谓 */
+    // It doesn't matter if it exists.
+    // 已存在会失败，无所谓
+    CreateDirectoryW(dir.c_str(), nullptr);
     dir += L"\\storage";
     CreateDirectoryW(dir.c_str(), nullptr);
 
@@ -93,7 +97,9 @@ extern "C" int mini_ele_storage_load(const char *utf8_path, char *out, int cap)
     if(!utf8_path || !out || cap <= 0) return 0;
 #ifdef _WIN32
     FILE *f = _wfopen(widen(utf8_path).c_str(), L"rb");
-    if(!f) return 0; /* 没有库文件 = 空库，不是错误 */
+    // No library file = library, not error
+    // 没有库文件 = 空库，不是错误
+    if(!f) return 0;
     int n = (int) std::fread(out, 1, (size_t) cap, f);
     std::fclose(f);
     return n;
@@ -137,9 +143,12 @@ extern "C" int mini_ele_storage_save(const char *utf8_path, const char *text, in
 #endif
 }
 
-/* 阶段13 第三片：库文件的"代"。用最后写入时间（FILETIME，100ns）+ 文件大小拼成
- * 一个 long long。写入走"临时文件 + 改名替换"，所以别人一写，时间戳必然变。
- * 返回 0 表示没有文件（空库）——调用方按"还没人写过"处理。 */
+// Stage 13, three: the"substitute"of the library. Spell it with final writing time (FILETIME, 100ns) + file size
+// A long long long. Write"Temporary File + Change Name"so when someone writes, the time stamp changes.
+// Returns 0, which means that there is no file (empty library) - the caller press"Unwritten"for processing.
+// 阶段13 第三片：库文件的"代"。用最后写入时间（FILETIME，100ns）+ 文件大小拼成
+// 一个 long long。写入走"临时文件 + 改名替换"，所以别人一写，时间戳必然变。
+// 返回 0 表示没有文件（空库）——调用方按"还没人写过"处理。
 extern "C" long long mini_ele_storage_stamp(const char *utf8_path)
 {
     if(!utf8_path || !utf8_path[0]) return 0;
@@ -148,7 +157,8 @@ extern "C" long long mini_ele_storage_stamp(const char *utf8_path)
     if(!GetFileAttributesExW(widen(utf8_path).c_str(), GetFileExInfoStandard, &fad)) return 0;
     if(fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return 0;
     long long t = ((long long) fad.ftLastWriteTime.dwHighDateTime << 32) | (long long) fad.ftLastWriteTime.dwLowDateTime;
-    /* 时间戳已经到 100ns 粒度；再掺进大小，换文件时更不容易"看起来没变" */
+    // Time stamp has reached 100 ns particle scale; it's harder to add size and change files"looks the same"
+    // 时间戳已经到 100ns 粒度；再掺进大小，换文件时更不容易"看起来没变"
     t = t * 31 + (long long) fad.nFileSizeLow;
     return t ? t : 1;
 #else

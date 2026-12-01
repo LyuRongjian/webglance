@@ -1,9 +1,11 @@
-/* 窗口控制转发的纯函数单测：不创建 SDL 窗口，也不依赖 JS。 */
+// Window controls the transfer 's pure function measurement: does not create the SDL window, nor does it rely on JS.
+// 窗口控制转发的纯函数单测：不创建 SDL 窗口，也不依赖 JS。
 #include "../src/native_win.h"
 #include <stdio.h>
 #include <string.h>
 
-/* native_win.c 里 notify 转发到托盘；本单测不链接 tray.c。 */
+// Native_win.c; notify to tray; this unit is not linked tray.c.
+// native_win.c 里 notify 转发到托盘；本单测不链接 tray.c。
 int tray_notify(const char *title, const char *body) { (void) title; (void) body; return 0; }
 
 static int calls = 0;

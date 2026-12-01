@@ -1,4 +1,17 @@
 ﻿<#!
+  webglance installer for the current user, no administrator rights required.
+
+  Usage:
+    powershell -ExecutionPolicy Bypass -File tools\install.ps1
+    powershell ... -File tools\install.ps1 -DryRun
+    powershell ... -File tools\install.ps1 -InstallDir "D:\Apps\webglance" -DesktopShortcut
+    powershell ... -File tools\install.ps1 -InstallDir "D:\Apps\webglance" -Force
+
+  It copies build\dist into %LOCALAPPDATA%\Programs\webglance, creates the Start Menu
+  shortcut (optionally a desktop shortcut), writes an HKCU uninstall entry, and
+  generates uninstall.ps1. It does not touch file associations, code signing, or
+  auto-update.
+
   webglance 安装器（当前用户，无需管理员）
   用法：
     powershell -ExecutionPolicy Bypass -File tools\install.ps1
@@ -27,6 +40,7 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($Source)) {
+    # Run in the project: Source: built\dist; run from the portable package: source is the script directory.
     # 项目里跑：源是 build\dist；从便携包解压后跑：源就是脚本所在目录。
     if (Test-Path -LiteralPath (Join-Path $PSScriptRoot "webglance.exe") -PathType Leaf) {
         $Source = $PSScriptRoot
@@ -46,6 +60,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $Source "index.html") -PathType Leaf
     throw "安装源里没有 index.html：$Source"
 }
 
+# The version is based on VERSION.txt in the package to avoid disconnection between the dead version and the exe/pack.
 # 版本以包内 VERSION.txt 为准，避免安装器写死版本和 exe/包体脱节。
 $displayVersion = "0.1.0"
 $versionFile = Join-Path $Source "VERSION.txt"
@@ -88,6 +103,7 @@ if (Test-Path -LiteralPath $InstallDir -PathType Container) {
             throw "安装目录非空且没有 webglance 标记：$InstallDir。为防误删，请换目录或显式加 -Force。"
         }
     }
+    # Clears only this installor ' s own directory; does not touch other user directories.
     # 只清理本安装器自己的目录；不碰用户其它目录。
     Get-ChildItem -LiteralPath $InstallDir -Force | Remove-Item -Recurse -Force
 } else {
@@ -101,6 +117,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $InstallDir "webglance.exe") -PathTy
 [System.IO.File]::WriteAllText($marker, "webglance $displayVersion`r`n", (New-Object System.Text.UTF8Encoding $false))
 
 if (-not $NoShortcuts) {
+    # New user configuration may not have a programms directory; CreateShortcut will not build a parent directory for us.
     # 全新用户配置可能还没有 Programs 目录；CreateShortcut 不会替我们建父目录。
     New-Item -ItemType Directory -Path $startMenu -Force | Out-Null
     $shell = New-Object -ComObject WScript.Shell
@@ -152,6 +169,7 @@ if (-not (Test-Path -LiteralPath `$marker)) {
     "安装目录缺少 webglance 标记，未删除：`$dir"
     exit 0
 }
+# The script itself is in `$dir ' and is handed over to the system cmd before the directory is deleted after the process is out.
 # 脚本自己就在 `$dir 里，先交给系统 cmd 等本进程退出后再删目录。
 `$cmd = Join-Path `$env:SystemRoot "System32\cmd.exe"
 `$q = [char]34

@@ -1,9 +1,9 @@
-/*
- * glsl_eval.cpp —— 受限 GLSL ES 1.0 解释器实现
- *
- * 设计取向：先把“能跑”做对，不做完整 GLSL。
- * 词法/语法 -> 小型 AST -> 逐语句求值。没有字节码，也没有 JIT。
- */
+// Glsl_eval.cpp – Restricted GLSL ES 1.0 Interpreter Implementation
+// Design approach: Get"can run"right first, don't make it complete GLSL.
+// Lexical/syntactical -> Small AST -> Statement-by-statement evaluation. There is no bytecode, nor is there JIT.
+// glsl_eval.cpp —— 受限 GLSL ES 1.0 解释器实现
+// 设计取向：先把“能跑”做对，不做完整 GLSL。
+// 词法/语法 -> 小型 AST -> 逐语句求值。没有字节码，也没有 JIT。
 #include "glsl_eval.h"
 
 #include <algorithm>
@@ -128,7 +128,9 @@ struct Lexer
             t.kind = TokKind::Number;
             t.text = text;
             t.number = std::strtod(text.c_str(), nullptr);
-            if(i < src.size() && (src[i] == 'f' || src[i] == 'F')) ++i; /* 容忍 1.0f */
+            // Tolerance 1.0f
+            // 容忍 1.0f
+            if(i < src.size() && (src[i] == 'f' || src[i] == 'F')) ++i;
             return t;
         }
 
@@ -160,18 +162,38 @@ struct Expr
 {
     enum Kind { Number, Ident, Unary, Binary, Ternary, Call, Field, Index } kind = Number;
     double   number = 0.0;
-    std::string text; /* ident/op/field/function name */
+    // ident/op/field/function name
+    // ident/op/field/函数名称
+    std::string text;
     std::vector<ExprPtr> args;
     int line = 1;
-    int slot = -1;       /* stage slot of the resolved name; -1 = unresolved */
-    void *fn = nullptr;  /* resolved user function for Call nodes */
-    int builtin = -1;    /* GlslBuiltin id when this Call names a builtin */
-    int array_slot = -1; /* index into RunCtx::arrays when this names a uniform array */
-    int bin = -1;        /* GlslBinOp id for Binary nodes, resolved at link time */
-    int un = -1;         /* GlslUnOp id for Unary nodes, resolved at link time */
-    int swz[4] = {-1, -1, -1, -1}; /* Field component indices, -1 = needs the slow path */
-    void *ir = nullptr;  /* flat IR program for this expression, built lazily */
-    int   ir_state = 0;  /* 0 = not tried, 1 = compiled, -1 = no program */
+    // stage slot of the resolved name; -1 = unresolved
+    // 已解决名称的阶段槽; -1 = 未解决
+    int slot = -1;
+    // resolved user function for Call nodes
+    // 调用节点已解析的用户功能
+    void *fn = nullptr;
+    // GlslBuiltin id when this Call names a builtin
+    // 此调用名时的 Glsl Builtin id
+    int builtin = -1;
+    // index into RunCtx::arrays when this names a uniform array
+    // 索引为 RunCtx : 当它命名一个统一的数组时: 阵列
+    int array_slot = -1;
+    // GlslBinOp id for Binary nodes, resolved at link time
+    // 二进制节点的 GlslBinOp id, 在链接时间解析
+    int bin = -1;
+    // GlslUnOp id for Unary nodes, resolved at link time
+    // Unary 节点的 GlslUnOp id, 在链接时间解析
+    int un = -1;
+    // Field component indices, -1 = needs the slow path
+    // 字段组成部分指数, -1 = 需要缓慢路径
+    int swz[4] = {-1, -1, -1, -1};
+    // flat IR program for this expression, built lazily
+    // 此表达式的平面 IR 程序, 以懒散方式构建
+    void *ir = nullptr;
+    // 0 = not tried, 1 = compiled, -1 = no program
+    // 0=未试,1=编译,-1=无程序.
+    int   ir_state = 0;
 };
 
 struct Stmt;
@@ -183,17 +205,35 @@ struct Stmt
     std::vector<StmtPtr> stmts; /* Block */
     std::string type;           /* Decl */
     std::vector<std::pair<std::string, ExprPtr>> vars;
-    std::vector<int> var_slots; /* per-declared name, filled at link time */
-    ExprPtr expr;               /* If/For/While/DoWhile condition / ExprStmt / Return value */
-    ExprPtr lhs;                /* Assign lhs */
-    std::string op;             /* Assign op */
-    StmtPtr init;               /* For 初始化语句，可为空 */
-    ExprPtr incr;               /* For 自增表达式，可为空 */
-    StmtPtr then_stmt;          /* If/For/While/DoWhile 主体 */
+    // per-declared name, filled at link time
+    // 每申报名称, 在链接时间填充
+    std::vector<int> var_slots;
+    // If/For/While/DoWhile condition / ExprStmt / Return value
+    // 如果/为/为/为/为/为/为/为条件/为过期/为返回值
+    ExprPtr expr;
+    // Assign lhs
+    // 指派 lhs
+    ExprPtr lhs;
+    // Assign op
+    // 指派任务
+    std::string op;
+    // For initialization statement, can be empty
+    // For 初始化语句，可为空
+    StmtPtr init;
+    // For auto-increment expressions, can be empty
+    // For 自增表达式，可为空
+    ExprPtr incr;
+    // If/For/While/DoWhile Body
+    // If/For/While/DoWhile 主体
+    StmtPtr then_stmt;
     StmtPtr else_stmt;
     int line = 1;
-    int op_id = 0;   /* 0 = plain assign, >0 = GlslBinOp id + 1, -1 = unresolved */
-    void *ir = nullptr; /* compiled straight-line body, see glsl_vm.inc */
+    // 0 = plain assign, >0 = GlslBinOp id + 1, -1 = unresolved
+    // 0 = 纯指定, >0 = GlslBinOp id + 1, -1 = 未解决
+    int op_id = 0;
+    // compiled straight-line body, see glsl_vm.inc
+    // 编译的直线体,见 glsl vm.inc
+    void *ir = nullptr;
     int ir_state = 0;
 };
 
@@ -215,7 +255,9 @@ struct FunctionDef
 struct GlobalDecl
 {
     int         count = 1;
-    std::string qualifier; /* attribute/uniform/varying/const/空 */
+    // Attribute/uniform/varying/const/empty
+    // attribute/uniform/varying/const/空
+    std::string qualifier;
     std::string type;
     std::string name;
     ExprPtr     init;
@@ -918,13 +960,17 @@ static bool type_is_vector(VType t)
 struct Value
 {
     VType type = VType::Float;
-    /* Deliberately not zero-initialised: every producer writes the lanes its type
-       covers, and the 64-byte memset used to dominate the per-node cost. */
+    // Deliberately not zero-initialised: every producer writes the lanes its type
+    // covers, and the 64-byte memset used to dominate the per-node cost.
+    // 故意非零初始化:每个制片人写道其类型
+    // 封面,和64字节的memset用来支配每个节点的成本.
     float f[16];
 };
 
-/* Light view over the argument arena: existing builtin code can keep using
-   args[i] / args.size() without allocating a vector per call. */
+// Light view over the argument arena: existing builtin code can keep using
+// args[i] / args.size() without allocating a vector per call.
+// 参数竞技场上的浅视图:现有内建代码可以继续使用
+// args[i] / args. size() 不分配每次呼叫的矢量 。
 struct ArgView
 {
     const Value *p = nullptr;
@@ -1084,13 +1130,20 @@ static Value coerce(const Value &v, VType want)
 
 /* ============================================================ 程序 */
 
-/* ---------------------------------------------------------------- fast math
-   Approximate + table driven replacements for the transcendental builtins.
-   GLSL only promises precision, not bit-exact IEEE semantics, and this raster
-   target has no FPU-heavy budget to spare: sin/cos, atan, 2^x and log2 are all
-   served from a 256-entry linearly interpolated table, pow is exp2(y*log2(x)),
-   mod is x - y*floor(x/y).  sin/cos error stays under ~5e-6, the exponential and
-   logarithm family under ~1e-4 relative.  WEBGLANCE_FASTMATH=0 restores libm. */
+// ---------------------------------------------------------------- fast math
+// Approximate + table driven replacements for the transcendental builtins.
+// GLSL only promises precision, not bit-exact IEEE semantics, and this raster
+// target has no FPU-heavy budget to spare: sin/cos, atan, 2^x and log2 are all
+// served from a 256-entry linearly interpolated table, pow is exp2(y*log2(x)),
+// mod is x - y*floor(x/y).  sin/cos error stays under ~5e-6, the exponential and
+// logarithm family under ~1e-4 relative.  WEBGLANCE_FASTMATH=0 restores libm.
+// ——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+// 近似+表驱动取代超元内构.
+// GLSL 只承诺精度, 而不是比特精确的 IEEE 语义, 还有这个光栅
+// 目标没有FPU-重预算可用:sin/cos、atan、2^x和log2都是
+// 由256条目线性插值表提供,pow为exp2(y*log2(x)),
+// mod是x - y*地板(x/y). sin/cos 错误保留在 ~5e-6 下,指数和
+// ~1e-4相对的对数家族. WEBGLANCE FASTMATH=0 恢复自由语.
 namespace fm
 {
 static const int TN = 256;
@@ -1129,7 +1182,9 @@ static inline bool on()
     if(v < 0)
     {
         const char *e = std::getenv("WEBGLANCE_FASTMATH");
-        v = e ? (std::atoi(e) != 0) : 1;   /* default on: precision loss allowed */
+        // default on: precision loss allowed
+        // 默认值: 允许的精度损失
+        v = e ? (std::atoi(e) != 0) : 1;
     }
     return v != 0;
 }
@@ -1137,8 +1192,11 @@ static inline bool on()
 static inline float sin_t(float x)
 {
     const Tabs &t = tabs();
-    /* Reduce in cycles, not in table units: one period is TN entries. */
-    float c = x * 0.15915494309189535f;   /* 1 / 2pi */
+    // Reduce in cycles, not in table units: one period is TN entries.
+    // 周期减少,而不是表格单位:一个时期是TN条目.
+    // 1 / 2pi
+    // 1 / 2pi 键
+    float c = x * 0.15915494309189535f;
     c -= std::floor(c);
     const float u = c * (float) TN;
     const int i = (int) u;
@@ -1180,8 +1238,10 @@ static inline float asin_t(float x)
 
 static inline float acos_t(float x) { return 1.5707963267948966f - asin_t(x); }
 
-/* 1/sqrt from a bit-trick estimate plus two Newton steps (relative error < 4e-5);
-   replaces sqrt + divide for normalize/inversesqrt. */
+// 1/sqrt from a bit-trick estimate plus two Newton steps (relative error < 4e-5);
+// replaces sqrt + divide for normalize/inversesqrt.
+// 1/sqrt 来自比特立克估计加上两个牛顿步骤(相对错误 < 4e-5);
+// 替换 sqrt + 表示正则/反正方位。
 static inline float rsqrt_t(float x)
 {
     if(x <= 0.0f) return x == 0.0f ? 3.402823466e+38f : 0.0f;
@@ -1260,7 +1320,8 @@ struct ArrayView
     int count = 0;
 };
 
-/* One pre-baked per-fragment variable write. */
+// One pre-baked per-fragment variable write.
+// 一个预烤的每片裂变文字.
 struct InitOp
 {
     enum Kind { Attribute = 0, Uniform = 1, UniformArray = 2, Varying = 3 };
@@ -1268,7 +1329,9 @@ struct InitOp
     int   kind     = Attribute;
     VType type     = VType::Float;
     int   comps    = 1;
-    int   count    = 0;   /* floats (varying) or element count (uniform array) */
+    // floats (varying) or element count (uniform array)
+    // 浮点(变化)或元素计数(单数组)
+    int   count    = 0;
     int   offset   = 0;
     int   location = 0;
     int   array    = -1;
@@ -1288,14 +1351,18 @@ struct StageInfo
     std::vector<std::string>                 global_names;
     std::vector<ExprPtr>                     global_inits;
 
-    /* Flat value layout: every name that can hold a value gets a fixed index,
-       so shading a fragment needs no string hashing at all. */
+    // Flat value layout: every name that can hold a value gets a fixed index,
+    // so shading a fragment needs no string hashing at all.
+    // 平面值布局:每个可以持有一个值的名称都会得到固定索引,
+    // 所以,阴影一个碎片 不需要字符串散开。
     int                                  slot_count  = 0;
     int                                  array_count = 0;
     std::unordered_map<std::string, int> slot_of;
     std::unordered_map<std::string, int> array_of;
     std::vector<VType>                   slot_type;
-    std::vector<int>                     slot_kind;   /* Binding::Kind, -1 = local */
+    // Binding::Kind, -1 = local
+    // 装订: Kind, -1 = 本地
+    std::vector<int>                     slot_kind;
     std::vector<InitOp>                  init_ops;
     std::vector<int>                     const_slots;
     std::vector<int>                     global_slots;
@@ -1303,14 +1370,20 @@ struct StageInfo
     bool                                 const_cache_ok = false;
     std::vector<ArrayView>               dummy_arrays;
 
-    /* Per-fragment setup: uniform/attribute/constant slots are identical for
-       every sample of a draw, so they are filled once and only the varying-fed
-       ones are refreshed. pf_state: 0 = undecided, 1 = enabled, -1 = plain path. */
+    // Per-fragment setup: uniform/attribute/constant slots are identical for
+    // every sample of a draw, so they are filled once and only the varying-fed
+    // ones are refreshed. pf_state: 0 = undecided, 1 = enabled, -1 = plain path.
+    // 碎块设置: 统一/属性/固定槽对
+    // 每个抽图的样本,所以它们被填满一次,只有不同食物
+    // 它们是新鲜的。 pf 状态:0=未确定,1=启用,1=平原路径.
     int                                  pf_state = 0;
     std::vector<InitOp>                  pf_vary_ops;
 
-    /* Builtin slots. */
-    int slot_value_out  = -1; /* gl_Position (VS) / gl_FragColor (FS) */
+    // Builtin slots.
+    // 建tin槽.
+    // gl_Position (VS) / gl_FragColor (FS)
+    // gl  postition (VS) / gl  FlagColor (FS) (英语).
+    int slot_value_out  = -1;
     int slot_pointsize  = -1;
     int slot_vertexid   = -1;
     int slot_instanceid = -1;
@@ -1335,7 +1408,8 @@ struct GlslProgram
     std::vector<GlslVaryingDesc> varyings;
     int         varying_floats = 0;
     bool        uses_discard = false;
-    /* Reused per-draw value slots; keeps the per-fragment path allocation free. */
+    // Reused per-draw value slots; keeps the per-fragment path allocation free.
+    // 重新使用 per draw 值槽; 保留 per flagment 路径分配 。
     std::vector<Value> vs_scratch;
     std::vector<Value> fs_scratch;
     std::vector<ArrayView> vs_arrays;
@@ -1344,8 +1418,10 @@ struct GlslProgram
     float point_coord[2] = { 0.5f, 0.5f };
     std::vector<Value> vs_args;
     std::vector<Value> fs_args;
-    /* Draw boundary bookkeeping for the reduced per-fragment setup. Both start
-       equal so that a caller which never announces draws keeps the plain path. */
+    // Draw boundary bookkeeping for the reduced per-fragment setup. Both start
+    // equal so that a caller which never announces draws keeps the plain path.
+    // 绘制减少的每块碎片设置的边界簿记。 两个开始
+    // 相等的,以便一个从未宣布画作的召唤者保持平坦的道路。
     long long fs_draw_epoch = -1;
     long long fs_init_epoch = -1;
 };
@@ -1632,7 +1708,8 @@ static bool bind_stage(const Parser &ps, const std::vector<GlslVaryingDesc> *var
         }
         else
         {
-            /* 无 qualifier 的全局变量：每次 main() 进入时按声明顺序求初值 */
+            // Global variables without qualifiers: Initial values are determined in the order of declaration each time main()is entered
+            // 无 qualifier 的全局变量：每次 main() 进入时按声明顺序求初值
             b.kind = Binding::GlobalVar;
             out->global_names.push_back(g.name);
             out->global_inits.push_back(g.init);
@@ -1650,7 +1727,8 @@ static inline void ensure_slot(StageInfo &st, int id)
     if ((int) st.slot_kind.size() <= id) st.slot_kind.resize((size_t) id + 1, -1);
 }
 
-/* Intern a stage-global name (binding / const / global / builtin). */
+// Intern a stage-global name (binding / const / global / builtin).
+// 实习一个舞台全球名称(装订/const/全球/内置)。
 static int stage_slot(StageInfo &st, const std::string &name, VType type)
 {
     auto it = st.slot_of.find(name);
@@ -1662,7 +1740,8 @@ static int stage_slot(StageInfo &st, const std::string &name, VType type)
     return id;
 }
 
-/* A fresh anonymous slot for a local or a parameter (never name-interned). */
+// A fresh anonymous slot for a local or a parameter (never name-interned).
+// 本地或参数的新的匿名插槽(从未名称中断).
 static int fresh_slot(StageInfo &st, VType type)
 {
     int id = st.slot_count++;
@@ -1671,9 +1750,12 @@ static int fresh_slot(StageInfo &st, VType type)
     return id;
 }
 
-/* Resolve every identifier in one stage to a slot index. GLSL ES forbids
-   shadowing across scopes, so name -> slot stays unambiguous. */
-/* Builtin ids, resolved at link time so shading never hashes a name. */
+// Resolve every identifier in one stage to a slot index. GLSL ES forbids
+// shadowing across scopes, so name -> slot stays unambiguous.
+// 将一个阶段的每个标识符解为槽索引。 GLSL ES 禁止
+// 横跨范围进行跟踪,因此名称 - > 位置保持不变。
+// Builtin ids, resolved at link time so shading never hashes a name.
+// 在连接时解决了 阴影从不模糊一个名字
  enum GlslBuiltin
 {
     GLB_unknown = -1,
@@ -1785,9 +1867,12 @@ static int builtin_id_of(const std::string &name)
     return it == tbl.end() ? GLB_unknown : it->second;
 }
 
-/* Operator ids: the interpreter used to compare operator strings on every binary
-   and unary node, which cost more than the arithmetic itself. They are resolved
-   once at link time and the hot path switches on an int. */
+// Operator ids: the interpreter used to compare operator strings on every binary
+// and unary node, which cost more than the arithmetic itself. They are resolved
+// once at link time and the hot path switches on an int.
+// 运算符 ID: 用于比较每个二进制上的运算符字符串的解码器
+// 和无节点, 它的成本比算术本身。 都解决了
+// 一次在链接时间 和热路开关在一个英寸。
 enum GlslBinOp
 {
     GB_ADD = 0, GB_SUB, GB_MUL, GB_DIV, GB_MOD,
@@ -1862,8 +1947,10 @@ struct SlotBinder
         else if (e->kind == Expr::Unary) e->un = un_op_of(e->text);
         else if (e->kind == Expr::Field)
         {
-            /* Pre-decode .xyzw / .rgba / .stpq so the interpreter does not rescan
-               the field name for every fragment. */
+            // Pre-decode .xyzw / .rgba / .stpq so the interpreter does not rescan
+            // the field name for every fragment.
+            // 预解码 .xyzw /.rgba /.stpq 这样解释器就不会重新扫描
+            // 每个片段的字段名称。
             int n = 0;
             for(size_t k = 0; k < e->text.size() && n < 4; ++k)
             {
@@ -2049,7 +2136,9 @@ struct RunCtx
 {
     std::vector<ArrayView> *arrays = nullptr;
     std::vector<Value> *slots = nullptr;
-    std::vector<Value> *argarena = nullptr; /* argument scratch, one push stack per context */
+    // argument scratch, one push stack per context
+    // 参数抓取, 每个上下文一个推堆
+    std::vector<Value> *argarena = nullptr;
     int argsp = 0;
     GlslProgram *p = nullptr;
     const std::unordered_map<std::string, FunctionDef> *functions = nullptr;
@@ -2094,7 +2183,8 @@ static inline VType slot_type_of(const StageInfo &st, int slot)
 static Value eval_expr(const ExprPtr &e, RunCtx &c);
 static bool set_lvalue(const ExprPtr &lhs, const Value &rhs, RunCtx &c);
 static bool exec_stmt(const StmtPtr &s, RunCtx &c);
-/* Flat IR fast path for expression evaluation (see glsl_vm.inc). */
+// Flat IR fast path for expression evaluation (see glsl_vm.inc).
+// 表达式评价的平面IR快速路径(参见glsl vm.inc).
 static bool ir_eval_into(const ExprPtr &e, RunCtx &c, Value *out);
 static Value call_user_function(const FunctionDef &fn, const ExprPtr &call, RunCtx &c);
 
@@ -2136,9 +2226,12 @@ static bool init_globals(RunCtx &c, StageInfo &st, bool is_vertex, bool lite = f
     }
     else
     {
-        /* Reduced path: only the varyings change from one sample to the next.
-           Written straight into the slot: copying a whole Value through a
-           temporary costs more than the four lanes that actually get filled. */
+        // Reduced path: only the varyings change from one sample to the next.
+        // Written straight into the slot: copying a whole Value through a
+        // temporary costs more than the four lanes that actually get filled.
+        // 减少路径:只有从一个样本到下一个样本的不同.
+        // 直接写入槽中:通过一个值复制整个值
+        // 临时费用比实际填满的四车道还要多。
         for (const InitOp &op : st.pf_vary_ops)
         {
             Value *dst = slot_at(c, op.slot);
@@ -2148,10 +2241,12 @@ static bool init_globals(RunCtx &c, StageInfo &st, bool is_vertex, bool lite = f
         }
     }
 
-    /* const is loop invariant: evaluated once at link, copied here. */
+    // const is loop invariant: evaluated once at link, copied here.
+    // Const是循环无变量:一次在链接中评价,复制到这里.
     if (lite)
     {
-        /* nothing: const slots are filled on the full pass of the same draw */
+        // nothing: const slots are filled on the full pass of the same draw
+        // 空空: 空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空空
     }
     else if (st.const_cache_ok)
     {
@@ -2175,7 +2270,8 @@ static bool init_globals(RunCtx &c, StageInfo &st, bool is_vertex, bool lite = f
         }
     }
 
-    /* plain globals may read uniforms, so they are re-evaluated every call */
+    // plain globals may read uniforms, so they are re-evaluated every call
+    // 平面全局可能读到制服,所以每一次通话都要重新评价
     for (size_t i = 0; i < st.global_slots.size() && i < st.global_inits.size(); ++i)
     {
         int slot = st.global_slots[i];
@@ -2206,7 +2302,8 @@ static bool init_globals(RunCtx &c, StageInfo &st, bool is_vertex, bool lite = f
             for (int i = 0; i < 4; ++i) frag.f[i] = c.frag_coord[i];
         if (Value *dst = slot_at(c, st.slot_fragcoord))
         {
-            /* Same lanes, without staging a whole Value through a temporary. */
+            // Same lanes, without staging a whole Value through a temporary.
+            // 相同的车道,没有通过一个临时的值。
             dst->type = VType::Vec4;
             for (int i = 0; i < 4; ++i) dst->f[i] = frag.f[i];
         }
@@ -2228,9 +2325,12 @@ static bool init_globals(RunCtx &c, StageInfo &st, bool is_vertex, bool lite = f
     return !c.failed;
 }
 
-/* Evaluate const initializers once, at link time. A const that reads a uniform,
-   attribute or varying is not a constant expression, so caching is skipped and
-   the interpreter falls back to the per-fragment path. */
+// Evaluate const initializers once, at link time. A const that reads a uniform,
+// attribute or varying is not a constant expression, so caching is skipped and
+// the interpreter falls back to the per-fragment path.
+// 在链接时间评估一次康斯特初始化器 。 一个读着制服的康斯特
+// 属性或变量不是常态表达式,所以缓存被跳过,
+// 解释器返回到分解路径。
 static bool expr_reads_stage_input(const ExprPtr &e, const StageInfo &st)
 {
     if (!e) return false;
@@ -2350,7 +2450,9 @@ static Value eval_construct(const std::string &name, const ArgView &args, RunCtx
             return args[0];
         if(args.size() == 1 && !type_is_matrix(args[0].type))
         {
-            return m; /* matN(float) 对简单场景按单位矩阵处理 */
+            // MatN(float) Processes simple scenes using an identity matrix.
+            // matN(float) 对简单场景按单位矩阵处理
+            return m;
         }
         std::vector<float> comp;
         for(const Value &v : args)
@@ -2509,8 +2611,10 @@ static Value eval_binary(const std::string &op, const Value &a, const Value &b, 
 }
 
 
-/* Same semantics as eval_binary, but the operator arrives as an id so the common
-   arithmetic paths skip the chain of string comparisons on every node. */
+// Same semantics as eval_binary, but the operator arrives as an id so the common
+// arithmetic paths skip the chain of string comparisons on every node.
+// 语义与 eval  binary 相同, 但操作员会像 id 一样 到达, 所以是常见的
+// 计算路径跳过每个节点的字符串比较链。
 static Value eval_binary_fast(int op, const Value &a, const Value &b, RunCtx &c, int line,
                               const std::string &text)
 {
@@ -2678,8 +2782,10 @@ static Value eval_call(const ExprPtr &e, RunCtx &c)
 {
     int bid = e->builtin;
     if(e->fn) return call_user_function(*(const FunctionDef *) e->fn, e, c);
-    /* Builtins are already resolved to an id at link time; only unresolved call
-       names need the per-call string lookup. */
+    // Builtins are already resolved to an id at link time; only unresolved call
+    // names need the per-call string lookup.
+    // 已解决连接时间的 builtins 到 id; 只有未解决的呼叫
+    // 姓名需要每个调用字符串查询。
     if(bid < 0 && c.functions)
     {
         auto fit = c.functions->find(e->text);
@@ -3317,8 +3423,10 @@ static Value eval_expr(const ExprPtr &e, RunCtx &c)
                     const int av_comps = (*c.arrays)[(size_t) as].comps;
                     const int av_count = (*c.arrays)[(size_t) as].count;
                     const float *av_data = (*c.arrays)[(size_t) as].data;
-                    /* GL 对越界下标是未定义行为；这里夹紧到合法范围，
-                       避免整条 draw 因为脏索引而直接失败。 */
+                    // GL Out-of-bounds subscripts result in undefined behavior; here, they are clamped to a valid range,
+                    // Avoids the entire draw failing outright due to a dirty index.
+                    // GL 对越界下标是未定义行为；这里夹紧到合法范围，
+                    // 避免整条 draw 因为脏索引而直接失败。
                     if(ai_n < 0) ai_n = 0;
                     if(ai_n >= av_count) ai_n = av_count > 0 ? av_count - 1 : 0;
                     Value out = (av_comps == 1) ? make_float(0.0f) : make_vec(av_comps);
@@ -3557,7 +3665,8 @@ GlslProgram *glsl_compile(const std::string &vertex_src,
     for(const auto &kv : fs.functions)
         if(stmt_assigns_name(kv.second.body, "gl_FragDepth")) p->uses_fragdepth = true;
 
-    /* varying 布局：按 vertex 声明顺序分配 float 槽位。 */
+    // Varying layout: Assign float slots in the order of vertex declarations.
+    // varying 布局：按 vertex 声明顺序分配 float 槽位。
     std::vector<GlslVaryingDesc> layout;
     std::unordered_map<std::string, GlslVaryingDesc> vmap;
     int off = 0;
@@ -3758,15 +3867,23 @@ int glsl_run_vertex(GlslProgram *p, const float *attribs, const float *uniform_d
     return 1;
 }
 
-/* Can the per-fragment setup be reduced to the varying-fed slots?
- *
- * Everything init_globals fills from uniforms, attributes and constants is the
- * same for every sample of a draw, so it is written once and left alone. That
- * is only safe if the body provably never writes one of those slots, and the
- * only way to know the body's write set is to have compiled it: the IR
- * compiler resolves every store target to a slot index. So this runs on the
- * first sample whose body is fully on the IR, and a body that fell back to
- * the tree walks keeps the plain per-sample setup. */
+// Can the per-fragment setup be reduced to the varying-fed slots?
+// Everything init_globals fills from uniforms, attributes and constants is the
+// same for every sample of a draw, so it is written once and left alone. That
+// is only safe if the body provably never writes one of those slots, and the
+// only way to know the body's write set is to have compiled it: the IR
+// compiler resolves every store target to a slot index. So this runs on the
+// first sample whose body is fully on the IR, and a body that fell back to
+// the tree walks keeps the plain per-sample setup.
+// 每层裂缝的设置能缩小到不同饲料的槽吗?
+// * 《大会正式记录,第五十八届会议,补编第5号》(A/C.6/61/Rev.1)。
+// * 由制服、属性和常数填充的任何东西
+// * 画图的每个样本都是一样的,所以它被写过一次,留下一个人. 那个
+// * 只有在身体证明 从未写过其中一个插槽时 才安全
+// * 唯一能知道身体的写作是编译: IR
+// * 编译器将每个存储目标解为槽索引. 所以,这个运行在
+// 第一次样本 身体完全在IR上, 和一个尸体 倒回到
+// *树步保持平原每样布置.
 static bool glsl_pf_on()
 {
     static const bool v = [](){
@@ -3847,8 +3964,10 @@ int glsl_run_fragment_cube(GlslProgram *p, const float *varyings_in, const float
     c.sample_user = sample_user;
     c.sample_cube = sample_cube;
     c.sample_cube_user = sample_cube_user;
-    /* One full setup per draw, the rest of the samples only refresh what the
-       varyings actually feed. Decided once per program; see glsl_pf_analyze. */
+    // One full setup per draw, the rest of the samples only refresh what the
+    // varyings actually feed. Decided once per program; see glsl_pf_analyze.
+    // 每个图案一个完整的布局 其余的样本只能刷新
+    // 不同的食物实际上。 每个程序决定一次;见glsl pf 分析.
     if(p->fs_stage.pf_state == 0 && p->fs_body->ir_state == 1)
     {
         const bool pf_ok = glsl_pf_on() && glsl_pf_analyze(p);
@@ -3932,24 +4051,38 @@ static void replace_word(std::string &s, const std::string &from, const std::str
     }
 }
 
-/*
- * 把 ES 3.20 源码压回解释器认识的 ES 1.00 形状：
- *   去掉 #version/#extension/#pragma/#define 与 precision 行、layout(...) 前缀
- *   in/out -> attribute/varying；片元 out 变量 -> gl_FragColor
- *   texture()/textureLod() -> texture2D()（cube 走 textureCube）
- *   uint -> int，ivecN -> vecN（按浮点近似，精度够用）
- * 注意：没有预处理器，用户自定义宏会被丢掉，调用处会解析失败并报错。
- */
-/* ---------------- minimal GLSL preprocessor ----------------
- * The interpreter used to drop every '#' line, so #ifdef blocks were parsed as
- * live code. Library shaders (tdl / three.js era) wrap whole blocks in
- * #ifdef FEATURE, which is exactly what broke electroShock: inactive branches
- * still contained `uniform vec4 arr[SIZE];` declarations and the parser
- * tripped over them. This handles object-like #define, #undef,
- * #ifdef/#ifndef/#if/#elif/#else/#endif and drops
- * #version/#extension/#pragma/#line. Function-like macros are only recorded as
- * defined, never expanded: the call site then fails loudly instead of silently
- * producing wrong code. */
+// Compress the ES 3.20 source code back into the ES 1.00 format recognized by the interpreter:
+// Remove #version/#extension/#pragma/#define and precision lines, layout(...) prefixes
+// In/out -> attribute/varying; fragment out variable -> gl_FragColor
+// Texture()/textureLod()-> texture2D()(cube uses textureCube)
+// Uint -> int, ivecN -> vecN (by floating-point approximation, sufficient precision)
+// Note: Without a preprocessor, user-defined macros will be discarded, and the call site will fail to parse and report an error.
+// 把 ES 3.20 源码压回解释器认识的 ES 1.00 形状：
+// 去掉 #version/#extension/#pragma/#define 与 precision 行、layout(...) 前缀
+// in/out -> attribute/varying；片元 out 变量 -> gl_FragColor
+// texture()/textureLod() -> texture2D()（cube 走 textureCube）
+// uint -> int，ivecN -> vecN（按浮点近似，精度够用）
+// 注意：没有预处理器，用户自定义宏会被丢掉，调用处会解析失败并报错。
+// ---------------- minimal GLSL preprocessor ----------------
+// The interpreter used to drop every '#' line, so #ifdef blocks were parsed as
+// live code. Library shaders (tdl / three.js era) wrap whole blocks in
+// #ifdef FEATURE, which is exactly what broke electroShock: inactive branches
+// still contained `uniform vec4 arr[SIZE];` declarations and the parser
+// tripped over them. This handles object-like #define, #undef,
+// #ifdef/#ifndef/#if/#elif/#else/#endif and drops
+// #version/#extension/#pragma/#line. Function-like macros are only recorded as
+// defined, never expanded: the call site then fails loudly instead of silently
+// producing wrong code.
+// --------- 最小 GLSL 预处理器 - - - - - - - - - - - - - - - - - ----
+// * 译者曾将每行“ #” 都删除, 因此# ifdef 块被解析为
+// * 直播代码。 图书馆遮蔽器( tdl / three.js 时代) 将整块包裹在
+// *#ifdef FEATURE, 这正是断电的断层:不活动分支
+// * 仍载有`单一的vec4 rr[SIZE]; ' 声明和解释
+// *被他们绊倒。 这个处理对象类似#define,#undef,
+// *#ifdef/#ifndef/#if/lif/#else/#endif和滴滴.
+// *#版本/#扩展/#pragma/#行. 函数类宏仅记录为
+// * 定义, 从未扩展: 呼叫网站随后响亮的失败, 而不是沉默的失败
+// * 产生错误的代码。
 struct PpCond
 {
     bool parent = true;
@@ -3965,9 +4098,15 @@ struct PpFunc
 
 struct PpTable
 {
-    std::unordered_map<std::string, std::string> object;  /* name -> replacement text */
-    std::unordered_map<std::string, PpFunc>      func;    /* name -> function-like macro */
-    std::unordered_map<std::string, bool>        defined; /* name -> declared by any #define */
+    // name -> replacement text
+    // 名称 - > 替换文本
+    std::unordered_map<std::string, std::string> object;
+    // name -> function-like macro
+    // 名称 - > 类似函数的宏
+    std::unordered_map<std::string, PpFunc>      func;
+    // name -> declared by any #define
+    // 名称 - > 由任何 # define 声明
+    std::unordered_map<std::string, bool>        defined;
 };
 
 static std::string pp_trim(const std::string &s)
@@ -3987,13 +4126,16 @@ static void pp_expand_objects(std::string &line, const PpTable &pp)
         for(const auto &kv : pp.object)
         {
             if(kv.first.empty() || kv.second.empty()) continue;
-            if(kv.first == "GL_ES") continue; /* platform constant, leave verbatim */
+            // platform constant, leave verbatim
+            // 平台常数,逐字记录
+            if(kv.first == "GL_ES") continue;
             replace_word(line, kv.first, kv.second);
         }
     }
 }
 
-/* 展开对象式与函数式宏；函数宏按实参文本替换形参，嵌套深度上限 8。 */
+// Expand object-style and function-style macros; function macros replace formal parameters with actual parameter literals, with a maximum nesting depth of 8.
+// 展开对象式与函数式宏；函数宏按实参文本替换形参，嵌套深度上限 8。
 static std::string pp_expand_funcs(const std::string &s, const PpTable &pp, int depth)
 {
     if(depth > 8) return s;
@@ -4019,7 +4161,8 @@ static std::string pp_expand_funcs(const std::string &s, const PpTable &pp, int 
             out += name;
             continue;
         }
-        /* 收集实参：按括号层级切逗号 */
+        // Collect actual parameters: Split commas by parenthesis level
+        // 收集实参：按括号层级切逗号
         std::vector<std::string> args;
         std::string cur;
         int d = 1;
@@ -4040,7 +4183,9 @@ static std::string pp_expand_funcs(const std::string &s, const PpTable &pp, int 
         }
         if(!closed)
         {
-            out += name; /* 括号不闭合，原样保留，交给后续解析报错 */
+            // The parentheses are not closed. Keep them as they are and pass them on for subsequent parsing and error reporting.
+            // 括号不闭合，原样保留，交给后续解析报错
+            out += name;
             continue;
         }
         args.push_back(pp_trim(cur));
@@ -4061,7 +4206,9 @@ static void pp_expand_line(std::string &line, const PpTable &pp)
 {
     pp_expand_objects(line, pp);
     line = pp_expand_funcs(line, pp, 0);
-    pp_expand_objects(line, pp);   /* 函数宏体内可能再含对象宏 */
+    // The function macro body may contain object macros
+    // 函数宏体内可能再含对象宏
+    pp_expand_objects(line, pp);
     line = pp_expand_funcs(line, pp, 0);
 }
 
@@ -4088,7 +4235,9 @@ static void pp_process(const std::string &src, std::string &out)
         if(line[b] != '#')
         {
             if(active) { std::string l = line; pp_expand_line(l, pp); out += l + "\n"; }
-            else out += "\n"; /* keep line numbering stable for error messages */
+            // keep line numbering stable for error messages
+            // 为错误消息保持行号稳定
+            else out += "\n";
             continue;
         }
         std::string d = pp_trim(line.substr(b + 1));
@@ -4162,7 +4311,8 @@ static void pp_process(const std::string &src, std::string &out)
             if(!function_like)
             {
                 std::string val = pp_trim(rest.substr(k));
-                /* drop trailing comments */
+                // drop trailing comments
+                // 移动后端注释
                 size_t sl = val.find("//");
                 if(sl != std::string::npos) val = pp_trim(val.substr(0, sl));
                 size_t bl = val.find("/*");
@@ -4206,7 +4356,8 @@ static void pp_process(const std::string &src, std::string &out)
             out += "\n";
             continue;
         }
-        /* #version / #extension / #pragma / #line / #error: drop */
+        // #version / #extension / #pragma / #line / #error: drop
+        // #版本 / #扩展 / #pragma / #行 / #错误 : 放下
         out += "\n";
     }
 }
@@ -4346,7 +4497,8 @@ std::string glsl_es3_normalize(const std::string &src, bool is_vertex)
         if(line[b] == '#') continue;
         if(line.compare(b, 9, "precision") == 0)
         {
-            /* strip just the statement: minified shaders put everything on one line */
+            // strip just the statement: minified shaders put everything on one line
+            // 将语句脱落: 精密的遮阳器将所有东西放在一条线上
             size_t semi = line.find(';', b);
             if(semi == std::string::npos) continue;
             line.erase(b, semi - b + 1);

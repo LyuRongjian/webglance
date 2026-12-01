@@ -1,13 +1,17 @@
-/*
- * audio_miniaudio.c —— 阶段57：miniaudio 设备后端。
- *
- * 设计取舍：
- *   - 只开 playback，不打开 capture；不引入任何解码器调用。
- *   - 设备懒初始化：页面不创建 AudioContext 就不占音频设备。
- *   - 固定 8 个振荡器槽，主线程只写 freq/gain/active，音频回调只读并用相位累加。
- *   - 这是 WebAudio 的**子集**：AudioContext / OscillatorNode / GainNode 的常用路径，
- *     不是完整 AudioNode 图，也不支持 AudioWorklet / 解码 / 精确调度。
- */
+// Audio_miniaudio.c —— Stage 57: miniaudio device backend.
+// Design trade-offs:
+// - Only enable playback, do not enable capture; do not introduce any decoder calls.
+// - Lazy initialization of devices: The page does not occupy the audio device unless AudioContext is created.
+// - 8 fixed oscillator slots; the main thread only writes freq/gain/active, and the audio callback only reads and uses phase accumulation.
+// - This is a **subset** of WebAudio: the common paths of AudioContext/OscillatorNode/GainNode,
+// Not a complete AudioNode graph, and AudioWorklet/decoding/precise scheduling are not supported.
+// audio_miniaudio.c —— 阶段57：miniaudio 设备后端。
+// 设计取舍：
+// - 只开 playback，不打开 capture；不引入任何解码器调用。
+// - 设备懒初始化：页面不创建 AudioContext 就不占音频设备。
+// - 固定 8 个振荡器槽，主线程只写 freq/gain/active，音频回调只读并用相位累加。
+// - 这是 WebAudio 的**子集**：AudioContext / OscillatorNode / GainNode 的常用路径，
+// 不是完整 AudioNode 图，也不支持 AudioWorklet / 解码 / 精确调度。
 
 #define MINIAUDIO_IMPLEMENTATION
 #include "miniaudio.h"

@@ -88,6 +88,7 @@ for (const inc of includes) {
 }
 
 // Tag -> interface map for HTML elements.
+// 标记 - > HTML 元素的界面映射 。
 const tagMap = {
   a: 'HTMLAnchorElement', abbr: 'HTMLElement', address: 'HTMLElement', area: 'HTMLAreaElement',
   article: 'HTMLElement', aside: 'HTMLElement', audio: 'HTMLAudioElement',

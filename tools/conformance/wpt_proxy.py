@@ -79,6 +79,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._send(f.read(), "text/javascript; charset=utf-8")
         if path == "/__ping":
             return self._send(b"ok", "text/plain")
+        # WPT The encoding.py is a dynamic script: press ?label= returns 37 bytes
+        # `<!doctype html><meta charset="label">` Upstream static stations don't have Content-Type.
+        # And 105 labels will drag CharacterSet pages to 130s+, which is directly synthesized.
         # WPT 的 encoding.py 是动态脚本：按 ?label= 返回 37 字节的
         # `<!doctype html><meta charset="label">`。上游静态站不带 Content-Type，
         # 且 105 个 label 逐个回源会把 CharacterSet 页拖到 130s+，这里直接合成。
@@ -97,6 +100,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if rel.endswith("/"):
             rel = rel + "__index.html"
             local = os.path.join(self.cache, rel.replace("/", os.sep))
+        # The request with query (encoding.py ?label=...) cannot press the path cache,
+        # Otherwise 105 different labels will overwhelm each other; go straight back to the source and do not drop the disc.
         # 带 query 的请求（encoding.py?label=... 这类）不能按 path 缓存，
         # 否则 105 个不同 label 会互相覆盖；直接回源，不落盘。
         if not parsed.query and os.path.isfile(local):
