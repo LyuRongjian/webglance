@@ -22622,6 +22622,20 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
         js_engine_destroy(engine);
         return nullptr;
     }
+    // Class ids are process-global but each runtime allocates its own. JS_NewClassID returns early for an id already assigned by an earlier runtime, so a later runtime's counter would lag behind and hand the same ids to per-host classes (WebAssembly). Advance the counter past every known global id.
+    // 类 id 是进程全局的，但每个 runtime 各自分配。JS_NewClassID 对已被先前 runtime 分配的 id 直接返回，后建的 runtime 计数器会落后，
+    // 并把相同 id 分给按 host 分配的类（WebAssembly）。这里把计数器推进到所有已知全局 id 之后。
+    {
+        JSClassID top = 0;
+        for(JSClassID id : {g_classlist_class, g_canvas_class, g_webgl_class, g_webgl2_class, g_element_class,
+                            g_style_class, g_response_class, g_range_class, g_selection_class, g_observer_class})
+            if(id > top) top = id;
+        for(JSClassID id = 0; id < top;)
+        {
+            JSClassID fresh = 0;
+            id = JS_NewClassID(engine->rt, &fresh);
+        }
+    }
     // Stage 24 diagnostics: when WEBGLANCE_DIAG=1, install an interrupt hook to give 'script hang' a visible way out. In normal runs g_diag_on=false, the hook never returns 1, and it is equivalent to absent.
     // 阶段24 诊断：WEBGLANCE_DIAG=1 时装上中断钩子，给"脚本挂死"兜一条看得见的出路。
     // 正常运行时 g_diag_on=false，钩子从不返回 1，与没有它等价。
