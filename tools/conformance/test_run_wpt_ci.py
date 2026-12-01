@@ -45,6 +45,14 @@ class ResultTests(unittest.TestCase):
         self.assertEqual(classify_output(output.replace('"pass":1', '"pass":2'),
                                          "a.html", 0)["status"], "fail")
 
+    def test_unicode_line_separators_in_test_name(self):
+        test = {"f": "/a.html", "n": "one\u0085two\u2028three", "s": 1, "m": ""}
+        output = ("WPTT\t" + json.dumps(test, ensure_ascii=False) + "\r\n"
+                  + 'WPT_END\t{"f":"/a.html","total":1,"pass":0,"hs":0}\r\n')
+        result = classify_output(output, "a.html", 0)
+        self.assertEqual(result["status"], "fail")
+        self.assertEqual(result["failures"][0]["n"], test["n"])
+
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for reporter validation")
     def test_reporter_keeps_long_records_within_console_limit(self):
         reporter = Path(__file__).with_name("wpt_report.js")

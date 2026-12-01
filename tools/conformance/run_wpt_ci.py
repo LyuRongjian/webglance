@@ -24,7 +24,8 @@ def classify_output(output, path, returncode):
         return {"status": "crash", "exit_code": returncode}
     completions = []
     failures = []
-    for line in output.splitlines():
+    for line in output.split("\n"):
+        line = line.rstrip("\r")
         if "WPTT\t" in line:
             try:
                 test = json.loads(line.split("WPTT\t", 1)[1])
