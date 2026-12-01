@@ -242,6 +242,8 @@ def is_directive(block: CommentBlock) -> bool:
     # 扫描器在原始字符串里嵌套引号时可能把它们误报出来。
     if text.rstrip().endswith(",") and "://" in text:
         return True
+    if text.startswith("www.") and text.rstrip().endswith(","):
+        return True
     if text.startswith('" +') or text.startswith("+ "):
         return True
     # Closing namespace markers (`// namespace foo`) carry no prose to translate.
