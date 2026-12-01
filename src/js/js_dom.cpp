@@ -17650,7 +17650,8 @@ static void install_web_api_shim(JSContext* ctx)
             this[this.length] = attr;
             this.length += 1;
           }
-          if (!(attr.name in this)) this[attr.name] = attr;
+          if ((!html || attr.name === g.__wgAsciiLower(attr.name)) && !(attr.name in this))
+            Object.defineProperty(this, attr.name, { value: attr, writable: true, configurable: true });
           try { el.setAttribute(attr.name, attr.value); } catch (e) {}
           return old;
         },
@@ -17669,17 +17670,37 @@ static void install_web_api_shim(JSContext* ctx)
           throw new g.DOMException('not found', 'NotFoundError');
         }
       };
+      var html = el.__wgHTMLNS !== false && el.namespaceURI === 'http://www.w3.org/1999/xhtml' &&
+                 (!el.ownerDocument || el.ownerDocument.contentType === 'text/html');
       for (var k = 0; k < items.length; k++) {
         map[k] = items[k];
-        if (!(items[k].name in map)) map[items[k].name] = items[k];
       }
-      ['length', 'item', 'getNamedItem', 'setNamedItem', 'removeNamedItem'].forEach(function (k) {
-        try {
-          Object.defineProperty(map, k, { enumerable: false, configurable: true, writable: true });
-        } catch (e) {}
+      for (var k = 0; k < items.length; k++) {
+        var name = items[k].name;
+        if ((!html || name === g.__wgAsciiLower(name)) && !(name in map))
+          Object.defineProperty(map, name, { value: items[k], writable: true, configurable: true });
+      }
+      var internal = ['length', 'item', 'getNamedItem', 'setNamedItem', 'removeNamedItem'];
+      internal.forEach(function (name) {
+        Object.defineProperty(map, name, { enumerable: false, configurable: true, writable: true });
       });
-      try { Object.setPrototypeOf(map, g.NamedNodeMap.prototype); } catch (e) {}
-      return map;
+      Object.setPrototypeOf(map, g.NamedNodeMap.prototype);
+      // The snapshot keeps its methods on the target, but they are not DOM own properties.
+      // 快照的方法保留在目标对象上，但它们不是 DOM 自有属性。
+      function hidden(target, key) {
+        var desc = internal.indexOf(key) >= 0 && Object.getOwnPropertyDescriptor(target, key);
+        return !!desc && desc.configurable;
+      }
+      return new Proxy(map, {
+        ownKeys: function (target) {
+          return Reflect.ownKeys(target).filter(function (key) { return !hidden(target, key); });
+        },
+        getOwnPropertyDescriptor: function (target, key) {
+          if (hidden(target, key)) return undefined;
+          return Object.getOwnPropertyDescriptor(target, key);
+        },
+        preventExtensions: function () { return false; }
+      });
     }
     function patchNamedNodeMap(map) {
       if (!map || map.__wgPatched) return map;

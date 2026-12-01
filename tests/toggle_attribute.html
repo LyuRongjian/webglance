@@ -176,6 +176,48 @@
     assert(el.attributes.getNamedItem('p:name').value === 'prefixed', 'prefixed match must remain');
   });
 
+  test('NamedNodeMap exposes enumerable indices and non-enumerable unique names', function () {
+    var el = document.createElement('div');
+    el.setAttributeNS('urn:a', 'p:name', 'first');
+    el.setAttribute('other', 'ordinary');
+    el.setAttributeNS('urn:b', 'p:name', 'second');
+    var attrs = el.attributes;
+    assert(Object.keys(attrs).join(',') === '0,1,2', 'only indices are enumerable');
+    assert(Object.getOwnPropertyNames(attrs).join(',') === '0,1,2,p:name,other',
+           'own names contain each qualified name once');
+    assert(attrs['p:name'] === attrs[0], 'named lookup returns the first matching Attr');
+    assert(!Object.getOwnPropertyDescriptor(attrs, 'p:name').enumerable, 'names are not enumerable');
+    assert(Object.getPrototypeOf(attrs) === NamedNodeMap.prototype, 'prototype remains unchanged');
+    assert(attrs.item(1) === attrs[1] && attrs.length === 3, 'prototype methods remain usable');
+  });
+
+  test('NamedNodeMap retains mutation methods and expando invariants', function () {
+    var el = document.createElement('div');
+    el.setAttribute('one', '1');
+    var attrs = el.attributes;
+    var attr = document.createAttribute('two');
+    attr.value = '2';
+    attrs.setNamedItem(attr);
+    assert(attrs.length === 2 && attrs[1] === attr && el.getAttribute('two') === '2', 'insertion');
+    assert(Object.keys(attrs).join(',') === '0,1', 'new named property is not enumerable');
+    assert(attrs.removeNamedItem('two') === attr && el.getAttribute('two') === null, 'removal');
+    Object.defineProperty(attrs, 'length', { value: 1, configurable: false });
+    assert(Object.getOwnPropertyNames(attrs).indexOf('length') >= 0, 'non-configurable expando is visible');
+  });
+
+  test('NamedNodeMap exposes mixed-case names only outside HTML documents', function () {
+    function check(el, names) {
+      el.setAttributeNS('urn:test', 'p:Name', 'mixed');
+      el.setAttributeNS('urn:test', 'p:name', 'lower');
+      assert(Object.getOwnPropertyNames(el.attributes).join(',') === names, 'case-sensitive own names');
+      assert(Object.keys(el.attributes).join(',') === '0,1', 'indices remain enumerable');
+    }
+    check(document.createElement('div'), '0,1,p:name');
+    check(document.createElementNS(null, 'div'), '0,1,p:Name,p:name');
+    var xml = document.implementation.createDocument(null, '');
+    check(xml.createElementNS('http://www.w3.org/1999/xhtml', 'div'), '0,1,p:Name,p:name');
+  });
+
   test('toggling a removed qualified name adds an ordinary null-namespace attribute', function () {
     var el = document.createElement('div');
     el.setAttributeNS('foo', 'foo:bar', 'old');
