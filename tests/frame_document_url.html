@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Frame document URL regression</title>
+<div id="result">running</div>
+<script>
+var cases = [
+  ['/redirect-empty', '/empty', ''],
+  ['/empty', '/empty', ''],
+  ['/redirect', '/final', 'redirect-body']
+];
+var completed = 0;
+var failed = false;
+cases.forEach(function (test) {
+  var frame = document.createElement('iframe');
+  frame.addEventListener('load', function () {
+    try {
+      var expected = new URL(test[1], location.href).href;
+      var doc = frame.contentWindow.document;
+      if (doc.URL !== expected || frame.contentWindow.location.href !== expected ||
+          doc.body.textContent !== test[2]) {
+        throw new Error(test[0] + ': ' + doc.URL + ' / ' + doc.body.textContent);
+      }
+      completed++;
+      if (!failed && completed === cases.length) {
+        document.getElementById('result').textContent = 'FRAME_DOCUMENT_URL_OK';
+      }
+    } catch (error) {
+      failed = true;
+      document.getElementById('result').textContent = 'FRAME_DOCUMENT_URL_FAIL: ' + error;
+    }
+  }, {once: true});
+  frame.setAttribute('src', test[0]);
+  document.body.appendChild(frame);
+});
+</script>

@@ -2160,7 +2160,9 @@ static bool load_frame_document(page *parent, const std::string &src, const std:
                                    local.c_str(), &body, &len, &status, &headers, err, (int) sizeof err);
     }
 
-    if(rc != 0 || !body || len <= 0 || status < 200 || status >= 300)
+    // An empty successful response is still a document at the final redirect URL.
+    // 成功的空响应仍是文档，其地址应保留重定向后的最终 URL。
+    if(rc != 0 || !body || len < 0 || status < 200 || status >= 300)
     {
         std::fprintf(stderr, "[iframe] 子文档加载失败：%s（HTTP %d，%s）\n", src.c_str(), status,
                      err[0] ? err : "空响应");

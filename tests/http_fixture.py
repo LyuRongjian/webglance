@@ -29,6 +29,9 @@
   /frame-child  子帧 HTML，验证子帧渲染与嵌套浏览上下文
   /frame-srcdoc srcdoc 内联子帧
   /frame-post-page / /frame-post-child  跨帧 postMessage 双向队列
+  /frame-document-url  iframe 空响应与重定向 URL 回归
+  /redirect-empty     302 -> /empty
+  /empty              零字节 HTML（HTTP 200）
 """
 
 CODEC_PAGE = (
@@ -265,6 +268,11 @@ class Handler(BaseHTTPRequestHandler):
                             extra={"Location": "/final"})
         elif path == "/final":
             self.send_bytes(FINAL, "text/html; charset=utf-8")
+        elif path == "/redirect-empty":
+            self.send_bytes(b"", "text/plain", status=302,
+                            extra={"Location": "/empty"})
+        elif path == "/empty":
+            self.send_bytes(b"", "text/html; charset=utf-8")
         elif path == "/gbk":
             self.send_bytes(GBK, "text/html; charset=gbk")
         elif path == "/gbk-meta":
@@ -306,6 +314,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_bytes(text.encode("utf-8"), "text/plain; charset=utf-8")
         elif path == "/frame-page":
             self.send_bytes(FRAME_PAGE, "text/html; charset=utf-8")
+        elif path == "/frame-document-url":
+            with open(os.path.join(os.path.dirname(__file__), "frame_document_url.html"), "rb") as fh:
+                self.send_bytes(fh.read(), "text/html; charset=utf-8")
         elif path == "/frame-child":
             self.send_bytes(FRAME_CHILD, "text/html; charset=utf-8")
         elif path == "/frame-srcdoc":

@@ -39,6 +39,11 @@ DOM 清单分为八个并行任务；每个分片上传 JSON，任何失败、�
 该工作流使用 `wpt.live` 和现有代理，测试内容并未固定到 WPT 提交，且仅运行 testharness
 和上述崩溃测试子集，不能代表完整 WPT。Linux/macOS 引擎移植、官方 WPT 运行器及其他测试类型尚未接入。
 
+iframe 空响应及重定向 URL 的离线回归：先运行 `python tests/http_fixture.py`，
+再运行 `build/webglance_glanceasy.exe --html http://127.0.0.1:18123/frame-document-url --dump build/frame-document-url.png --dump-text result --settle 1000`。
+结果应包含 `FRAME_DOCUMENT_URL_OK`；覆盖重定向至零字节 HTML、直接加载零字节 HTML，
+以及重定向至非空 HTML，检查真实子文档的 URL、location 和正文，而非改写 WPT 输出。
+
 1. `tests/_suite/feature_probe.html` —— 能力探针。每个检查独立 `try/catch`、独立 canvas（一个
    canvas 只能绑一个上下文）、读 computed style 前先摸 `offsetWidth` 触发布局。结果同时打到页面
    表格和 console：`PROBE\t<类别>\tPASS|FAIL\t<名称>`，最后一行 `PROBE_SUMMARY\t{...}`。
