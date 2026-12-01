@@ -1,50 +1,103 @@
-/*
- * js_dom.cpp —— 阶段3/4：QuickJS 运行时，挂在 Lexbor DOM 上的浏览器对象，以及事件分发。
- *
- * 覆盖范围：
- *   document.getElementById(id) / querySelector(sel) / documentElement / body
- *   element.id / className / tagName / textContent / innerText / style（读写）
- *   element.getAttribute / setAttribute / removeAttribute / hasAttribute
- *   element.addEventListener(type, fn)（阶段4）
- *   style 的 camelCase 属性（23 项）+ setProperty / cssText
- *   全局 console / innerWidth / innerHeight
- *   事件：click / mousedown / mouseup / mouseover / mouseout，带冒泡，event 对象有
- *         type / target / currentTarget / clientX / clientY / button、stopPropagation / preventDefault
- *
- * 明确不支持（写在这里，免得被当成 bug）：外链 <script src>、复杂选择器组合符、removeEventListener、
- * 捕获阶段、事件委托以外的重放、setTimeout / requestAnimationFrame（阶段5+）。
- *
- * 规矩：
- *  - R1：不改 lexbor / quickjs 源码，只用公开 API。
- *  - R12：不开自己的循环；脚本同步执行，事件同步派发。
- *  - R14：DOM 变更用脏标记汇报，事件处理完由主循环决定何时重绘。
- */
+// EN: js_dom.cpp — stages 3/4: the QuickJS runtime, browser objects on top of
+//     the Lexbor DOM, and event dispatch.
+// ZH: js_dom.cpp —— 阶段3/4：QuickJS 运行时，挂在 Lexbor DOM 上的浏览器对象，
+//     以及事件分发。
+// EN: Covered:
+// ZH: 覆盖范围：
+// EN: - document.getElementById(id) / querySelector(sel) / documentElement / body
+// ZH: - document.getElementById(id) / querySelector(sel) / documentElement / body
+// EN: - element.id / className / tagName / textContent / innerText / style
+//     (read and write)
+// ZH: - element.id / className / tagName / textContent / innerText / style（读写）
+// EN: - element.getAttribute / setAttribute / removeAttribute / hasAttribute
+// ZH: - element.getAttribute / setAttribute / removeAttribute / hasAttribute
+// EN: - element.addEventListener(type, fn) (stage 4)
+// ZH: - element.addEventListener(type, fn)（阶段4）
+// EN: - camelCase style properties (23) plus setProperty / cssText
+// ZH: - style 的 camelCase 属性（23 项）+ setProperty / cssText
+// EN: - global console / innerWidth / innerHeight
+// ZH: - 全局 console / innerWidth / innerHeight
+// EN: - events: click / mousedown / mouseup / mouseover / mouseout, with
+//     bubbling; the event object carries type / target / currentTarget /
+//     clientX / clientY / button and stopPropagation / preventDefault
+// ZH: - 事件：click / mousedown / mouseup / mouseover / mouseout，带冒泡；event
+//     对象有 type / target / currentTarget / clientX / clientY / button、
+//     stopPropagation / preventDefault
+// EN: Explicitly unsupported (listed here so it is not mistaken for a bug):
+//     external <script src>, complex selector combinators,
+//     removeEventListener, capture phase, replay outside event delegation,
+//     setTimeout / requestAnimationFrame (stage 5+).
+// ZH: 明确不支持（写在这里，免得被当成 bug）：外链 <script src>、复杂选择器
+//     组合符、removeEventListener、捕获阶段、事件委托以外的重放、
+//     setTimeout / requestAnimationFrame（阶段5+）。
+// EN: Rules:
+// ZH: 规矩：
+// EN: - R1: do not modify lexbor / quickjs sources; use public APIs only.
+// ZH: - R1：不改 lexbor / quickjs 源码，只用公开 API。
+// EN: - R12: no loop of our own; scripts run synchronously and events dispatch
+//     synchronously.
+// ZH: - R12：不开自己的循环；脚本同步执行，事件同步派发。
+// EN: - R14: DOM changes are reported through a dirty flag; after event handling
+//     the main loop decides when to repaint.
+// ZH: - R14：DOM 变更用脏标记汇报，事件处理完由主循环决定何时重绘。
 #include "js_dom.h"
 #include "idl_layer_generated.h"
 #include "logsink.h"
-#include "canvas_ity.hpp"  /* 阶段14：2D 上下文的绘制调用直接打到 canvas_ity 上 */
-#include "canvas_host.h"   /* 阶段14：<canvas> 的位图所有者（这里只拿 opaque 句柄） */
-#include "stb_image_write.h" /* canvas.toDataURL：PNG 编码（实现在 render_olive.c） */
+// EN: Stage 14: 2D context draw calls go straight to canvas_ity.
+// ZH: 阶段14：2D 上下文的绘制调用直接打到 canvas_ity 上。
+#include "canvas_ity.hpp"
+// EN: Stage 14: owner of the <canvas> bitmap (only an opaque handle is taken here).
+// ZH: 阶段14：<canvas> 的位图所有者（这里只拿 opaque 句柄）。
+#include "canvas_host.h"
+// EN: canvas.toDataURL: PNG encoding (implemented in render_olive.c).
+// ZH: canvas.toDataURL：PNG 编码（实现在 render_olive.c）。
+#include "stb_image_write.h"
 extern "C" unsigned char* stbi_write_png_to_mem(const unsigned char* pixels, ptrdiff_t stride_bytes,
                                                int x, int y, int n, int* out_len);
-#include "lexbor_bridge.h" /* 阶段8 收尾修：零分配的 lexbor_node_text() */
-#include "net_win.h"       /* 阶段17：<script src> 读本地文件（与 fetch 同一条读取路径） */
-#include "sri.h"           /* 阶段47：Subresource Integrity */
-#include "ws_win.h"        /* 阶段46：WebSocket 客户端（WinHTTP 系统组件） */
-#include "native_win.h"    /* 阶段17 第三十三片：原生桥 */
-#include "page.h"          /* 阶段17 第四十片：图片原始尺寸（自然宽度/高度） */
-#include "font_face.h"     /* FontFace 构造：复用 @font-face 扫描/解码那条通路 */
-#include "wasm_host.h"     /* 阶段19 第一片：WAMR + WebAssembly 全局 */
-#include "web_api.h"       /* 阶段57：IndexedDB / WebAudio / Worker 轻量后端 */
-#include "webgl_host.h"    /* 阶段62：WebGL 1 最小宿主 */
-#include "jit/jit_selector.h" /* stage 51: SLJIT selector matcher */
-#include "jit/jit_common.h"   /* wg_jit_stats for the WEBGLANCE_JS_SPLIT report */
+// EN: Stage 8 cleanup: allocation-free lexbor_node_text().
+// ZH: 阶段8 收尾修：零分配的 lexbor_node_text()。
+#include "lexbor_bridge.h"
+// EN: Stage 17: <script src> reads local files through the same path as fetch.
+// ZH: 阶段17：<script src> 读本地文件（与 fetch 同一条读取路径）。
+#include "net_win.h"
+// EN: Stage 47: Subresource Integrity.
+// ZH: 阶段47：Subresource Integrity。
+#include "sri.h"
+// EN: Stage 46: WebSocket client built on WinHTTP system components.
+// ZH: 阶段46：WebSocket 客户端（WinHTTP 系统组件）。
+#include "ws_win.h"
+// EN: Stage 17, part 33: native bridge.
+// ZH: 阶段17 第三十三片：原生桥。
+#include "native_win.h"
+// EN: Stage 17, part 40: image intrinsic size (natural width/height).
+// ZH: 阶段17 第四十片：图片原始尺寸（自然宽度/高度）。
+#include "page.h"
+// EN: FontFace constructor: reuse the @font-face scan/decode path.
+// ZH: FontFace 构造：复用 @font-face 扫描/解码那条通路。
+#include "font_face.h"
+// EN: Stage 19, part 1: WAMR and the WebAssembly global.
+// ZH: 阶段19 第一片：WAMR + WebAssembly 全局。
+#include "wasm_host.h"
+// EN: Stage 57: lightweight IndexedDB / WebAudio / Worker backends.
+// ZH: 阶段57：IndexedDB / WebAudio / Worker 轻量后端。
+#include "web_api.h"
+// EN: Stage 62: minimal WebGL 1 host.
+// ZH: 阶段62：WebGL 1 最小宿主。
+#include "webgl_host.h"
+// EN: Stage 51: SLJIT selector matcher.
+// ZH: 阶段51：SLJIT 选择器匹配器。
+#include "jit/jit_selector.h"
+// EN: wg_jit_stats for the WEBGLANCE_JS_SPLIT report.
+// ZH: 供 WEBGLANCE_JS_SPLIT 报告使用的 wg_jit_stats。
+#include "jit/jit_common.h"
 
 extern "C"
 {
 #include <lexbor/dom/dom.h>
 #include <lexbor/html/html.h>
-#include <lexbor/css/parser.h>            /* 阶段17 第四片：CSS 选择器引擎（querySelectorAll / matches） */
+// EN: Stage 17, part 4: CSS selector engine (querySelectorAll / matches).
+// ZH: 阶段17 第四片：CSS 选择器引擎（querySelectorAll / matches）。
+#include <lexbor/css/parser.h>
 #include <lexbor/css/selectors/selectors.h>
 #include <lexbor/selectors/selectors.h>
 #include <quickjs.h>
@@ -63,8 +116,10 @@ extern "C"
 #include <string>
 #include <unordered_map>
 
-/* Stage: first-frame analysis.  Implemented in deps/quickjs/quickjs.c, which is
- * the only place that can see the interpreter's stack frames. */
+// EN: Stage: first-frame analysis. Implemented in deps/quickjs/quickjs.c, the
+//     only place that can see the interpreter's stack frames.
+// ZH: 阶段：首帧分析。实现在 deps/quickjs/quickjs.c；只有那里能看到解释器的
+//     调用栈帧。
 extern "C" int wg_js_prof_capture(JSRuntime *rt, void **out_key, int *out_atom);
 extern "C" int wg_js_slowc_count(void);
 extern "C" const char *wg_js_slowc_name(int i, unsigned long long *n, double *ms);
@@ -73,7 +128,9 @@ extern "C" const char *wg_js_slowc_name(int i, unsigned long long *n, double *ms
 
 namespace mini_ele
 {
-/* 阶段24 诊断用的脚本超时中断钩子（只排查挂死时开） */
+// EN: Stage 24 diagnostic script-timeout interrupt hook (enabled only while
+//     debugging a hang).
+// ZH: 阶段24 诊断用的脚本超时中断钩子（只排查挂死时开）。
 static bool   g_diag_on          = false;
 static double g_diag_deadline_ms = 0.0;
 
@@ -83,9 +140,12 @@ static double diag_monotonic_ms()
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
 }
 
-/* Sampling profiler for the JS side (WEBGLANCE_JS_PROF).  QuickJS polls its
- * interrupt handler every JS_INTERRUPT_COUNTER_INIT opcodes, which is fine
- * enough to point at the function that owns the time. */
+// EN: Sampling profiler for the JS side (WEBGLANCE_JS_PROF). QuickJS polls its
+//     interrupt handler every JS_INTERRUPT_COUNTER_INIT opcodes, which is fine
+//     enough to point at the function that owns the time.
+// ZH: JS 侧采样分析器（WEBGLANCE_JS_PROF）。QuickJS 每
+//     JS_INTERRUPT_COUNTER_INIT 条指令轮询一次中断处理，足以指到真正耗时的
+//     函数。
 struct ProfSlot
 {
     const void        *key;
@@ -162,8 +222,12 @@ void js_diag_arm(double budget_ms)
     g_diag_deadline_ms = diag_monotonic_ms() + budget_ms;
 }
 
-/* 阶段24 诊断：热点计数器。挂死时最后一次打印能指出"卡在哪个 C 入口"。
- * 只在 WEBGLANCE_DIAG=1 时打印，正常跑是空函数。 */
+// EN: Stage 24 diagnostic: hot-path counters. The last print before a hang
+//     shows which C entry point is stuck.
+// ZH: 阶段24 诊断：热点计数器。挂死时最后一次打印能指出“卡在哪个 C 入口”。
+// EN: They print only when WEBGLANCE_DIAG=1; in normal runs the functions are
+//     empty.
+// ZH: 只在 WEBGLANCE_DIAG=1 时打印，正常跑是空函数。
 enum
 {
     DIAG_ATTR_GET = 0,
