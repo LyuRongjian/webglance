@@ -43,6 +43,8 @@
 #include "js_dom.h"
 #include "idl_layer_generated.h"
 #include "logsink.h"
+#include "lexbor/html/tag.h"
+#include "lexbor/ns/ns.h"
 // Stage 14: 2D context draw calls go straight to canvas_ity.
 // 阶段14：2D 上下文的绘制调用直接打到 canvas_ity 上。
 #include "canvas_ity.hpp"
@@ -4390,6 +4392,31 @@ JSValue element_get_node_type(JSContext* ctx, JSValueConst this_val, int, JSValu
         default: type = 0; break;
     }
     return JS_NewInt32(ctx, type);
+}
+
+JSValue element_get_namespace_uri(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || node->type != LXB_DOM_NODE_TYPE_ELEMENT || node->ns == LXB_NS__UNDEF)
+        return JS_NULL;
+    size_t len = 0;
+    const lxb_char_t* ns = lxb_ns_by_id(node->owner_document->ns, node->ns, &len);
+    return ns && len ? JS_NewStringLen(ctx, (const char*) ns, len) : JS_NULL;
+}
+
+JSValue element_get_local_name(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return JS_NULL;
+    size_t len = 0;
+    if(node->ns == LXB_NS_SVG)
+    {
+        const lxb_html_tag_fixname_t* fixed = lxb_html_tag_fixname_svg(node->local_name);
+        if(fixed && fixed->name)
+            return JS_NewStringLen(ctx, (const char*) fixed->name, fixed->len);
+    }
+    const lxb_char_t* name = lxb_dom_element_local_name(lxb_dom_interface_element(node), &len);
+    return name ? JS_NewStringLen(ctx, (const char*) name, len) : JS_NULL;
 }
 
 JSValue element_get_node_name(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
@@ -10707,6 +10734,8 @@ void define_element_class(JSContext* ctx)
     define_accessor("children", element_get_child_list, nullptr, 1);
     define_accessor("nodeType", element_get_node_type, nullptr, 0);
     define_accessor("isConnected", element_get_is_connected, nullptr, 0);
+    define_accessor("namespaceURI", element_get_namespace_uri, nullptr, 0);
+    define_accessor("localName", element_get_local_name, nullptr, 0);
     define_accessor("nodeName", element_get_node_name, nullptr, 0);
     define_accessor("nodeValue", element_get_node_value, element_set_node_value, 0);
     // CharacterData (Text/Comment) data/length and the five mutation methods. In browsers they exist only on Text/Comment, but this project shares one prototype for all nodes; on non-character nodes, reads return null and writes are no-ops.
@@ -17384,25 +17413,6 @@ static void install_web_api_shim(JSContext* ctx)
     return attr;
   }
   if (g.Element && g.Element.prototype) {
-    /* HTML 元素的 localName 是标签名的小写形式；此前只有 nodeName（大写），
-     * WPT 的 getElementsByTagNameNS 期望数组是按 localName 递归收的，缺失后
-     * 原生 <body> 被漏掉、createElementNS 建的元素又靠自有 localName 才在。
-     * 自有属性（createElementNS 写入的精确大小写）会覆盖这个 getter。 */
-    try {
-      Object.defineProperty(g.Element.prototype, 'localName', {
-        get: function () {
-          var n = String(this.nodeName || '');
-          var c = n.indexOf(':');
-          if (c > 0) n = n.slice(c + 1);
-          /* HTML 的 localName 只做 ASCII 小写；JS toLowerCase 会把 Ç 变成 ç，
-           * 与 createElement('aÇ') 的 WPT 期望冲突。 */
-          return n.replace(/[A-Z]/g, function (ch) {
-            return String.fromCharCode(ch.charCodeAt(0) + 32);
-          });
-        },
-        enumerable: true, configurable: true
-      });
-    } catch (e) {}
     /* Lexbor 的 set_attribute 会把 U+0000 截成空串；DOM 的 setAttribute 应原样保存。
      * WPT 的反射用例普遍会写 "\0" 再读 getAttribute，这里把含 NUL 的原始值
      * 侧存在元素上，getAttribute / hasAttribute / removeAttribute 配套兜住。 */
@@ -18152,6 +18162,7 @@ static void install_web_api_shim(JSContext* ctx)
       });
     }
     function getNS(ns, local) {
+      if (arguments.length < 2) throw new TypeError('getElementsByTagNameNS requires two arguments');
       ns = (ns === null || ns === undefined) ? '' : String(ns);
       local = String(local);
       return makeNSCollection(this, ns, local);

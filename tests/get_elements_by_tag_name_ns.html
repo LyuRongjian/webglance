@@ -1,0 +1,52 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Namespace tag lookup</title></head>
+<body>
+<div id="result">pending</div>
+<div id="root"><svg id="svg"><linearGradient id="gradient"></linearGradient><foreignObject><div id="html-child"></div></foreignObject></svg><math id="math"><mi></mi></math></div>
+<script>
+try {
+    var XHTML = 'http://www.w3.org/1999/xhtml';
+    var SVG = 'http://www.w3.org/2000/svg';
+    var MATH = 'http://www.w3.org/1998/Math/MathML';
+    var root = document.getElementById('root');
+    var svg = document.getElementById('svg');
+    var gradient = document.getElementById('gradient');
+    var htmlChild = document.getElementById('html-child');
+    var math = document.getElementById('math');
+    function check(condition, message) { if (!condition) throw new Error(message); }
+    function only(collection, element, message) {
+        check(collection.length === 1 && collection[0] === element, message);
+    }
+    check(root.namespaceURI === XHTML && svg.namespaceURI === SVG && math.namespaceURI === MATH, 'parsed namespaces');
+    check(gradient.localName === 'linearGradient', 'parsed local name');
+    only(root.getElementsByTagNameNS(SVG, 'linearGradient'), gradient, 'SVG local name');
+    check(root.getElementsByTagNameNS(SVG, 'lineargradient').length === 0, 'case sensitive local name');
+    only(root.getElementsByTagNameNS(XHTML, 'div'), htmlChild, 'HTML in foreign content');
+    check(root.getElementsByTagNameNS('', '*').length === 0, 'empty namespace initially');
+    check(document.getElementsByTagNameNS(null, 'div').length === 0, 'null namespace excludes HTML');
+    var none = document.createElementNS(null, 'Case');
+    var prefixed = document.createElementNS('urn:test', 'p:Case');
+    root.appendChild(none);
+    root.appendChild(prefixed);
+    only(root.getElementsByTagNameNS('', 'Case'), none, 'empty namespace matches null');
+    only(root.getElementsByTagNameNS('urn:test', 'Case'), prefixed, 'prefix excluded');
+    check(root.getElementsByTagNameNS('*', 'Case').length === 2, 'wildcard namespace');
+    check(root.getElementsByTagNameNS('urn:test', 'case').length === 0, 'case preserved');
+    check(root.getElementsByTagNameNS('urn:missing', '*').length === 0, 'unknown namespace');
+    var live = root.getElementsByTagNameNS('urn:test', '*');
+    check(live instanceof HTMLCollection && live.length === 1, 'live collection initially');
+    var second = document.createElementNS('urn:test', 'other');
+    root.appendChild(second);
+    check(live.length === 2 && live[1] === second, 'live collection insertion');
+    root.removeChild(prefixed);
+    check(live.length === 1 && live[0] === second, 'live collection removal');
+    check(root.getElementsByTagNameNS(XHTML, 'div').length === 1, 'root excluded');
+    var threw = false;
+    try { document.getElementsByTagNameNS('*'); } catch (e) { threw = e instanceof TypeError; }
+    check(threw, 'required arguments');
+    document.getElementById('result').textContent = 'NAMESPACE_OK';
+} catch (e) {
+    document.getElementById('result').textContent = 'NAMESPACE_FAIL: ' + e.message;
+}
+</script>
+</body></html>
