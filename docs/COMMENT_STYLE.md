@@ -188,9 +188,9 @@ Rules:
 
 ## 6. Baseline and order / 基线与顺序
 
-Baseline on 2026-12-01 after removing `EN:` / `ZH:` labels and switching the checker to English-prose detection: **3,033 comment blocks, 2,411 violations**. `include/` is clean; `js_dom.h` is clean; `js_dom.cpp` is partially migrated.
+Baseline on 2026-12-01 after removing `EN:` / `ZH:` labels and switching the checker to English-prose detection, refreshed after `js_dom.cpp` reached zero: **3,017 comment blocks, 1,818 violations**. `include/`, `js_dom.h` and `js_dom.cpp` are clean; the remaining work is the legacy C/C++ modules, led by `page_litehtml.cpp`.
 
-2026-12-01 基线（取消 `EN:` / `ZH:` 标签并改用英文行文检测后）：**3,033 个注释块，2,411 个违规**。`include/` 已清零；`js_dom.h` 已清零；`js_dom.cpp` 部分迁移。
+2026-12-01 基线（取消 `EN:` / `ZH:` 标签并改用英文行文检测后，`js_dom.cpp` 清零时刷新）：**3,017 个注释块，1,818 个违规**。`include/`、`js_dom.h`、`js_dom.cpp` 已清零；剩余集中在遗留 C/C++ 模块，`page_litehtml.cpp` 最大。
 
 | Area | Blocks | Violations | Order |
 | --- | ---: | ---: | --- |
