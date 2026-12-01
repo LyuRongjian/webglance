@@ -3784,6 +3784,7 @@ static page *page_create_internal(const char *html, int width, int height, const
         // The dirty tags of the initial script are consumed here. Don't let the first mouse move again.
         // 初始脚本的脏标记在这里消费掉，别让第一次鼠标移动白重建一次
         mini_ele::js_take_dirty(p->js);
+        if(dirty) sync_iframes(p);
     }
 
     // Lthtml has to be render() before draw(), or the coordinates of all boxes are 0
