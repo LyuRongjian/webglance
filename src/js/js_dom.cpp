@@ -17529,9 +17529,9 @@ static void install_web_api_shim(JSContext* ctx)
     return attr;
   }
   if (g.Element && g.Element.prototype) {
-    /* Lexbor 的 set_attribute 会把 U+0000 截成空串；DOM 的 setAttribute 应原样保存。
-     * WPT 的反射用例普遍会写 "\0" 再读 getAttribute，这里把含 NUL 的原始值
-     * 侧存在元素上，getAttribute / hasAttribute / removeAttribute 配套兜住。 */
+    // Keep a NUL-aware getAttribute view while also storing the full native value
+    // for getAttributeNS and Attr.value.
+    // getAttribute 使用保留 NUL 的视图，同时把完整值存入原生属性供 getAttributeNS 和 Attr.value 使用。
     (function () {
       var p = g.Element.prototype;
       if (!p || p.__wgNulAttrsWrapped || !p.setAttribute || !p.getAttribute) return;
@@ -17543,7 +17543,7 @@ static void install_web_api_shim(JSContext* ctx)
         if (value !== null && value !== undefined) {
           var s = String(value);
           if (s.indexOf('\0') >= 0) {
-            var result = rawSet.call(this, name, '');
+            var result = rawSet.call(this, name, s);
             if (!m) m = this.__wgNulAttrs = {};
             m[name] = s;
             return result;
@@ -17726,8 +17726,9 @@ static void install_web_api_shim(JSContext* ctx)
     try {
       var attrDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'attributes');
       if (attrDesc && attrDesc.get && attrDesc.configurable) {
+        var nativeAttrGetter = attrDesc.get;
         Object.defineProperty(Element.prototype, 'attributes', {
-          get: function () { return buildAttrMap(this, attrDesc.get); },
+          get: function () { return buildAttrMap(this, nativeAttrGetter); },
           configurable: true
         });
       }
@@ -17976,41 +17977,6 @@ static void install_web_api_shim(JSContext* ctx)
       });
     } catch (e) {}
     g.HTMLDivElement = HTMLDivElement;
-  }
-
-  /* Element.attributes 返回的 Attr 目前是值拷贝，`attr.value = ...` 不会写回
-   * 元素；WPT Document-getElementById 依赖它更新 id。这里把每个数字下标
-   * Attr 的 value 改成指向元素属性的读写访问器。 */
-  if (typeof Element !== 'undefined') {
-    var attrDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'attributes');
-    if (attrDesc && attrDesc.get && attrDesc.configurable) {
-      Object.defineProperty(Element.prototype, 'attributes', {
-        get: function () {
-          var el = this, map = attrDesc.get.call(el);
-          if (!map || typeof map !== 'object') return map;
-          return new Proxy(map, {
-            get: function (t, prop) {
-              var v = t[prop];
-              if (typeof prop === 'string' && /^(0|[1-9][0-9]*)$/.test(prop) &&
-                  v && typeof v === 'object' && v.name) {
-                try {
-                  Object.defineProperty(v, 'value', {
-                    get: function () {
-                      var x = el.getAttribute(v.name);
-                      return x === null ? '' : x;
-                    },
-                    set: function (x) { el.setAttribute(v.name, String(x)); },
-                    enumerable: true, configurable: true
-                  });
-                } catch (e) {}
-              }
-              return v;
-            }
-          });
-        },
-        enumerable: attrDesc.enumerable, configurable: true
-      });
-    }
   }
 
   /* getElementsByTagName：真实 HTMLCollection。WPT 除了查元素，还查

@@ -19,6 +19,46 @@
     }
   }
 
+  test('attributes access and repeated reads do not recurse', function () {
+    var el = document.createElement('div');
+    el.setAttribute('id', 'attr-map-before');
+    document.body.appendChild(el);
+    try {
+      var attrs = el.attributes;
+      assert(attrs.length === 1, 'attributes must be readable');
+      var id = attrs[0];
+      assert(id === el.attributes[0], 'repeated reads must retain Attr identity');
+      id.value = 'attr-map-after';
+      assert(el.id === 'attr-map-after', 'indexed Attr writes must update reflected id');
+      assert(document.getElementById('attr-map-after') === el, 'indexed write must update ID lookup');
+    } finally {
+      el.remove();
+    }
+  });
+
+  test('indexed Attr values stay bound to their own namespace and detach', function () {
+    var el = document.createElement('div');
+    el.setAttributeNS('urn:a', 'p:name', 'first');
+    el.setAttributeNS('urn:b', 'p:name', 'second');
+    var attr = el.attributes[1];
+    assert(attr.value === 'second', 'indexed Attr reads its namespace, not the first qualified name');
+    attr.value = 'updated';
+    assert(el.getAttributeNS('urn:a', 'name') === 'first', 'other namespace must be unchanged');
+    assert(el.getAttributeNS('urn:b', 'name') === 'updated', 'indexed write updates its own namespace');
+    el.removeAttributeNode(attr);
+    attr.value = 'detached';
+    assert(el.getAttributeNS('urn:b', 'name') === null, 'detached writes must not reattach the Attr');
+  });
+
+  test('indexed Attr preserves NUL values after removal', function () {
+    var el = document.createElement('div');
+    el.setAttribute('data-nul', 'a\0b');
+    var attr = el.attributes[0];
+    assert(attr.value === 'a\0b', 'indexed value must preserve NUL');
+    el.removeAttributeNode(attr);
+    assert(attr.value === 'a\0b', 'detached value must preserve NUL');
+  });
+
   test('style assignment creates the attribute before toggling', function () {
     var el = document.createElement('div');
     el.style = 'color: red; background-color: green';
