@@ -711,6 +711,7 @@ struct mut_record
     std::vector<lxb_dom_node_t*> added;
     std::vector<lxb_dom_node_t*> removed;
     std::string                  attr_name;
+    std::string                  attr_namespace;
     std::string                  old_value;
     // Set only when the observer asked for oldValue; otherwise JS receives
     //     null.
@@ -802,7 +803,8 @@ static bool node_is_ancestor_of(lxb_dom_node_t* ancestor, lxb_dom_node_t* node)
 //     规范是一条记录带两个列表，所以这里收的是数组，不是单节点。
 void mut_note_nodes(js_engine* e, lxb_dom_node_t* target, const std::vector<lxb_dom_node_t*>& added,
                     const std::vector<lxb_dom_node_t*>& removed, const char* attr_name,
-                    const std::string* old_value, int kind = MUT_CHILD_LIST)
+                    const std::string* old_value, int kind = MUT_CHILD_LIST,
+                    const char* attr_namespace = nullptr, const char* local_name = nullptr)
 {
     diag_bump(DIAG_MUT_NOTE);
     // Maintain the selector index incrementally by mutation type: attributes
@@ -844,7 +846,11 @@ void mut_note_nodes(js_engine* e, lxb_dom_node_t* target, const std::vector<lxb_
         rec.target  = target;
         rec.added   = added;
         rec.removed = removed;
-        if(kind == MUT_ATTRIBUTES) rec.attr_name = attr_name ? attr_name : "";
+        if(kind == MUT_ATTRIBUTES)
+        {
+            rec.attr_name = local_name ? local_name : (attr_name ? attr_name : "");
+            if(attr_namespace) rec.attr_namespace = attr_namespace;
+        }
         if(want_old && old_value)
         {
             rec.old_value = *old_value;
@@ -855,13 +861,14 @@ void mut_note_nodes(js_engine* e, lxb_dom_node_t* target, const std::vector<lxb_
 }
 
 void mut_note(js_engine* e, int kind, lxb_dom_node_t* target, lxb_dom_node_t* added,
-              lxb_dom_node_t* removed, const char* attr_name, const std::string* old_value)
+              lxb_dom_node_t* removed, const char* attr_name, const std::string* old_value,
+              const char* attr_namespace = nullptr, const char* local_name = nullptr)
 {
     std::vector<lxb_dom_node_t*> adds;
     std::vector<lxb_dom_node_t*> rems;
     if(added) adds.push_back(added);
     if(removed) rems.push_back(removed);
-    mut_note_nodes(e, target, adds, rems, attr_name, old_value, kind);
+    mut_note_nodes(e, target, adds, rems, attr_name, old_value, kind, attr_namespace, local_name);
 }
 
 // The stage 7 timer entry points must be attached to the global before
@@ -1090,12 +1097,147 @@ lxb_dom_element_t* as_element(lxb_dom_node_t* node)
     return nullptr;
 }
 
+// Lexbor's name lookup also matches a prefixed attribute by its local name.
+// DOM qualified-name lookup must instead return the first exact match.
+// Lexbor 的名称查找也会用本地名匹配带前缀属性；DOM 限定名查找必须返回第一个精确匹配。
+static lxb_dom_attr_t* attr_by_qualified_name(lxb_dom_element_t* element, const std::string& name)
+{
+    for(lxb_dom_attr_t* attr = element ? element->first_attr : nullptr; attr; attr = attr->next)
+    {
+        size_t len = 0;
+        const lxb_char_t* text = lxb_dom_attr_qualified_name(attr, &len);
+        if(text && name == std::string((const char*) text, len)) return attr;
+    }
+    return nullptr;
+}
+
+// Parsed ordinary attributes inherit their element's Lexbor namespace ID.
+// Mark explicit namespaces so an equal element namespace is not mistaken for null.
+// 解析出的普通属性继承元素的 Lexbor 命名空间 ID；标记显式命名空间，避免相同时误判为空。
+static char explicit_attr_namespace_marker;
+
+static std::string attr_namespace(lxb_dom_element_t* element, lxb_dom_attr_t* attr)
+{
+    if(attr->node.ns == LXB_NS__UNDEF ||
+       (attr->node.ns == element->node.ns && attr->node.user != &explicit_attr_namespace_marker)) return {};
+    size_t len = 0;
+    const lxb_char_t* text = lxb_ns_by_id(attr->node.owner_document->ns, attr->node.ns, &len);
+    return text ? std::string((const char*) text, len) : std::string();
+}
+
+static lxb_dom_attr_t* attr_by_namespace(lxb_dom_element_t* element, const std::string& ns,
+                                         const std::string& local)
+{
+    for(lxb_dom_attr_t* attr = element ? element->first_attr : nullptr; attr; attr = attr->next)
+    {
+        size_t len = 0;
+        const lxb_char_t* text = lxb_dom_attr_local_name(attr, &len);
+        if(text && local == std::string((const char*) text, len) && attr_namespace(element, attr) == ns)
+            return attr;
+    }
+    return nullptr;
+}
+
+// Use raw hash entries for explicit namespace strings and local names: Lexbor's
+// ordinary interners fold ASCII case and its id/class shortcuts ignore namespaces.
+// 显式命名空间和本地名使用原始哈希条目：Lexbor 常规驻留会折叠大小写，id/class 快捷路径也忽略命名空间。
+static lxb_dom_attr_t* append_dom_attribute(lxb_dom_element_t* element, const std::string& qualified,
+                                             const std::string& local, const std::string& prefix,
+                                             const std::string& ns, const std::string& value,
+                                             bool exact_local)
+{
+    lxb_dom_document_t* doc = element->node.owner_document;
+    lxb_dom_attr_t* attr = lxb_dom_attr_interface_create(doc);
+    if(!attr) return nullptr;
+    auto fail = [&]() -> lxb_dom_attr_t* {
+        lxb_dom_attr_interface_destroy(attr);
+        return nullptr;
+    };
+    if(lxb_dom_attr_set_name(attr, (const lxb_char_t*) local.data(), local.size(), false) != LXB_STATUS_OK)
+        return fail();
+    lxb_dom_attr_id_t local_id = exact_local ? attr->qualified_name : attr->node.local_name;
+    if(lxb_dom_attr_set_name(attr, (const lxb_char_t*) qualified.data(), qualified.size(), false) != LXB_STATUS_OK)
+        return fail();
+    attr->node.local_name = local_id;
+    attr->node.ns = element->node.ns;
+    if(!ns.empty())
+    {
+        auto* data = static_cast<lxb_ns_data_t*>(lexbor_hash_insert(
+            doc->ns, lexbor_hash_insert_raw, (const lxb_char_t*) ns.data(), ns.size()));
+        if(!data) return fail();
+        data->ns_id = reinterpret_cast<lxb_ns_id_t>(data);
+        attr->node.ns = data->ns_id;
+        attr->node.user = &explicit_attr_namespace_marker;
+    }
+    if(!prefix.empty())
+    {
+        auto* data = static_cast<lxb_ns_prefix_data_t*>(lexbor_hash_insert(
+            doc->prefix, lexbor_hash_insert_raw, (const lxb_char_t*) prefix.data(), prefix.size()));
+        if(!data) return fail();
+        data->prefix_id = reinterpret_cast<lxb_ns_prefix_id_t>(data);
+        attr->node.prefix = data->prefix_id;
+    }
+    if(lxb_dom_attr_set_value(attr, (const lxb_char_t*) value.data(), value.size()) != LXB_STATUS_OK)
+        return fail();
+    // Lexbor's id/class shortcuts otherwise destroy an existing cached Attr.
+    // Lexbor 的 id/class 快捷路径否则会销毁已有的缓存属性。
+    lxb_dom_attr_t** cache = local_id == LXB_DOM_ATTR_ID ? &element->attr_id :
+                             local_id == LXB_DOM_ATTR_CLASS ? &element->attr_class : nullptr;
+    lxb_dom_attr_t* previous = cache ? *cache : nullptr;
+    if(cache) *cache = nullptr;
+    if(lxb_dom_element_attr_append(element, attr) != LXB_STATUS_OK)
+    {
+        lxb_dom_attr_remove(attr);
+        if(cache) *cache = previous;
+        return fail();
+    }
+    return attr;
+}
+
+static lxb_status_t set_dom_attribute_value(lxb_dom_attr_t* attr, const std::string& value)
+{
+    // Allocate before replacing the old value; Lexbor's setter loses it on OOM.
+    // 先分配再替换旧值；Lexbor 的写入函数在内存不足时会丢失旧值。
+    lxb_dom_document_t* doc = attr->node.owner_document;
+    lexbor_str_t replacement{};
+    if(!lexbor_str_init_append(&replacement, doc->text, (const lxb_char_t*) value.data(), value.size()))
+        return LXB_STATUS_ERROR_MEMORY_ALLOCATION;
+
+    bool allocated = !attr->value;
+    if(allocated)
+    {
+        attr->value = static_cast<lexbor_str_t*>(lexbor_mraw_calloc(doc->mraw, sizeof(lexbor_str_t)));
+        if(!attr->value)
+        {
+            lexbor_mraw_free(doc->text, replacement.data);
+            return LXB_STATUS_ERROR_MEMORY_ALLOCATION;
+        }
+    }
+    lexbor_str_t old = *attr->value;
+    *attr->value = replacement;
+    lxb_status_t status = LXB_STATUS_OK;
+    if(!(lxb_dom_document_opt(doc) & LXB_DOM_DOCUMENT_OPT_WO_EVENTS) &&
+       doc->attr_mutation->change && attr->owner)
+        status = doc->attr_mutation->change(attr->owner, attr->node.local_name,
+                                           old.data, old.length, replacement.data, replacement.length,
+                                           LXB_NS__UNDEF);
+    if(status != LXB_STATUS_OK)
+    {
+        *attr->value = old;
+        if(allocated) attr->value = static_cast<lexbor_str_t*>(lexbor_mraw_free(doc->mraw, attr->value));
+        lexbor_mraw_free(doc->text, replacement.data);
+        return status;
+    }
+    if(old.data) lexbor_mraw_free(doc->text, old.data);
+    return LXB_STATUS_OK;
+}
+
 std::string get_attr_string(lxb_dom_element_t* element, const char* name)
 {
     diag_bump(DIAG_ATTR_GET);
     size_t            len   = 0;
-    const lxb_char_t* value = lxb_dom_element_get_attribute(element, reinterpret_cast<const lxb_char_t*>(name),
-                                                            std::strlen(name), &len);
+    lxb_dom_attr_t* attr = attr_by_qualified_name(element, name);
+    const lxb_char_t* value = attr ? lxb_dom_attr_value(attr, &len) : nullptr;
     return to_std(value, len);
 }
 
@@ -1109,14 +1251,11 @@ std::string get_attr_string(lxb_dom_element_t* element, const char* name)
 // 原来 getAttribute 用 `value.empty()` 判“没有”，于是 `<div data-k="">`、
 //     `<input disabled>` 这类“有属性、值为空”的写法全被报成 null——组件库判
 //     `hasAttribute` / 读 `data-*` 都会错。
-// Lexbor's `attr_by_name` asks whether it exists; the value is read
-//     separately.
-// Lexbor 的 `attr_by_name` 直接问“在不在”，值另取。
+// Check the first matching qualified name; the value is read separately.
+// 检查第一个匹配的限定名，值另取。
 bool has_attr(lxb_dom_element_t* element, const char* name)
 {
-    if(!element) return false;
-    return lxb_dom_element_attr_by_name(element, reinterpret_cast<const lxb_char_t*>(name),
-                                        std::strlen(name)) != nullptr;
+    return attr_by_qualified_name(element, name) != nullptr;
 }
 
 // Stage 8: return whether the value really changed. Equal values are not
@@ -1129,8 +1268,10 @@ bool has_attr(lxb_dom_element_t* element, const char* name)
 // 这条最省的是“每秒把同一个值再写一遍”的页面（时钟、进度条、状态行）。
 std::string normalize_inline_style(lxb_dom_element_t* element, const std::string& value);
 
-bool set_attr_string(lxb_dom_element_t* element, const char* name, const std::string& value)
+bool set_attr_string(lxb_dom_element_t* element, const char* name, const std::string& value,
+                     bool* failed = nullptr)
 {
+    if(failed) *failed = false;
     diag_bump(DIAG_ATTR_SET);
     if(!element) return false;
     std::string normalized = (std::strcmp(name, "style") == 0) ? normalize_inline_style(element, value) : value;
@@ -1144,18 +1285,48 @@ bool set_attr_string(lxb_dom_element_t* element, const char* name, const std::st
     bool        had = has_attr(element, name);
     std::string old = had ? get_attr_string(element, name) : std::string();
     if(had && old == normalized) return false;
-    lxb_dom_element_set_attribute(element, reinterpret_cast<const lxb_char_t*>(name), std::strlen(name),
-                                  reinterpret_cast<const lxb_char_t*>(normalized.c_str()), normalized.size());
-    mut_note(g_engine, MUT_ATTRIBUTES, lxb_dom_interface_node(element), nullptr, nullptr, name, &old);
+    lxb_dom_attr_t* attr = attr_by_qualified_name(element, name);
+    std::string ns, local;
+    if(attr)
+    {
+        ns = attr_namespace(element, attr);
+        size_t len = 0;
+        const lxb_char_t* text = lxb_dom_attr_local_name(attr, &len);
+        local = to_std(text, len);
+        if(set_dom_attribute_value(attr, normalized) != LXB_STATUS_OK)
+        {
+            if(failed) *failed = true;
+            return false;
+        }
+    }
+    else
+    {
+        std::string lower = name;
+        for(char& c : lower) { if(c >= 'A' && c <= 'Z') c = (char)(c + 32); }
+        if(!append_dom_attribute(element, name, name, "", "", normalized, lower != name))
+        {
+            if(failed) *failed = true;
+            return false;
+        }
+    }
+    mut_note(g_engine, MUT_ATTRIBUTES, lxb_dom_interface_node(element), nullptr, nullptr, name,
+             had ? &old : nullptr, ns.empty() ? nullptr : ns.c_str(), had ? local.c_str() : nullptr);
     return true;
 }
 
 void remove_attr_string(lxb_dom_element_t* element, const char* name)
 {
-    if(!element || !has_attr(element, name)) return;
+    lxb_dom_attr_t* attr = attr_by_qualified_name(element, name);
+    if(!attr) return;
     std::string old = get_attr_string(element, name);
-    lxb_dom_element_remove_attribute(element, reinterpret_cast<const lxb_char_t*>(name), std::strlen(name));
-    mut_note(g_engine, MUT_ATTRIBUTES, lxb_dom_interface_node(element), nullptr, nullptr, name, &old);
+    std::string ns = attr_namespace(element, attr);
+    size_t len = 0;
+    const lxb_char_t* text = lxb_dom_attr_local_name(attr, &len);
+    std::string local = to_std(text, len);
+    lxb_dom_attr_remove(attr);
+    lxb_dom_attr_interface_destroy(attr);
+    mut_note(g_engine, MUT_ATTRIBUTES, lxb_dom_interface_node(element), nullptr, nullptr, name, &old,
+             ns.empty() ? nullptr : ns.c_str(), local.c_str());
 }
 
 // ------------------------------------------------------------ style declarations
@@ -1965,14 +2136,14 @@ JSValue style_set_css_text(JSContext* ctx, JSValueConst this_val, int, JSValueCo
 // ------------------------------------------------------------ element methods
 // ------------------------------------------------------------ element 方法
 static void ascii_lower_attr_name(std::string& name);
-static bool element_is_html(lxb_dom_element_t* element);
+static bool element_is_html(JSContext* ctx, JSValueConst this_val, lxb_dom_element_t* element);
 
 JSValue element_get_attribute(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
     if(!element || argc < 1) return JS_NULL;
     std::string name = js_to_string(ctx, argv[0]);
-    if(element_is_html(element)) ascii_lower_attr_name(name);
+    if(element_is_html(ctx, this_val, element)) ascii_lower_attr_name(name);
     // Truly missing -> null; present but empty -> "".
     // 真没有 → null；有但空串 → ""。
     if(!has_attr(element, name.c_str())) return JS_NULL;
@@ -2093,9 +2264,22 @@ static void ascii_lower_attr_name(std::string& name)
     for(char& c : name) { if(c >= 'A' && c <= 'Z') c = (char)(c + 32); }
 }
 
-static bool element_is_html(lxb_dom_element_t* element)
+static bool element_is_html(JSContext* ctx, JSValueConst this_val, lxb_dom_element_t* element)
 {
-    return element && element->node.ns == LXB_NS_HTML;
+    if(!element || element->node.ns != LXB_NS_HTML ||
+       element->node.owner_document->type != LXB_DOM_DOCUMENT_DTYPE_HTML) return false;
+    JSValue flag = JS_GetPropertyStr(ctx, this_val, "__wgHTMLNS");
+    bool html = !JS_IsBool(flag) || JS_ToBool(ctx, flag) != 0;
+    JS_FreeValue(ctx, flag);
+    JSValue owner = JS_GetPropertyStr(ctx, this_val, "ownerDocument");
+    if(JS_IsObject(owner))
+    {
+        JSValue type = JS_GetPropertyStr(ctx, owner, "contentType");
+        if(JS_IsString(type) && js_to_string(ctx, type) != "text/html") html = false;
+        JS_FreeValue(ctx, type);
+    }
+    JS_FreeValue(ctx, owner);
+    return html;
 }
 
 JSValue element_set_attribute(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
@@ -2104,30 +2288,15 @@ JSValue element_set_attribute(JSContext* ctx, JSValueConst this_val, int argc, J
     if(element && argc >= 2)
     {
         std::string name = js_to_string(ctx, argv[0]);
-        if(element_is_html(element)) ascii_lower_attr_name(name);
-        if(set_attr_string(element, name.c_str(), js_to_string(ctx, argv[1]))) mark_dirty(g_engine);
+        if(element_is_html(ctx, this_val, element)) ascii_lower_attr_name(name);
+        bool failed = false;
+        if(set_attr_string(element, name.c_str(), js_to_string(ctx, argv[1]), &failed)) mark_dirty(g_engine);
+        if(failed) return JS_ThrowOutOfMemory(ctx);
         if(name.size() > 2 && name[0] == 'o' && name[1] == 'n')
             JS_SetPropertyStr(ctx, this_val, name.c_str(),
                               JS_NewCFunction(ctx, noop_event_handler, name.c_str(), 1));
     }
     return JS_UNDEFINED;
-}
-
-// SVG / namespaced attributes: iconify writes `xlink:href` on <use>, and
-//     Vue's patchAttr calls `setAttributeNS`; without that method on the element
-//     it throws "not a function" and the whole icon render fails.
-// SVG / 命名空间属性：iconify 给 <use> 写 `xlink:href`，Vue 的 patchAttr 走
-//     `setAttributeNS`——元素上没有这个方法就直接 "not a function"，整个 icon
-//     渲染失败。
-// This engine's Lexbor tree stores attributes by qualified name only;
-//     namespace arguments are ignored and the prefix is stripped to the local
-//     name.
-// 本引擎的 Lexbor 树只按限定名存属性，命名空间参数忽略，前缀剥掉用本地名。
-static std::string ns_local_name(JSContext* ctx, JSValueConst v)
-{
-    std::string name = js_to_string(ctx, v);
-    size_t      colon = name.find(':');
-    return colon == std::string::npos ? name : name.substr(colon + 1);
 }
 
 JSValue element_set_attribute_ns(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
@@ -2136,46 +2305,36 @@ JSValue element_set_attribute_ns(JSContext* ctx, JSValueConst this_val, int argc
     if(element && argc >= 3)
     {
         std::string qualified = js_to_string(ctx, argv[1]);
-        std::string name = ns_local_name(ctx, argv[1]);
         size_t      colon = qualified.find(':');
         std::string prefix = (colon != std::string::npos && colon > 0) ? qualified.substr(0, colon) : std::string();
         std::string local = (colon != std::string::npos) ? qualified.substr(colon + 1) : qualified;
         std::string ns;
-        bool have_ns = argc >= 1 && !JS_IsNull(argv[0]) && !JS_IsUndefined(argv[0]);
-        if(have_ns)
+        if(!JS_IsNull(argv[0]) && !JS_IsUndefined(argv[0])) ns = js_to_string(ctx, argv[0]);
+        std::string value = js_to_string(ctx, argv[2]);
+        if(ns.empty() && local == "style") value = normalize_inline_style(element, value);
+        lxb_dom_attr_t* attr = attr_by_namespace(element, ns, local);
+        std::string old;
+        if(attr)
         {
-            ns = js_to_string(ctx, argv[0]);
-            if(ns.empty()) have_ns = false;
+            size_t len = 0;
+            const lxb_char_t* text = lxb_dom_attr_value(attr, &len);
+            old = to_std(text, len);
+            text = lxb_dom_attr_qualified_name(attr, &len);
+            qualified = to_std(text, len);
+            if(set_dom_attribute_value(attr, value) != LXB_STATUS_OK)
+                return JS_ThrowOutOfMemory(ctx);
         }
-        std::string key = local;
-        for(char& c : key) { if(c >= 'A' && c <= 'Z') c = (char)(c + 32); }
-
-        // Lexbor normalizes case and prefix in HTML attribute names; WPT's
-        //     createElementNS / setAttributeNS need the original qualifiedName /
-        //     prefix / localName. Store the spec fields on the element wrapper and
-        //     let the Attr view (attributes[0] / getAttributeNodeNS) read them
-        //     back.
-        // Lexbor 的 HTML 属性名会把大小写和 prefix 归一化；WPT 的
-        //     createElementNS / setAttributeNS 需要保留原始 qualifiedName /
-        //     prefix / localName。把规范字段挂到元素包装对象上，Attr 视图
-        //     （attributes[0] / getAttributeNodeNS）再取回。
-        JSValue meta = JS_GetPropertyStr(ctx, this_val, "__wgNSMeta");
-        if(!JS_IsObject(meta))
+        else
         {
-            JS_FreeValue(ctx, meta);
-            meta = JS_NewObject(ctx);
+            std::string lower = local;
+            ascii_lower_attr_name(lower);
+            bool exact_local = !ns.empty() || local != lower;
+            if(!append_dom_attribute(element, qualified, local, prefix, ns, value, exact_local))
+                return JS_ThrowOutOfMemory(ctx);
         }
-        JSValue ent = JS_NewObject(ctx);
-        JS_SetPropertyStr(ctx, ent, "name", JS_NewString(ctx, qualified.c_str()));
-        JS_SetPropertyStr(ctx, ent, "prefix", prefix.empty() ? JS_NULL : JS_NewString(ctx, prefix.c_str()));
-        JS_SetPropertyStr(ctx, ent, "localName", JS_NewString(ctx, local.c_str()));
-        JS_SetPropertyStr(ctx, ent, "namespaceURI", have_ns ? JS_NewString(ctx, ns.c_str()) : JS_NULL);
-        JS_SetPropertyStr(ctx, ent, "value", JS_NewString(ctx, js_to_string(ctx, argv[2]).c_str()));
-        JS_SetPropertyStr(ctx, meta, key.c_str(), ent);
-        JS_DefinePropertyValueStr(ctx, this_val, "__wgNSMeta", meta,
-                                  JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
-
-        if(set_attr_string(element, name.c_str(), js_to_string(ctx, argv[2]))) mark_dirty(g_engine);
+        mut_note(g_engine, MUT_ATTRIBUTES, lxb_dom_interface_node(element), nullptr, nullptr,
+                 qualified.c_str(), attr ? &old : nullptr, ns.empty() ? nullptr : ns.c_str(), local.c_str());
+        mark_dirty(g_engine);
     }
     return JS_UNDEFINED;
 }
@@ -2185,61 +2344,13 @@ JSValue element_get_attribute_ns(JSContext* ctx, JSValueConst this_val, int argc
     lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
     if(!element || argc < 2) return JS_NULL;
 
-    std::string qualified = js_to_string(ctx, argv[1]);
-    size_t      colon = qualified.find(':');
-    std::string local = (colon != std::string::npos) ? qualified.substr(colon + 1) : qualified;
-    std::string key = local;
-    for(char& c : key) { if(c >= 'A' && c <= 'Z') c = (char)(c + 32); }
-    bool query_ns_null = argc < 1 || JS_IsNull(argv[0]) || JS_IsUndefined(argv[0]);
-    std::string query_ns;
-    if(!query_ns_null)
-    {
-        query_ns = js_to_string(ctx, argv[0]);
-        if(query_ns.empty()) query_ns_null = true;
-    }
-
-    JSValue meta = JS_GetPropertyStr(ctx, this_val, "__wgNSMeta");
-    if(JS_IsObject(meta))
-    {
-        JSValue ent = JS_GetPropertyStr(ctx, meta, key.c_str());
-        if(JS_IsObject(ent))
-        {
-            JSValue nsv = JS_GetPropertyStr(ctx, ent, "namespaceURI");
-            JSValue lnv = JS_GetPropertyStr(ctx, ent, "localName");
-            JSValue val = JS_GetPropertyStr(ctx, ent, "value");
-            bool ent_ns_null = JS_IsNull(nsv) || JS_IsUndefined(nsv);
-            std::string ent_ns = ent_ns_null ? std::string() : js_to_string(ctx, nsv);
-            std::string ent_local = js_to_string(ctx, lnv);
-            bool match = (query_ns_null == ent_ns_null) && (query_ns_null || query_ns == ent_ns) &&
-                         ent_local == local;
-            JSValue result = match ? JS_DupValue(ctx, val) : JS_NULL;
-            JS_FreeValue(ctx, nsv); JS_FreeValue(ctx, lnv); JS_FreeValue(ctx, val);
-            JS_FreeValue(ctx, ent);
-            JS_FreeValue(ctx, meta);
-            return result;
-        }
-        JS_FreeValue(ctx, ent);
-    }
-    JS_FreeValue(ctx, meta);
-
-    // getAttributeNS is case-sensitive: even though Lexbor's HTML attribute
-    //     lookup ignores case, "ALIGN" must not be treated as "align". Compare
-    //     each original qualifiedName exactly; namespace queries already go
-    //     through __wgNSMeta above.
-    // getAttributeNS 的大小写敏感：即使底层 Lexbor 的 HTML 属性查找对大小写
-    //     不敏感，也不能把 "ALIGN" 当成 "align"。按原始 qualifiedName 逐项做精确
-    //     比较；命名空间查询已经在上面走 __wgNSMeta。
-    if(!query_ns_null) return JS_NULL;
-    for(lxb_dom_attr_t* attr = lxb_dom_element_first_attribute(element); attr;
-        attr = lxb_dom_element_next_attribute(attr))
-    {
-        size_t            qlen = 0, vlen = 0;
-        const lxb_char_t* qn   = lxb_dom_attr_qualified_name(attr, &qlen);
-        const lxb_char_t* val  = lxb_dom_attr_value(attr, &vlen);
-        if(qn && std::string((const char*) qn, qlen) == local)
-            return JS_NewStringLen(ctx, (const char*) val, vlen);
-    }
-    return JS_NULL;
+    std::string local = js_to_string(ctx, argv[1]);
+    std::string ns = (JS_IsNull(argv[0]) || JS_IsUndefined(argv[0])) ? "" : js_to_string(ctx, argv[0]);
+    lxb_dom_attr_t* attr = attr_by_namespace(element, ns, local);
+    if(!attr) return JS_NULL;
+    size_t len = 0;
+    const lxb_char_t* value = lxb_dom_attr_value(attr, &len);
+    return JS_NewStringLen(ctx, value ? (const char*) value : "", len);
 }
 
 JSValue element_remove_attribute_ns(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
@@ -2247,10 +2358,22 @@ JSValue element_remove_attribute_ns(JSContext* ctx, JSValueConst this_val, int a
     lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
     if(element && argc >= 2)
     {
-        std::string name = ns_local_name(ctx, argv[1]);
-        if(lxb_dom_element_remove_attribute(element, reinterpret_cast<const lxb_char_t*>(name.c_str()),
-                                             name.size()) == LXB_STATUS_OK)
+        std::string local = js_to_string(ctx, argv[1]);
+        std::string ns = (JS_IsNull(argv[0]) || JS_IsUndefined(argv[0])) ? "" : js_to_string(ctx, argv[0]);
+        lxb_dom_attr_t* attr = attr_by_namespace(element, ns, local);
+        if(attr)
+        {
+            size_t len = 0;
+            const lxb_char_t* value = lxb_dom_attr_value(attr, &len);
+            std::string old = to_std(value, len);
+            const lxb_char_t* text = lxb_dom_attr_qualified_name(attr, &len);
+            std::string qualified = to_std(text, len);
+            lxb_dom_attr_remove(attr);
+            lxb_dom_attr_interface_destroy(attr);
+            mut_note(g_engine, MUT_ATTRIBUTES, lxb_dom_interface_node(element), nullptr, nullptr,
+                     qualified.c_str(), &old, ns.empty() ? nullptr : ns.c_str(), local.c_str());
             mark_dirty(g_engine);
+        }
     }
     return JS_UNDEFINED;
 }
@@ -2734,7 +2857,9 @@ JSValue element_remove_attribute(JSContext* ctx, JSValueConst this_val, int argc
     lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
     if(element && argc >= 1)
     {
-        remove_attr_string(element, js_to_string(ctx, argv[0]).c_str());
+        std::string name = js_to_string(ctx, argv[0]);
+        if(element_is_html(ctx, this_val, element)) ascii_lower_attr_name(name);
+        remove_attr_string(element, name.c_str());
         mark_dirty(g_engine);
     }
     return JS_UNDEFINED;
@@ -2745,7 +2870,7 @@ JSValue element_has_attribute(JSContext* ctx, JSValueConst this_val, int argc, J
     lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
     if(!element || argc < 1) return JS_FALSE;
     std::string name = js_to_string(ctx, argv[0]);
-    if(element_is_html(element)) ascii_lower_attr_name(name);
+    if(element_is_html(ctx, this_val, element)) ascii_lower_attr_name(name);
     return JS_NewBool(ctx, has_attr(element, name.c_str()));
 }
 
@@ -2760,7 +2885,7 @@ JSValue element_toggle_attribute(JSContext* ctx, JSValueConst this_val, int argc
     if(!element || argc < 1) return JS_FALSE;
 
     std::string name  = js_to_string(ctx, argv[0]);
-    if(element_is_html(element)) ascii_lower_attr_name(name);
+    if(element_is_html(ctx, this_val, element)) ascii_lower_attr_name(name);
     bool        force = (argc >= 2) && JS_ToBool(ctx, argv[1]) > 0;
     bool has_force = (argc >= 2) && !JS_IsUndefined(argv[1]);
     bool present   = has_attr(element, name.c_str());
@@ -2768,7 +2893,9 @@ JSValue element_toggle_attribute(JSContext* ctx, JSValueConst this_val, int argc
 
     if(want && !present)
     {
-        set_attr_string(element, name.c_str(), "");
+        bool failed = false;
+        set_attr_string(element, name.c_str(), "", &failed);
+        if(failed) return JS_ThrowOutOfMemory(ctx);
         mark_dirty(g_engine);
     } else if(!want && present)
     {
@@ -2836,51 +2963,23 @@ static JSValue attr_item_object(JSContext* ctx, lxb_dom_attr_t* attr, JSValueCon
     const lxb_char_t* val  = lxb_dom_attr_value(attr, &vlen);
     std::string qname((const char*) qn, qlen);
     std::string local((const char*) ln, llen);
-    std::string key = local;
-    for(char& c : key) { if(c >= 'A' && c <= 'Z') c = (char)(c + 32); }
+    lxb_dom_element_t* element = attr->owner;
+    std::string ns = element ? attr_namespace(element, attr) : std::string();
+    size_t colon = qname.find(':');
+    std::string prefix = attr->node.prefix && colon != std::string::npos ? qname.substr(0, colon) : "";
 
     JS_SetPropertyStr(ctx, item, "name", JS_NewStringLen(ctx, qname.c_str(), qname.size()));
     JS_SetPropertyStr(ctx, item, "nodeName", JS_NewStringLen(ctx, qname.c_str(), qname.size()));
     JS_SetPropertyStr(ctx, item, "localName", JS_NewStringLen(ctx, local.c_str(), local.size()));
-    JS_SetPropertyStr(ctx, item, "prefix", JS_NULL);
-    JS_SetPropertyStr(ctx, item, "namespaceURI", JS_NULL);
-    JS_SetPropertyStr(ctx, item, "value", JS_NewStringLen(ctx, (const char*) val, vlen));
-    JS_SetPropertyStr(ctx, item, "nodeValue", JS_NewStringLen(ctx, (const char*) val, vlen));
-    JS_SetPropertyStr(ctx, item, "textContent", JS_NewStringLen(ctx, (const char*) val, vlen));
+    JS_SetPropertyStr(ctx, item, "prefix", prefix.empty() ? JS_NULL : JS_NewStringLen(ctx, prefix.data(), prefix.size()));
+    JS_SetPropertyStr(ctx, item, "namespaceURI", ns.empty() ? JS_NULL : JS_NewStringLen(ctx, ns.data(), ns.size()));
+    JS_SetPropertyStr(ctx, item, "value", JS_NewStringLen(ctx, val ? (const char*) val : "", vlen));
+    JS_SetPropertyStr(ctx, item, "nodeValue", JS_NewStringLen(ctx, val ? (const char*) val : "", vlen));
+    JS_SetPropertyStr(ctx, item, "textContent", JS_NewStringLen(ctx, val ? (const char*) val : "", vlen));
     JS_SetPropertyStr(ctx, item, "nodeType", JS_NewInt32(ctx, 2));
     JS_SetPropertyStr(ctx, item, "specified", JS_TRUE);
 
-    // Lexbor's HTML attribute-name normalization drops the original
-    // prefix/localName case used by setAttributeNS. C++ stores `__wgNSMeta` on
-    // the element, indexed by lowercase local name, and this code copies the
-    // spec fields back onto the Attr object.
-    // setAttributeNS 的原始 prefix/localName 大小写会被 Lexbor 的 HTML 属性名
-    // 归一化吃掉；C++ 侧在元素上留了 __wgNSMeta（按小写 local 索引），这里把
-    // 规范字段贴回 Attr 对象。
-    JSValue meta = JS_GetPropertyStr(ctx, owner, "__wgNSMeta");
-    if(JS_IsObject(meta))
-    {
-        JSValue ent = JS_GetPropertyStr(ctx, meta, key.c_str());
-        if(JS_IsObject(ent))
-        {
-            JSValue prefix = JS_GetPropertyStr(ctx, ent, "prefix");
-            JSValue localName = JS_GetPropertyStr(ctx, ent, "localName");
-            JSValue ns = JS_GetPropertyStr(ctx, ent, "namespaceURI");
-            JSValue qn2 = JS_GetPropertyStr(ctx, ent, "name");
-            if(!JS_IsUndefined(prefix)) JS_SetPropertyStr(ctx, item, "prefix", JS_DupValue(ctx, prefix));
-            if(!JS_IsUndefined(localName)) JS_SetPropertyStr(ctx, item, "localName", JS_DupValue(ctx, localName));
-            if(!JS_IsUndefined(ns)) JS_SetPropertyStr(ctx, item, "namespaceURI", JS_DupValue(ctx, ns));
-            if(!JS_IsUndefined(qn2))
-            {
-                JS_SetPropertyStr(ctx, item, "name", JS_DupValue(ctx, qn2));
-                JS_SetPropertyStr(ctx, item, "nodeName", JS_DupValue(ctx, qn2));
-            }
-            JS_FreeValue(ctx, prefix); JS_FreeValue(ctx, localName); JS_FreeValue(ctx, ns);
-            JS_FreeValue(ctx, qn2);
-        }
-        JS_FreeValue(ctx, ent);
-    }
-    JS_FreeValue(ctx, meta);
+    JS_SetPropertyStr(ctx, item, "ownerElement", JS_DupValue(ctx, owner));
     return item;
 }
 
@@ -2951,8 +3050,7 @@ JSValue named_map_trap(JSContext* ctx, JSValueConst, int argc, JSValueConst* arg
         JS_FreeValue(ctx, v);
         if(has_attr(element, prop.c_str()))
         {
-            lxb_dom_attr_t* attr = lxb_dom_element_attr_by_name(
-                element, reinterpret_cast<const lxb_char_t*>(prop.c_str()), prop.size());
+            lxb_dom_attr_t* attr = attr_by_qualified_name(element, prop);
             if(attr) return attr_item_object(ctx, attr, func_data[0]);
         }
         return JS_UNDEFINED;
@@ -3037,8 +3135,7 @@ JSValue named_map_method(JSContext* ctx, JSValueConst, int argc, JSValueConst* a
 
     if(magic == 1 || magic == 2)
     {
-        lxb_dom_attr_t* attr = lxb_dom_element_attr_by_name(
-            element, reinterpret_cast<const lxb_char_t*>(name.c_str()), name.size());
+        lxb_dom_attr_t* attr = attr_by_qualified_name(element, name);
         if(!attr) return JS_NULL;
         if(magic == 1) return attr_item_object(ctx, attr, func_data[0]);
 
@@ -13194,7 +13291,11 @@ static JSValue mut_record_to_js(JSContext* ctx, const mut_record& rec)
         JS_SetPropertyStr(ctx, obj, "removedNodes", removed);
     }
     if(rec.kind == MUT_ATTRIBUTES)
+    {
         JS_SetPropertyStr(ctx, obj, "attributeName", JS_NewString(ctx, rec.attr_name.c_str()));
+        JS_SetPropertyStr(ctx, obj, "attributeNamespace",
+                          rec.attr_namespace.empty() ? JS_NULL : JS_NewString(ctx, rec.attr_namespace.c_str()));
+    }
     if(rec.kind != MUT_CHILD_LIST)
     {
         // When oldValue was not requested, give null (as the spec says), not an empty string -- an empty string means the value really was empty.
@@ -14358,7 +14459,7 @@ static void define_custom_elements(JSContext* ctx)
         "  Element.prototype.replaceChild=function(n,o){ var r=nativeReplace.call(this,n,o); disconnect(o); connect(n); return r; };\n"
         "  Element.prototype.removeChild=function(n){ var r=nativeRemove.call(this,n); disconnect(n); return r; };\n"
         "  Element.prototype.remove=function(){ disconnect(this); var p=this.parentNode; if(p) nativeRemove.call(p,this); };\n"
-        "  Element.prototype.setAttribute=function(n,v){ var s=String(n); if(s==='') throw new g.DOMException('invalid character','InvalidCharacterError'); var html=(this.__wgHTMLNS!==false&&String(this.namespaceURI||'')!=='http://www.w3.org/2000/svg'); if(html) s=g.__wgAsciiLower(s); var r; try{ r=nativeSet.call(this,s,v); if(g.__wgInvalidateAriaRef) g.__wgInvalidateAriaRef(this,s,true); }finally{ attrChanged(this,s); } return r; };\n"
+        "  Element.prototype.setAttribute=function(n,v){ var s=String(n); if(s==='') throw new g.DOMException('invalid character','InvalidCharacterError'); var html=(this.__wgHTMLNS!==false&&String(this.namespaceURI||'')!=='http://www.w3.org/2000/svg'&&(!this.ownerDocument||this.ownerDocument.contentType==='text/html')); if(html) s=g.__wgAsciiLower(s); var r; try{ r=nativeSet.call(this,s,v); if(g.__wgInvalidateAriaRef&&this.__wgAriaRefs){ var a=typeof this.getAttributeNode==='function'?this.getAttributeNode(s):null; if(!a||a.namespaceURI===null) g.__wgInvalidateAriaRef(this,s,true); } }finally{ attrChanged(this,s); } return r; };\n"
         "  Element.prototype.setAttributeNode=function(a){\n"
         "    if(!a||a.nodeType!==2) throw new g.TypeError('setAttributeNode requires an Attr');\n"
         "    if(a.ownerElement&&a.ownerElement!==this) throw new g.DOMException('Attribute already in use','InUseAttributeError');\n"
@@ -14366,9 +14467,11 @@ static void define_custom_elements(JSContext* ctx)
         "    var old=null; try{ old=(ns!==null&&ns!==undefined)?this.getAttributeNodeNS(ns,a.localName||n):this.getAttributeNode(n); }catch(e){}\n"
         "    if(old===a) return old;\n"
         "    var v=a.value; if(v===undefined||v===null) v=a.nodeValue; if(v===undefined||v===null) v='';\n"
+        "    if(old) old.__wgAttrValue=old.value;\n"
         "    if(ns!==null&&ns!==undefined) this.setAttributeNS(ns,n,String(v)); else nativeSet.call(this,n,String(v));\n"
+        "    if(old) old.ownerElement=null;\n"
         "    try{\n"
-        "      var key=String(n).toLowerCase(); var cache=this.__wgAttrCache||(this.__wgAttrCache={}); cache[key]=a;\n"
+        "      var key=JSON.stringify([ns==null||ns===''?null:String(ns),String(a.localName||n)]); var cache=this.__wgAttrCache||(this.__wgAttrCache=Object.create(null)); cache[key]=a;\n"
         "      Object.defineProperty(a,'ownerElement',{value:this,writable:true,enumerable:true,configurable:true});\n"
         "      Object.defineProperty(a,'ownerDocument',{value:this.ownerDocument,writable:true,enumerable:true,configurable:true});\n"
         "    }catch(e){}\n"
@@ -14378,19 +14481,21 @@ static void define_custom_elements(JSContext* ctx)
         "  Element.prototype.setAttributeNodeNS=function(a){ return this.setAttributeNode(a); };\n"
         "  Element.prototype.removeAttributeNode=function(a){\n"
         "    if(!a||a.nodeType!==2) throw new g.TypeError('removeAttributeNode requires an Attr');\n"
-        "    if(a.ownerElement&&a.ownerElement!==this) throw new g.DOMException('Attribute not found','NotFoundError');\n"
-        "    var ns=a.namespaceURI, local=a.localName||String(a.name||''); if(local.indexOf(':')>0) local=local.slice(local.indexOf(':')+1);\n"
-        "    if(ns!==null&&ns!==undefined) this.removeAttributeNS(ns,local); else nativeUnset.call(this,String(a.name||a.nodeName||''));\n"
+        "    if(a.ownerElement!==this) throw new g.DOMException('Attribute not found','NotFoundError');\n"
+        "    var ns=a.namespaceURI, local=a.localName||String(a.name||'');\n"
+        "    if(ns!==null&&ns!==undefined) this.removeAttributeNS(ns,local); else this.removeAttribute(String(a.name||a.nodeName||''));\n"
         "    if((ns===null||ns===undefined||ns==='')&&g.__wgInvalidateAriaRef) g.__wgInvalidateAriaRef(this,local,true);\n"
         "    try{ Object.defineProperty(a,'ownerElement',{value:null,writable:true,enumerable:true,configurable:true}); }catch(e){}\n"
         "    return a;\n"
         "  };\n"
-        "  Element.prototype.removeAttribute=function(n){ var r; try{ r=nativeUnset.call(this,n); if(g.__wgInvalidateAriaRef) g.__wgInvalidateAriaRef(this,n); }finally{ try{ var c=this.__wgAttrCache; var k=String(n).toLowerCase(); if(c&&c[k]) c[k].ownerElement=null; }catch(e){} attrChanged(this,n); } return r; };\n"
+        "  Element.prototype.removeAttribute=function(n){ var s=String(n), c=this.__wgAttrCache, a=(c||this.__wgAriaRefs)&&typeof this.getAttributeNode==='function'?this.getAttributeNode(s):null; var r; try{ if(a)a.__wgAttrValue=a.value; r=nativeUnset.call(this,s); if((!a||a.namespaceURI===null)&&g.__wgInvalidateAriaRef) g.__wgInvalidateAriaRef(this,s); if(a){ a.ownerElement=null; c=this.__wgAttrCache; if(c) delete c[JSON.stringify([a.namespaceURI,a.localName])]; } }finally{ attrChanged(this,s); } return r; };\n"
         "  var wgNativeSetNS=Element.prototype.setAttributeNS;\n"
+        "  var wgNativeRemoveNS=Element.prototype.removeAttributeNS;\n"
+        "  Element.prototype.removeAttributeNS=function(ns,local){ var c=this.__wgAttrCache, a=c&&typeof this.getAttributeNodeNS==='function'?this.getAttributeNodeNS(ns,local):null; if(a)a.__wgAttrValue=a.value; var r=wgNativeRemoveNS.call(this,ns,local); if(a){ a.ownerElement=null; if(c) delete c[JSON.stringify([a.namespaceURI,a.localName])]; } return r; };\n"
         "  var wgNativeToggle=Element.prototype.toggleAttribute;\n"
         "  Element.prototype.toggleAttribute=function(n,force){\n"
         "    var s=String(n); if(s==='') throw new g.DOMException('invalid character','InvalidCharacterError');\n"
-        "    var html=(this.__wgHTMLNS!==false&&String(this.namespaceURI||'')!=='http://www.w3.org/2000/svg'); if(html) s=g.__wgAsciiLower(s);\n"
+        "    var html=(this.__wgHTMLNS!==false&&String(this.namespaceURI||'')!=='http://www.w3.org/2000/svg'&&(!this.ownerDocument||this.ownerDocument.contentType==='text/html')); if(html) s=g.__wgAsciiLower(s);\n"
         "    var has=this.hasAttribute(s); var want=(arguments.length>1&&force!==undefined)?!!force:!has;\n"
         "    if(want&&!has){ this.setAttribute(s,''); return true; }\n"
         "    if(!want&&has){ this.removeAttribute(s); return false; }\n"
@@ -17371,36 +17476,14 @@ static void install_web_api_shim(JSContext* ctx)
     if (!attr) return attr;
     var name = String(fullName == null ? (attr.name || '') : fullName);
     var currentValue = attr.value;
-    var colon = name.indexOf(':');
-    var prefix = colon > 0 ? name.slice(0, colon) : null;
-    var local = colon > 0 ? name.slice(colon + 1) : name;
-    /* Lexbor 把 HTML 属性名归一化成小写并把 setAttributeNS 的 prefix 吃掉；
-     * 元素上的 __wgNSMeta 保留了原始 qualifiedName / prefix / localName / namespace。 */
-    try {
-      var meta = owner && owner.__wgNSMeta;
-      var ent = meta && meta[String(name).toLowerCase()];
-      if (!ent && meta) {
-        var metaKeys = Object.keys(meta);
-        for (var mk = 0; mk < metaKeys.length; mk++) {
-          var cand = meta[metaKeys[mk]];
-          if (cand && String(cand.localName || '').toLowerCase() === String(name).toLowerCase()) {
-            ent = cand;
-            break;
-          }
-        }
-      }
-      if (ent) {
-        if (ent.name) name = String(ent.name);
-        if (ent.value !== undefined && ent.value !== null) currentValue = ent.value;
-        ns = ent.namespaceURI;
-        prefix = ent.prefix === undefined || ent.prefix === null ? null : String(ent.prefix);
-        local = ent.localName === undefined || ent.localName === null ? name : String(ent.localName);
-      }
-    } catch (e) {}
+    ns = attr.namespaceURI == null ? null : String(attr.namespaceURI);
+    var prefix = attr.prefix == null ? null : String(attr.prefix);
+    var local = attr.localName == null ? name : String(attr.localName);
     if (owner) {
       try {
-        var cache = owner.__wgAttrCache || (owner.__wgAttrCache = {});
-        if (cache[name]) attr = cache[name]; else cache[name] = attr;
+        var cache = owner.__wgAttrCache || (owner.__wgAttrCache = Object.create(null));
+        var key = JSON.stringify([ns, local]);
+        if (cache[key]) attr = cache[key]; else cache[key] = attr;
       } catch (e) {}
     }
     function set(k, v) {
@@ -17412,12 +17495,33 @@ static void install_web_api_shim(JSContext* ctx)
     }
     set('name', name);
     set('nodeName', name);
-    set('localName', ns === null || ns === undefined ? name : local);
-    set('prefix', ns === null || ns === undefined ? null : prefix);
-    set('namespaceURI', ns === null || ns === undefined ? null : ns);
-    set('nodeValue', currentValue);
-    set('textContent', currentValue);
-    set('value', currentValue);
+    set('localName', local);
+    set('prefix', prefix);
+    set('namespaceURI', ns);
+    set('__wgAttrValue', currentValue);
+    ['value', 'nodeValue', 'textContent'].forEach(function (key) {
+      try {
+        Object.defineProperty(attr, key, {
+          get: function () {
+            if (this.ownerElement) {
+              var v = this.ownerElement.getAttributeNS(this.namespaceURI, this.localName);
+              if (v !== null) return v;
+            }
+            return this.__wgAttrValue;
+          },
+          set: function (v) {
+            v = String(v);
+            if (this.ownerElement) {
+              if (this.namespaceURI === null && this.name.indexOf(':') >= 0)
+                this.ownerElement.setAttribute(this.name, v);
+              else this.ownerElement.setAttributeNS(this.namespaceURI, this.name, v);
+            }
+            this.__wgAttrValue = v;
+          },
+          enumerable: true, configurable: true
+        });
+      } catch (e) {}
+    });
     set('specified', true);
     set('ownerElement', owner || attr.ownerElement || null);
     set('ownerDocument', (owner && owner.ownerDocument) || attr.ownerDocument || null);
@@ -17439,15 +17543,17 @@ static void install_web_api_shim(JSContext* ctx)
         if (value !== null && value !== undefined) {
           var s = String(value);
           if (s.indexOf('\0') >= 0) {
+            var result = rawSet.call(this, name, '');
             if (!m) m = this.__wgNulAttrs = {};
             m[name] = s;
-            return rawSet.call(this, name, '');
+            return result;
           }
         }
         /* 新值不再含 NUL（包括 null/undefined）时必须清掉旧缓存，
          * 否则 getAttribute 会继续返回上一次的 NUL 原值。 */
+        var result = rawSet.call(this, name, value);
         if (m && Object.prototype.hasOwnProperty.call(m, name)) delete m[name];
-        return rawSet.call(this, name, value);
+        return result;
       };
       p.getAttribute = function (name) {
         name = String(name);
@@ -17521,13 +17627,12 @@ static void install_web_api_shim(JSContext* ctx)
         throw new g.DOMException('not found', 'NotFoundError');
       });
     }
-    function buildAttrMap(el) {
-      var names = [];
-      try { names = el.getAttributeNames ? el.getAttributeNames() : []; } catch (e) {}
+    function buildAttrMap(el, nativeGet) {
+      var nativeMap = nativeGet.call(el);
       var items = [];
-      for (var i = 0; i < names.length; i++) {
-        var raw = { name: String(names[i]), value: el.getAttribute(names[i]) };
-        items.push(decorateAttr(raw, String(names[i]), null, el));
+      for (var i = 0; i < nativeMap.length; i++) {
+        var raw = nativeMap[i];
+        if (raw) items.push(decorateAttr(raw, raw.name, raw.namespaceURI, el));
       }
       var map = {
         length: items.length,
@@ -17622,7 +17727,7 @@ static void install_web_api_shim(JSContext* ctx)
       var attrDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'attributes');
       if (attrDesc && attrDesc.get && attrDesc.configurable) {
         Object.defineProperty(Element.prototype, 'attributes', {
-          get: function () { return buildAttrMap(this); },
+          get: function () { return buildAttrMap(this, attrDesc.get); },
           configurable: true
         });
       }
@@ -17631,9 +17736,13 @@ static void install_web_api_shim(JSContext* ctx)
       def(g.Element.prototype, 'getAttributeNode', function (name) {
         var attrs = this.attributes;
         if (!attrs || !attrs.length) return null;
+        var want = String(name);
+        if (this.__wgHTMLNS !== false && this.namespaceURI === 'http://www.w3.org/1999/xhtml' &&
+            (!this.ownerDocument || this.ownerDocument.contentType === 'text/html'))
+          want = g.__wgAsciiLower(want);
         for (var i = 0; i < attrs.length; i++) {
           var a = attrs[i];
-          if (a && a.name === String(name)) return decorateAttr(a, name, null, this);
+          if (a && a.name === want) return a;
         }
         return null;
       });
@@ -17646,15 +17755,8 @@ static void install_web_api_shim(JSContext* ctx)
         for (var i = 0; i < attrs.length; i++) {
           var a = attrs[i];
           if (!a) continue;
-          var full = String(a.name || '');
-          var colon = full.indexOf(':');
-          var prefix = colon > 0 ? full.slice(0, colon) : null;
-          var local = colon > 0 ? full.slice(colon + 1) : full;
-          if (ns === null || ns === undefined) {
-            if (full === want) return decorateAttr(a, full, null, this);
-          } else if (local === want) {
-            return decorateAttr(a, full, ns, this);
-          }
+          var wantNs = ns === null || ns === undefined || String(ns) === '' ? null : String(ns);
+          if (a.namespaceURI === wantNs && a.localName === want) return a;
         }
         return null;
       });

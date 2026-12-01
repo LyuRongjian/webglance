@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>toggleAttribute inline style and force regression</title>
+<title>toggleAttribute style, force, and namespace regression</title>
 <pre id="results"></pre>
 <script>
 (function () {
@@ -89,6 +89,201 @@
     assert(el.toggleAttribute('hidden', true) === true, 'force true must retain');
     assert(el.getAttribute('hidden') === 'keep', 'existing value must be retained');
     assert(el.toggleAttribute('hidden') === false, 'omitted force must remove');
+  });
+
+  test('toggle removes only the first qualified-name match across namespaces', function () {
+    var el = document.createElement('div');
+    el.setAttributeNS('ab', 'attr', 'first');
+    el.setAttributeNS('kl', 'attr', 'second');
+    assert(el.attributes.length === 2, 'distinct namespaces must not overwrite');
+    assert(el.attributes[0].value === 'first', 'first namespace must retain its value');
+    assert(el.attributes[1].value === 'second', 'second namespace must retain its value');
+    assert(el.getAttribute('attr') === 'first', 'lookup must select the first qualified name');
+    assert(el.toggleAttribute('attr', true) === true, 'force true must retain both');
+    assert(el.attributes.length === 2, 'force true must not replace either attribute');
+    assert(el.toggleAttribute('attr') === false, 'toggle removes the first matching attribute');
+    assert(el.hasAttribute('attr'), 'another matching qualified name must remain');
+    assert(el.attributes.length === 1, 'only one attribute must be removed');
+    assert(el.attributes[0].namespaceURI === 'kl', 'second namespace must survive');
+    assert(el.attributes[0].value === 'second', 'surviving value must be unchanged');
+    assert(el.getAttributeNS('ab', 'attr') === null, 'removed namespace must be absent');
+    assert(el.getAttributeNS('kl', 'attr') === 'second', 'surviving namespace must remain readable');
+  });
+
+  test('qualified-name toggle does not use a local-name alias', function () {
+    var el = document.createElement('div');
+    el.setAttributeNS('foo', 'foo:bar', '1');
+    el.setAttributeNS('foo', 'foo:bat', '2');
+    assert(el.getAttribute('foo:bar') === '1', 'qualified lookup must preserve the prefix');
+    assert(el.getAttribute('bar') === null, 'local name must not alias a qualified name');
+    assert(el.attributes[0].name === 'foo:bar', 'Attr must expose the qualified name');
+    assert(el.attributes[0].localName === 'bar', 'Attr must expose the local name');
+    assert(el.attributes[0].prefix === 'foo', 'Attr must expose its prefix');
+    assert(el.toggleAttribute('bar', false) === false, 'unmatched local name must be a no-op');
+    assert(el.attributes.length === 2, 'local-name toggle must not remove a prefixed attribute');
+    assert(el.toggleAttribute('foo:bar') === false, 'qualified-name toggle must remove');
+    assert(!el.hasAttribute('foo:bar'), 'removed qualified name must be absent');
+    assert(el.attributes[0].name === 'foo:bat', 'other qualified name must survive');
+    assert(el.attributes[0].value === '2', 'other qualified value must survive');
+    assert(el.attributes[0].namespaceURI === 'foo', 'other namespace must survive');
+  });
+
+  test('NamedNodeMap qualified lookup does not alias a prefixed local name', function () {
+    var el = document.createElement('div');
+    el.setAttributeNS('urn:test', 'p:name', 'prefixed');
+    el.setAttribute('name', 'ordinary');
+    assert(el.attributes.getNamedItem('name').value === 'ordinary', 'unprefixed match must win');
+    assert(el.attributes.getNamedItem('p:name').value === 'prefixed', 'prefixed match must remain');
+  });
+
+  test('toggling a removed qualified name adds an ordinary null-namespace attribute', function () {
+    var el = document.createElement('div');
+    el.setAttributeNS('foo', 'foo:bar', 'old');
+    assert(el.toggleAttribute('foo:bar', false) === false, 'namespaced attribute must be removed');
+    assert(el.toggleAttribute('foo:bar') === true, 'absent qualified name must be added');
+    assert(el.attributes.length === 1, 'exactly one new attribute must exist');
+    assert(el.attributes[0].name === 'foo:bar', 'ordinary name must retain the colon');
+    assert(el.attributes[0].localName === 'foo:bar', 'ordinary local name includes the colon');
+    assert(el.attributes[0].namespaceURI === null, 'new attribute must not inherit stale namespace');
+    assert(el.attributes[0].prefix === null, 'new attribute must not inherit stale prefix');
+    assert(el.attributes[0].value === '', 'new attribute must have an empty value');
+  });
+
+  test('namespace updates retain identity; removal and re-addition do not', function () {
+    var el = document.createElement('div');
+    el.setAttributeNS('urn:test', 'a:bar', '1');
+    var old = el.getAttributeNodeNS('urn:test', 'bar');
+    el.setAttributeNS('urn:test', 'b:bar', '2');
+    assert(el.getAttributeNodeNS('urn:test', 'bar') === old, 'update must retain identity');
+    assert(old.name === 'a:bar' && old.value === '2', 'update must retain prefix and expose new value');
+    assert(el.toggleAttribute('a:bar') === false, 'toggle removes the existing attribute');
+    assert(old.ownerElement === null && old.value === '2', 'removed Attr must retain its last value');
+    assert(el.toggleAttribute('a:bar') === true, 'toggle adds a new ordinary attribute');
+    assert(el.getAttributeNode('a:bar') !== old, 'new attribute must have a new identity');
+    assert(old.ownerElement === null && old.value === '2', 'old Attr must remain detached');
+  });
+
+  test('case-sensitive namespace and local-name pairs remain distinct', function () {
+    var el = document.createElement('div');
+    el.setAttributeNS('URN:Case', 'p:Name', 'upper');
+    el.setAttributeNS('urn:case', 'p:name', 'lower');
+    assert(el.getAttributeNS('URN:Case', 'Name') === 'upper', 'upper pair must survive');
+    assert(el.getAttributeNS('urn:case', 'name') === 'lower', 'lower pair must survive');
+    assert(el.getAttributeNS('URN:Case', 'name') === null, 'local name must be case-sensitive');
+    assert(el.getAttributeNS('urn:case', 'Name') === null, 'namespace must be case-sensitive');
+  });
+
+  test('namespaced id does not replace an ordinary id', function () {
+    var el = document.createElement('div');
+    el.id = 'ordinary';
+    el.setAttributeNS('urn:test', 'id', 'namespaced');
+    assert(el.attributes.length === 2, 'both id attributes must exist');
+    assert(el.id === 'ordinary', 'ordinary reflected id must remain');
+    assert(el.toggleAttribute('id') === false, 'toggle removes the first matching qualified name');
+    assert(el.getAttributeNS('urn:test', 'id') === 'namespaced', 'namespaced id must remain');
+  });
+
+  test('attribute namespace can equal the element namespace', function () {
+    var ns = 'urn:shared';
+    var el = document.createElementNS(ns, 'widget');
+    el.setAttribute('plain', 'ordinary');
+    el.setAttributeNS(ns, 'p:key', 'namespaced');
+    var attr = el.getAttributeNodeNS(ns, 'key');
+    assert(attr && attr.namespaceURI === ns, 'explicit namespace must be retained');
+    assert(el.getAttributeNS(ns, 'key') === 'namespaced', 'same-namespace lookup must succeed');
+    assert(el.getAttributeNS(null, 'key') === null, 'same-namespace attribute is not null-namespace');
+    assert(el.getAttributeNode('plain').namespaceURI === null, 'ordinary attribute remains null-namespace');
+    var clone = el.cloneNode();
+    assert(clone.getAttributeNS(ns, 'key') === 'namespaced', 'clone must preserve namespace');
+  });
+
+  test('HTML namespace attribute updates the same Attr with a different prefix', function () {
+    var ns = 'http://www.w3.org/1999/xhtml';
+    var el = document.createElement('div');
+    el.setAttributeNS(ns, 'p:x', 'one');
+    var attr = el.getAttributeNodeNS(ns, 'x');
+    assert(attr && el.getAttributeNS(ns, 'x') === 'one', 'HTML namespace lookup must succeed');
+    el.setAttributeNS(ns, 'q:x', 'two');
+    assert(el.attributes.length === 1, 'same namespace and local name must update, not append');
+    assert(el.getAttributeNodeNS(ns, 'x') === attr, 'update must preserve Attr identity');
+    assert(attr.name === 'p:x' && attr.value === 'two', 'original prefix and new value must remain');
+  });
+
+  ['id', 'class'].forEach(function (name) {
+    [false, true].forEach(function (namespacedFirst) {
+      test(name + ' cache and namespaces, namespaced first: ' + namespacedFirst, function () {
+        var el = document.createElement('div');
+        function ordinary() { el.setAttributeNS(null, name, 'ordinary'); }
+        function namespaced() { el.setAttributeNS('urn:test', name, 'namespaced'); }
+        if (namespacedFirst) { namespaced(); ordinary(); }
+        else { ordinary(); namespaced(); }
+        assert(el.attributes.length === 2, 'both attributes must coexist');
+        assert(el.getAttributeNS(null, name) === 'ordinary', 'ordinary value must survive');
+        assert(el.getAttributeNS('urn:test', name) === 'namespaced', 'namespaced value must survive');
+        el.removeAttributeNS('urn:test', name);
+        assert(el.getAttributeNS(null, name) === 'ordinary', 'removing namespaced value keeps ordinary');
+        namespaced();
+        el.removeAttributeNS(null, name);
+        assert(el.getAttributeNS('urn:test', name) === 'namespaced', 'removing ordinary keeps namespaced');
+        ordinary();
+        assert(el.attributes.length === 2, 'both attributes can be re-added');
+      });
+    });
+  });
+
+  ['removeAttribute', 'removeAttributeNS', 'removeAttributeNode'].forEach(function (method) {
+    test(method + ' detaches only the removed Attr', function () {
+      var el = document.createElement('div');
+      el.setAttributeNS('urn:a', 'p:name', 'old');
+      el.setAttributeNS('urn:b', 'p:name', 'other');
+      var old = el.getAttributeNodeNS('urn:a', 'name');
+      var other = el.getAttributeNodeNS('urn:b', 'name');
+      if (method === 'removeAttribute') el.removeAttribute('p:name');
+      else if (method === 'removeAttributeNS') el.removeAttributeNS('urn:a', 'name');
+      else assert(el.removeAttributeNode(old) === old, 'removeAttributeNode returns the same object');
+      assert(old.ownerElement === null && old.value === 'old', 'old Attr retains its detached value');
+      assert(other.ownerElement === el && other.value === 'other', 'other namespace remains attached');
+      el.setAttributeNS('urn:a', 'p:name', 'new');
+      assert(el.getAttributeNodeNS('urn:a', 'name') !== old, 're-added Attr has a new identity');
+      old.value = 'detached';
+      assert(el.getAttributeNS('urn:a', 'name') === 'new', 'editing old Attr must not edit new Attr');
+      assert(other.ownerElement === el && other.value === 'other', 'other Attr remains live');
+    });
+  });
+
+  test('non-HTML elements preserve qualified-name case', function () {
+    var el = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    el.setAttributeNS('urn:test', 'p:Name', 'mixed');
+    assert(el.toggleAttribute('p:name', false) === false, 'different case must not match');
+    assert(el.getAttribute('p:Name') === 'mixed', 'mixed-case qualified name must remain');
+    assert(el.getAttributeNS('urn:test', 'Name') === 'mixed', 'mixed-case local name must remain');
+    assert(el.toggleAttribute('p:Name') === false, 'exact qualified name must be removed');
+    assert(!el.hasAttribute('p:Name'), 'qualified name must be absent');
+  });
+
+  test('HTML-namespace elements in XML documents preserve attribute case', function () {
+    var doc = document.implementation.createDocument(null, '', null);
+    var el = doc.createElementNS('http://www.w3.org/1999/xhtml', 'div');
+    el.setAttributeNS('urn:test', 'p:Name', 'mixed');
+    assert(el.toggleAttribute('p:name', false) === false, 'different case must not match');
+    assert(el.getAttribute('p:Name') === 'mixed', 'mixed-case qualified name must remain');
+    assert(el.toggleAttribute('p:Name') === false, 'exact qualified name must be removed');
+  });
+
+  test('toggle reports the removed namespace and local name once', function () {
+    var el = document.createElement('div');
+    el.setAttributeNS('urn:test', 'p:name', 'before');
+    var observer = new MutationObserver(function () {});
+    observer.observe(el, { attributes: true, attributeOldValue: true });
+    assert(el.toggleAttribute('p:name', true) === true, 'force true must not mutate');
+    assert(observer.takeRecords().length === 0, 'force true must not enqueue a mutation');
+    assert(el.toggleAttribute('p:name') === false, 'toggle removes the attribute');
+    var records = observer.takeRecords();
+    assert(records.length === 1, 'exactly one removal must be reported');
+    assert(records[0].attributeName === 'name', 'mutation name must be local name');
+    assert(records[0].attributeNamespace === 'urn:test', 'mutation namespace must be preserved');
+    assert(records[0].oldValue === 'before', 'mutation old value must be preserved');
+    observer.disconnect();
   });
 
   var summary = passed + ' passed, ' + failed + ' failed';
