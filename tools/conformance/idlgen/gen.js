@@ -66,7 +66,7 @@ function addDef(def, source) {
 
 const mixins = {};
 const includes = [];
-for (const file of ['html.idl', 'dom.idl']) {
+for (const file of ['html.idl', 'dom.idl', 'mathml-core.idl', 'SVG.idl']) {
   const text = fs.readFileSync(path.join(idlDir, file), 'utf8');
   for (const def of webidl2.parse(text)) {
     if (def.type === 'interface' || def.type === 'partial interface') addDef(def, file);

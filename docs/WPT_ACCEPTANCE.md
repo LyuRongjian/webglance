@@ -197,6 +197,27 @@ G3 三项硬指标（M/F/S）均有明显裕量；下一步继续在 v1 上抬 M
     `event-global-is-still-set-when-reporting-exception-onerror`（嵌套 error 期间 `window.event` 保持旧事件）仍失败；
     iframe 跨 realm 的 `event-listener-not-fully-active-*` 仍是独立架构问题。结果存 `build/_suites/wpt_p2a_full.json`。
 
+15. 第三十四轮 `wpt_p2e_full`（binary `8687581065A32502`，P2b：IDL 成员层硬化）
+    冻结清单 143 文件、73,695 条，PASS 72,502、FAIL 1,193、M 98.38%、F123、`no_result=3`、`timeout=0`、`crash=0`。
+    对照 P2a `wpt_p2a_full`（71,805/1,890）：**PASS +697、FAIL -697**，全过文件仍 123，无任何文件回退；
+    唯一变化是 `idlharness.https.html` 4,982→**5,679**（6,740 条），其余 142 个文件逐条 DIFF=0。
+    改动：
+    - IDL 生成器纳入 `mathml-core.idl`、`SVG.idl`，接口 197→258、成员 2,050→2,578，补齐 `MathMLElement`、
+      `SVGSVGElement`、`SVGAElement`、`MathMLAnchorElement` 等全局构造器；成员层仍只对 `html.idl` 接口应用，
+      不给没有原生实现的 SVG/MathML 接口造成员。
+    - 对自有 native accessor 增加品牌检查：`Document` 以 `nodeType===9`、`Element`/ParentNode 以 `nodeType` 1/9/11
+      判定，避开 iframe 子文档与 `document.children` 误判；`Window` 自有属性不包装，避免 `window.window` 递归。
+    - EventHandler 的原生数据属性改为访问器：getter 做品牌检查，setter 在实例上落 own data；
+      修掉 136 条「prototype 上读 event handler 不抛 TypeError」，同时保住 `iframe.onload` 赋值。
+    - `Window` 的 EventHandler 属性补 own data `null`；补 `Audio`/`Option`/`Image` 命名构造器；
+      anchor/area 的 URL getter/setter 补 `name` 与品牌检查；HTML tag prototype 按 IDL 父链接线
+      （如 `HTMLAudioElement → HTMLMediaElement`）。
+    回归护栏：`Document-characterSet-normalization-1/2`、`Document-createElement-namespace`、
+    `Event-dispatch-click`、`Event-dispatch-single-activation-behavior` 共 870 条单独复跑全过。
+    残差：`idlharness` 仍 1,061 条，最大簇是 `iframe.contentDocument` 相关 135 条（testharness `status` 报错）、
+    `EventSource`/`Sanitizer`/`TrackEvent` 等 Illegal constructor 69 条、`NodeList`/`Element`/`HTMLCollection`
+    `instanceof` 57 条；按既定约束不为 EventSource/RTCPeerConnection 造空壳。结果存 `build/_suites/wpt_p2e_full.json`。
+
 ## 8. 配套护栏（WPT 之外，防止"为过 WPT 把别处搞坏"）
 
 - Octane 2.0 总分 **≥ 700**（上一代基线四次中位 1127，单次 1115–1144；第五轮二进制单次 1152）；`RegExp` 必须有 `RESULT` 且无 `Wrong checksum`。

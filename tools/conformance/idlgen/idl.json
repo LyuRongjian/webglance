@@ -648,6 +648,13 @@
     },
     {
      "kind": "attribute",
+     "name": "rootElement",
+     "type": "SVGSVGElement?",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
      "name": "onabort",
      "type": "EventHandler",
      "readonly": false,
@@ -15820,6 +15827,4150 @@
    ],
    "partial": false,
    "source": "dom.idl"
+  },
+  "MathMLElement": {
+   "name": "MathMLElement",
+   "parent": "Element",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "onabort",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onauxclick",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onbeforeinput",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onbeforematch",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onbeforetoggle",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onblur",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oncancel",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oncanplay",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oncanplaythrough",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onchange",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onclick",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onclose",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oncommand",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oncontextlost",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oncontextmenu",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oncontextrestored",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oncopy",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oncuechange",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oncut",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ondblclick",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ondrag",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ondragend",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ondragenter",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ondragleave",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ondragover",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ondragstart",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ondrop",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ondurationchange",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onemptied",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onended",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onerror",
+     "type": "OnErrorEventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onfocus",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onformdata",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oninput",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oninvalid",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onkeydown",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onkeypress",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onkeyup",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onload",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onloadeddata",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onloadedmetadata",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onloadstart",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onmousedown",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onmouseenter",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onmouseleave",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onmousemove",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onmouseout",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onmouseover",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onmouseup",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onpaste",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onpause",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onplay",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onplaying",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onprogress",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onratechange",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onreset",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onresize",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onscroll",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onscrollend",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onsecuritypolicyviolation",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onseeked",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onseeking",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onselect",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onslotchange",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onstalled",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onsubmit",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onsuspend",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ontimeupdate",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ontoggle",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onvolumechange",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onwaiting",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onwebkitanimationend",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onwebkitanimationiteration",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onwebkitanimationstart",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onwebkittransitionend",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onwheel",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "dataset",
+     "type": "DOMStringMap",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "nonce",
+     "type": "DOMString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "autofocus",
+     "type": "boolean",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "tabIndex",
+     "type": "long",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "operation",
+     "name": "focus",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "blur",
+     "special": "",
+     "required": 0
+    }
+   ],
+   "partial": false,
+   "source": "mathml-core.idl"
+  },
+  "MathMLAnchorElement": {
+   "name": "MathMLAnchorElement",
+   "parent": "MathMLElement",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "href",
+     "type": "USVString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "target",
+     "type": "DOMString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "origin",
+     "type": "USVString",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "protocol",
+     "type": "USVString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "username",
+     "type": "USVString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "password",
+     "type": "USVString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "host",
+     "type": "USVString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "hostname",
+     "type": "USVString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "port",
+     "type": "USVString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "pathname",
+     "type": "USVString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "search",
+     "type": "USVString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "hash",
+     "type": "USVString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "hreflang",
+     "type": "DOMString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "type",
+     "type": "DOMString",
+     "readonly": false,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "mathml-core.idl"
+  },
+  "SVGElement": {
+   "name": "SVGElement",
+   "parent": "Element",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "className",
+     "type": "SVGAnimatedString",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ownerSVGElement",
+     "type": "SVGSVGElement?",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "viewportElement",
+     "type": "SVGElement?",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onabort",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onauxclick",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onbeforeinput",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onbeforematch",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onbeforetoggle",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onblur",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oncancel",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oncanplay",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oncanplaythrough",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onchange",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onclick",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onclose",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oncommand",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oncontextlost",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oncontextmenu",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oncontextrestored",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oncopy",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oncuechange",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oncut",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ondblclick",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ondrag",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ondragend",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ondragenter",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ondragleave",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ondragover",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ondragstart",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ondrop",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ondurationchange",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onemptied",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onended",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onerror",
+     "type": "OnErrorEventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onfocus",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onformdata",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oninput",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "oninvalid",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onkeydown",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onkeypress",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onkeyup",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onload",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onloadeddata",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onloadedmetadata",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onloadstart",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onmousedown",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onmouseenter",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onmouseleave",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onmousemove",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onmouseout",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onmouseover",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onmouseup",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onpaste",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onpause",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onplay",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onplaying",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onprogress",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onratechange",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onreset",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onresize",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onscroll",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onscrollend",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onsecuritypolicyviolation",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onseeked",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onseeking",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onselect",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onslotchange",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onstalled",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onsubmit",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onsuspend",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ontimeupdate",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ontoggle",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onvolumechange",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onwaiting",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onwebkitanimationend",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onwebkitanimationiteration",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onwebkitanimationstart",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onwebkittransitionend",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onwheel",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "dataset",
+     "type": "DOMStringMap",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "nonce",
+     "type": "DOMString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "autofocus",
+     "type": "boolean",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "tabIndex",
+     "type": "long",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "operation",
+     "name": "focus",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "blur",
+     "special": "",
+     "required": 0
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGGraphicsElement": {
+   "name": "SVGGraphicsElement",
+   "parent": "SVGElement",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "transform",
+     "type": "SVGAnimatedTransformList",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "operation",
+     "name": "getBBox",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "getCTM",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "getScreenCTM",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "attribute",
+     "name": "requiredExtensions",
+     "type": "SVGStringList",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "systemLanguage",
+     "type": "SVGStringList",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGGeometryElement": {
+   "name": "SVGGeometryElement",
+   "parent": "SVGGraphicsElement",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "pathLength",
+     "type": "SVGAnimatedNumber",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "operation",
+     "name": "isPointInFill",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "isPointInStroke",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "getTotalLength",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "getPointAtLength",
+     "special": "",
+     "required": 1
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGNumber": {
+   "name": "SVGNumber",
+   "parent": null,
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "value",
+     "type": "float",
+     "readonly": false,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGLength": {
+   "name": "SVGLength",
+   "parent": null,
+   "members": [
+    {
+     "kind": "const",
+     "name": "SVG_LENGTHTYPE_UNKNOWN",
+     "value": {
+      "type": "number",
+      "value": "0"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_LENGTHTYPE_NUMBER",
+     "value": {
+      "type": "number",
+      "value": "1"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_LENGTHTYPE_PERCENTAGE",
+     "value": {
+      "type": "number",
+      "value": "2"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_LENGTHTYPE_EMS",
+     "value": {
+      "type": "number",
+      "value": "3"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_LENGTHTYPE_EXS",
+     "value": {
+      "type": "number",
+      "value": "4"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_LENGTHTYPE_PX",
+     "value": {
+      "type": "number",
+      "value": "5"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_LENGTHTYPE_CM",
+     "value": {
+      "type": "number",
+      "value": "6"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_LENGTHTYPE_MM",
+     "value": {
+      "type": "number",
+      "value": "7"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_LENGTHTYPE_IN",
+     "value": {
+      "type": "number",
+      "value": "8"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_LENGTHTYPE_PT",
+     "value": {
+      "type": "number",
+      "value": "9"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_LENGTHTYPE_PC",
+     "value": {
+      "type": "number",
+      "value": "10"
+     }
+    },
+    {
+     "kind": "attribute",
+     "name": "unitType",
+     "type": "unsigned short",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "value",
+     "type": "float",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "valueInSpecifiedUnits",
+     "type": "float",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "valueAsString",
+     "type": "DOMString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "operation",
+     "name": "newValueSpecifiedUnits",
+     "special": "",
+     "required": 2
+    },
+    {
+     "kind": "operation",
+     "name": "convertToSpecifiedUnits",
+     "special": "",
+     "required": 1
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGAngle": {
+   "name": "SVGAngle",
+   "parent": null,
+   "members": [
+    {
+     "kind": "const",
+     "name": "SVG_ANGLETYPE_UNKNOWN",
+     "value": {
+      "type": "number",
+      "value": "0"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_ANGLETYPE_UNSPECIFIED",
+     "value": {
+      "type": "number",
+      "value": "1"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_ANGLETYPE_DEG",
+     "value": {
+      "type": "number",
+      "value": "2"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_ANGLETYPE_RAD",
+     "value": {
+      "type": "number",
+      "value": "3"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_ANGLETYPE_GRAD",
+     "value": {
+      "type": "number",
+      "value": "4"
+     }
+    },
+    {
+     "kind": "attribute",
+     "name": "unitType",
+     "type": "unsigned short",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "value",
+     "type": "float",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "valueInSpecifiedUnits",
+     "type": "float",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "valueAsString",
+     "type": "DOMString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "operation",
+     "name": "newValueSpecifiedUnits",
+     "special": "",
+     "required": 2
+    },
+    {
+     "kind": "operation",
+     "name": "convertToSpecifiedUnits",
+     "special": "",
+     "required": 1
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGNumberList": {
+   "name": "SVGNumberList",
+   "parent": null,
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "length",
+     "type": "unsigned long",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "numberOfItems",
+     "type": "unsigned long",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "operation",
+     "name": "clear",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "initialize",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "getItem",
+     "special": "getter",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "insertItemBefore",
+     "special": "",
+     "required": 2
+    },
+    {
+     "kind": "operation",
+     "name": "replaceItem",
+     "special": "",
+     "required": 2
+    },
+    {
+     "kind": "operation",
+     "name": "removeItem",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "appendItem",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "",
+     "special": "setter",
+     "required": 2
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGLengthList": {
+   "name": "SVGLengthList",
+   "parent": null,
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "length",
+     "type": "unsigned long",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "numberOfItems",
+     "type": "unsigned long",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "operation",
+     "name": "clear",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "initialize",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "getItem",
+     "special": "getter",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "insertItemBefore",
+     "special": "",
+     "required": 2
+    },
+    {
+     "kind": "operation",
+     "name": "replaceItem",
+     "special": "",
+     "required": 2
+    },
+    {
+     "kind": "operation",
+     "name": "removeItem",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "appendItem",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "",
+     "special": "setter",
+     "required": 2
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGStringList": {
+   "name": "SVGStringList",
+   "parent": null,
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "length",
+     "type": "unsigned long",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "numberOfItems",
+     "type": "unsigned long",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "operation",
+     "name": "clear",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "initialize",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "getItem",
+     "special": "getter",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "insertItemBefore",
+     "special": "",
+     "required": 2
+    },
+    {
+     "kind": "operation",
+     "name": "replaceItem",
+     "special": "",
+     "required": 2
+    },
+    {
+     "kind": "operation",
+     "name": "removeItem",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "appendItem",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "",
+     "special": "setter",
+     "required": 2
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGAnimatedBoolean": {
+   "name": "SVGAnimatedBoolean",
+   "parent": null,
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "baseVal",
+     "type": "boolean",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "animVal",
+     "type": "boolean",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGAnimatedEnumeration": {
+   "name": "SVGAnimatedEnumeration",
+   "parent": null,
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "baseVal",
+     "type": "unsigned short",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "animVal",
+     "type": "unsigned short",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGAnimatedInteger": {
+   "name": "SVGAnimatedInteger",
+   "parent": null,
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "baseVal",
+     "type": "long",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "animVal",
+     "type": "long",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGAnimatedNumber": {
+   "name": "SVGAnimatedNumber",
+   "parent": null,
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "baseVal",
+     "type": "float",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "animVal",
+     "type": "float",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGAnimatedLength": {
+   "name": "SVGAnimatedLength",
+   "parent": null,
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "baseVal",
+     "type": "SVGLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "animVal",
+     "type": "SVGLength",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGAnimatedAngle": {
+   "name": "SVGAnimatedAngle",
+   "parent": null,
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "baseVal",
+     "type": "SVGAngle",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "animVal",
+     "type": "SVGAngle",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGAnimatedString": {
+   "name": "SVGAnimatedString",
+   "parent": null,
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "baseVal",
+     "type": "DOMString or TrustedScriptURL",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "animVal",
+     "type": "DOMString",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGAnimatedRect": {
+   "name": "SVGAnimatedRect",
+   "parent": null,
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "baseVal",
+     "type": "SVGRect",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "animVal",
+     "type": "SVGRect",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGAnimatedNumberList": {
+   "name": "SVGAnimatedNumberList",
+   "parent": null,
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "baseVal",
+     "type": "SVGNumberList",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "animVal",
+     "type": "SVGNumberList",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGAnimatedLengthList": {
+   "name": "SVGAnimatedLengthList",
+   "parent": null,
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "baseVal",
+     "type": "SVGLengthList",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "animVal",
+     "type": "SVGLengthList",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGUnitTypes": {
+   "name": "SVGUnitTypes",
+   "parent": null,
+   "members": [
+    {
+     "kind": "const",
+     "name": "SVG_UNIT_TYPE_UNKNOWN",
+     "value": {
+      "type": "number",
+      "value": "0"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_UNIT_TYPE_USERSPACEONUSE",
+     "value": {
+      "type": "number",
+      "value": "1"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_UNIT_TYPE_OBJECTBOUNDINGBOX",
+     "value": {
+      "type": "number",
+      "value": "2"
+     }
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGSVGElement": {
+   "name": "SVGSVGElement",
+   "parent": "SVGGraphicsElement",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "x",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "y",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "width",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "height",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "currentScale",
+     "type": "float",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "currentTranslate",
+     "type": "SVGPoint",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "operation",
+     "name": "getIntersectionList",
+     "special": "",
+     "required": 2
+    },
+    {
+     "kind": "operation",
+     "name": "getEnclosureList",
+     "special": "",
+     "required": 2
+    },
+    {
+     "kind": "operation",
+     "name": "checkIntersection",
+     "special": "",
+     "required": 2
+    },
+    {
+     "kind": "operation",
+     "name": "checkEnclosure",
+     "special": "",
+     "required": 2
+    },
+    {
+     "kind": "operation",
+     "name": "deselectAll",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "createSVGNumber",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "createSVGLength",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "createSVGAngle",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "createSVGPoint",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "createSVGMatrix",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "createSVGRect",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "createSVGTransform",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "createSVGTransformFromMatrix",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "getElementById",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "suspendRedraw",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "unsuspendRedraw",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "unsuspendRedrawAll",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "forceRedraw",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "attribute",
+     "name": "viewBox",
+     "type": "SVGAnimatedRect",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "preserveAspectRatio",
+     "type": "SVGAnimatedPreserveAspectRatio",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onafterprint",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onbeforeprint",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onbeforeunload",
+     "type": "OnBeforeUnloadEventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onhashchange",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onlanguagechange",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onmessage",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onmessageerror",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onoffline",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ononline",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onpagehide",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onpagereveal",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onpageshow",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onpageswap",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onpopstate",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onrejectionhandled",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onstorage",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onunhandledrejection",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "onunload",
+     "type": "EventHandler",
+     "readonly": false,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGGElement": {
+   "name": "SVGGElement",
+   "parent": "SVGGraphicsElement",
+   "members": [],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGDefsElement": {
+   "name": "SVGDefsElement",
+   "parent": "SVGGraphicsElement",
+   "members": [],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGDescElement": {
+   "name": "SVGDescElement",
+   "parent": "SVGElement",
+   "members": [],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGMetadataElement": {
+   "name": "SVGMetadataElement",
+   "parent": "SVGElement",
+   "members": [],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGTitleElement": {
+   "name": "SVGTitleElement",
+   "parent": "SVGElement",
+   "members": [],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGSymbolElement": {
+   "name": "SVGSymbolElement",
+   "parent": "SVGGraphicsElement",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "viewBox",
+     "type": "SVGAnimatedRect",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "preserveAspectRatio",
+     "type": "SVGAnimatedPreserveAspectRatio",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGUseElement": {
+   "name": "SVGUseElement",
+   "parent": "SVGGraphicsElement",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "x",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "y",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "width",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "height",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "href",
+     "type": "SVGAnimatedString",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "ShadowAnimation": {
+   "name": "ShadowAnimation",
+   "parent": "Animation",
+   "members": [
+    {
+     "kind": "constructor",
+     "name": "constructor"
+    },
+    {
+     "kind": "attribute",
+     "name": "sourceAnimation",
+     "type": "Animation",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGSwitchElement": {
+   "name": "SVGSwitchElement",
+   "parent": "SVGGraphicsElement",
+   "members": [],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGStyleElement": {
+   "name": "SVGStyleElement",
+   "parent": "SVGElement",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "type",
+     "type": "DOMString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "media",
+     "type": "DOMString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "title",
+     "type": "DOMString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "disabled",
+     "type": "boolean",
+     "readonly": false,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGTransform": {
+   "name": "SVGTransform",
+   "parent": null,
+   "members": [
+    {
+     "kind": "const",
+     "name": "SVG_TRANSFORM_UNKNOWN",
+     "value": {
+      "type": "number",
+      "value": "0"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_TRANSFORM_MATRIX",
+     "value": {
+      "type": "number",
+      "value": "1"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_TRANSFORM_TRANSLATE",
+     "value": {
+      "type": "number",
+      "value": "2"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_TRANSFORM_SCALE",
+     "value": {
+      "type": "number",
+      "value": "3"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_TRANSFORM_ROTATE",
+     "value": {
+      "type": "number",
+      "value": "4"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_TRANSFORM_SKEWX",
+     "value": {
+      "type": "number",
+      "value": "5"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_TRANSFORM_SKEWY",
+     "value": {
+      "type": "number",
+      "value": "6"
+     }
+    },
+    {
+     "kind": "attribute",
+     "name": "type",
+     "type": "unsigned short",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "matrix",
+     "type": "SVGMatrix",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "angle",
+     "type": "float",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "operation",
+     "name": "setMatrix",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "setTranslate",
+     "special": "",
+     "required": 2
+    },
+    {
+     "kind": "operation",
+     "name": "setScale",
+     "special": "",
+     "required": 2
+    },
+    {
+     "kind": "operation",
+     "name": "setRotate",
+     "special": "",
+     "required": 3
+    },
+    {
+     "kind": "operation",
+     "name": "setSkewX",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "setSkewY",
+     "special": "",
+     "required": 1
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGTransformList": {
+   "name": "SVGTransformList",
+   "parent": null,
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "length",
+     "type": "unsigned long",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "numberOfItems",
+     "type": "unsigned long",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "operation",
+     "name": "clear",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "initialize",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "getItem",
+     "special": "getter",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "insertItemBefore",
+     "special": "",
+     "required": 2
+    },
+    {
+     "kind": "operation",
+     "name": "replaceItem",
+     "special": "",
+     "required": 2
+    },
+    {
+     "kind": "operation",
+     "name": "removeItem",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "appendItem",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "",
+     "special": "setter",
+     "required": 2
+    },
+    {
+     "kind": "operation",
+     "name": "createSVGTransformFromMatrix",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "consolidate",
+     "special": "",
+     "required": 0
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGAnimatedTransformList": {
+   "name": "SVGAnimatedTransformList",
+   "parent": null,
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "baseVal",
+     "type": "SVGTransformList",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "animVal",
+     "type": "SVGTransformList",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGPreserveAspectRatio": {
+   "name": "SVGPreserveAspectRatio",
+   "parent": null,
+   "members": [
+    {
+     "kind": "const",
+     "name": "SVG_PRESERVEASPECTRATIO_UNKNOWN",
+     "value": {
+      "type": "number",
+      "value": "0"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_PRESERVEASPECTRATIO_NONE",
+     "value": {
+      "type": "number",
+      "value": "1"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_PRESERVEASPECTRATIO_XMINYMIN",
+     "value": {
+      "type": "number",
+      "value": "2"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_PRESERVEASPECTRATIO_XMIDYMIN",
+     "value": {
+      "type": "number",
+      "value": "3"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_PRESERVEASPECTRATIO_XMAXYMIN",
+     "value": {
+      "type": "number",
+      "value": "4"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_PRESERVEASPECTRATIO_XMINYMID",
+     "value": {
+      "type": "number",
+      "value": "5"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_PRESERVEASPECTRATIO_XMIDYMID",
+     "value": {
+      "type": "number",
+      "value": "6"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_PRESERVEASPECTRATIO_XMAXYMID",
+     "value": {
+      "type": "number",
+      "value": "7"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_PRESERVEASPECTRATIO_XMINYMAX",
+     "value": {
+      "type": "number",
+      "value": "8"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_PRESERVEASPECTRATIO_XMIDYMAX",
+     "value": {
+      "type": "number",
+      "value": "9"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_PRESERVEASPECTRATIO_XMAXYMAX",
+     "value": {
+      "type": "number",
+      "value": "10"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_MEETORSLICE_UNKNOWN",
+     "value": {
+      "type": "number",
+      "value": "0"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_MEETORSLICE_MEET",
+     "value": {
+      "type": "number",
+      "value": "1"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_MEETORSLICE_SLICE",
+     "value": {
+      "type": "number",
+      "value": "2"
+     }
+    },
+    {
+     "kind": "attribute",
+     "name": "align",
+     "type": "unsigned short",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "meetOrSlice",
+     "type": "unsigned short",
+     "readonly": false,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGAnimatedPreserveAspectRatio": {
+   "name": "SVGAnimatedPreserveAspectRatio",
+   "parent": null,
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "baseVal",
+     "type": "SVGPreserveAspectRatio",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "animVal",
+     "type": "SVGPreserveAspectRatio",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGRectElement": {
+   "name": "SVGRectElement",
+   "parent": "SVGGeometryElement",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "x",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "y",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "width",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "height",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "rx",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ry",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGCircleElement": {
+   "name": "SVGCircleElement",
+   "parent": "SVGGeometryElement",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "cx",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "cy",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "r",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGEllipseElement": {
+   "name": "SVGEllipseElement",
+   "parent": "SVGGeometryElement",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "cx",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "cy",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "rx",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ry",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGLineElement": {
+   "name": "SVGLineElement",
+   "parent": "SVGGeometryElement",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "x1",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "y1",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "x2",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "y2",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGPointList": {
+   "name": "SVGPointList",
+   "parent": null,
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "length",
+     "type": "unsigned long",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "numberOfItems",
+     "type": "unsigned long",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "operation",
+     "name": "clear",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "initialize",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "getItem",
+     "special": "getter",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "insertItemBefore",
+     "special": "",
+     "required": 2
+    },
+    {
+     "kind": "operation",
+     "name": "replaceItem",
+     "special": "",
+     "required": 2
+    },
+    {
+     "kind": "operation",
+     "name": "removeItem",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "appendItem",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "",
+     "special": "setter",
+     "required": 2
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGPolylineElement": {
+   "name": "SVGPolylineElement",
+   "parent": "SVGGeometryElement",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "points",
+     "type": "SVGPointList",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "animatedPoints",
+     "type": "SVGPointList",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGPolygonElement": {
+   "name": "SVGPolygonElement",
+   "parent": "SVGGeometryElement",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "points",
+     "type": "SVGPointList",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "animatedPoints",
+     "type": "SVGPointList",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGTextContentElement": {
+   "name": "SVGTextContentElement",
+   "parent": "SVGGraphicsElement",
+   "members": [
+    {
+     "kind": "const",
+     "name": "LENGTHADJUST_UNKNOWN",
+     "value": {
+      "type": "number",
+      "value": "0"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "LENGTHADJUST_SPACING",
+     "value": {
+      "type": "number",
+      "value": "1"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "LENGTHADJUST_SPACINGANDGLYPHS",
+     "value": {
+      "type": "number",
+      "value": "2"
+     }
+    },
+    {
+     "kind": "attribute",
+     "name": "textLength",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "lengthAdjust",
+     "type": "SVGAnimatedEnumeration",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "operation",
+     "name": "getNumberOfChars",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "getComputedTextLength",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "getSubStringLength",
+     "special": "",
+     "required": 2
+    },
+    {
+     "kind": "operation",
+     "name": "getStartPositionOfChar",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "getEndPositionOfChar",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "getExtentOfChar",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "getRotationOfChar",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "operation",
+     "name": "getCharNumAtPosition",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "selectSubString",
+     "special": "",
+     "required": 2
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGTextPositioningElement": {
+   "name": "SVGTextPositioningElement",
+   "parent": "SVGTextContentElement",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "x",
+     "type": "SVGAnimatedLengthList",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "y",
+     "type": "SVGAnimatedLengthList",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "dx",
+     "type": "SVGAnimatedLengthList",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "dy",
+     "type": "SVGAnimatedLengthList",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "rotate",
+     "type": "SVGAnimatedNumberList",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGTextElement": {
+   "name": "SVGTextElement",
+   "parent": "SVGTextPositioningElement",
+   "members": [],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGTSpanElement": {
+   "name": "SVGTSpanElement",
+   "parent": "SVGTextPositioningElement",
+   "members": [],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGTextPathElement": {
+   "name": "SVGTextPathElement",
+   "parent": "SVGTextContentElement",
+   "members": [
+    {
+     "kind": "const",
+     "name": "TEXTPATH_METHODTYPE_UNKNOWN",
+     "value": {
+      "type": "number",
+      "value": "0"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "TEXTPATH_METHODTYPE_ALIGN",
+     "value": {
+      "type": "number",
+      "value": "1"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "TEXTPATH_METHODTYPE_STRETCH",
+     "value": {
+      "type": "number",
+      "value": "2"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "TEXTPATH_SPACINGTYPE_UNKNOWN",
+     "value": {
+      "type": "number",
+      "value": "0"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "TEXTPATH_SPACINGTYPE_AUTO",
+     "value": {
+      "type": "number",
+      "value": "1"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "TEXTPATH_SPACINGTYPE_EXACT",
+     "value": {
+      "type": "number",
+      "value": "2"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "TEXTPATH_SIDETYPE_UNKNOWN",
+     "value": {
+      "type": "number",
+      "value": "0"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "TEXTPATH_SIDETYPE_LEFT",
+     "value": {
+      "type": "number",
+      "value": "1"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "TEXTPATH_SIDETYPE_RIGHT",
+     "value": {
+      "type": "number",
+      "value": "2"
+     }
+    },
+    {
+     "kind": "attribute",
+     "name": "startOffset",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "method",
+     "type": "SVGAnimatedEnumeration",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "spacing",
+     "type": "SVGAnimatedEnumeration",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "side",
+     "type": "SVGAnimatedEnumeration",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "href",
+     "type": "SVGAnimatedString",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGImageElement": {
+   "name": "SVGImageElement",
+   "parent": "SVGGraphicsElement",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "x",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "y",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "width",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "height",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "preserveAspectRatio",
+     "type": "SVGAnimatedPreserveAspectRatio",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "crossOrigin",
+     "type": "DOMString?",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "referrerPolicy",
+     "type": "DOMString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "href",
+     "type": "SVGAnimatedString",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGForeignObjectElement": {
+   "name": "SVGForeignObjectElement",
+   "parent": "SVGGraphicsElement",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "x",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "y",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "width",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "height",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGMarkerElement": {
+   "name": "SVGMarkerElement",
+   "parent": "SVGElement",
+   "members": [
+    {
+     "kind": "const",
+     "name": "SVG_MARKERUNITS_UNKNOWN",
+     "value": {
+      "type": "number",
+      "value": "0"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_MARKERUNITS_USERSPACEONUSE",
+     "value": {
+      "type": "number",
+      "value": "1"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_MARKERUNITS_STROKEWIDTH",
+     "value": {
+      "type": "number",
+      "value": "2"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_MARKER_ORIENT_UNKNOWN",
+     "value": {
+      "type": "number",
+      "value": "0"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_MARKER_ORIENT_AUTO",
+     "value": {
+      "type": "number",
+      "value": "1"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_MARKER_ORIENT_ANGLE",
+     "value": {
+      "type": "number",
+      "value": "2"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_MARKER_ORIENT_AUTO_START_REVERSE",
+     "value": {
+      "type": "number",
+      "value": "3"
+     }
+    },
+    {
+     "kind": "attribute",
+     "name": "refX",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "refY",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "markerUnits",
+     "type": "SVGAnimatedEnumeration",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "markerWidth",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "markerHeight",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "orientType",
+     "type": "SVGAnimatedEnumeration",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "orientAngle",
+     "type": "SVGAnimatedAngle",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "orient",
+     "type": "DOMString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "operation",
+     "name": "setOrientToAuto",
+     "special": "",
+     "required": 0
+    },
+    {
+     "kind": "operation",
+     "name": "setOrientToAngle",
+     "special": "",
+     "required": 1
+    },
+    {
+     "kind": "attribute",
+     "name": "viewBox",
+     "type": "SVGAnimatedRect",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "preserveAspectRatio",
+     "type": "SVGAnimatedPreserveAspectRatio",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGGradientElement": {
+   "name": "SVGGradientElement",
+   "parent": "SVGElement",
+   "members": [
+    {
+     "kind": "const",
+     "name": "SVG_SPREADMETHOD_UNKNOWN",
+     "value": {
+      "type": "number",
+      "value": "0"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_SPREADMETHOD_PAD",
+     "value": {
+      "type": "number",
+      "value": "1"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_SPREADMETHOD_REFLECT",
+     "value": {
+      "type": "number",
+      "value": "2"
+     }
+    },
+    {
+     "kind": "const",
+     "name": "SVG_SPREADMETHOD_REPEAT",
+     "value": {
+      "type": "number",
+      "value": "3"
+     }
+    },
+    {
+     "kind": "attribute",
+     "name": "gradientUnits",
+     "type": "SVGAnimatedEnumeration",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "gradientTransform",
+     "type": "SVGAnimatedTransformList",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "spreadMethod",
+     "type": "SVGAnimatedEnumeration",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "href",
+     "type": "SVGAnimatedString",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGLinearGradientElement": {
+   "name": "SVGLinearGradientElement",
+   "parent": "SVGGradientElement",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "x1",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "y1",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "x2",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "y2",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGRadialGradientElement": {
+   "name": "SVGRadialGradientElement",
+   "parent": "SVGGradientElement",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "cx",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "cy",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "r",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "fx",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "fy",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "fr",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGStopElement": {
+   "name": "SVGStopElement",
+   "parent": "SVGElement",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "offset",
+     "type": "SVGAnimatedNumber",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGPatternElement": {
+   "name": "SVGPatternElement",
+   "parent": "SVGElement",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "patternUnits",
+     "type": "SVGAnimatedEnumeration",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "patternContentUnits",
+     "type": "SVGAnimatedEnumeration",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "patternTransform",
+     "type": "SVGAnimatedTransformList",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "x",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "y",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "width",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "height",
+     "type": "SVGAnimatedLength",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "viewBox",
+     "type": "SVGAnimatedRect",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "preserveAspectRatio",
+     "type": "SVGAnimatedPreserveAspectRatio",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "href",
+     "type": "SVGAnimatedString",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGScriptElement": {
+   "name": "SVGScriptElement",
+   "parent": "SVGElement",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "type",
+     "type": "DOMString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "crossOrigin",
+     "type": "DOMString?",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "referrerPolicy",
+     "type": "DOMString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "href",
+     "type": "SVGAnimatedString",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGAElement": {
+   "name": "SVGAElement",
+   "parent": "SVGGraphicsElement",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "target",
+     "type": "SVGAnimatedString",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "download",
+     "type": "DOMString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "ping",
+     "type": "USVString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "rel",
+     "type": "DOMString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "relList",
+     "type": "DOMTokenList",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "referrerPolicy",
+     "type": "DOMString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "href",
+     "type": "SVGAnimatedString",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "origin",
+     "type": "USVString",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "protocol",
+     "type": "USVString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "username",
+     "type": "USVString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "password",
+     "type": "USVString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "host",
+     "type": "USVString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "hostname",
+     "type": "USVString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "port",
+     "type": "USVString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "pathname",
+     "type": "USVString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "search",
+     "type": "USVString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "hash",
+     "type": "USVString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "hreflang",
+     "type": "DOMString",
+     "readonly": false,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "type",
+     "type": "DOMString",
+     "readonly": false,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
+  },
+  "SVGViewElement": {
+   "name": "SVGViewElement",
+   "parent": "SVGElement",
+   "members": [
+    {
+     "kind": "attribute",
+     "name": "viewBox",
+     "type": "SVGAnimatedRect",
+     "readonly": true,
+     "static": false
+    },
+    {
+     "kind": "attribute",
+     "name": "preserveAspectRatio",
+     "type": "SVGAnimatedPreserveAspectRatio",
+     "readonly": true,
+     "static": false
+    }
+   ],
+   "partial": false,
+   "source": "SVG.idl"
   }
  },
  "tags": {
@@ -16133,6 +20284,67 @@
   "XPathResult",
   "XPathExpression",
   "XPathEvaluator",
-  "XSLTProcessor"
+  "XSLTProcessor",
+  "MathMLElement",
+  "MathMLAnchorElement",
+  "SVGElement",
+  "SVGGraphicsElement",
+  "SVGGeometryElement",
+  "SVGNumber",
+  "SVGLength",
+  "SVGAngle",
+  "SVGNumberList",
+  "SVGLengthList",
+  "SVGStringList",
+  "SVGAnimatedBoolean",
+  "SVGAnimatedEnumeration",
+  "SVGAnimatedInteger",
+  "SVGAnimatedNumber",
+  "SVGAnimatedLength",
+  "SVGAnimatedAngle",
+  "SVGAnimatedString",
+  "SVGAnimatedRect",
+  "SVGAnimatedNumberList",
+  "SVGAnimatedLengthList",
+  "SVGUnitTypes",
+  "SVGSVGElement",
+  "SVGGElement",
+  "SVGDefsElement",
+  "SVGDescElement",
+  "SVGMetadataElement",
+  "SVGTitleElement",
+  "SVGSymbolElement",
+  "SVGUseElement",
+  "ShadowAnimation",
+  "SVGSwitchElement",
+  "SVGStyleElement",
+  "SVGTransform",
+  "SVGTransformList",
+  "SVGAnimatedTransformList",
+  "SVGPreserveAspectRatio",
+  "SVGAnimatedPreserveAspectRatio",
+  "SVGRectElement",
+  "SVGCircleElement",
+  "SVGEllipseElement",
+  "SVGLineElement",
+  "SVGPointList",
+  "SVGPolylineElement",
+  "SVGPolygonElement",
+  "SVGTextContentElement",
+  "SVGTextPositioningElement",
+  "SVGTextElement",
+  "SVGTSpanElement",
+  "SVGTextPathElement",
+  "SVGImageElement",
+  "SVGForeignObjectElement",
+  "SVGMarkerElement",
+  "SVGGradientElement",
+  "SVGLinearGradientElement",
+  "SVGRadialGradientElement",
+  "SVGStopElement",
+  "SVGPatternElement",
+  "SVGScriptElement",
+  "SVGAElement",
+  "SVGViewElement"
  ]
 }
