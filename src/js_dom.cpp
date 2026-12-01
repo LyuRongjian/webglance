@@ -1433,7 +1433,8 @@ const css_prop kCssProps[] = {
 
 const int kCssPropCount = static_cast<int>(sizeof(kCssProps) / sizeof(kCssProps[0]));
 
-/* ---------------------------------------------------------------- DOM 查找 */
+// EN: ---------------------------------------------------------------- DOM lookup
+// ZH: ---------------------------------------------------------------- DOM 查找
 lxb_dom_node_t* find_by_id(lxb_dom_node_t* root, const std::string& id)
 {
     if(!root) return nullptr;
@@ -1510,21 +1511,36 @@ lxb_dom_node_t* body_element()
     return html ? query_by_tag(html, "body") : nullptr;
 }
 
-/* ---------------------------------------------------------------- JS 包装对象 */
+// EN: ------------------------------------------------------------ JS wrapper objects
+// ZH: ------------------------------------------------------------ JS 包装对象
 JSValue wrap_element(JSContext* ctx, lxb_dom_node_t* node)
 {
     diag_bump(DIAG_WRAP);
     if(!node) return JS_NULL;
-    /* 文档节点的包装对象就是全局 document：事件派发到 document 时，监听器里的
-     * currentTarget 必须与 `document` 严格相等（WPT 用 === 比对事件路径）。 */
+    // EN: The wrapper for a document node is the global document: when an event is
+    //     dispatched to document, currentTarget in the listener must be strictly
+    //     equal to `document` (WPT compares the event path with ===).
+    // ZH: 文档节点的包装对象就是全局 document：事件派发到 document 时，监听器里
+    //     的 currentTarget 必须与 `document` 严格相等（WPT 用 === 比对事件路径）。
     if(node->type == LXB_DOM_NODE_TYPE_DOCUMENT && g_engine && !JS_IsUndefined(g_engine->document_obj))
         return JS_DupValue(ctx, g_engine->document_obj);
 
-    /* 阶段12 第二片：同一个节点要交出**同一个** JS 对象，否则 `document.activeElement === el`
-     * 这类比较永远为假（浏览器里包装对象是身份稳定的）。缓存里存一份引用，
-     * 调用方拿的是它的副本，各自释放。
-     * 只缓存"还挂在树上"的节点（parent 非空）：被 removeChild 拆下来的节点指针可能失效，
-     * 缓存它等于留一个悬空指针；重建时 js_purge_wrappers 会再清一次。 */
+    // EN: Stage 12, part 2: the same node must yield the **same** JS object;
+    //     otherwise comparisons such as `document.activeElement === el` are always
+    //     false (wrappers are identity-stable in browsers).
+    // ZH: 阶段12 第二片：同一个节点要交出同一个 JS 对象，否则
+    //     `document.activeElement === el` 这类比较永远为假（浏览器里包装对象是
+    //     身份稳定的）。
+    // EN: The cache stores one reference; callers receive a copy and release it
+    //     themselves.
+    // ZH: 缓存里存一份引用，调用方拿的是它的副本，各自释放。
+    // EN: Only nodes still in the tree (non-null parent) are cached: a node
+    //     detached by removeChild may have a stale pointer, and caching it would
+    //     leave a dangling pointer; js_purge_wrappers clears the cache again on
+    //     rebuild.
+    // ZH: 只缓存“还挂在树上”的节点（parent 非空）：被 removeChild 拆下来的节点
+    //     指针可能失效，缓存它等于留一个悬空指针；重建时 js_purge_wrappers 会再
+    //     清一次。
     if(g_engine)
     {
         auto it = g_engine->wrappers.find(node);
@@ -1535,7 +1551,9 @@ JSValue wrap_element(JSContext* ctx, lxb_dom_node_t* node)
     if(JS_IsException(obj)) return obj;
     JS_SetOpaque(obj, node);
 
-    /* DocumentType is not an element: name/publicId/systemId live on the Lexbor struct. */
+    // EN: DocumentType is not an element: name/publicId/systemId live on the
+    //     Lexbor struct.
+    // ZH: DocumentType 不是元素：name/publicId/systemId 存在 Lexbor 结构体上。
     if(node->type == LXB_DOM_NODE_TYPE_DOCUMENT_TYPE)
     {
         lxb_dom_document_type_t* dt = reinterpret_cast<lxb_dom_document_type_t*>(node);
@@ -1563,10 +1581,17 @@ if(JS_IsException(obj)) return obj;
 
 lxb_dom_node_t* this_element(JSContext* ctx, JSValueConst this_val)
 {
-    /* Vue 的响应式代理会以 **Proxy** 作为 getter 的 receiver（Reflect.get(target, key, receiver)），
-     * 原生 DOM getter 在浏览器里对 Proxy receiver 也走不通；但 Vue 对 DOM 节点本不该代理。
-     * 这里直接解开一层 Proxy 拿目标，避免 `firstElementChild` 之类的 getter 抛
-     * "Element object expected" 把整个懒加载组件链打断。 */
+    // EN: Vue's reactive proxy can use a **Proxy** as the getter receiver
+    //     (Reflect.get(target, key, receiver)); native DOM getters do not work with
+    //     Proxy receivers in browsers either, but Vue should not proxy DOM nodes.
+    // ZH: Vue 的响应式代理会以 Proxy 作为 getter 的 receiver（Reflect.get(target,
+    //     key, receiver)），原生 DOM getter 在浏览器里对 Proxy receiver 也走不通；
+    //     但 Vue 对 DOM 节点本不该代理。
+    // EN: Unwrap one Proxy layer to get the target, so getters such as
+    //     `firstElementChild` do not throw "Element object expected" and break the
+    //     whole lazy component chain.
+    // ZH: 这里直接解开一层 Proxy 拿目标，避免 `firstElementChild` 之类的 getter
+    //     抛 "Element object expected" 把整个懒加载组件链打断。
     if(JS_IsProxy(this_val))
     {
         JSValue target = JS_GetProxyTarget(ctx, this_val);
@@ -1589,12 +1614,23 @@ lxb_dom_node_t* this_style_node(JSContext* ctx, JSValueConst this_val)
     return static_cast<lxb_dom_node_t*>(JS_GetOpaque2(ctx, this_val, g_style_class));
 }
 
-/* ---------------------------------------------------------------- element 读写 */
-/* 阶段17 第二十三片：把子节点整批摘下，但保留它们之间的 next/prev 链。
- * Lexbor 的 lxb_dom_node_remove 会把每个孩子单独摘链；VueTippy 的 tooltip 内容被
- * `innerHTML=""` / `textContent=""` 清掉后，独立 Vue app 的卸载循环还要沿 nextSibling
- * 从 start anchor 走到 end anchor，链一断就抛 "nextSibling of null"。这些节点已经
- * 不在树上（parent=null），保留兄弟链只服务于这次卸载遍历，渲染看不到它们。 */
+// EN: ------------------------------------------------------------ element reads/writes
+// ZH: ------------------------------------------------------------ element 读写
+// EN: Stage 17, part 23: detach all children in one batch while preserving their
+//     next/prev chain.
+// ZH: 阶段17 第二十三片：把子节点整批摘下，但保留它们之间的 next/prev 链。
+// EN: Lexbor's lxb_dom_node_remove unlinks each child individually. After
+//     VueTippy's tooltip content is cleared by `innerHTML=""` / `textContent=""`,
+//     the independent Vue app's unmount loop still walks from the start anchor to
+//     the end anchor via nextSibling, and a broken chain throws "nextSibling of
+//     null". These nodes are already off the tree (parent=null); preserving the
+//     sibling chain only serves this unmount traversal, and rendering never sees
+//     them.
+// ZH: Lexbor 的 lxb_dom_node_remove 会把每个孩子单独摘链；VueTippy 的 tooltip
+//     内容被 `innerHTML=""` / `textContent=""` 清掉后，独立 Vue app 的卸载循环
+//     还要沿 nextSibling 从 start anchor 走到 end anchor，链一断就抛
+//     "nextSibling of null"。这些节点已经不在树上（parent=null），保留兄弟链只
+//     服务于这次卸载遍历，渲染看不到它们。
 static void detach_children_keep_chain(lxb_dom_node_t* node)
 {
     if(!node) return;
@@ -1612,14 +1648,21 @@ JSValue element_get_text(JSContext* ctx, JSValueConst this_val, int, JSValueCons
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
     if(!node) return JS_NewString(ctx, "");
-    /* 阶段8 收尾修：零分配读取；原来 text_content 会在 DOM 池里新建一份文本节点 */
+    // EN: Stage 8 cleanup: allocation-free read; the old text_content created a new
+    //     text node in the DOM pool.
+    // ZH: 阶段8 收尾修：零分配读取；原来 text_content 会在 DOM 池里新建一份文本
+    //     节点。
     std::string text;
     mini_ele::lexbor_node_text(node, text);
     return JS_NewStringLen(ctx, text.c_str(), text.size());
 }
 
-/* HTMLScriptElement.text：返回脚本内容，不执行；非 script 元素是 undefined。
- * WebGLSamples 的 hello-webgl 用 script.text 读 GLSL，之前拿到 undefined。 */
+// EN: HTMLScriptElement.text: returns script content without executing it;
+//     non-script elements yield undefined.
+// ZH: HTMLScriptElement.text：返回脚本内容，不执行；非 script 元素是 undefined。
+// EN: WebGLSamples' hello-webgl reads GLSL via script.text and previously got
+//     undefined.
+// ZH: WebGLSamples 的 hello-webgl 用 script.text 读 GLSL，之前拿到 undefined。
 JSValue element_get_script_text(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
@@ -1639,19 +1682,33 @@ JSValue element_set_text(JSContext* ctx, JSValueConst this_val, int, JSValueCons
     lxb_dom_node_t* node = this_element(ctx, this_val);
     if(!node) return JS_UNDEFINED;
     std::string text = js_to_string(ctx, argv[0]);
-    /* 阶段8：文本没变就不写、不置脏。注意这是"按整棵子树文本"比：
-     * 把 <span>a</span><span>b</span> 写成 "ab" 会被判成没变——视觉确实一样，
-     * 但 DOM 结构变了。本项目的 JS 单向暴露没有 children/childNodes，所以不追求这点语义。 */
+    // EN: Stage 8: if the text did not change, do not write and do not mark
+    //     dirty. Note this compares text over the whole subtree: writing
+    //     `<span>a</span><span>b</span>` as "ab" is treated as unchanged --
+    //     visually identical, but the DOM structure changed. This project's
+    //     one-way JS exposure has no children/childNodes, so that semantic is not
+    //     pursued.
+    // ZH: 阶段8：文本没变就不写、不置脏。注意这是“按整棵子树文本”比：把
+    //     <span>a</span><span>b</span> 写成 "ab" 会被判成没变——视觉确实一样，
+    //     但 DOM 结构变了。本项目的 JS 单向暴露没有 children/childNodes，所以不
+    //     追求这点语义。
     std::string old;
     mini_ele::lexbor_node_text(node, old);
     if(old == text) return JS_UNDEFINED;
 
-    /* 阶段17 第六片：按 DOM 语义这是"清掉所有孩子 + 换成一个文本节点"，两种记录都要留 */
+    // EN: Stage 17, part 6: by DOM semantics this is "remove all children +
+    //     insert one text node"; both records must be kept.
+    // ZH: 阶段17 第六片：按 DOM 语义这是“清掉所有孩子 + 换成一个文本节点”，两种
+    //     记录都要留。
     std::vector<lxb_dom_node_t*> old_children;
     for(lxb_dom_node_t* child = node->first_child; child; child = child->next) old_children.push_back(child);
 
-    /* 按 DOM 语义替换所有子节点为一段文本；litehtml 重建时会自己 split_text。
-     * 先保住兄弟链再交给 Lexbor，见 detach_children_keep_chain（第二十三片）。 */
+    // EN: Replaces all children with one text node per DOM semantics; litehtml
+    //     splits text itself on rebuild.
+    // ZH: 按 DOM 语义替换所有子节点为一段文本；litehtml 重建时会自己 split_text。
+    // EN: Preserve the sibling chain before handing to Lexbor; see
+    //     detach_children_keep_chain (part 23).
+    // ZH: 先保住兄弟链再交给 Lexbor，见 detach_children_keep_chain（第二十三片）。
     detach_children_keep_chain(node);
     lxb_dom_node_text_content_set(node, reinterpret_cast<const lxb_char_t*>(text.c_str()), text.size());
     mark_dirty(g_engine);
@@ -1694,9 +1751,15 @@ JSValue element_set_class(JSContext* ctx, JSValueConst this_val, int, JSValueCon
     return JS_UNDEFINED;
 }
 
-/* `tagName` 在 HTML 文档里是**大写**（`nodeName` 也是）；本工程元素全按 HTML 命名空间处理，
- * 所以这里把 local name 的 ASCII 小写字母抬成大写。SVG / MathML 分支（`createElementNS`）还没做，
- * 等那条落地时再按命名空间分大小写。 */
+// EN: `tagName` is **uppercase** in HTML documents (`nodeName` too); this
+//     project treats all elements as HTML namespace, so ASCII lowercase local
+//     names are uppercased here.
+// ZH: `tagName` 在 HTML 文档里是大写（`nodeName` 也是）；本工程元素全按 HTML
+//     命名空间处理，所以这里把 local name 的 ASCII 小写字母抬成大写。
+// EN: The SVG / MathML branch (`createElementNS`) is not implemented yet; when it
+//     lands, casing will be decided by namespace.
+// ZH: SVG / MathML 分支（`createElementNS`）还没做，等那条落地时再按命名空间
+//     分大小写。
 JSValue element_get_tag(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
 {
     lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
@@ -1714,8 +1777,13 @@ JSValue element_get_style(JSContext* ctx, JSValueConst this_val, int, JSValueCon
     return wrap_style(ctx, this_element(ctx, this_val));
 }
 
-/* 阶段17 第十二片：contentEditable / isContentEditable。
- * 只认元素自己的属性，不向祖先继承（浏览器 isContentEditable 会向上继承；这里写进边界）。 */
+// EN: Stage 17, part 12: contentEditable / isContentEditable.
+// ZH: 阶段17 第十二片：contentEditable / isContentEditable。
+// EN: Only the element's own attribute is recognized; it does not inherit from
+//     ancestors (browser isContentEditable inherits upward; this boundary is
+//     documented here).
+// ZH: 只认元素自己的属性，不向祖先继承（浏览器 isContentEditable 会向上继承；
+//     这里写进边界）。
 JSValue element_get_content_editable(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
 {
     lxb_dom_node_t* n = this_element(ctx, this_val);
@@ -1733,8 +1801,11 @@ JSValue element_is_content_editable(JSContext* ctx, JSValueConst this_val, int, 
     return JS_NewBool(ctx, v.empty() || v == "true" || v == "plaintext-only");
 }
 
-/* 阶段17 第十五片：tabIndex 写入。值按整数夹到 [-1, 32767]，写成 tabindex 属性；
- * 负值让元素从 Tab 链里退出，非负值与显式属性同义。 */
+// EN: Stage 17, part 15: tabIndex write. The value is clamped to [-1, 32767] and
+//     written as the tabindex attribute; negative values remove the element from
+//     the Tab chain, non-negative values are equivalent to an explicit attribute.
+// ZH: 阶段17 第十五片：tabIndex 写入。值按整数夹到 [-1, 32767]，写成 tabindex
+//     属性；负值让元素从 Tab 链里退出，非负值与显式属性同义。
 JSValue element_set_tab_index(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
 {
     lxb_dom_node_t* n = this_element(ctx, this_val);
@@ -1750,8 +1821,13 @@ JSValue element_set_tab_index(JSContext* ctx, JSValueConst this_val, int argc, J
     return JS_UNDEFINED;
 }
 
-/* 阶段17 第十二片：tabIndex。显式属性优先；否则可 Tab 的元素给 0、其余给 -1。
- * 第十五片已接写入（走 tabindex 属性，Tab 链读同一个来源）。 */
+// EN: Stage 17, part 12: tabIndex. An explicit attribute wins; otherwise
+//     tabbable elements get 0 and the rest get -1.
+// ZH: 阶段17 第十二片：tabIndex。显式属性优先；否则可 Tab 的元素给 0、其余
+//     给 -1。
+// EN: Part 15 already wired writing (through the tabindex attribute; the Tab
+//     chain reads the same source).
+// ZH: 第十五片已接写入（走 tabindex 属性，Tab 链读同一个来源）。
 JSValue element_get_tab_index(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
 {
     lxb_dom_node_t* n = this_element(ctx, this_val);
@@ -1771,7 +1847,8 @@ JSValue element_get_tab_index(JSContext* ctx, JSValueConst this_val, int, JSValu
     return JS_NewInt32(ctx, -1);
 }
 
-/* ---------------------------------------------------------------- style 读写 */
+// EN: ---------------------------------------------------------------- style reads/writes
+// ZH: ---------------------------------------------------------------- style 读写
 JSValue style_get(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int magic)
 {
     lxb_dom_element_t* element = as_element(this_style_node(ctx, this_val));
