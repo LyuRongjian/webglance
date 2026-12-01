@@ -1,13 +1,15 @@
 /*
- * page_litehtml.cpp 鈥斺€?鍞竴鐨?C++ 缂栬瘧鍗曞厓锛堣鐭?R2锛? *
- * 鑱岃矗锛氬疄鐜?litehtml::document_container锛屾妸甯冨眬缁撴灉缈昏瘧鎴?render_olive 鐨勭粯鍒惰皟鐢ㄣ€? * 瑙勭煩 R3锛氶鑹插瓧鑺傚簭杞崲鍙湪鏈枃浠剁殑 cvt_color() 閲屽仛锛屽叾瀹冨湴鏂逛竴寰嬬敤 0xAABBGGRR銆? */
+ * page_litehtml.cpp —— 唯一的 C++ 编译单元（规矩 R2）
+ * 职责：实现 litehtml::document_container，把布局结果翻译成 render_olive 的绘制调用。
+ * 规矩 R3：颜色字节序转换只在本文件的 cvt_color() 里做，其它地方一律用 0xAABBGGRR。
+ */
 
 #include "page.h"
 #include "storage_win.h"
 #include "net_win.h"
 #include "js_dom.h"
 #include "canvas_host.h" /* 闃舵14锛?canvas> 浣嶅浘娉ㄥ唽琛紙page 灞備笉 include canvas_ity.hpp锛?*/
-#include "svg_host.h"    /* 闃舵17 绗簩鍗佸叚鐗囷細鍐呰仈 SVG 鍥炬爣鍏夋爡鍖?*/
+#include "svg_host.h"    /* 阶段17 第二十六片：内联 SVG 图标光栅化 */
 #include "lexbor_bridge.h"
 #include "render_olive.h"
 #include "eruda_asset.h" /* 闃舵24锛氬唴宓岀殑 Eruda 3.4.3锛圖evTools 闈㈡澘锛?*/
@@ -15,7 +17,10 @@
 #include "sri.h"         /* 闃舵47锛氬閾捐祫婧?SRI 鏍￠獙 */
 #include "text_encoding.h" /* 闃舵49锛歩frame 瀛愭枃妗ｅ瓧绗﹂泦瑙ｇ爜 */
 
-/* 闃舵17 绗簩鍗佸叚鐗囷細SVG 鍥炬爣瑕佹妸 DOM 瀛愭爲搴忓垪鍖栧洖鐙珛 SVG銆傝繖閲岀洿鎺ヨ Lexbor 鐨? * 鍏紑 C API锛堝彧璇伙紝涓嶇绗笁鏂规簮鐮侊級銆?*/
+/*
+ * 阶段17 第二十六片：SVG 图标要把 DOM 子树序列化回独立 SVG。这里直接读 Lexbor 的
+ * 公开 C API（只读，不碰第三方源码）。
+ */
 #include <lexbor/dom/dom.h>
 #include <lexbor/html/html.h>
 
@@ -46,8 +51,13 @@ using namespace litehtml;
 
 namespace {
 
-/* 鏄庣‘鏀寔瀛愰泦锛欵lement Plus / pure-admin 鐨勯鑹蹭笌闂磋窛澶ч噺璧?CSS 鍙橀噺
- * 锛坄--el-color-primary`銆乣var(--el-menu-bg-color)`锛夛紝涓婃父 litehtml 涓嶈 `var()`锛? * 涓嶅睍寮€灏变細鎶婃暣鏉″０鏄庡綋闈炴硶鍊间涪鎺夛紙閫変腑鎬併€佽彍鍗曞浘鏍囬鑹层€佷富棰樿壊鍏ㄤ涪锛夈€? * 杩欓噷鍦?CSS 杩涘叆 litehtml 涔嬪墠鎶婇粯璁ゆ。锛堢涓€浠藉畾涔夛級鐨勫彉閲忓睍寮€锛沗.dark` 绛夊悗缃鐩? * 涓嶅弬涓庯紝鍥犱负鏈紩鎿庡彧鎵胯娴呰壊妗岄潰妗ｃ€?*/
+/*
+ * 明确支持子集：Element Plus / pure-admin 的颜色与间距大量走 CSS 变量
+ * （`--el-color-primary`、`var(--el-menu-bg-color)`），上游 litehtml 不认 `var()`，
+ * 不展开就会把整条声明当非法值丢掉（选中态、菜单图标颜色、主题色全丢）。
+ * 这里在 CSS 进入 litehtml 之前把默认档（第一份定义）的变量展开；`.dark` 等后置覆盖
+ * 不参与，因为本引擎只承诺浅色桌面档。
+ */
 inline std::string trim_copy(const std::string &s)
 {
     size_t b = s.find_first_not_of(" \t\r\n");
@@ -56,8 +66,10 @@ inline std::string trim_copy(const std::string &s)
     return s.substr(b, e - b + 1);
 }
 
-/* 浠?CSS 鏂囨湰閲屾敹闆?`--name: value`銆傚悓涓€鍙橀噺鍙绗竴娆″嚭鐜帮細榛樿妗ｅ湪鍓嶏紝
- * `.dark` / 缁勪欢灞€閮ㄨ鐩栧湪鍚庯紝閬垮厤鎶婃繁鑹蹭富棰樼殑鍊煎鍒版祬鑹查〉闈笂銆?*/
+/*
+ * 从 CSS 文本里收集 `--name: value`。同一变量只认第一次出现：默认档在前，
+ * `.dark` / 组件局部覆盖在后，避免把深色主题的值套到浅色页面上。
+ */
 void collect_css_vars(const std::string &css, std::map<std::string, std::string> &vars)
 {
     size_t i = 0;
@@ -94,7 +106,9 @@ void collect_css_vars(const std::string &css, std::map<std::string, std::string>
     }
 }
 
-/* 鎶?`var(--x)` / `var(--x, fallback)` 灞曞紑銆傚祵濂楀€奸潬澶氳疆灞曞紑锛堟渶澶?8 杞級銆?*/
+/*
+ * 把 `var(--x)` / `var(--x, fallback)` 展开。嵌套值靠多轮展开（最多 8 轮）。
+ */
 bool expand_css_vars_once(std::string &text, const std::map<std::string, std::string> &vars)
 {
     bool   changed = false;
@@ -109,7 +123,7 @@ bool expand_css_vars_once(std::string &text, const std::map<std::string, std::st
             if(text[i] == '(') depth++;
             else if(text[i] == ')') depth--;
         }
-        if(depth != 0) break; /* 鎷彿涓嶉厤锛屼氦缁?litehtml 褰撻潪娉曞€?*/
+        if(depth != 0) break; /* 括号不配，交给 litehtml 当非法值 */
         std::string inside = text.substr(open, i - 1 - open);
         size_t      comma  = inside.find(',');
         std::string name   = trim_copy(comma == std::string::npos ? inside : inside.substr(0, comma));
@@ -136,14 +150,18 @@ void resolve_css_vars(std::string &text, std::map<std::string, std::string> &var
         if(!expand_css_vars_once(text, vars)) break;
 }
 
-/* web_color 鈫?鍐呴儴缁熶竴鏍煎紡锛堣鐭?R3 鐨勫敮涓€杞崲鐐癸級 */
+/*
+ * web_color → 内部统一格式（规矩 R3 的唯一转换点）
+ */
 inline uint32_t cvt_color(const web_color &c)
 {
     return MKE_RGBA(c.red, c.green, c.blue, c.alpha);
 }
 
-/* text-shadow 鐨勭涓€鏉★細x / y / blur / color銆傝繑鍥炲€艰〃绀烘槸鍚﹀彲鐢紱
- * use_current 琛ㄧず棰滆壊鍐欎簡 currentColor锛岀敱璋冪敤鏂瑰～姝ｆ枃棰滆壊銆?*/
+/*
+ * text-shadow 的第一条：x / y / blur / color。返回值表示是否可用；
+ * use_current 表示颜色写了 currentColor，由调用方填正文颜色。
+ */
 inline bool parse_text_shadow(const std::string &shadow, int &dx, int &dy, float &blur,
                               web_color &color, bool &use_current)
 {
@@ -231,7 +249,9 @@ inline bool parse_text_shadow(const std::string &shadow, int &dx, int &dy, float
     return true;
 }
 
-/* background_layer 鐨勫洓涓渾瑙?鈫?鍏夋爡灞傞渶瑕佺殑 render_corner[4]锛堥『搴忥細宸︿笂/鍙充笂/鍙充笅/宸︿笅锛?*/
+/*
+ * background_layer 的四个圆角 → 光栅层需要的 render_corner[4]（顺序：左上/右上/右下/左下）
+ */
 inline void layer_corners(const background_layer &layer, render_corner cs[4])
 {
     cs[0].rx = (float) layer.border_radius.top_left_x.value();
@@ -259,7 +279,13 @@ bool file_exists(const std::string &path)
     return f.is_open();
 }
 
-/* 闃舵49锛歩frame 鐨勫竷灞€鏇胯韩銆? * litehtml 涓婃父鍙湁鏍囩璇嗗埆锛屾病鏈?iframe 鍏冪礌锛涜繖閲岃ˉ涓€涓?鏇挎崲鍏冪礌"锛? * - 榛樿 300x150锛寃idth/height 灞炴€ц兘鏄犲皠鎴?CSS 灏哄锛? * - 鏈韩涓嶇敾瀛愬唴瀹癸紝鐪熸鐨勫瓙鏂囨。鐢?page 灞傛覆鏌撳埌杩欎釜鍐呭鐩掗噷銆? * 涓嶆敼 deps/litehtml锛氶€氳繃 document_container::create_element 杩斿洖鎴戜滑鑷繁鐨勭被銆?*/
+/*
+ * 阶段49：iframe 的布局替身。
+ * litehtml 上游只有标签识别，没有 iframe 元素；这里补一个"替换元素"：
+ * - 默认 300x150，width/height 属性能映射成 CSS 尺寸；
+ * - 本身不画子内容，真正的子文档由 page 层渲染到这个内容盒里。
+ * 不改 deps/litehtml：通过 document_container::create_element 返回我们自己的类。
+ */
 class el_iframe : public html_tag
 {
   public:
@@ -312,18 +338,30 @@ class olive_container : public document_container
     std::string    font_path;
     std::string    font_family = "Microsoft YaHei";
     int            default_font_size = 16;
-    /* 闃舵4锛氭枃妗ｇ骇婊氬姩鍋忕Щ銆俵itehtml 鐨?on_scroll 鍙 overflow 婊氬姩瀹瑰櫒锛?     * 鏁撮〉婊氬姩寰楄嚜宸卞仛鈥斺€旀墍浠ョ粯鍒舵椂缁熶竴鎶婃枃妗ｅ潗鏍囨姮涓婂幓锛屽懡涓祴璇曟椂鍐嶅姞鍥炴潵銆?*/
+    /*
+ * 阶段4：文档级滚动偏移。litehtml 的 on_scroll 只管 overflow 滚动容器，
+ * 整页滚动得自己做——所以绘制时统一把文档坐标抬上去，命中测试时再加回来。
+ */
     int            scroll_y = 0;
-    /* 闃舵34锛歚<a href>` 鐐瑰嚮杞粰 JS 灞傦紙瑙ｆ瀽鐩稿鍦板潃銆佸垽鍚屾枃妗ｏ級锛涚┖ = 椤甸潰杩樻病寤哄紩鎿?*/
+    /*
+ * 阶段34：`<a href>` 点击转给 JS 层（解析相对地址、判同文档）；空 = 页面还没建引擎
+ */
     mini_ele::js_engine *js = nullptr;
-    /* litehtml 閫氳繃 set_cursor 鍛婅瘔鎴戜滑褰撳墠 CSS cursor锛屼富寰幆鎹鎹㈤紶鏍囧舰鐘?*/
+    /*
+ * litehtml 通过 set_cursor 告诉我们当前 CSS cursor，主循环据此换鼠标形状
+ */
     std::string    cursor;
 
     std::map<std::string, render_font_t *>  fonts;
     std::map<std::string, render_image_t *> images;
-    /* 鍚屼竴椤甸潰鐨勫浠芥牱寮忚〃鍏辩敤涓€浠藉彉閲忚〃锛氶粯璁ゆ。绗竴娆″畾涔変负鍑嗐€?*/
+    /*
+ * 同一页面的多份样式表共用一份变量表：默认档第一次定义为准。
+ */
     std::map<std::string, std::string> css_vars;
-    /* 闃舵47锛?link integrity> 鏍￠獙瑕佸洖鍒?Lexbor 鏍戜笂鎵惧搴?link 鑺傜偣锛?     * 鐢?page_create 鍦ㄨВ鏋愬畬鎴愬悗鎸傝繘鏉ワ紝涓嶅湪 container 閲?own銆?*/
+    /*
+ * 阶段47：<link integrity> 校验要回到 Lexbor 树上找对应 link 节点；
+ * 由 page_create 在解析完成后挂进来，不在 container 里 own。
+ */
     lxb_html_document_t *lex_doc = nullptr;
 
     ~olive_container() override
@@ -338,7 +376,11 @@ class olive_container : public document_container
         }
     }
 
-    /* 闃舵25锛氬瓧浣撶紦瀛橀敭浠?瀛楀彿:瀛楅噸"鎵╂垚"family 鍒楄〃:瀛楀彿:瀛楅噸:娉ㄥ唽浠?銆?     * 娉ㄥ唽浠ｏ紙font_face_generation锛変竴鍙橈紝璇存槑椤甸潰鍙堢櫥璁颁簡鏂扮殑 @font-face锛?     * 鑰佺殑閿嚜鐒跺け鏁堬紝涓嶉渶瑕佹尐涓幓娓呫€?*/
+    /*
+ * 阶段25：字体缓存键从"字号:字重"扩成"family 列表:字号:字重:注册代"。
+ * 注册代（font_face_generation）一变，说明页面又登记了新的 @font-face，
+ * 老的键自然失效，不需要挨个去清。
+ */
     render_font_t *font_for(const char *family, int size_px, int bold)
     {
         std::string fam = family ? family : "";
@@ -350,7 +392,9 @@ class olive_container : public document_container
 
         render_font_t *f = nullptr;
 
-        /* family 鍒楄〃浠庡墠鍒板悗璇曪細鍛戒腑 @font-face 灏辩敤鍐呭瓨瀛椾綋锛屾病鏈夊氨璧扮郴缁熷瓧浣?*/
+        /*
+ * family 列表从前到后试：命中 @font-face 就用内存字体，没有就走系统字体
+ */
         size_t start = 0;
         while(start <= fam.size() && !f)
         {
@@ -379,7 +423,10 @@ class olive_container : public document_container
     {
         if(!src) return std::string();
         std::string s(src);
-        /* 闃舵17 绗笁鍗佸叚鐗囷細URL.createObjectURL 缁欐湰鍦?File 鐨?object URL銆?         * 涓嶅疄鐜?blob 娉ㄥ唽琛紝鐩存帴鎶?mini-file:///C:/... 杩樺師鎴愭湰鍦拌矾寰勩€?*/
+        /*
+ * 阶段17 第三十六片：URL.createObjectURL 给本地 File 的 object URL。
+ * 不实现 blob 注册表，直接把 mini-file:///C:/... 还原成本地路径。
+ */
         if(s.rfind("mini-file:///", 0) == 0)
         {
             std::string path = s.substr(13);
@@ -389,7 +436,7 @@ class olive_container : public document_container
         }
         if(s.rfind("http://", 0) == 0 || s.rfind("https://", 0) == 0 || s.rfind("data:", 0) == 0)
         {
-            return s; /* 缁濆缃戠粶璧勬簮鐩存帴浜ょ粰涓嬫父锛堝浘鐗?HTTP 鍙栧瓧鑺傚凡鏀寔锛?*/
+            return s; /* 绝对网络资源直接交给下游（图片/HTTP 取字节已支持） */
         }
         std::string dir = base_dir;
         if(baseurl && baseurl[0])
@@ -399,7 +446,10 @@ class olive_container : public document_container
             if(slash != std::string::npos) dir = b.substr(0, slash);
         }
         if(dir.empty()) return s;
-        /* 闃舵37锛欻TTP 鏂囨。閲岀殑鏍硅矾寰勮鎷煎洖 origin锛岃€屼笉鏄嫾鍒板綋鍓嶇洰褰曞悗銆?         * 渚嬶細椤甸潰 http://host/a/b.html + "/x.png" 鈫?http://host/x.png銆?*/
+        /*
+ * 阶段37：HTTP 文档里的根路径要拼回 origin，而不是拼到当前目录后。
+ * 例：页面 http://host/a/b.html + "/x.png" → http://host/x.png。
+ */
         const bool http_dir = dir.compare(0, 7, "http://") == 0 || dir.compare(0, 8, "https://") == 0;
         if(http_dir)
         {
@@ -449,7 +499,9 @@ class olive_container : public document_container
 
     void delete_font(uint_ptr) override
     {
-        /* 瀛椾綋鐢?container 缂撳瓨骞跺湪鏋愭瀯鏃剁粺涓€閲婃斁锛堣鐭?R11锛?*/
+        /*
+ * 字体由 container 缓存并在析构时统一释放（规矩 R11）
+ */
     }
 
     pixel_t text_width(const char *text, uint_ptr hFont) override
@@ -475,7 +527,9 @@ class olive_container : public document_container
         render_font_metrics m{};
         render_font_get_metrics(f, &m);
 
-        /* 瑙勭煩 R4锛歭itehtml 缁欑殑鏄鐩掗《杈癸紝鍩虹嚎 = 椤惰竟 + ascent */
+        /*
+ * 规矩 R4：litehtml 给的是行盒顶边，基线 = 顶边 + ascent
+ */
         int baseline = (int) pos.y - scroll_y + m.ascent;
         int x        = (int) pos.x;
         render_draw_text(c, f, text, x, baseline, cvt_color(color));
@@ -512,7 +566,9 @@ class olive_container : public document_container
                     int   r = (int) (blur * 0.5f);
                     if(r < 1) r = 1;
                     uint32_t base = cvt_color(sc);
-                    /* 9 鐐硅繎浼艰蒋闃村奖锛氫腑蹇冮噸銆佸鍦堣交锛岄伩鍏嶆暣鍧楃‖杈?*/
+                    /*
+ * 9 点近似软阴影：中心重、外圈轻，避免整块硬边
+ */
                     for(int j = -1; j <= 1; j++)
                         for(int i = -1; i <= 1; i++)
                         {
@@ -530,7 +586,9 @@ class olive_container : public document_container
         render_draw_text_spaced(c, f, text, x, baseline, cvt_color(color), (float) spacing);
     }
 
-    /* ---------------- 鑳屾櫙 / 杈规 ---------------- */
+    /*
+ * ---------------- 背景 / 边框 ----------------
+ */
 
     void draw_solid_fill(uint_ptr hdc, const background_layer &layer, const web_color &color) override
     {
@@ -544,7 +602,9 @@ class olive_container : public document_container
         int h = (int) layer.border_box.height;
         if(w <= 0 || h <= 0) return;
 
-        /* 鎺掓煡鐢細璁?WEBGLANCE_TRACE_FILL=1 鎵撳嵃姣忔瀹炲績濉厖鐨勭洅瀛愪笌棰滆壊 */
+        /*
+ * 排查用：设 WEBGLANCE_TRACE_FILL=1 打印每次实心填充的盒子与颜色
+ */
         if(std::getenv("WEBGLANCE_TRACE_FILL"))
         {
             std::fprintf(stderr, "[fill] box=(%d,%d %dx%d) clip=(%d,%d %dx%d) color=%02X%02X%02X%02X\n", x, y, w, h,
@@ -571,7 +631,10 @@ class olive_container : public document_container
                          (int) layer.border_box.x, (int) layer.border_box.y - scroll_y,
                          (int) layer.border_box.width, (int) layer.border_box.height);
 
-        /* 鍙仛澶栭槾褰辩殑绗竴鏉★細x / y / blur / spread + 棰滆壊銆傞€楀彿澶氶槾褰便€乮nset 璺宠繃銆?         * blur 鐢?8 灞傚悓蹇冨渾瑙掔煩褰㈣繎浼硷細涓績鍙犳弧 8 灞傦紝杈圭紭閫愬眰鍑忓皯銆?*/
+        /*
+ * 只做外阴影的第一条：x / y / blur / spread + 颜色。逗号多阴影、inset 跳过。
+ * blur 用 8 层同心圆角矩形近似：中心叠满 8 层，边缘逐层减少。
+ */
         std::vector<std::string> tokens;
         std::string              cur;
         int                      depth = 0;
@@ -660,8 +723,10 @@ class olive_container : public document_container
         uint32_t rgb = ((unsigned) color.blue << 16) | ((unsigned) color.green << 8) | (unsigned) color.red;
         float    base_alpha = color.alpha * layer.opacity;
 
-        /* 鍙敾鐩掑瓙澶栦晶鐨勭幆甯︼細鐪熷疄 box-shadow 鐨勬暣鍧楅槾褰变細琚厓绱犺儗鏅洊浣忥紝
-         * 鑰屾垜浠病鏈夌灞忓眰锛岀敾鏁村潡浼氬湪閫忔槑鍏冪礌锛堝 tab锛変笂鐣欎笅鐏板潡銆?*/
+        /*
+ * 只画盒子外侧的环带：真实 box-shadow 的整块阴影会被元素背景盖住，
+ * 而我们没有离屏层，画整块会在透明元素（如 tab）上留下灰块。
+ */
         int rings = blur > 0.0f ? 8 : 1;
         for(int i = rings - 1; i >= 0; i--)
         {
@@ -813,7 +878,9 @@ class olive_container : public document_container
         int w = (int) draw_pos.width;
         int h = (int) draw_pos.height;
 
-        /* litehtml 鍦ㄨ皟鐢ㄦ湰鍥炶皟鍓嶅凡缁忔妸鍥涜鍦嗚绠楀ソ锛堣 html_tag.cpp 閲?bdr.radius 鐨勮祴鍊硷級 */
+        /*
+ * litehtml 在调用本回调前已经把四角圆角算好（见 html_tag.cpp 里 bdr.radius 的赋值）
+ */
         render_corner cs[4];
         cs[0].rx = (float) borders.radius.top_left_x.value();
         cs[0].ry = (float) borders.radius.top_left_y.value();
@@ -842,7 +909,9 @@ class olive_container : public document_container
         render_pop_clip(c);
     }
 
-    /* 鎶?litehtml 鐨?color_points 杞垚鍏夋爡灞傜殑 stop 鏁扮粍锛堥鑹茶浆鎹㈠彧鍦ㄨ繖閲屽仛锛岃鐭?R3锛?*/
+    /*
+ * 把 litehtml 的 color_points 转成光栅层的 stop 数组（颜色转换只在这里做，规矩 R3）
+ */
     static void build_stops(const std::vector<background_layer::color_point> &pts,
                             std::vector<render_gradient_stop>                &out)
     {
@@ -961,7 +1030,10 @@ class olive_container : public document_container
 
     /* ---------------- 鍥剧墖 ---------------- */
 
-    /* 闃舵17 绗笁鍗佷竴鐗囷細data:image/...;base64,... 鐨勫唴鑱斿浘鐗囥€?     * 鍙仛瑙ｇ爜锛屼笉鍋氭牸寮忔帹鏂紱瑙ｅ嚭鏉ョ殑瀛楄妭浜ょ粰 render_image_load_memory銆?*/
+    /*
+ * 阶段17 第三十一片：data:image/...;base64,... 的内联图片。
+ * 只做解码，不做格式推断；解出来的字节交给 render_image_load_memory。
+ */
     static int b64_value(char c)
     {
         if(c >= 'A' && c <= 'Z') return c - 'A';
@@ -1036,7 +1108,10 @@ class olive_container : public document_container
         }
         if(url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0)
         {
-            /* 闃舵17 绗笁鍗佷簩鐗囷細杩滅▼鍥剧墖璧?WinHTTP 鍙栧瓧鑺傦紝鍐嶈蛋鍐呭瓨瑙ｇ爜銆?             * 鍗曞紶 5 绉掕秴鏃讹紱澶辫触灏辫繑鍥?nullptr锛屼笉褰卞搷鏁撮〉甯冨眬銆?*/
+            /*
+ * 阶段17 第三十二片：远程图片走 WinHTTP 取字节，再走内存解码。
+ * 单张 5 秒超时；失败就返回 nullptr，不影响整页布局。
+ */
             char *body = nullptr;
             char *headers = nullptr;
             int   len = 0, status = 0;
@@ -1055,7 +1130,11 @@ class olive_container : public document_container
         return render_image_load(url.c_str());
     }
 
-    /* 闃舵17 绗洓鍗佺墖锛氱粰 JS 鐨?naturalWidth/naturalHeight 鏌ュ師濮嬪昂瀵搞€?     * 鏈湴鏂囦欢鍜?data URI 鍙互褰撳満瑙ｇ爜锛沨ttp(s) 鍙煡宸茬粡鍔犺浇杩囩殑缂撳瓨锛岄伩鍏?     * 鍦ㄥ睘鎬ц鍙栭噷鍚屾绛夌綉缁溿€?*/
+    /*
+ * 阶段17 第四十片：给 JS 的 naturalWidth/naturalHeight 查原始尺寸。
+ * 本地文件和 data URI 可以当场解码；http(s) 只查已经加载过的缓存，避免
+ * 在属性读取里同步等网络。
+ */
     int intrinsic_size(const char *src, int *out_w, int *out_h)
     {
         if(!src || !src[0]) return 0;
@@ -1074,8 +1153,10 @@ class olive_container : public document_container
         return 1;
     }
 
-    /* 闃舵64锛氱粰 WebGL 鐨?HTMLImageElement 绾圭悊婧愬€熷儚绱犮€傚拰 intrinsic_size 鍏辩敤涓€浠借В鐮佺紦瀛橈紝
-     * 杩斿洖鐨勬寚閽堝綊缂撳瓨鎵€鏈夈€俬ttp(s) 鏈紦瀛樻椂璧板悓姝ュ姞杞斤紝涓嶈拷姹傛祻瑙堝櫒鐨勫紓姝?CORS 璇箟銆?*/
+    /*
+ * 阶段64：给 WebGL 的 HTMLImageElement 纹理源借像素。和 intrinsic_size 共用一份解码缓存，
+ * 返回的指针归缓存所有。http(s) 未缓存时走同步加载，不追求浏览器的异步/CORS 语义。
+ */
     int image_pixels(const char *src, int *out_w, int *out_h, const unsigned char **out_rgba)
     {
         if(out_w) *out_w = 0;
@@ -1137,7 +1218,10 @@ class olive_container : public document_container
         render_ctx_t *c = (render_ctx_t *) hdc;
         if(!c) return;
 
-        /* litehtml 鎶?src 鍜?baseurl 鍒嗗紑浼狅紱images 琛ㄦ槸鎸?resolve_url 鍚庣殑瀹屾暣璺緞瀛樼殑锛?         * 杩欓噷蹇呴』鐢ㄥ悓涓€鍙ｅ緞鎷间竴娆★紝鍚﹀垯 `<img>` 姘歌繙鏌ヤ笉鍒板凡缁忓姞杞藉ソ鐨勫浘鍍忋€?*/
+        /*
+ * litehtml 把 src 和 baseurl 分开传；images 表是按 resolve_url 后的完整路径存的，
+ * 这里必须用同一口径拼一次，否则 `<img>` 永远查不到已经加载好的图像。
+ */
         std::string key = resolve_url(url.c_str(), baseurl.c_str());
         auto        it  = images.find(key);
         if(it == images.end() || !it->second) return;
@@ -1282,7 +1366,9 @@ class olive_container : public document_container
         render_pop_clip(ctx);
     }
 
-    /* ---------------- 鐜 ---------------- */
+    /*
+ * ---------------- 环境 ----------------
+ */
 
     pixel_t pt_to_px(float pt) const override
     {
@@ -1346,20 +1432,28 @@ class olive_container : public document_container
     void on_anchor_click(const char *url, const element::ptr &el) override
     {
         if(!js || !url || !url[0]) return;
-        /* 闃舵36锛歚target=_blank` 寮€鍚屼竴涓繘绋嬮噷鐨勬柊鏍囩锛涙爣绛捐嚜宸辩殑鏂囨。鍘嗗彶
-         * 鐢变富寰幆鐨?tab_slot 鎺ョ銆傚叾瀹?target锛坃self/_top/鍛藉悕绐楀彛锛変粛鎸?         * 褰撳墠鏍囩澶勭悊锛屼笉鍋囪鏈?WindowProxy銆?*/
+        /*
+ * 阶段36：`target=_blank` 开同一个进程里的新标签；标签自己的文档历史
+ * 由主循环的 tab_slot 接管。其它 target（_self/_top/命名窗口）仍按
+ * 当前标签处理，不假装有 WindowProxy。
+ */
         const char *target = el ? el->get_attr("target") : nullptr;
         if(target && target[0] && _stricmp(target, "_blank") == 0 &&
            mini_ele::js_engine_request_new_tab(js, url))
             return;
-        /* 闃舵34锛氫氦缁?JS 鐨?location 璇箟銆傚悓鏂囨。锛?鐗囨锛夎蛋鐪熸爤锛涜法鏂囨。鐢?         * js_host.request_navigation 璁颁竴绗旓紝涓诲惊鐜笅涓€甯ч噸寤洪〉闈€?*/
+        /*
+ * 阶段34：交给 JS 的 location 语义。同文档（#片段）走真栈；跨文档由
+ * js_host.request_navigation 记一笔，主循环下一帧重建页面。
+ */
         mini_ele::js_engine_request_navigation(js, url, 0);
     }
 
     void on_mouse_event(const element::ptr &, mouse_event event) override
     {
-        /* 闃舵4锛氶紶鏍囪繘鍑哄厓绱犮€俵itehtml 鍙粰 enter/leave锛孞S 渚х殑 mouseover/mouseout
-         * 鐢?page_mouse_move 缁熶竴娲惧彂锛堥偅閲岃兘鎷垮埌鍧愭爣锛屼笖涓€娆＄Щ鍔ㄥ彧澶勭悊涓€涓洰鏍囷級銆?*/
+        /*
+ * 阶段4：鼠标进出元素。litehtml 只给 enter/leave，JS 侧的 mouseover/mouseout
+ * 由 page_mouse_move 统一派发（那里能拿到坐标，且一次移动只处理一个目标）。
+ */
         if(std::getenv("WEBGLANCE_TRACE_EVENT"))
         {
             std::fprintf(stderr, "[event] %s\n", event == mouse_event_enter ? "enter" : "leave");
@@ -1373,10 +1467,16 @@ class olive_container : public document_container
 
     void transform_text(std::string &, text_transform) override
     {
-        /* 闃舵4 鍐嶅仛 text-transform */
+        /*
+ * 阶段4 再做 text-transform
+ */
     }
 
-    /* 闃舵47锛?link rel=stylesheet integrity="..."> 鐨勬憳瑕併€俵itehtml 鐨?     * import_css 鍙粰 URL锛屼笉缁欏厓绱犲睘鎬э紱杩欓噷鎸夎В鏋愬悗鐨?Lexbor 鏍戝弽鏌ャ€?     * 鍚屼竴 URL 鏈夊鏉?link 鏃讹紝浠讳竴鏉″甫 integrity 灏辫繑鍥炲畠銆?*/
+    /*
+ * 阶段47：<link rel=stylesheet integrity="..."> 的摘要。litehtml 的
+ * import_css 只给 URL，不给元素属性；这里按解析后的 Lexbor 树反查。
+ * 同一 URL 有多条 link 时，任一条带 integrity 就返回它。
+ */
     std::string link_integrity_for(const std::string &resolved, const std::string &baseurl) const
     {
         if(!lex_doc || resolved.empty()) return std::string();
@@ -1431,13 +1531,18 @@ class olive_container : public document_container
         std::string path = resolve_url(url.c_str(), baseurl.c_str());
         if(!path.empty() && (path.compare(0, 7, "http://") == 0 || path.compare(0, 8, "https://") == 0))
         {
-            /* 闃舵37锛?link rel=stylesheet> 涓?CSS @import 鐨勭綉缁滃垎鏀€?             * 鍙帴 2xx锛涙牱寮忚〃澶辫触鏃舵竻绌?text锛屼笉璁?404 鐨?HTML 姹℃煋鏍峰紡銆?*/
+            /*
+ * 阶段37：<link rel=stylesheet> 与 CSS @import 的网络分支。
+ * 只接 2xx；样式表失败时清空 text，不让 404 的 HTML 污染样式。
+ */
             char *body    = nullptr;
             int   len     = 0;
             int   status  = 0;
             char *headers = nullptr;
             char  err[256] = {0};
-            /* 闃舵47锛氭牱寮忚〃鏄瓙璧勬簮璇锋眰锛孲ameSite 涓婁笅鏂囩敤鏂囨。 URL銆?*/
+            /*
+ * 阶段47：样式表是子资源请求，SameSite 上下文用文档 URL。
+ */
             mini_ele_cookie_set_context(baseurl.c_str(), "GET", 0);
             int rc = mini_ele_http_request(path.c_str(), "GET", nullptr, nullptr, 0, 15000, &body, &len,
                                            &status, &headers, nullptr, err, (int) sizeof err);
@@ -1488,7 +1593,9 @@ class olive_container : public document_container
             }
             baseurl = path;
             text    = css;
-            /* 鏍峰紡琛ㄤ竴杩涙潵灏卞睍寮€ var()锛歭itehtml 涓嶈鍙橀噺锛屾櫄涓€姝ュ氨鏁存潯澹版槑澶辨晥銆?*/
+            /*
+ * 样式表一进来就展开 var()：litehtml 不认变量，晚一步就整条声明失效。
+ */
             resolve_css_vars(text, css_vars);
             font_face_scan_css_with_base(text.c_str(), text.size(), path.c_str());
         } else
@@ -1500,7 +1607,10 @@ class olive_container : public document_container
 
     element::ptr create_element(const char *tag_name, const string_map &, const std::shared_ptr<document> &doc) override
     {
-        /* 闃舵49锛歩frame 浜ょ粰鑷畾涔夋浛鎹㈠厓绱狅紱鍏朵綑鏍囩浠嶈繑鍥?nullptr锛?         * 璁?litehtml 璧板畠鑷繁鐨?el_para / el_image / el_style 绛夌壒鍖栫被銆?*/
+        /*
+ * 阶段49：iframe 交给自定义替换元素；其余标签仍返回 nullptr，
+ * 让 litehtml 走它自己的 el_para / el_image / el_style 等特化类。
+ */
         if(tag_name && std::strcmp(tag_name, "iframe") == 0)
             return std::make_shared<el_iframe>(doc);
         return nullptr;
@@ -1510,8 +1620,10 @@ class olive_container : public document_container
 } /* namespace */
 
 struct page;
-/* 闃舵50锛歩frame sandbox 浣嶃€傜己鐪侊紙鏈?sandbox 灞炴€т絾涓嶅甫浠讳綍 allow-*锛夊叏閮ㄥ叧闂紱
- * 娌″啓 sandbox 灞炴€ф椂杩欎簺浣嶄笉鍙備笌鍒ゆ柇銆?*/
+/*
+ * 阶段50：iframe sandbox 位。缺省（有 sandbox 属性但不带任何 allow-*）全部关闭；
+ * 没写 sandbox 属性时这些位不参与判断。
+ */
 enum
 {
     kSandboxScripts    = 1u << 0,
@@ -1523,23 +1635,27 @@ enum
     kSandboxPointer    = 1u << 6,
 };
 
-/* 闃舵49锛氫竴涓?iframe 鐨勫涓昏褰曘€俵itehtml 鍙粰鐭╁舰锛岃繖閲屾寔鏈夊瓙 page 涓庢秷鎭韩浠姐€?*/
+/*
+ * 阶段49：一个 iframe 的宿主记录。litehtml 只给矩形，这里持有子 page 与消息身份。
+ */
 struct embedded_frame
 {
     lxb_dom_node_t *node = nullptr;
-    page           *child = nullptr; /* 瀛?page 鐢辩埗 page own */
+    page           *child = nullptr; /* 子 page 由父 page own */
     std::string     id;
     std::string     src;        /* 宸茶В鏋愮殑缁濆 URL锛涘姩鎬?src 鐢ㄥ畠姣斿 */
     std::string     srcdoc;     /* srcdoc 鍘熷€硷紱鍔ㄦ€佹敼瀹冧篃瑕侀噸杞?*/
     std::string     origin;
-    unsigned        sandbox_flags = 0; /* 闃舵50锛歛llow-* 浣嶏紱0 涓?present=1 琛ㄧず鍏ㄧ */
+    unsigned        sandbox_flags = 0; /* 阶段50：allow-* 位；0 且 present=1 表示全禁 */
     int             sandbox_present = 0;
-    int             opaque_origin   = 0; /* sandbox 鏈?allow-same-origin锛歰rigin 鎸?"null" */
+    int             opaque_origin   = 0; /* sandbox 未 allow-same-origin：origin 按 "null" */
     int             failed = 0;
 };
 
-/* 闃舵49锛氳法 iframe 鐨勬秷鎭槦鍒椼€俿ource_id 涓虹┖ = 鏉ヨ嚜鐖剁獥鍙ｏ紱
- * 闈炵┖ = 鏉ヨ嚜鏌愪釜瀛?frame锛堢埗椤垫敹鍒版椂鐢ㄥ畠閲嶅缓 MessageEvent.source锛夈€?*/
+/*
+ * 阶段49：跨 iframe 的消息队列。source_id 为空 = 来自父窗口；
+ * 非空 = 来自某个子 frame（父页收到时用它重建 MessageEvent.source）。
+ */
 struct frame_message
 {
     std::string json;
@@ -1547,17 +1663,23 @@ struct frame_message
     std::string source_id;
 };
 
-/* 闃舵8锛氫竴涓厓绱犵殑甯冨眬蹇収鏉＄洰锛堟枃妗ｅ潗鏍?+ 鍐呭鎸囩汗锛岃 lexbor_node_signature锛?*/
+/*
+ * 阶段8：一个元素的布局快照条目（文档坐标 + 内容指纹，见 lexbor_node_signature）
+ */
 struct page_snap
 {
     lxb_dom_node_t *node = nullptr;
     int             x = 0, y = 0, w = 0, h = 0;
-    /* 瀛愭爲瀹為檯缁樺埗鑼冨洿锛堝惈婧㈠嚭鐨勫瓧褰級锛岀敤浜?鏃у唴瀹硅鎿︽帀澶氬皯" */
+    /*
+ * 子树实际绘制范围（含溢出的字形），用于"旧内容要擦掉多少"
+ */
     int             sx0 = 0, sy0 = 0, sx1 = 0, sy1 = 0;
     uint32_t        sig = 0;
 };
 
-/* 闃舵10锛氫竴涓鍣ㄧ殑婊氬姩浣嶇疆锛堥噸寤哄墠鎷嶃€侀噸寤哄悗鎸夎妭鐐规惉鍥炲幓锛岃 scroll_state_save锛?*/
+/*
+ * 阶段10：一个容器的滚动位置（重建前拍、重建后按节点搬回去，见 scroll_state_save）
+ */
 struct page_scroll_state
 {
     lxb_dom_node_t *node = nullptr;
@@ -1569,22 +1691,40 @@ struct page {
     document::ptr   doc;    olive_container *cont = nullptr;
     int              width = 0;
     int              height = 0;
-    uint32_t         background = 0xFFFFFFFFu;    /* 闃舵3锛氬彲鍙?DOM 褰?Lexbor 鎸佹湁銆侸S 鏀瑰畬瀹冿紝灏辨寜瀹冮噸寤?doc锛坙itehtml 鐨?     * rebuild_render_tree 鏄鏈夌殑锛屽彧鑳芥暣妫甸噸寤猴級銆傛病鏈夎剼鏈椂杩欓噷鏄?raw 瑙ｆ瀽缁撴灉銆?*/
+    uint32_t         background = 0xFFFFFFFFu;    /* 阶段3：可变 DOM 归 Lexbor 持有。JS 改完它，就按它重建 doc（litehtml 的 rebuild_render_tree 是私有的，只能整棵重建）。没有脚本时这里是 raw 解析结果。 */
     lxb_html_document_t *lex = nullptr;
-    /* 闃舵4锛欽S 杩愯鏃堕殢椤甸潰甯搁┗锛坅ddEventListener 鐨勫洖璋冭娲诲埌椤甸潰缁撴潫锛?*/
+    /*
+ * 阶段4：JS 运行时随页面常驻（addEventListener 的回调要活到页面结束）
+ */
     mini_ele::js_engine *js = nullptr;
-    /* 闃舵7锛氫氦缁?JS 鐨勬粴鍔ㄤ綅缃挬瀛愶紙JS 灞傚彧璁よ繖涓変釜鍑芥暟鎸囬拡锛屼笉璁よ瘑 litehtml锛?*/
+    /*
+ * 阶段7：交给 JS 的滚动位置钩子（JS 层只认这三个函数指针，不认识 litehtml）
+ */
     mini_ele::js_host    js_host{};
-    /* litehtml 鍏冪礌 鈫?Lexbor 鑺傜偣锛涙瘡娆￠噸寤烘枃妗ｆ椂閲嶅～锛屽懡涓祴璇曢潬瀹冨弽鏌?*/
+    /*
+ * litehtml 元素 → Lexbor 节点；每次重建文档时重填，命中测试靠它反查
+ */
     mini_ele::element_node_map map;
     int             scroll_y  = 0;
     lxb_dom_node_t *down_node = nullptr; /* lbutton_down 鏃剁殑鐩爣锛岀敤浜庡垽瀹?click */
     lxb_dom_node_t *over_node = nullptr; /* 褰撳墠鎮仠鐩爣锛岀敤浜?mouseover/mouseout */
-    /* 闃舵12锛氶敭鐩樹簨浠剁殑鎺ユ敹鐩爣锛堢劍鐐瑰厓绱狅級銆備笅涓€鐗囨帴鐒︾偣閾句笌 <input> 缂栬緫鏃跺～杩欓噷锛?     * 涓虹┖鏃堕敭鐩樹簨浠舵姇缁?document 鏍光€斺€攄ocument 鐩戝惉鍣ㄤ竴瀹氭敹鍒帮紝鍏冪礌闈犲啋娉℃敹鍒般€?*/
+    /*
+ * 阶段12：键盘事件的接收目标（焦点元素）。下一片接焦点链与 <input> 编辑时填这里；
+ * 为空时键盘事件投给 document 根——document 监听器一定收到，元素靠冒泡收到。
+ */
     lxb_dom_node_t *focus_node = nullptr;
-    /* 濂戠害锛圧18锛夛細Lexbor 瑙ｆ瀽澶辫触浼氬洖閫€ gumbo锛岄偅鏉¤矾寰勬病鏈夊彲鍙?DOM銆佽剼鏈笌浜嬩欢閮戒笉鍙敤銆?     * 杩欑闄嶇骇涓嶈兘鍙暀鍦ㄦ帶鍒跺彴鈥斺€旂敾闈㈤《閮ㄨ鐢绘彁绀烘潯锛屽惁鍒欏鏄撹璇垽鎴?鑳芥樉绀恒€佺偣涓嶅姩"鐨?bug銆?*/
+    /*
+ * 契约（R18）：Lexbor 解析失败会回退 gumbo，那条路径没有可变 DOM、脚本与事件都不可用。
+ * 这种降级不能只留在控制台——画面顶部要画提示条，否则容易被误判成"能显示、点不动"的 bug。
+ */
     int             degraded  = 0;
-    /* 闃舵4.5 鑴忕煩褰紙**瑙嗗彛鍧愭爣**锛屼笉鏄枃妗ｅ潗鏍囷級锛?     * dirty = 0 琛ㄧず缂撳啿鍖哄唴瀹逛粛鐒舵湁鏁堬紱dirty_full = 1 琛ㄧず鏁村睆瑕侀噸鐢汇€?     * 榧犳爣鍏ュ彛浠?litehtml 鐨?redraw_box锛堟枃妗ｅ潗鏍囷級鎹㈢畻杩囨潵锛屾粴鍔?resize/閲嶅缓涓€寰嬫暣灞忋€?     * 闃舵15 绗簩鐗囷細浠?鎵€鏈夊彉鍖栧苟鎴愪竴涓?union"鏀规垚**鏈€澶?8 涓煩褰?*鈥斺€?     * 瀹瑰櫒閲屽乏鍙充袱鍧楀悇鍙樹竴娆℃椂锛岃€佸啓娉曚細鎶婁腑闂撮偅涓€澶х墖涔熷苟杩涘幓閲嶇敾銆?*/
+    /*
+ * 阶段4.5 脏矩形（**视口坐标**，不是文档坐标）：
+ * dirty = 0 表示缓冲区内容仍然有效；dirty_full = 1 表示整屏要重画。
+ * 鼠标入口从 litehtml 的 redraw_box（文档坐标）换算过来，滚动/resize/重建一律整屏。
+ * 阶段15 第二片：从"所有变化并成一个 union"改成**最多 8 个矩形**——
+ * 容器里左右两块各变一次时，老写法会把中间那一大片也并进去重画。
+ */
     struct dirty_rect
     {
         int x0, y0, x1, y1;
@@ -1593,82 +1733,134 @@ struct page {
     int             dirty_full = 1;
     dirty_rect      dirty_rects[8];
     int             dirty_rect_count = 0;
-    /* 闃舵15 绗簩鐗?blit-scroll 鐨勮处鏈細
-     * 涓婃娓叉煋鐢ㄧ殑缂撳啿灏哄 + 閭ｆ鐨?scroll_y銆傛惉鍍忕礌鐨勫墠鎻愭槸"鍚屼竴鍧楃紦鍐层€佸悓涓€涓鍙?锛?     * 浠讳綍涓€椤逛笌鏈涓嶇灏变笉瑕佹惉锛堟惉閿欐瘮涓嶆惉闅炬煡寰楀锛夈€?     * top_inset 鐢?main 鍛婄煡锛堟湁 Clay 椤舵爮鏃?= bar_height锛夛紝鎼殑鏃跺€欎笉纰拌繖浜涜銆?*/
+    /*
+ * 阶段15 第二片 blit-scroll 的账本：
+ * 上次渲染用的缓冲尺寸 + 那次的 scroll_y。搬像素的前提是"同一块缓冲、同一个视口"，
+ * 任何一项与本次不符就不要搬（搬错比不搬难查得多）。
+ * top_inset 由 main 告知（有 Clay 顶栏时 = bar_height），搬的时候不碰这些行。
+ */
     int             top_inset        = 0;
-    int             last_scroll_y    = -1; /* -1 = 杩樻病鐢昏繃锛屾病璐﹀彲瀵?*/
+    int             last_scroll_y    = -1; /* -1 = 还没画过，没账可对 */
     int             last_w = 0, last_h = 0;
     int             blit_count       = 0;  /* 鎼繃澶氬皯娆★紙鑷/鏃ュ織鐢級 */
     int             dirty_scroll     = 0;  /* 1 = 鏈鑴忓尯绾补鐢?鏁撮〉婊氬姩"浜х敓锛屽彲鎼?*/
     const char     *dirty_why = NULL; /* 鏁村睆閲嶇粯鐨勫師鍥狅紝鍙敤浜庢棩蹇楋紙R16锛?*/
-    /* 闃舵6锛氭枃妗ｆ爣棰橈紙绐楀彛鏍囬鐢級銆傞樁娈?5 璧蜂笉鍐嶅彧璁よ浇鍏ラ偅涓€鍒伙細
-     * `JS 鏀?document.title` 鈫?js_host.set_title 鈫?杩欓噷鏇存柊锛涗富寰幆姣忓抚姣斿锛屽彉浜嗗氨 SDL_SetWindowTitle銆?*/
+    /*
+ * 阶段6：文档标题（窗口标题用）。阶段15 起不再只认载入那一刻：
+ * `JS 改 document.title` → js_host.set_title → 这里更新；主循环每帧比对，变了就 SDL_SetWindowTitle。
+ */
     char            title[256] = {0};
-    /* 闃舵7锛歴croll 浜嬩欢鐨勬淳鍙戞繁搴︺€侸S 鍦?scroll 鍥炶皟閲屽啀鏀?scrollTop 鏃跺厛鎸′竴灞傦紝
-     * 鍏嶅緱涓や釜澶勭悊鍑芥暟浜掔浉瑙﹀彂鐩村埌鐖嗘爤 */
+    /*
+ * 阶段7：scroll 事件的派发深度。JS 在 scroll 回调里再改 scrollTop 时先挡一层，
+ * 免得两个处理函数互相触发直到爆栈
+ */
     int             scroll_depth = 0;
-    /* 闃舵7锛氭渶鍚庝竴娆￠紶鏍囦綅缃紙瑙嗗彛鍧愭爣锛夈€侱OM 閲嶅缓浼氭妸 litehtml 鐨勬偓鍋滅姸鎬佹竻绌猴紝
-     * 鑰岄〉闈㈤噷鍙鏈夊畾鏃跺櫒/rAF 鍦ㄦ敼 DOM锛岄噸寤哄氨鏄父鎬佲€斺€旈噸寤哄悗蹇呴』鐢ㄨ繖涓綅缃妸
-     * 鎮仠閲嶆柊鍒ゅ畾涓€娆★紝鍚﹀垯鎸囬拡涓嶅姩鏃?:hover 浼氫竴鐩存槸姝荤殑锛堢獥鍙ｆ€佸疄娴嬭俯鍒帮級 */
+    /*
+ * 阶段7：最后一次鼠标位置（视口坐标）。DOM 重建会把 litehtml 的悬停状态清空，
+ * 而页面里只要有定时器/rAF 在改 DOM，重建就是常态——重建后必须用这个位置把
+ * 悬停重新判定一次，否则指针不动时 :hover 会一直是死的（窗口态实测踩到）
+ */
     int             last_mx = 0, last_my = 0;
     int             has_mouse = 0;
-    /* 闃舵8锛氬眬閮ㄩ噸缁樼敤鐨勫竷灞€蹇収銆傛瘡娆￠噸寤哄墠鎷嶄竴娆℃棫鐨勶紙Lexbor 鑺傜偣 鈫?鏂囨。鍧愭爣鐩掑瓙 +
-     * 鎸囩汗锛夛紝閲嶅缓 render 瀹屽啀鎷嶄竴娆℃柊鐨勶紝涓よ竟鐨勫樊灏辨槸"鐪熸鍙樹簡鐨勫湴鏂?銆?*/
+    /*
+ * 阶段8：局部重绘用的布局快照。每次重建前拍一次旧的（Lexbor 节点 → 文档坐标盒子 +
+ * 指纹），重建 render 完再拍一次新的，两边的差就是"真正变了的地方"。
+ */
     std::vector<page_snap> snap;
-    /* 闃舵8锛氶噸寤烘鏁扮殑绱锛屽彧鐢ㄤ簬鎶婃棩蹇楁敹鏁涙垚"姣?64 娆′竴琛?锛堝師鏉ユ瘡娆′竴琛屼細鍒峰睆锛?*/
+    /*
+ * 阶段8：重建次数的累计，只用于把日志收敛成"每 64 次一行"（原来每次一行会刷屏）
+ */
     int             rebuild_count = 0;
-    /* 闃舵8锛氬眬閮ㄩ噸缁樻鏁帮紝鍚屾牱鍙敤浜庢棩蹇楁敹鏁?*/
+    /*
+ * 阶段8：局部重绘次数，同样只用于日志收敛
+ */
     int             repaint_count = 0;
-    /* 闃舵9锛氳 overflow 瀹瑰櫒鍚冩帀婊氳疆鐨勬鏁帮紝鍙敤浜庢棩蹇楁敹鏁?*/
+    /*
+ * 阶段9：被 overflow 容器吃掉滚轮的次数，只用于日志收敛
+ */
     int             scroll_count = 0;
-    /* 闃舵10锛欽S 鍐?scrollTop 鍐欎笉鍔ㄧ殑鎻愮ず娆℃暟锛堝彧鎻愮ず鍓嶅嚑娆★紝鍏嶅緱鍒峰睆锛?*/
+    /*
+ * 阶段10：JS 写 scrollTop 写不动的提示次数（只提示前几次，免得刷屏）
+ */
     int             elem_scroll_warn = 0;
-    /* 闃舵10锛氶噸寤哄墠鐨勫鍣ㄦ粴鍔ㄤ綅缃紙鎸?Lexbor 鑺傜偣璁帮紝閲嶅缓鍚庡師鏍锋惉鍥烇級 */
+    /*
+ * 阶段10：重建前的容器滚动位置（按 Lexbor 节点记，重建后原样搬回）
+ */
     std::vector<page_scroll_state> scroll_state;
-    /* 闃舵12 绗笁鐗囷細杈撳叆妗嗙紪杈戞€併€倂alue 鐨勫敮涓€鐪熸簮鏄?DOM 閲岀殑閭ｄ釜鏂囨湰鑺傜偣锛?     * 杩欓噷鍙槸"鐒︾偣杩涙潵鏃剁殑鍓湰 + 鍏夋爣涓嬫爣 + 鏈夋病鏈夎鏀硅繃"锛岀敤浜庣畻 change 浜嬩欢鍜岀敾鍏夋爣銆?*/
+    /*
+ * 阶段12 第三片：输入框编辑态。value 的唯一真源是 DOM 里的那个文本节点，
+ * 这里只是"焦点进来时的副本 + 光标下标 + 有没有被改过"，用于算 change 事件和画光标。
+ */
     lxb_dom_node_t *edit_node    = nullptr;
     std::string     edit_value;      /* 鐒︾偣杩涙潵閭ｄ竴鍒荤殑鍊硷紙鍒?change锛?*/
-    int             edit_caret   = 0; /* **瀛楄妭涓嬫爣**锛圲TF-8锛夛細鎻掑叆/鍒犻櫎鎸夌爜鐐硅蛋锛屼絾钀界偣蹇呴』鏄瓧鑺?*/
+    int             edit_caret   = 0; /* *字节下标**（UTF-8）：插入/删除按码点走，但落点必须是字节 */
     int             edit_changed = 0;
-    /* 闃舵16 绗竴鐗囷細IME 缁勫悎鎬併€俻reedit 鍙敤浜?*鏄剧ず**锛堢敾鍦ㄥ厜鏍囧銆佸甫涓嬪垝绾匡級锛屼笉鍐欒繘 DOM鈥斺€?     * 鍐欒繘鍘诲氨寰楀鐞?鎻愪氦鏃舵浛鎹㈠摢涓€娈?锛岃繕浼氳 JS 鍦?input 閲岃鍒版嫾闊炽€傚€欓€夌獥鐢?SDL/绯荤粺鐢汇€?*/
+    /*
+ * 阶段16 第一片：IME 组合态。preedit 只用于**显示**（画在光标处、带下划线），不写进 DOM——
+ * 写进去就得处理"提交时替换哪一段"，还会让 JS 在 input 里读到拼音。候选窗由 SDL/系统画。
+ */
     std::string     edit_preedit;
-    int             preedit_sel_start = -1; /* 缁勫悎涓查噷鐨勯€夊尯璧风偣锛堝瓧鑺傦級锛?1 = 娌＄粰 */
+    int             preedit_sel_start = -1; /* 组合串里的选区起点（字节），-1 = 没给 */
     int             preedit_sel_len   = -1;
-    /* 闃舵16 绗竴鐗囷細鍒氱敱**鎸夐敭**鎻掕繘鍘荤殑閭ｄ釜鍙墦鍗?ASCII锛? = 娌℃湁锛夈€?     * 鍚屼竴娆℃寜閿?SDL 浼氬悓鏃剁粰 keydown 鍜?TEXT_INPUT锛孴EXT_INPUT 鍒拌揪鏃堕潬瀹冨幓閲嶃€?*/
+    /*
+ * 阶段16 第一片：刚由**按键**插进去的那个可打印 ASCII（0 = 没有）。
+ * 同一次按键 SDL 会同时给 keydown 和 TEXT_INPUT，TEXT_INPUT 到达时靠它去重。
+ */
     int             edit_key_char     = 0;
-    /* 闃舵16 绗簩鐗囷細閫夊尯銆傞敋鐐?= "涓嶅姩鐨勯偅涓€澶?锛堝瓧鑺備笅鏍囷級锛屾椿鍔ㄧ灏辨槸 edit_caret銆?     * -1 鎴栦笌 edit_caret 鐩哥瓑閮借〃绀?*娌℃湁閫夊尯**鈥斺€旇繖鏍?Shift 鎵╅€夊悗缂╁洖鍘熷"鑳借嚜鐒堕€€鍖栨垚鍏夋爣銆?*/
+    /*
+ * 阶段16 第二片：选区。锚点 = "不动的那一头"（字节下标），活动端就是 edit_caret。
+ * -1 或与 edit_caret 相等都表示**没有选区**——这样"Shift 扩选后缩回原处"能自然退化成光标。
+ */
     int             edit_sel_anchor   = -1;
-    /* 闃舵13 绗竴鐗囷細localStorage 鐨勮惤鐩樻枃浠讹紙%LOCALAPPDATA%\webglance\storage\<hash>.dat锛夈€?     * 椤甸潰灞傚彧鍋?鏁翠唤璇诲啓瀛楄妭"锛屽簭鍒楀寲鏍煎紡褰?JS 灞傦紙js_dom.cpp 鐨?storage_*锛夈€?*/
+    /*
+ * 阶段13 第一片：localStorage 的落盘文件（%LOCALAPPDATA%\webglance\storage\<hash>.dat）。
+ * 页面层只做"整份读写字节"，序列化格式归 JS 层（js_dom.cpp 的 storage_*）。
+ */
     std::string     storage_path;
     std::string     page_url;
     std::string     document_url;
     std::string     request_base;
     std::string     initial_hash;
-    /* 闃舵34锛欽S 鍙戞潵鐨勫鑸剰鍥俱€傚彧璁板瓧绗︿覆/鏍囧織锛岄噸寤洪〉闈㈠湪涓诲惊鐜仛銆?*/
+    /*
+ * 阶段34：JS 发来的导航意图。只记字符串/标志，重建页面在主循环做。
+ */
     std::string     pending_nav;
     std::string     pending_nav_url;
     int             pending_nav_replace = 0;
     int             pending_reload      = 0;
     std::string     pending_reload_url;   /* 閲嶈浇鐢ㄥ綋鍓?location.href锛屼繚浣??query#hash */
-    /* 闃舵35锛氳法鏂囨。鍚庨€€/鍓嶈繘鎰忓浘锛坉elta 鐩稿褰撳墠鏂囨。锛?*/
+    /*
+ * 阶段35：跨文档后退/前进意图（delta 相对当前文档）
+ */
     int             pending_history     = 0;
     int             pending_history_delta = 0;
     int             doc_history_len     = 0;
-    /* 闃舵36锛歚<a target="_blank">` 鏂版爣绛炬剰鍥撅紙缁濆 file:/// URL锛?*/
+    /*
+ * 阶段36：`<a target="_blank">` 新标签意图（绝对 file:/// URL）
+ */
     int             pending_new_tab     = 0;
     std::string     pending_new_tab_url;
-    /* 闃舵14锛歝anvas 鏈夊儚绱犳洿鏂般€傚拰 dirty 鍒嗗紑璁帮細dirty 鏄?DOM 鍙樹簡瑕佹暣妫甸噸寤?锛?     * canvas_pending 鍙〃绀?鏈夌敾甯冭閲嶈创涓€娆?锛岄噸寤哄弽鑰屼笉璇ュ彂鐢燂紙瑙?canvas_changed 鐨勬敞閲婏級銆?     * 璐村浘璧扮殑鏄拰 tile 涓€鏍风殑璺緞锛氭寜鐢诲竷鐩掑瓙鍙栬剰鍖猴紝涓嬩竴甯у彧閲嶇敾閭ｅ嚑涓洅瀛愩€?*/
+    /*
+ * 阶段14：canvas 有像素更新。和 dirty 分开记：dirty 是"DOM 变了要整棵重建"，
+ * canvas_pending 只表示"有画布要重贴一次"，重建反而不该发生（见 canvas_changed 的注释）。
+ * 贴图走的是和 tile 一样的路径：按画布盒子取脏区，下一帧只重画那几个盒子。
+ */
     int             canvas_pending = 0;
-    /* 闃舵24锛欵ruda DevTools銆俰njected = eruda.js 宸茬粡杩涗簡椤甸潰鍏ㄥ眬骞?init 杩囷紱
-     * visible 鏄垜浠嚜宸辫鐨勯潰鏉挎樉绀虹姸鎬侊紙鐪熷€煎湪 eruda 閭ｈ竟锛屼絾姣忔鍒囨崲閮芥槸鎴戜滑鍙戣捣鐨勶紝
-     * 璁颁竴浠借兘鐪佹帀"鍥炶 JS 鍐嶅垽鏂?鐨勫線杩旓紝涔熼伩鍏?JS 杩樻病寤哄ソ闈㈡澘"鏃剁姸鎬侀敊浣嶏級銆?*/
+    /*
+ * 阶段24：Eruda DevTools。injected = eruda.js 已经进了页面全局并 init 过；
+ * visible 是我们自己记的面板显示状态（真值在 eruda 那边，但每次切换都是我们发起的，
+ * 记一份能省掉"回读 JS 再判断"的往返，也避免"JS 还没建好面板"时状态错位）。
+ */
     int             devtools_injected = 0;
     int             devtools_visible  = 0;
-    /* 闃舵49锛歩frame 鏍戙€傜埗 page 鎸佹湁瀛?page锛涘瓙 page 鍙寔 parent_page 瑁告寚閽?     * 锛堥攢姣侀『搴忓浐瀹氫负"鍏堝瓙鍚庣埗"锛岃 page_destroy锛夈€?*/
+    /*
+ * 阶段49：iframe 树。父 page 持有子 page；子 page 只持 parent_page 裸指针
+ * （销毁顺序固定为"先子后父"，见 page_destroy）。
+ */
     page *parent_page = nullptr;
     int   frame_depth = 0;
     std::string frame_id;      /* 鏈〉鍦ㄧ埗椤甸噷鐨?frame id锛涢《灞備负绌?*/
-    std::string origin;        /* 鏂囨。 origin锛坔ttp(s) 鐢?scheme://host:port锛宖ile 鐢?file://锛?*/
+    std::string origin;        /* 文档 origin（http(s) 用 scheme://host:port，file 用 file://） */
     std::vector<std::unique_ptr<embedded_frame>> frames;
     embedded_frame *hover_frame = nullptr; /* 褰撳墠鎸囬拡涓嬬殑 iframe */
     embedded_frame *active_frame = nullptr; /* 褰撳墠閿洏/杈撳叆/Caret 褰掑睘鐨?iframe */
@@ -1676,25 +1868,34 @@ struct page {
     embedded_frame *scroll_frame = nullptr; /* 闃舵50锛氭鍦ㄦ嫋鍝釜瀛愬抚鐨勬粴鍔ㄦ潯 */
     int             scroll_grab  = 0;       /* 鎷栨粴鍔ㄦ潯鏃讹紝鎷囨寚鍐呯殑鎶撳彇鍋忕Щ */
     std::vector<frame_message> inbox;       /* 寰呮淳鍙戠殑 postMessage */
-    /* 闃舵50锛氭湰椤佃嚜韬綔涓?iframe 鏃剁殑 sandbox 鐘舵€併€傚彧褰卞搷鏈〉鑳藉彂璧风殑鍔ㄤ綔
-     * 锛坧opups / modals / top navigation锛夛紝娓叉煋涓庤緭鍏ヤ笉鍙楀奖鍝嶃€?*/
+    /*
+ * 阶段50：本页自身作为 iframe 时的 sandbox 状态。只影响本页能发起的动作
+ * （popups / modals / top navigation），渲染与输入不受影响。
+ */
     int             sandbox_present = 0;
     unsigned        sandbox_flags   = 0;
     int             opaque_origin   = 0;
 };
 
-/* 闃舵17 绗洓鍗佺墖锛氬綋鍓嶆椿鍔ㄩ〉銆俲s_dom 鐨?img naturalWidth 灞炴€ц鐢ㄩ〉闈㈠鍣ㄩ噷鐨? * 鍥剧墖缂撳瓨锛屼絾 JS 灞傛嬁涓嶅埌 page_t锛涘崟椤甸潰澶栧３涓嬬敤涓€涓寚閽堣冻澶熴€?*/
+/*
+ * 阶段17 第四十片：当前活动页。js_dom 的 img naturalWidth 属性要用页面容器里的
+ * 图片缓存，但 JS 层拿不到 page_t；单页面外壳下用一个指针足够。
+ */
 static struct page *g_active_page = nullptr;
 
-/* 闃舵49锛歱age_create 鐨勫唴閮ㄧ増鏈€俻arent/frame_id 璁╁瓙 page 鍦ㄨ窇鑴氭湰鍓嶅氨鎷垮埌
- * "鎴戝湪鍝釜 iframe 閲?锛寃indow.parent / postMessage 鎵嶆湁钀借剼鐐广€?*/
+/*
+ * 阶段49：page_create 的内部版本。parent/frame_id 让子 page 在跑脚本前就拿到
+ * "我在哪个 iframe 里"，window.parent / postMessage 才有落脚点。
+ */
 extern "C" {
 static page *page_create_internal(const char *html, int width, int height, const page_options *opts,
                                   page *parent, const char *frame_id, int frame_depth);
 static void page_destroy_internal(page *p);
 }
 
-/* ------------------------------ 闃舵49锛歩frame 鍩虹宸ュ叿 ------------------------------ */
+/*
+ * ------------------------------ 阶段49：iframe 基础工具 ------------------------------
+ */
 
 static std::string frame_attr(lxb_dom_node_t *node, const char *name)
 {
@@ -1714,8 +1915,10 @@ static bool node_is_iframe(lxb_dom_node_t *node)
     return tag && len == 6 && std::memcmp(tag, "iframe", 6) == 0;
 }
 
-/* 闃舵50锛歴andbox 鏄?绌烘牸鍒嗛殧鐨?allow-* 鍒楄〃"銆傚啓浜嗗睘鎬т絾娌℃湁 allow-scripts
- * 灏辨剰鍛崇潃鑴氭湰鍏ㄧ锛涜繖涓庢祻瑙堝櫒"绌?sandbox 鏈€涓ユ牸"鐨勮涔変竴鑷淬€?*/
+/*
+ * 阶段50：sandbox 是"空格分隔的 allow-* 列表"。写了属性但没有 allow-scripts
+ * 就意味着脚本全禁；这与浏览器"空 sandbox 最严格"的语义一致。
+ */
 static unsigned parse_sandbox_flags(const std::string &s)
 {
     unsigned flags = 0;
@@ -1740,7 +1943,10 @@ static unsigned parse_sandbox_flags(const std::string &s)
     return flags;
 }
 
-/* http(s) 鈫?scheme://host[:port]锛沠ile 鈫?file://锛涘叾瀹冪粰绌轰覆銆? * 鍚屾簮鍒ゆ柇鍙敤瀹冿紝涓嶅皾璇曟妸 file 椤甸潰鍋氭垚鐪熸 opaque origin銆?*/
+/*
+ * http(s) → scheme://host[:port]；file → file://；其它给空串。
+ * 同源判断只用它，不尝试把 file 页面做成真正 opaque origin。
+ */
 static std::string url_origin(const std::string &url)
 {
     if(url.compare(0, 7, "http://") == 0 || url.compare(0, 8, "https://") == 0)
@@ -1785,7 +1991,9 @@ static std::string file_url_to_path(const std::string &url)
     return url;
 }
 
-/* 浠庡搷搴斿ご/鏂囨。鍓?4KB 鎵?charset锛堜笌 main.c/host_api.cpp 鍚屽彛寰勭殑杞婚噺鐗堬級銆?*/
+/*
+ * 从响应头/文档前 4KB 找 charset（与 main.c/host_api.cpp 同口径的轻量版）。
+ */
 static bool find_charset(const char *s, int len, std::string &out)
 {
     out.clear();
@@ -1877,7 +2085,9 @@ static bool load_frame_document(page *parent, const std::string &src, const std:
 
     if(src.compare(0, 7, "http://") == 0 || src.compare(0, 8, "https://") == 0)
     {
-        /* iframe 鏄瓙甯у鑸細SameSite Lax 涓嶅洜瀹冩斁琛岃法绔?cookie銆?*/
+        /*
+ * iframe 是子帧导航：SameSite Lax 不因它放行跨站 cookie。
+ */
         if(parent) mini_ele_cookie_set_context(parent->document_url.c_str(), "GET", 0);
         rc = mini_ele_http_request(src.c_str(), "GET", nullptr, nullptr, 0, 15000, &body, &len, &status,
                                    &headers, &final_url, err, (int) sizeof err);
@@ -1950,9 +2160,11 @@ static void destroy_frames(page *p)
     p->scroll_grab  = 0;
 }
 
-/* 闃舵50锛氭妸"涓€涓?iframe 鑺傜偣 鈫?瀛?page"鐨勫垱寤?閲嶈浇鎶藉嚭鏉ャ€傚姩鎬佹柊澧炪€佸姩鎬佹敼
- * src/srcdoc銆乻andbox 鍙樺寲閮借蛋杩欓噷锛涘凡鏈?frame 璁板綍鏃朵繚鐣?id 涓庝唬鐞嗚韩浠斤紝
- * 鍙崲鎺夊瓙 page锛堢瓑浠蜂簬娴忚鍣ㄩ噷鐨勫瓙甯у鑸級銆?*/
+/*
+ * 阶段50：把"一个 iframe 节点 → 子 page"的创建/重载抽出来。动态新增、动态改
+ * src/srcdoc、sandbox 变化都走这里；已有 frame 记录时保留 id 与代理身份，
+ * 只换掉子 page（等价于浏览器里的子帧导航）。
+ */
 static embedded_frame *find_frame_node(page *p, lxb_dom_node_t *node)
 {
     if(!p || !node) return nullptr;
@@ -2043,7 +2255,9 @@ static bool create_or_reload_frame(page *p, lxb_dom_node_t *node, embedded_frame
     opts.base_dir          = base_dir.empty() ? nullptr : base_dir.c_str();
     opts.request_base      = request_base.empty() ? nullptr : request_base.c_str();
     opts.document_url      = document_url.empty() ? nullptr : document_url.c_str();
-    /* sandbox 娌℃湁 allow-scripts锛氳繛 JS 寮曟搸閮戒笉寤猴紝鑴氭湰涓庝簨浠跺洖璋冮兘涓嶅瓨鍦ㄣ€?*/
+    /*
+ * sandbox 没有 allow-scripts：连 JS 引擎都不建，脚本与事件回调都不存在。
+ */
     opts.disable_scripts   = (s_present && !(sflags & kSandboxScripts)) ? 1 : 0;
     opts.sandbox_present   = s_present ? 1 : 0;
     opts.sandbox_flags     = sflags;
@@ -2058,7 +2272,10 @@ static bool create_or_reload_frame(page *p, lxb_dom_node_t *node, embedded_frame
     child->frame_id       = id;
     child->sandbox_present = s_present ? 1 : 0;
     child->sandbox_flags   = sflags;
-    /* 娌℃湁 allow-same-origin 鐨?sandbox 瀛愬抚鎸?opaque origin 澶勭悊锛氱埗椤典笉鑳借 DOM锛?     * postMessage 鐨?origin 鏄?"null"銆傛湁 allow-same-origin 鎵嶆部鐢ㄧ湡瀹?origin銆?*/
+    /*
+ * 没有 allow-same-origin 的 sandbox 子帧按 opaque origin 处理：父页不能读 DOM，
+ * postMessage 的 origin 是 "null"。有 allow-same-origin 才沿用真实 origin。
+ */
     child->opaque_origin = (s_present && !(sflags & kSandboxSameOrigin)) ? 1 : 0;
     if(child->opaque_origin) child->origin = "null";
 
@@ -2114,8 +2331,13 @@ static bool frame_descriptor_changed(page *p, lxb_dom_node_t *node, embedded_fra
            f->sandbox_flags != sflags;
 }
 
-/* 闃舵49/50锛氭壂鎻忕埗椤?DOM 閲岀殑 iframe锛屾寜 DOM 鐜扮姸鍚屾瀛愬抚鏍戯細
- *   - DOM 閲岃繕鏈夈€佽褰曟病鏈?鈫?鏂板缓锛? *   - 璁板綍杩樺湪銆丏OM 閲屾病浜?鈫?閿€姣佸苟绉婚櫎锛? *   - src / srcdoc / sandbox 鍙樹簡 鈫?閲嶈浇瀛?page锛屼繚鐣?id銆? * 杩欐牱 createElement/appendChild/removeChild/setAttribute 閮借兘鐢熸晥锛屼笉鍐嶅彧鍦ㄩ娆¤浇鍏ユ椂鎵竴娆°€?*/
+/*
+ * 阶段49/50：扫描父页 DOM 里的 iframe，按 DOM 现状同步子帧树：
+ *   - DOM 里还有、记录没有 → 新建；
+ *   - 记录还在、DOM 里没了 → 销毁并移除；
+ *   - src / srcdoc / sandbox 变了 → 重载子 page，保留 id。
+ * 这样 createElement/appendChild/removeChild/setAttribute 都能生效，不再只在首次载入时扫一次。
+ */
 static void sync_iframes(page *p)
 {
     if(!p || !p->lex) return;
@@ -2135,7 +2357,9 @@ static void sync_iframes(page *p)
         }
     }
 
-    /* 鍏堝垹鎺夊凡缁忚劚绂?DOM 鐨?frame锛堜互鍙婂畠鏁存５瀛?page锛夈€?*/
+    /*
+ * 先删掉已经脱离 DOM 的 frame（以及它整棵子 page）。
+ */
     for(size_t i = 0; i < p->frames.size();)
     {
         embedded_frame *f = p->frames[i].get();
@@ -2169,15 +2393,21 @@ static void sync_iframes(page *p)
     }
 }
 
-/* 鍏煎鏃ц皟鐢ㄧ偣锛氶娆″缓椤垫椂灏辨槸"鍚屾涓€閬?銆?*/
+/*
+ * 兼容旧调用点：首次建页时就是"同步一遍"。
+ */
 static void load_iframes(page *p)
 {
     sync_iframes(p);
 }
 
 
-/* 浠?HTML 婧愮爜閲屽彇 `<title>鈥?/title>` 鐨勬枃鏈紙鍘婚灏剧┖鐧姐€佸帇鎺夋崲琛屻€佽В鍑犱釜甯歌瀹炰綋锛夈€? * 涓轰粈涔堜笉浠?DOM 鍙栵細lexbor 涓?gumbo 涓ゆ潯璺緞鐨勬爲涓嶄竴鏍凤紝鑰屾爣棰樺彧鍦?<head> 鍑虹幇涓€娆★紝
- * 鎵簮鐮佸涓ゆ潯璺緞閮戒竴鏍峰噯锛屼篃涓嶇敤鎶?DOM 鎸囬拡鍊熷嚭鏉ワ紙R1 涓嶇绗笁鏂规簮鐮侊級銆? * 宸茬煡闄愬埗锛欽S 鍚庢潵鏀?document.title 涓嶄細鍙嶆槧鍒扮獥鍙ｆ爣棰樸€?*/
+/*
+ * 从 HTML 源码里取 `<title>…</title>` 的文本（去首尾空白、压掉换行、解几个常见实体）。
+ * 为什么不从 DOM 取：lexbor 与 gumbo 两条路径的树不一样，而标题只在 <head> 出现一次，
+ * 扫源码对两条路径都一样准，也不用把 DOM 指针借出来（R1 不碰第三方源码）。
+ * 已知限制：JS 后来改 document.title 不会反映到窗口标题。
+ */
 static void extract_title(const char *html, char *out, size_t cap)
 {
     if(!out || cap < 2) return;
@@ -2206,10 +2436,12 @@ static void extract_title(const char *html, char *out, size_t cap)
         if(*s == '<') break; /* </title> */
         unsigned char c = (unsigned char) *s;
         if(c == '\r' || c == '\n' || c == '\t') c = ' ';
-        if(c == ' ' && (n == 0 || out[n - 1] == ' ')) continue; /* 鍘嬫帀杩炵画绌虹櫧涓庨绌烘牸 */
+        if(c == ' ' && (n == 0 || out[n - 1] == ' ')) continue; /* 压掉连续空白与首空格 */
         if(c == '&')
         {
-            /* 鍙浜斾釜鏈€甯歌鐨勫疄浣擄紝璁や笉鍑哄氨鍘熸牱淇濈暀涓€涓?'&' */
+            /*
+ * 只认五个最常见的实体，认不出就原样保留一个 '&'
+ */
             struct
             {
                 const char *ent;
@@ -2237,7 +2469,10 @@ static void extract_title(const char *html, char *out, size_t cap)
 
 /* ------------------------------ 闃舵7锛欽S 璇诲啓鐨勬粴鍔ㄤ綅缃?------------------------------ */
 
-/* JS 灞傜殑 scrollTop 鍙兘閫氳繃杩欎笁涓洖璋冭繘鍑洪〉闈㈠眰锛坖s_dom 涓嶈璇?litehtml锛孯2锛夈€? * 鍐欏叆涓€寰嬭蛋 page_scroll 鐨?澧為噺"鎺ュ彛锛屽す鍙栥€佹爣鑴忋€佸彂 scroll 浜嬩欢閮藉湪閭ｄ竴澶勫畬鎴愩€?*/
+/*
+ * JS 层的 scrollTop 只能通过这三个回调进出页面层（js_dom 不认识 litehtml，R2）。
+ * 写入一律走 page_scroll 的"增量"接口，夹取、标脏、发 scroll 事件都在那一处完成。
+ */
 static int host_scroll_y(void *user)
 {
     page *p = static_cast<page *>(user);
@@ -2259,30 +2494,40 @@ static void host_set_scroll_y(void *user, int y)
     if(y < 0) y = 0;
     int max_scroll = host_scroll_max(user);
     if(y > max_scroll) y = max_scroll;
-    page_scroll(p, y - p->scroll_y); /* 鏃犲彉鍖栨椂瀹冭嚜宸辫繑鍥?0锛屼笉浼氱櫧鏍囪剰 */
+    page_scroll(p, y - p->scroll_y); /* 无变化时它自己返回 0，不会白标脏 */
 }
 
 /* ------------------------------ 闃舵4.5锛氳剰鐭╁舰 ------------------------------ */
 
-/* 鏁村睆鑴忥細婊氬姩銆乺esize銆佺獥鍙ｉ噸鏂版毚闇查兘璧拌繖閲岋紱DOM 閲嶅缓鍙湪"鍙樺寲闈㈣繃澶?鏃堕€€鍥炲埌杩欓噷 */
+/*
+ * 整屏脏：滚动、resize、窗口重新暴露都走这里；DOM 重建只在"变化面过大"时退回到这里
+ */
 static void dirty_all(page *p, const char *why)
 {
     if(!p) return;
     p->dirty           = 1;
     p->dirty_full      = 1;
-    p->dirty_rect_count = 0; /* 鏁村睆浜嗭紝鐭╁舰鍒楄〃娌℃湁鎰忎箟 */
+    p->dirty_rect_count = 0; /* 整屏了，矩形列表没有意义 */
     p->dirty_scroll    = 0;
     if(why) p->dirty_why = why;
 }
 
-/* 鏁撮〉婊氬姩涓撶敤锛氭暣灞忚剰锛屼絾鏍囪鎴?鍙惉"銆? * 鍗曠嫭寮€涓€涓叆鍙ｈ€屼笉鏄瘮瀛楃涓诧紝鏄洜涓?婊氬姩"杩欎釜鍘熷洜鏂囨鏀逛竴娆″氨浼氳 blit 鎮勬倓澶辨晥锛? * 鑰岃繖绉嶅け鏁堝湪鐢婚潰涓婁竴鏃剁湅涓嶅嚭鏉ワ紙鍙槸鎱竴鐐癸級銆?*/
+/*
+ * 整页滚动专用：整屏脏，但标记成"可搬"。
+ * 单独开一个入口而不是比字符串，是因为"滚动"这个原因文案改一次就会让 blit 悄悄失效，
+ * 而这种失效在画面上一时看不出来（只是慢一点）。
+ */
 static void dirty_all_scroll(page *p)
 {
     dirty_all(p, "婊氬姩");
     p->dirty_scroll = 1;
 }
 
-/* 闃舵15 绗簩鐗囷細澶氱煩褰㈣剰鍖恒€備袱涓煩褰?纰板埌"锛堝惈 2 px 浠ュ唴鐨勭紳锛夊氨鍚堝苟鈥斺€? * 缂?2 px 鏄负浜嗕笉璁?杈撳叆妗嗛噷姣忔暡涓€涓瓧閮藉墠鍚庡悇鑴忎竴鏉?杩欑楂橀灏忓彉鍖栨拺鐖?8 涓Ы銆? * 鍚堝苟鏈韩瀹佸彲澶氱敾涓€鐐癸紝涔熶笉鑳芥紡鐢伙細婕忎竴涓儚绱犲氨鏄拰鏁村睆閲嶇粯瀵逛笉涓娿€?*/
+/*
+ * 阶段15 第二片：多矩形脏区。两个矩形"碰到"（含 2 px 以内的缝）就合并——
+ * 缝 2 px 是为了不让"输入框里每敲一个字都前后各脏一条"这种高频小变化撑爆 8 个槽。
+ * 合并本身宁可多画一点，也不能漏画：漏一个像素就是和整屏重绘对不上。
+ */
 static bool dirty_rect_hit(const page::dirty_rect &a, const page::dirty_rect &b)
 {
     const int gap = 2;
@@ -2297,7 +2542,9 @@ static void dirty_rect_join(page::dirty_rect &a, const page::dirty_rect &b)
     if(b.y1 > a.y1) a.y1 = b.y1;
 }
 
-/* 鎶婂垪琛ㄩ噷浜掔浉纰板埌鐨勭煩褰㈠弽澶嶅苟鎺夛紝鐩村埌娌℃湁涓€瀵圭浉浜?*/
+/*
+ * 把列表里互相碰到的矩形反复并掉，直到没有一对相交
+ */
 static void dirty_rect_compact(page *p)
 {
     for(int i = 0; i < p->dirty_rect_count; i++)
@@ -2312,12 +2559,14 @@ static void dirty_rect_compact(page *p)
             dirty_rect_join(p->dirty_rects[i], p->dirty_rects[j]);
             p->dirty_rects[j] = p->dirty_rects[p->dirty_rect_count - 1];
             p->dirty_rect_count--;
-            j = i + 1; /* 骞跺畬涔嬪悗闈㈢Н鍙樺ぇ锛屽墠闈㈢殑涔熻閲嶆柊鍒や竴娆?*/
+            j = i + 1; /* 并完之后面积变大，前面的也要重新判一次 */
         }
     }
 }
 
-/* 瑙嗗彛鍧愭爣鐨勭煩褰㈠苟杩涜剰鍖猴紱瀹屽叏鍦ㄨ鍙ｅ灏变涪寮?*/
+/*
+ * 视口坐标的矩形并进脏区；完全在视口外就丢弃
+ */
 static void dirty_union_view(page *p, int x0, int y0, int x1, int y1)
 {
     if(!p || !p->doc) return;
@@ -2328,11 +2577,13 @@ static void dirty_union_view(page *p, int x0, int y0, int x1, int y1)
     if(y1 > p->height) y1 = p->height;
     if(x1 <= x0 || y1 <= y0) return;
 
-    if(p->dirty_full) return; /* 宸茬粡鏄暣灞忥紝涓嶇敤鍐嶈鐭╁舰 */
+    if(p->dirty_full) return; /* 已经是整屏，不用再记矩形 */
 
     page::dirty_rect r = { x0, y0, x1, y1 };
 
-    /* 鍏堢湅鑳戒笉鑳界洿鎺ュ苟杩涙煇涓凡鏈夌煩褰紙鏈€甯歌鐨勬儏鍐碉細鍚屼竴涓寜閽殑 hover 鍓嶅悗涓ゆ锛?*/
+    /*
+ * 先看能不能直接并进某个已有矩形（最常见的情况：同一个按钮的 hover 前后两次）
+ */
     for(int i = 0; i < p->dirty_rect_count; i++)
     {
         if(dirty_rect_hit(p->dirty_rects[i], r))
@@ -2351,7 +2602,10 @@ static void dirty_union_view(page *p, int x0, int y0, int x1, int y1)
         return;
     }
 
-    /* 8 涓Ы閮芥弧浜嗭細骞惰繘"闀垮畬鏈€灏?鐨勯偅涓€傝繖姣?鐩存帴閫€鏁村睆"娓╁拰寰楀锛?     * 婊℃Ы鏈韩閫氬父鎰忓懗鐫€灞忓箷宸茬粡鑺卞緱宸笉澶氾紝浣嗗苟涓€娆″線寰€浠嶇劧鍙鐩栦竴鍧楀尯鍩熴€?*/
+    /*
+ * 8 个槽都满了：并进"长完最小"的那个。这比"直接退整屏"温和得多：
+ * 满槽本身通常意味着屏幕已经花得差不多，但并一次往往仍然只覆盖一块区域。
+ */
     int       best      = 0;
     long long best_cost = -1;
     for(int i = 0; i < p->dirty_rect_count; i++)
@@ -2373,7 +2627,9 @@ static void dirty_union_view(page *p, int x0, int y0, int x1, int y1)
     p->dirty = 1;
 }
 
-/* litehtml 缁欑殑鏄?*鏂囨。鍧愭爣**鐨勭洅瀛愶紝鍑?scroll_y 鎹㈡垚瑙嗗彛鍧愭爣 */
+/*
+ * litehtml 给的是**文档坐标**的盒子，减 scroll_y 换成视口坐标
+ */
 static void dirty_doc_box(page *p, const position &box)
 {
     if(!p) return;
@@ -2382,7 +2638,9 @@ static void dirty_doc_box(page *p, const position &box)
     dirty_union_view(p, x0, y0, x0 + (int) box.width, y0 + (int) box.height);
 }
 
-/* ------------------------------ 闃舵49锛歩frame 鍑犱綍 / 鍚堟垚 / 鍛戒腑 ------------------------------ */
+/*
+ * ------------------------------ 阶段49：iframe 几何 / 合成 / 命中 ------------------------------
+ */
 
 struct frame_box
 {
@@ -2404,7 +2662,9 @@ static bool frame_box_for(page *p, embedded_frame *f, frame_box &out)
     return out.w > 0 && out.h > 0;
 }
 
-/* 鎸囬拡鏄惁钀藉湪鏌愪釜 iframe 鐨勫唴瀹圭洅閲岋紱鍛戒腑鏃堕『甯︾粰瀛愰〉鏈湴鍧愭爣銆?*/
+/*
+ * 指针是否落在某个 iframe 的内容盒里；命中时顺带给子页本地坐标。
+ */
 static embedded_frame *frame_at(page *p, int x, int y, int *local_x, int *local_y)
 {
     if(!p) return nullptr;
@@ -2432,8 +2692,10 @@ static void dirty_frame(page *p, embedded_frame *f)
     dirty_union_view(p, b.x, y, b.x + b.w, y + b.h);
 }
 
-/* 闃舵50锛氬瓙甯ц嚜宸辩殑绔栧悜婊氬姩鏉°€傚搴?12px锛岀洊鍦ㄥ唴瀹瑰彸渚э紙overlay 椋庢牸锛屽拰鐜颁唬
- * 绉诲姩 WebView 涓€鑷达級锛屼笉鏀瑰彉瀛愰〉 viewport 瀹藉害锛涙嫋鍔ㄦ椂鎸夋媷鎸囨瘮渚嬬畻鐩爣 scroll_y銆?*/
+/*
+ * 阶段50：子帧自己的竖向滚动条。宽度 12px，盖在内容右侧（overlay 风格，和现代
+ * 移动 WebView 一致），不改变子页 viewport 宽度；拖动时按拇指比例算目标 scroll_y。
+ */
 static int frame_scrollbar_width(const embedded_frame *f)
 {
     return f && f->child && host_scroll_max(f->child) > 0 ? 12 : 0;
@@ -2483,7 +2745,9 @@ static void draw_frame_scrollbar(uint32_t *pixels, int stride_px, page *p, embed
     }
 }
 
-/* 鍛戒腑瀛愬抚婊氬姩鏉℃椂杩斿洖 frame锛屽苟缁欏嚭鎸囬拡鍦ㄨ建閬撳唴鐨勫眬閮?y銆?*/
+/*
+ * 命中子帧滚动条时返回 frame，并给出指针在轨道内的局部 y。
+ */
 static embedded_frame *frame_scrollbar_at(page *p, int x, int y, int *local_y)
 {
     if(!p) return nullptr;
@@ -2506,7 +2770,9 @@ static embedded_frame *frame_scrollbar_at(page *p, int x, int y, int *local_y)
     return nullptr;
 }
 
-/* 鎷栧姩鏃舵寜"鎷囨寚浣嶇疆 鈫?姣斾緥"绠楃洰鏍?scroll_y锛涚偣杞ㄩ亾绌虹櫧鍒欏厛鎶婃媷鎸囦腑蹇冭烦鍒版寚閽堝銆?*/
+/*
+ * 拖动时按"拇指位置 → 比例"算目标 scroll_y；点轨道空白则先把拇指中心跳到指针处。
+ */
 static int frame_scrollbar_drag_to(page *p, embedded_frame *f, int local_y, int grab)
 {
     if(!p || !f || !f->child) return 0;
@@ -2528,8 +2794,10 @@ static int frame_scrollbar_drag_to(page *p, embedded_frame *f, int local_y, int 
 }
 
 
-/* 鎶婂瓙椤电敾鍒扮埗缂撳啿銆傚畬鍏ㄥ彲瑙佷笖鑴忓尯瑕嗙洊鏁村潡鏃剁洿鎺ョ敾杩涚埗缂撳啿锛堥浂鎷疯礉锛夛紱
- * 鍚﹀垯鍏堢敾鍒颁复鏃剁紦鍐插啀鎸変氦闆嗘嫹璐濓紝淇濊瘉閮ㄥ垎婊氬嚭瑙嗗彛/灞€閮ㄨ剰鍖轰笉瓒婄晫銆?*/
+/*
+ * 把子页画到父缓冲。完全可见且脏区覆盖整块时直接画进父缓冲（零拷贝）；
+ * 否则先画到临时缓冲再按交集拷贝，保证部分滚出视口/局部脏区不越界。
+ */
 static void draw_frames(page *p, uint32_t *pixels, int width, int height, int stride_px,
                         int clip_x0, int clip_y0, int clip_x1, int clip_y1)
 {
@@ -2581,7 +2849,9 @@ static void draw_frames(page *p, uint32_t *pixels, int width, int height, int st
     }
 }
 
-/* ------------------------------ 闃舵8锛氶噸寤哄悗鐨勫眬閮ㄩ噸缁?------------------------------ */
+/*
+ * ------------------------------ 阶段8：重建后的局部重绘 ------------------------------
+ */
 
 static void grow_with_descendants(const litehtml::element *el, int &x0, int &y0, int &x1, int &y1);
 
@@ -2639,8 +2909,12 @@ static void snap_take(page *p)
     }
 }
 
-/* 闃舵8锛氫竴涓厓绱?瀹為檯鐢诲埌鍝効"= 鑷繁鐨勭洅瀛?鈭?鎵€鏈夊悗浠ｇ殑鐩掑瓙銆? * 鍙湅鑷繁鐨勭洅瀛愪笉澶燂細瀹氬鐩掑瓙閲屾湁娌℃崲琛岀殑闀挎枃鏈椂锛屽瓧褰細婧㈠嚭鑷繁鐨勭洅瀛? * 锛坋vents.html 鐨勬寜閽氨鏄繖鏍凤紝瀹炴祴婕忔帀 996 涓儚绱狅級銆傛枃鏈墖娈垫槸瀹冪殑瀛愬厓绱狅紝
- * 瀛愬厓绱犵殑鐩掑瓙鎵嶆槸瀛楀舰鐨勭湡瀹炶寖鍥淬€?*/
+/*
+ * 阶段8：一个元素"实际画到哪儿"= 自己的盒子 ∪ 所有后代的盒子。
+ * 只看自己的盒子不够：定宽盒子里有没换行的长文本时，字形会溢出自己的盒子
+ * （events.html 的按钮就是这样，实测漏掉 996 个像素）。文本片段是它的子元素，
+ * 子元素的盒子才是字形的真实范围。
+ */
 static void grow_with_descendants(const litehtml::element *el, int &x0, int &y0, int &x1, int &y1)
 {
     if(!el) return;
@@ -2657,14 +2931,21 @@ static void grow_with_descendants(const litehtml::element *el, int &x0, int &y0,
     }
 }
 
-/* 鎷挎柊甯冨眬璺熷揩鐓ф瘮锛屾妸"鍙樹簡鐨勫湴鏂?骞舵垚涓€鍧楄剰鍖恒€傝繑鍥?1 琛ㄧず鏈変笢瑗胯閲嶇敾銆? * 鍒?鍙樹簡"鐨勪袱鏉★細鐩掑瓙鍧愭爣/灏哄鍙樹簡锛堥噸鎺掞級锛屾垨鎸囩汗鍙樹簡锛堟枃瀛?鏍峰紡/灞炴€у彉浜嗭級銆? * 涓轰粈涔堜笉鍙湅鐩掑瓙锛氬畾瀹界洅瀛愰噷鎶?"3" 鏀规垚 "4"锛岀洅瀛愪竴妯′竴鏍凤紝鍙湁瀛楀舰鍙樹簡鈥斺€? * 閭ｇ鎯呭喌鍙湁鎸囩汗鑳界湅鍑烘潵锛岃€屽畠鎭板ソ鏄畾鏃跺櫒璁℃暟鍣ㄦ渶甯歌鐨勬牱瀛愩€?*/
+/*
+ * 拿新布局跟快照比，把"变了的地方"并成一块脏区。返回 1 表示有东西要重画。
+ * 判"变了"的两条：盒子坐标/尺寸变了（重排），或指纹变了（文字/样式/属性变了）。
+ * 为什么不只看盒子：定宽盒子里把 "3" 改成 "4"，盒子一模一样，只有字形变了——
+ * 那种情况只有指纹能看出来，而它恰好是定时器计数器最常见的样子。
+ */
 static int dirty_from_diff(page *p)
 {
     if(!p || !p->doc) return 0;
 
     size_t n_old = p->snap.size();
 
-    /* 鑺傜偣鎸囬拡 鈫?蹇収涓嬫爣锛汱exbor 鑺傜偣鐨勬寚閽堝湪涓ゆ閲嶅缓涔嬮棿涓嶅彉锛屽彲浠ョ洿鎺ュ綋 key */
+    /*
+ * 节点指针 → 快照下标；Lexbor 节点的指针在两次重建之间不变，可以直接当 key
+ */
     std::unordered_map<lxb_dom_node_t *, size_t> index;
     index.reserve(n_old * 2 + 8);
     for(size_t i = 0; i < n_old; ++i)
@@ -2703,7 +2984,7 @@ static int dirty_from_diff(page *p)
         auto it = index.find(kv.second);
         if(it == index.end())
         {
-            ++added; /* 鏂板嚭鐜扮殑鍏冪礌锛堣剼鏈彃杩涙潵鐨勶級 */
+            ++added; /* 新出现的元素（脚本插进来的） */
             int ax0 = x, ay0 = y, ax1 = x + w, ay1 = y + h;
             grow_with_descendants(kv.first, ax0, ay0, ax1, ay1);
             grow(ax0, ay0, ax1 - ax0, ay1 - ay0);
@@ -2714,7 +2995,9 @@ static int dirty_from_diff(page *p)
         if(o.x != x || o.y != y || o.w != w || o.h != h)
         {
             ++changed;
-            /* 鏃т綅缃紙鍚棫瀛愭爲婧㈠嚭鐨勯儴鍒嗭級瑕佹槸涓嶉噸鐢伙紝鏃у唴瀹逛細鐣欏湪鍘熷湴 */
+            /*
+ * 旧位置（含旧子树溢出的部分）要是不重画，旧内容会留在原地
+ */
             grow(o.sx0, o.sy0, o.sx1 - o.sx0, o.sy1 - o.sy0);
             int nx0 = x, ny0 = y, nx1 = x + w, ny1 = y + h;
             grow_with_descendants(kv.first, nx0, ny0, nx1, ny1);
@@ -2731,7 +3014,7 @@ static int dirty_from_diff(page *p)
     {
         if(!seen[i] && p->snap[i].node)
         {
-            ++removed; /* 琚剼鏈垹鎺夌殑鍏冪礌 */
+            ++removed; /* 被脚本删掉的元素 */
             grow(p->snap[i].sx0, p->snap[i].sy0, p->snap[i].sx1 - p->snap[i].sx0,
                  p->snap[i].sy1 - p->snap[i].sy0);
         }
@@ -2739,15 +3022,20 @@ static int dirty_from_diff(page *p)
 
     if(!any) return 0; /* 閲嶅缓浜嗭紝浣嗙敾闈笂涓€鐐规病鍙樷€斺€旇繛閲嶇粯閮界渷浜?*/
 
-    /* 杈圭紭鐣?2 px锛氭枃瀛楃殑闄嶉儴/鎶楅敮榻夸細瓒呭嚭鐩掑瓙涓€涓ゅ儚绱狅紙瀹炴祴 events.html 鐨勬寜閽笅娌?     * 姝ｅソ鍦ㄨ剰鍖哄澶氬嚭 1 琛?2 涓儚绱狅級锛屼笉鐣欒繖鐐逛綑閲忓氨浼氱暀涓嬩竴鏉℃棫杈广€?*/
+    /*
+ * 边缘留 2 px：文字的降部/抗锯齿会超出盒子一两像素（实测 events.html 的按钮下沿
+ * 正好在脏区外多出 1 行 2 个像素），不留这点余量就会留下一条旧边。
+ */
     ux0 -= 2;
     uy0 -= 2;
     ux1 += 2;
     uy1 += 2;
 
     int w = ux1 - ux0, h = uy1 - uy0;
-    /* 鍙樺寲闈㈠お澶у氨閫€鍥炴暣灞忥細鍑犲崄涓皬鐩掑瓙鎷煎嚭鏉ョ殑骞堕泦鍙嶈€屼笉姣斾竴娆℃暣灞忎究瀹滐紝
-     * 鑰屼笖杩欑"椤甸潰鏁翠綋閲嶆帓"鐨勫満鏅湰鏉ュ氨娌℃湁灞€閮ㄥ彲鐢?*/
+    /*
+ * 变化面太大就退回整屏：几十个小盒子拼出来的并集反而不比一次整屏便宜，
+ * 而且这种"页面整体重排"的场景本来就没有局部可画
+ */
     long area = (long) w * (long) h;
     bool full = area > (long) p->width * (long) p->height * 6L / 10L;
     if(full)
@@ -2758,7 +3046,10 @@ static int dirty_from_diff(page *p)
         dirty_union_view(p, ux0, uy0 - p->scroll_y, ux1, uy1 - p->scroll_y);
     }
 
-    /* 鏃ュ織鏀舵暃锛氬墠 3 娆￠€愭潯鎵擄紝涔嬪悗姣?64 娆′竴鏉★紙鏃х殑"姣忔涓€琛?鍦ㄥ畾鏃跺櫒椤甸潰涓婁細鍒峰埌鍑犲崈琛岋級銆?     * 琛岄噷甯︿笂"鍙樹簡鍑犱釜鐩掑瓙 / 鑴忓尯澶氬ぇ"锛岃繖涔熸槸灞€閮ㄩ噸缁樺埌搴曠渷浜嗗灏戠殑鍞竴璇佹嵁銆?*/
+    /*
+ * 日志收敛：前 3 次逐条打，之后每 64 次一条（旧的"每次一行"在定时器页面上会刷到几千行）。
+ * 行里带上"变了几个盒子 / 脏区多大"，这也是局部重绘到底省了多少的唯一证据。
+ */
     ++p->rebuild_count;
     if(p->rebuild_count <= 3 || (p->rebuild_count % 64) == 0)
     {
@@ -2771,55 +3062,84 @@ static int dirty_from_diff(page *p)
 
 extern "C" {
 
-/* 闃舵10 鐨勫厓绱犵骇婊氬姩閽╁瓙瀹氫箟鍦?rebuild_if_dirty 涔嬪悗锛堥偅閲屾墠鑳界洿鎺ヨ皟閲嶅缓锛夛紝
- * 浣?page_create 鏇存棭灏辨妸瀹冧滑鎸傝繘 js_host锛屾墍浠ュ厛鍦ㄥ悓涓€涓摼鎺ユ閲岀粰澹版槑銆?*/
+/*
+ * 阶段10 的元素级滚动钩子定义在 rebuild_if_dirty 之后（那里才能直接调重建），
+ * 但 page_create 更早就把它们挂进 js_host，所以先在同一个链接段里给声明。
+ */
 static int  host_elem_scroll(void *user, lxb_dom_node_t *node, int horizontal);
 static void host_set_elem_scroll(void *user, lxb_dom_node_t *node, int horizontal, int value);
-/* 闃舵11 鐨勫厓绱犲嚑浣曢挬瀛愬悓鐞嗭紙page_create 閲岃鎸傝繘 js_host锛?*/
+/*
+ * 阶段11 的元素几何钩子同理（page_create 里要挂进 js_host）
+ */
 static int  host_elem_metric(void *user, lxb_dom_node_t *node, int which);
 static lxb_dom_node_t *host_offset_parent(void *user, lxb_dom_node_t *node);
-/* 闃舵17 绗竷鐗囷細鎸夎鍙ｅ潗鏍囧懡涓紙document.elementFromPoint锛?*/
+/*
+ * 阶段17 第七片：按视口坐标命中（document.elementFromPoint）
+ */
 static lxb_dom_node_t *host_hit_test(void *user, int x, int y);
 static int            host_caret_at_x(void *user, lxb_dom_node_t *node, int x, int *byte_offset);
-/* 闃舵17 绗崄鐗囷細getComputedStyle 鐨勫涓诲疄鐜帮紙鍙毚闇?litehtml css_properties 鐪熸湁鐨勫瓧娈碉級 */
+/*
+ * 阶段17 第十片：getComputedStyle 的宿主实现（只暴露 litehtml css_properties 真有的字段）
+ */
 static int            host_computed_style(void *user, lxb_dom_node_t *node, const char *prop, char *buf, int cap);
-/* 闃舵12 绗簩鐗囩殑鐒︾偣閽╁瓙锛堝悓鏍疯鎸傝繘 js_host锛?*/
+/*
+ * 阶段12 第二片的焦点钩子（同样要挂进 js_host）
+ */
 static lxb_dom_node_t *host_get_focus(void *user);
 static size_t           host_get_value(void *user, lxb_dom_node_t *node, char *out, int cap);
 static void             host_set_value(void *user, lxb_dom_node_t *node, const char *text);
 static int              host_get_caret(void *user, lxb_dom_node_t *node);
 static void             host_set_caret(void *user, lxb_dom_node_t *node, int caret);
-/* 闃舵16 绗簩鐗囩殑閫夊尯閽╁瓙锛堝悓鏍疯鎸傝繘 js_host锛?*/
+/*
+ * 阶段16 第二片的选区钩子（同样要挂进 js_host）
+ */
 static int              host_get_sel(void *user, lxb_dom_node_t *node, int *start, int *end);
 static void             host_set_sel(void *user, lxb_dom_node_t *node, int start, int end);
 static int             host_set_focus(void *user, lxb_dom_node_t *node);
-/* 闃舵16 绗簩鐗囷細鐐瑰嚮鍛戒腑鐨勪袱涓皬宸ュ叿銆俻age_mouse_down 鍦ㄦ枃浠堕噷鍑虹幇寰楁瘮瀹冧滑鏃╋紝
- * 鎵€浠ュ厛澹版槑锛堝畾涔夊湪杈撳叆妗嗙紪杈戦偅涓€鑺傦紝鍜?edit_caret_rect 鍚屾锛夈€?*/
+/*
+ * 阶段16 第二片：点击命中的两个小工具。page_mouse_down 在文件里出现得比它们早，
+ * 所以先声明（定义在输入框编辑那一节，和 edit_caret_rect 同段）。
+ */
 static lxb_dom_node_t *input_ancestor(lxb_dom_node_t *n);
 static int             edit_byte_at_x(page *p, lxb_dom_node_t *node, int doc_x);
 static void            dirty_edit_box(page *p);
 static int             page_focus_set(page *p, lxb_dom_node_t *node);
-/* 闃舵14 鐨?canvas 鑴忓尯閽╁瓙锛坧age_create 閲岃鎸傝繘 js_host锛?*/
+/*
+ * 阶段14 的 canvas 脏区钩子（page_create 里要挂进 js_host）
+ */
 static void            host_invalidate_node(void *user, lxb_dom_node_t *node);
-/* 闃舵15锛歞ocument.title 鈫?绐楀彛鏍囬锛堝悓鏍疯鍦?page_create 閲屾寕杩?js_host锛?*/
+/*
+ * 阶段15：document.title → 窗口标题（同样要在 page_create 里挂进 js_host）
+ */
 static void            host_set_title(void *user, const char *text);
-/* 闃舵34锛氳法鏂囨。瀵艰埅 / 閲嶈浇鐨勬剰鍥捐褰曪紙涔熻鍦?page_create 閲屾寕杩?js_host锛?*/
+/*
+ * 阶段34：跨文档导航 / 重载的意图记录（也要在 page_create 里挂进 js_host）
+ */
 static int             host_request_navigation(void *user, const char *url, int replace);
 static int             host_request_reload(void *user);
 static int             host_request_history_go(void *user, int delta);
 static int             host_history_length(void *user);
-/* 闃舵36锛歚<a target="_blank">` 鐨勬柊鏍囩鎰忓浘 */
+/*
+ * 阶段36：`<a target="_blank">` 的新标签意图
+ */
 static int             host_request_new_tab(void *user, const char *url);
 
-/* 璋冭瘯寮€鍏筹細WEBGLANCE_FORCE_FALLBACK=1 鏃跺己鍒惰蛋"Lexbor 瑙ｆ瀽澶辫触 鈫?鍥為€€ gumbo"杩欐潯璺緞銆? * 瀛樺湪鐨勭悊鐢卞彧鏈変竴涓€斺€旈檷绾ф彁绀烘潯锛圧18锛夊湪鐪熷疄鐜閲屽嚑涔庤Е鍙戜笉鍒帮紝寰楁湁鍔炴硶楠岃瘉瀹冦€? * 鐢熶骇浣跨敤涓嶈璁捐繖涓幆澧冨彉閲忋€?*/
+/*
+ * 调试开关：WEBGLANCE_FORCE_FALLBACK=1 时强制走"Lexbor 解析失败 → 回退 gumbo"这条路径。
+ * 存在的理由只有一个——降级提示条（R18）在真实环境里几乎触发不到，得有办法验证它。
+ * 生产使用不要设这个环境变量。
+ */
 static bool force_fallback()
 {
     const char *v = std::getenv("WEBGLANCE_FORCE_FALLBACK");
     return v && v[0] && v[0] != '0';
 }
 
-/* 闃舵13 绗竴鐗囷細localStorage 鐨勫瓧鑺傚嚭鍏ュ彛銆傞〉闈㈠眰鍙煡閬?"璺緞 + 缂撳啿""锛? * 鏂囦欢浣嶇疆涓庤鍐欑粏鑺傚湪 storage_win.cpp锛坵indows.h 涓?litehtml 鏈夊悓鍚嶇鍙凤紝涓嶈兘鍚?TU锛夛紝
- * 搴忓垪鍖栨牸寮忓湪 js_dom.cpp銆備笁灞傚悇绠′竴娈碉紝璋佹崲瀹炵幇閮戒笉鐗靛姩鍙﹀涓ゅ眰銆?*/
+/*
+ * 阶段13 第一片：localStorage 的字节出入口。页面层只知道""路径 + 缓冲""，
+ * 文件位置与读写细节在 storage_win.cpp（windows.h 与 litehtml 有同名符号，不能同 TU），
+ * 序列化格式在 js_dom.cpp。三层各管一段，谁换实现都不牵动另外两层。
+ */
 static size_t host_storage_read(void *user, char *out, int cap)
 {
     page *p = static_cast<page *>(user);
@@ -2834,7 +3154,11 @@ static int host_storage_write(void *user, const char *text, int len)
     return mini_ele_storage_save(p->storage_path.c_str(), text, len);
 }
 
-/* 闃舵13 绗笁鐗囷細`storage` 浜嬩欢鐨勪笁浠跺師鏂欍€? *  identity 鐩存帴缁欏簱鏂囦欢璺緞锛堝悓涓€涓?.dat = 鍚屼竴涓簱锛夛紱stamp 鏄枃浠剁殑"浠?锛? *  url 鏄枃妗?URL锛堟湰宸ョ▼鎸?椤甸潰鎵€鍦ㄧ洰褰?鎷兼垚 file:/// 褰㈠紡锛夈€?*/
+/*
+ * 阶段13 第三片：`storage` 事件的三件原料。
+ *  identity 直接给库文件路径（同一个 .dat = 同一个库）；stamp 是文件的"代"；
+ *  url 是文档 URL（本工程按"页面所在目录"拼成 file:/// 形式）。
+ */
 static size_t host_storage_ident(void *user, char *out, int cap)
 {
     page *p = static_cast<page *>(user);
@@ -2864,7 +3188,10 @@ static size_t host_page_url(void *user, char *out, int cap)
     return n;
 }
 
-/* 闃舵29锛歭ocation.href 鐢?*鏂囨。** URL銆傛病鏈?document_url 鏃堕€€鍥炵洰褰?URL锛? * 淇濇寔闃舵26 涔嬪墠鐨勮涓轰笉鍙橈紙绾唴鑱旈〉闈㈡湰鏉ュ氨娌℃湁鏂囦欢璺緞锛夈€?*/
+/*
+ * 阶段29：location.href 用**文档** URL。没有 document_url 时退回目录 URL，
+ * 保持阶段26 之前的行为不变（纯内联页面本来就没有文件路径）。
+ */
 static size_t host_document_url(void *user, char *out, int cap)
 {
     page *p = static_cast<page *>(user);
@@ -2877,8 +3204,10 @@ static size_t host_document_url(void *user, char *out, int cap)
     return n;
 }
 
-/* 闃舵49锛歩frame JS 妗ョ殑瀹夸富渚с€傚抚鏍戝彧鍦ㄩ〉闈㈠眰锛孞S 灞傛寜 id 鎵剧洿鎺ュ瓙甯э紱
- * 宓屽甯х敱鍚勮嚜鐨勭埗椤佃浆鍙戯紝璺ㄥ眰涓嶉亶鍘嗭紝閬垮厤涓€涓?id 鍦ㄦ暣妫垫爲閲岃璇В銆?*/
+/*
+ * 阶段49：iframe JS 桥的宿主侧。帧树只在页面层，JS 层按 id 找直接子帧；
+ * 嵌套帧由各自的父页转发，跨层不遍历，避免一个 id 在整棵树里被误解。
+ */
 static embedded_frame *frame_by_id(page *p, const char *id)
 {
     if(!p || !id || !id[0]) return nullptr;
@@ -2921,7 +3250,9 @@ static int host_frame_same_origin(void *user, const char *frame_id)
     if(!f || !f->child) return 0;
     /* about:blank / no-src frames inherit the parent document's origin. */
     if(!f->opaque_origin && (f->src.empty() || f->src == "about:blank")) return 1;
-    /* sandbox 鏈?allow-same-origin锛氫笉绠?URL 鏄惁鐩稿悓閮芥寜 opaque origin 闅旂銆?*/
+    /*
+ * sandbox 未 allow-same-origin：不管 URL 是否相同都按 opaque origin 隔离。
+ */
     if(f->opaque_origin || f->child->opaque_origin) return 0;
     if(getenv("WEBGLANCE_DIAG"))
         std::fprintf(stderr, "[diag] frame same-origin %s parent=[%s] child=[%s]\n", frame_id,
@@ -3015,7 +3346,10 @@ static int host_has_parent(void *user)
     return (p && p->parent_page) ? 1 : 0;
 }
 
-/* 闃舵50锛歴andbox 娌″啓 allow-popups锛堟垨娌″啓 allow-modals锛夋椂锛屽搴斿姩浣滅洿鎺ユ嫆缁濄€? * 闈?sandbox 椤甸潰涓€寰嬪厑璁搞€?*/
+/*
+ * 阶段50：sandbox 没写 allow-popups（或没写 allow-modals）时，对应动作直接拒绝。
+ * 非 sandbox 页面一律允许。
+ */
 static int host_allow_popups(void *user)
 {
     page *p = static_cast<page *>(user);
@@ -3023,7 +3357,11 @@ static int host_allow_popups(void *user)
     return (p->sandbox_flags & kSandboxPopups) ? 1 : 0;
 }
 
-/* 闃舵13 绗簩鐗囷細fetch 鐨勫彇瀛楄妭鍑哄叆鍙ｃ€傞〉闈㈠眰鍙垽鏂?杩欐槸涓嶆槸 http(s)"锛? * 鐪熸鐨勮姹備笌鏂囦欢璇诲彇閮藉湪 net_win.cpp锛坵indows.h / winhttp.h 涓嶈兘杩涜繖涓?TU锛岃 R39锛夈€? * **鍚屾**锛氳皟鐢ㄥ畠鐨勮剼鏈細闃诲鍒板搷搴斿洖鏉ユ垨瓒呮椂鈥斺€斾笉寮€绾跨▼鏄?R12 鐨勫彇鑸嶃€?*/
+/*
+ * 阶段13 第二片：fetch 的取字节出入口。页面层只判断"这是不是 http(s)"，
+ * 真正的请求与文件读取都在 net_win.cpp（windows.h / winhttp.h 不能进这个 TU，见 R39）。
+ * **同步**：调用它的脚本会阻塞到响应回来或超时——不开线程是 R12 的取舍。
+ */
 static int host_net_fetch(void *user, const char *url, const char *method, const char *headers, const char *body,
                           int body_len, int timeout_ms, char **out_body, int *out_len, int *out_status,
                           char **out_headers, char *err, int errcap)
@@ -3044,9 +3382,11 @@ static int host_net_fetch(void *user, const char *url, const char *method, const
         return true;
     };
 
-    /* 闃舵17 绗簩鍗佷節鐗囷細--base-url 鏃舵妸**绔欑偣鏍硅矾寰?*锛?/login" 杩欑锛夎В鏋愭垚缁濆
-     * http(s)銆傞〉闈㈣嚜宸辩殑鐩稿璧勬簮锛?platform-config.json"锛変粛鎸?file:/// 椤甸潰鐩綍鍙栵紝
-     * 鍚﹀垯鐧诲綍椤靛惎鍔ㄦ椂璇婚厤缃細琚鍙戝埌 API 鏈嶅姟銆?*/
+    /*
+ * 阶段17 第二十九片：--base-url 时把**站点根路径**（"/login" 这种）解析成绝对
+ * http(s)。页面自己的相对资源（"platform-config.json"）仍按 file:/// 页面目录取，
+ * 否则登录页启动时读配置会被误发到 API 服务。
+ */
     std::string resolved;
     const char *final_url = url;
     const char *base = (p->cont ? p->cont->base_dir.c_str() : "");
@@ -3059,7 +3399,10 @@ static int host_net_fetch(void *user, const char *url, const char *method, const
             (has_prefix(base, "http://") || has_prefix(base, "https://")) &&
             !has_prefix(final_url, "http://") && !has_prefix(final_url, "https://"))
     {
-        /* 闃舵37锛欻TTP 鏂囨。閲岀殑 fetch("data.json") 瑕佽惤鍦ㄦ枃妗ｅ悓鐩綍锛?         * 涓嶆槸鏈湴鏂囦欢绯荤粺銆傛牴璺緞 "/x" 鎷煎洖 origin銆?*/
+        /*
+ * 阶段37：HTTP 文档里的 fetch("data.json") 要落在文档同目录，
+ * 不是本地文件系统。根路径 "/x" 拼回 origin。
+ */
         if(url[0] == '/' && url[1] != '/')
         {
             size_t scheme = std::string(base).find("://");
@@ -3113,7 +3456,9 @@ static page *page_create_internal(const char *html, int width, int height, const
     p->cont->viewport_w = width;
     p->cont->viewport_h = height;
 
-    /* 闃舵6锛氬厛鎶婃爣棰樺彇鍑烘潵锛堢獥鍙ｆ爣棰樿瀹冿紝涓庤В鏋愬櫒鏃犲叧锛?*/
+    /*
+ * 阶段6：先把标题取出来（窗口标题要它，与解析器无关）
+ */
     extract_title(html, p->title, sizeof p->title);
 
     if(opts)
@@ -3128,10 +3473,15 @@ static page *page_create_internal(const char *html, int width, int height, const
         p->sandbox_present = opts->sandbox_present ? 1 : 0;
         p->sandbox_flags   = opts->sandbox_flags;
     }
-    /* 鑴氭湰鎵ц鍓嶅氨瑕佽兘鏌ュ浘鐗囧昂瀵革紙img.naturalWidth锛夛紝鎵€浠ユ椿鍔ㄩ〉鍦ㄩ€夐」钀藉湴鍚庡氨鐧昏銆?*/
+    /*
+ * 脚本执行前就要能查图片尺寸（img.naturalWidth），所以活动页在选项落地后就登记。
+ */
     g_active_page = p;
 
-    /* 闃舵13 绗竴鐗囷細localStorage 鐨勮惤鐩樿矾寰勩€傛寜 base_dir 鏁ｅ垪 => 鍚屼竴鐩綍鐨勯〉闈㈠叡鐢ㄤ竴涓簱锛?     * 娌℃湁 base_dir 涔熻兘鐢紙鏁ｅ垪绌轰覆锛夛紝鍙槸鎵€鏈?娌＄粰鐩綍"鐨勯〉闈㈠叡鐢ㄤ竴鏉″簱銆?*/
+    /*
+ * 阶段13 第一片：localStorage 的落盘路径。按 base_dir 散列 => 同一目录的页面共用一个库；
+ * 没有 base_dir 也能用（散列空串），只是所有"没给目录"的页面共用一条库。
+ */
     {
         char path_buf[512] = {0};
         if(mini_ele_storage_path(opts ? opts->base_dir : nullptr, path_buf, (int) sizeof path_buf))
@@ -3140,11 +3490,14 @@ static page *page_create_internal(const char *html, int width, int height, const
             std::fprintf(stderr, "[storage] 绠椾笉鍑哄簱璺緞锛屾湰椤?localStorage 涓嶅彲鐢╘n");
     }
 
-    /* 闃舵13 绗笁鐗囷細storage 浜嬩欢鐨?url 瀛楁 = 鏂囨。 URL銆傛湰宸ョ▼椤甸潰娌℃湁鐪?URL锛?     * 鐢?椤甸潰鎵€鍦ㄧ洰褰?鎷间竴涓?file:/// 褰㈠紡锛涘悓鐩綍鐨勯〉闈?url 鐩稿悓锛屽拰娴忚鍣ㄧ殑鍙ｅ緞涓€鑷淬€?     *
-     * 闃舵26 绗竴鐗囷細鐩綍鍏堣ˉ鎴?*缁濆璺緞**鍐嶆嫾銆傝窇鍦?build\ 涓嬬敤 --html ..\tests\x.html
-     * 鏃?base_dir 鏄浉瀵硅矾寰勶紝location.href 浼氬彉鎴?"file:///../tests/"鈥斺€旈敋鐐硅В鏋愬嚭鏉ョ殑
-     * 鍦板潃涔熷甫 ".."锛宯etwork 闈㈡澘閲屽氨鏄竴鏉＄湅涓嶆噦鐨?URL銆傝ˉ鎴愮粷瀵硅矾寰勫悗
-     * location.href = "file:///C:/Users/鈥?tests/"锛屼笌娴忚鍣ㄥ彛寰勪竴鑷淬€?*/
+    /*
+ * 阶段13 第三片：storage 事件的 url 字段 = 文档 URL。本工程页面没有真 URL，
+ * 用"页面所在目录"拼一个 file:/// 形式；同目录的页面 url 相同，和浏览器的口径一致。
+ * 阶段26 第一片：目录先补成**绝对路径**再拼。跑在 build\ 下用 --html ..\tests\x.html
+ * 时 base_dir 是相对路径，location.href 会变成 "file:///../tests/"——锚点解析出来的
+ * 地址也带 ".."，network 面板里就是一条看不懂的 URL。补成绝对路径后
+ * location.href = "file:///C:/Users/…/tests/"，与浏览器口径一致。
+ */
     if(opts && opts->base_dir && opts->base_dir[0])
     {
         std::string d = opts->base_dir;
@@ -3164,9 +3517,15 @@ static page *page_create_internal(const char *html, int width, int height, const
             }
         }
         while(!d.empty() && d.back() == '/') d.pop_back();
-        /* 闃舵37锛欻TTP 鏂囨。鐨?page_url 鏈韩灏辨槸缃戠粶鐩綍锛屼笉鑳藉啀濂椾竴灞?file:///銆?         * 鏈湴鏂囨。浠嶆寜鑰佸彛寰勶細file:///C:/dir/銆?*/
+        /*
+ * 阶段37：HTTP 文档的 page_url 本身就是网络目录，不能再套一层 file:///。
+ * 本地文档仍按老口径：file:///C:/dir/。
+ */
         p->page_url = http_base ? (d + "/") : ("file:///" + d + "/");
-        /* 闃舵29锛氭枃妗?URL锛坆ase_dir 鐨?*鏂囦欢鍚?*閮ㄥ垎鐢?main 浼犺繘鏉ワ級銆?         * 鍙帴鍙楃粷瀵?file:/// 鎴?http(s)锛屽埆鐨勫啓娉曞畞鍙笉鐢紝鍏嶅緱 location.href 鍙樻垚鎬覆銆?*/
+        /*
+ * 阶段29：文档 URL（base_dir 的**文件名**部分由 main 传进来）。
+ * 只接受绝对 file:/// 或 http(s)，别的写法宁可不用，免得 location.href 变成怪串。
+ */
         if(opts->document_url && opts->document_url[0])
         {
             std::string u = opts->document_url;
@@ -3175,7 +3534,9 @@ static page *page_create_internal(const char *html, int width, int height, const
                 p->document_url = u;
         }
     }
-    /* 闃舵17 绗簩鍗佷節鐗囷細璇锋眰鍩哄噯锛?-base-url锛夈€傚幓鎺夊熬鏂滄潬锛岃В鏋愭椂缁熶竴琛ャ€?*/
+    /*
+ * 阶段17 第二十九片：请求基准（--base-url）。去掉尾斜杠，解析时统一补。
+ */
     if(opts && opts->request_base && opts->request_base[0])
     {
         p->request_base = opts->request_base;
@@ -3183,13 +3544,19 @@ static page *page_create_internal(const char *html, int width, int height, const
         std::fprintf(stderr, "[net] 璇锋眰鍩哄噯 = %s\n", p->request_base.c_str());
     }
 
-    /* 闃舵49锛歰rigin 鍦ㄨ窇鑴氭湰鍓嶅氨瀹氫笅鏉ャ€俰frame.contentDocument 鐨勫悓婧愬垽鏂€?     * postMessage 鐨?targetOrigin 閮介潬瀹冿紱涓嶅湪姣忔鍙栫敤鏃堕噸鏂扮寽銆?*/
+    /*
+ * 阶段49：origin 在跑脚本前就定下来。iframe.contentDocument 的同源判断、
+ * postMessage 的 targetOrigin 都靠它；不在每次取用时重新猜。
+ */
     {
         std::string doc_url = !p->document_url.empty() ? p->document_url : p->page_url;
         p->origin = url_origin(doc_url);
         if(p->origin.empty() && parent)
             p->origin = parent->origin; /* srcdoc / about:blank 缁ф壙鐖?origin */
-        /* 闃舵50锛歰paque sandbox 鍦ㄨ剼鏈墽琛屽墠灏辨妸 origin 瀹氭垚 "null"锛?         * 鍚﹀垯棣栧睆 <script> 閲岀殑 postMessage/window.open 浼氭寜鐪熷疄 origin 鏀捐銆?*/
+        /*
+ * 阶段50：opaque sandbox 在脚本执行前就把 origin 定成 "null"，
+ * 否则首屏 <script> 里的 postMessage/window.open 会按真实 origin 放行。
+ */
         if(p->sandbox_present && !(p->sandbox_flags & kSandboxSameOrigin))
         {
             p->opaque_origin = 1;
@@ -3197,8 +3564,12 @@ static page *page_create_internal(const char *html, int width, int height, const
         }
     }
 
-    /* 鍏煎妗ｏ細Element Plus / pure-admin 杩欑被鍚庡彴妯℃澘鐨勫竷灞€瀹瑰櫒渚濊禆娴忚鍣?flex 鐨?     * "鍐呭鎾戦珮"琛屼负锛屼笂娓?litehtml 鍦ㄧ櫨鍒嗘瘮楂樺害 + 鍒楀悜 flex 涓婁細鎶婄洅鎶樺彔鎴?0锛?     * 瀵艰嚧鍐呭鍖鸿鍘嬫垚涓€鏉＄獎甯︺€佽彍鍗曢」涓嶈繘缁樺埗銆傝繖閲屽彧瀵?*鏄庣‘鏀寔鐨勫瓙闆?*
-     * 锛圗lement Plus 鍚庡彴椤碉級鍋氬潡绾у厹搴曪紝涓嶆敼绗笁鏂规簮鐮侊紝涔熶笉褰卞搷鏅€氱珯鐐广€?*/
+    /*
+ * 兼容档：Element Plus / pure-admin 这类后台模板的布局容器依赖浏览器 flex 的
+ * "内容撑高"行为，上游 litehtml 在百分比高度 + 列向 flex 上会把盒折叠成 0，
+ * 导致内容区被压成一条窄带、菜单项不进绘制。这里只对**明确支持的子集**
+ * （Element Plus 后台页）做块级兜底，不改第三方源码，也不影响普通站点。
+ */
     std::string compat_html_storage;
     const char *compat_html = html;
     if(html && std::strstr(html, "</head>"))
@@ -3207,16 +3578,24 @@ static page *page_create_internal(const char *html, int width, int height, const
             "<style id=\"miniele-compat\">"
             ".el-scrollbar__wrap,.el-scrollbar__view{display:block!important;height:100%!important}"
             ".outer-most{display:block!important}"
-            /* 闃舵17 绗笁鍗佷簲鐗囷細Element Plus 鐨?el-card 鏄?display:flex + column锛?             * 涓婃父 litehtml 瀵硅繖涓粍鍚堢畻涓嶅嚭鑷姩楂樺害锛屽崱鐗囧拰 body 閮芥槸 0 楂橈紝鏁撮〉鍐呭
-             * 鍙墿 header 涓€琛屻€傛槑纭敮鎸佸瓙闆嗛噷鎶婂崱鐗囬檷绾ф垚鍧楃骇锛堜笉褰卞搷鍗＄墖鍐呭叾浠栫粍浠讹級銆?*/
+            /*
+ * 阶段17 第三十五片：Element Plus 的 el-card 是 display:flex + column，
+ * 上游 litehtml 对这个组合算不出自动高度，卡片和 body 都是 0 高，整页内容
+ * 只剩 header 一行。明确支持子集里把卡片降级成块级（不影响卡片内其他组件）。
+ */
             ".el-card{display:block!important}"
             ".el-card__body{display:block!important;height:auto!important}"
-            /* Element Plus 鐨勮緭鍏ユ/涓嬫媺妗嗚竟妗嗘槸 inset box-shadow锛宭itehtml 涓嶇敾 inset
-             * 闃村奖锛屾帶浠朵細鍙樻垚"娌℃鐨勭櫧鍧?銆傚瓙闆嗛噷鎹㈡垚绛変环 1px 瀹炵嚎杈规銆?*/
+            /*
+ * Element Plus 的输入框/下拉框边框是 inset box-shadow，litehtml 不画 inset
+ * 阴影，控件会变成"没框的白块"。子集里换成等价 1px 实线边框。
+ */
             ".el-input__wrapper,.el-select__wrapper,.el-textarea__inner{"
             "box-shadow:none!important;border:1px solid #dcdfe6!important}"
-            /* Element Plus 鐨勫脊绐楅伄缃╂槸 fixed + left/right:0锛屼笂娓?litehtml 瀵?fixed 鐨?             * right/bottom 涓嶆拺瀹斤紝涓旀妸 containing block 鍘熺偣绠楀埌闈欐€佺埗绾э紙瀹炴祴 244,551锛夛紝
-             * 寮圭獥琚帹鍒拌鍙ｅ銆傛槑纭敮鎸佸瓙闆嗛噷鏀规垚 absolute 閿氬埌椤甸潰鍘熺偣 + 瑙嗗彛瀹介珮銆?*/
+            /*
+ * Element Plus 的弹窗遮罩是 fixed + left/right:0，上游 litehtml 对 fixed 的
+ * right/bottom 不撑宽，且把 containing block 原点算到静态父级（实测 244,551），
+ * 弹窗被推到视口外。明确支持子集里改成 absolute 锚到页面原点 + 视口宽高。
+ */
             ".el-overlay,.el-overlay-dialog{position:absolute!important;left:0!important;top:0!important;"
             "width:100%!important;height:100%!important}"
             "</style>";
@@ -3230,12 +3609,17 @@ static page *page_create_internal(const char *html, int width, int height, const
     {
         if(opts && opts->parser == 1)
         {
-            /* 闃舵2/3锛欴OM 鐢?Lexbor 鎻愪緵锛宭itehtml 鍙仛甯冨眬涓庣粯鍒?*/
+            /*
+ * 阶段2/3：DOM 由 Lexbor 提供，litehtml 只做布局与绘制
+ */
             p->lex = force_fallback() ? nullptr : mini_ele::lexbor_parse(compat_html);
             if(p->lex)
             {
                 p->cont->lex_doc = p->lex; /* 闃舵47锛?link integrity> 鍙嶆煡 */
-                /* 闃舵12 绗笁鐗囷細`<input value="abc">` 鐨勫垵鍊艰鍙樻垚瀹冪殑鏂囨湰瀛愯妭鐐规墠鑳借鎺掔増銆?                 * 杩欎竴姝ュ湪寤烘爲涔嬪墠鍋氾紝绗竴娆＄敾鍑烘潵灏辨湁鍊硷紝涓嶉渶瑕佺瓑鐒︾偣銆?*/
+                /*
+ * 阶段12 第三片：`<input value="abc">` 的初值要变成它的文本子节点才能被排版。
+ * 这一步在建树之前做，第一次画出来就有值，不需要等焦点。
+ */
                 mini_ele::lexbor_init_input_values(mini_ele::lexbor_document_node(p->lex));
                 p->doc = mini_ele::lexbor_build_document(p->lex, p->cont, litehtml::master_css, {}, &p->map,
                                                           p->cont->base_dir);
@@ -3272,7 +3656,10 @@ static page *page_create_internal(const char *html, int width, int height, const
         return nullptr;
     }
 
-    /* 闃舵49锛氬厛寤哄瓙甯э紝鍐嶈窇鐖堕〉鑴氭湰銆傜埗椤佃剼鏈噷鐨?iframe.contentWindow 鎵嶆嬁寰楀埌涓滆タ锛?     * 瀛愰〉鑴氭湰鐢卞瓙 page_create_internal 鑷繁鎸夋枃妗ｉ『搴忚窇銆?*/
+    /*
+ * 阶段49：先建子帧，再跑父页脚本。父页脚本里的 iframe.contentWindow 才拿得到东西；
+ * 子页脚本由子 page_create_internal 自己按文档顺序跑。
+ */
     if(p->lex)
     {
         g_active_page = p;
@@ -3280,10 +3667,15 @@ static page *page_create_internal(const char *html, int width, int height, const
         g_active_page = p;
     }
 
-    /* 闃舵3/4锛氬缓 JS 寮曟搸锛堣繍琛屾椂闅忛〉闈㈠父椹伙級锛岃窇鍐呰仈 <script>銆?     * DOM 鏀硅繃灏辨寜鏀瑰悗鐨?DOM 鏁存５閲嶅缓鈥斺€攍itehtml 鐨勯噸寤烘覆鏌撴爲鍏ュ彛鏄鏈夌殑銆?*/
+    /*
+ * 阶段3/4：建 JS 引擎（运行时随页面常驻），跑内联 <script>。
+ * DOM 改过就按改后的 DOM 整棵重建——litehtml 的重建渲染树入口是私有的。
+ */
     if(p->lex && !(opts && opts->disable_scripts))
     {
-        /* 闃舵7/10锛氭妸婊氬姩浣嶇疆浠ュ洖璋冪殑褰㈠紡浜ょ粰 JS锛堟暣椤垫粴鍔?+ 鍏冪礌绾у鍣ㄦ粴鍔ㄩ兘璧拌繖閲岋級 */
+        /*
+ * 阶段7/10：把滚动位置以回调的形式交给 JS（整页滚动 + 元素级容器滚动都走这里）
+ */
         p->js_host.user            = p;
         p->js_host.scroll_y        = host_scroll_y;
         p->js_host.scroll_max      = host_scroll_max;
@@ -3301,24 +3693,26 @@ static page *page_create_internal(const char *html, int width, int height, const
         p->js_host.set_value       = host_set_value;
         p->js_host.get_caret       = host_get_caret;
         p->js_host.set_caret       = host_set_caret;
-        p->js_host.get_sel         = host_get_sel; /* 闃舵16 绗簩鐗囷細閫夊尯 */
+        p->js_host.get_sel         = host_get_sel; /* 阶段16 第二片：选区 */
         p->js_host.set_sel         = host_set_sel;
         p->js_host.storage_read    = host_storage_read;
         p->js_host.storage_write   = host_storage_write;
-        p->js_host.storage_ident   = host_storage_ident;   /* 闃舵13 绗笁鐗囷細storage 浜嬩欢 */
+        p->js_host.storage_ident   = host_storage_ident;   /* 阶段13 第三片：storage 事件 */
         p->js_host.storage_stamp   = host_storage_stamp;
         p->js_host.page_url        = host_page_url;
     p->js_host.document_url    = host_document_url;   /* 闃舵29锛歭ocation.href 鐢ㄦ枃妗?URL */
-    p->js_host.net_fetch       = host_net_fetch;   /* 闃舵13 绗簩鐗囷細fetch */
+    p->js_host.net_fetch       = host_net_fetch;   /* 阶段13 第二片：fetch */
     p->js_host.net_free        = host_net_free;
         p->js_host.invalidate_node = host_invalidate_node; /* 闃舵14锛歝anvas 灞€閮ㄨ剰鍖?*/
         p->js_host.set_title       = host_set_title;       /* 闃舵15锛歞ocument.title 鈫?绐楀彛鏍囬 */
-        p->js_host.request_navigation = host_request_navigation; /* 闃舵34锛氳法鏂囨。瀵艰埅 鈫?涓诲惊鐜?*/
+        p->js_host.request_navigation = host_request_navigation; /* 阶段34：跨文档导航 → 主循环 */
         p->js_host.request_reload     = host_request_reload;
-        p->js_host.request_history_go = host_request_history_go; /* 闃舵35锛氳法鏂囨。 back/forward */
+        p->js_host.request_history_go = host_request_history_go; /* 阶段35：跨文档 back/forward */
         p->js_host.history_length     = host_history_length;
         p->js_host.request_new_tab    = host_request_new_tab;    /* 闃舵36锛歵arget=_blank 鏂版爣绛?*/
-        /* 闃舵49锛歩frame 妗?*/
+        /*
+ * 阶段49：iframe 桥
+ */
         p->js_host.frame_count       = host_frame_count;
         p->js_host.frame_id_at       = host_frame_id_at;
         p->js_host.frame_id_for_node = host_frame_id_for_node;
@@ -3332,12 +3726,15 @@ static page *page_create_internal(const char *html, int width, int height, const
         p->js_host.allow_popups      = host_allow_popups;
 
         p->js = mini_ele::js_engine_create(p->lex, width, height, &p->js_host);
-        if(p->cont) p->cont->js = p->js; /* 闃舵34锛?a> 鐐瑰嚮杞粰 JS 灞?*/
+        if(p->cont) p->cont->js = p->js; /* 阶段34：<a> 点击转给 JS 层 */
         if(p->js && !p->initial_hash.empty())
             mini_ele::js_engine_set_initial_hash(p->js, p->initial_hash.c_str());
 
-        /* 闃舵11锛氬唴鑱旇剼鏈篃瑕佽寰楀埌甯冨眬锛堟祻瑙堝櫒閲屽竷灞€瀵?JS 鏄悓姝ュ彲瑙佺殑锛岃 clientHeight 绔嬪嵆鏈夊€硷級銆?         * 鏈澹冲師鏈槸"鑴氭湰鍏堣窇銆佹渶鍚庢墠 render"锛屼簬鏄剼鏈噷璇诲埌鐨勫嚑浣曞叏鏄?0鈥斺€斿嚑浣?API 涓€涓婄嚎灏变細
-         * 琚繖涓『搴忕粖浣忋€傛墍浠ヨ剼鏈繖妫垫爲鍏?render 涓€娆★紱浠ｄ环鏄墦寮€鏂囦欢澶氫竴娆″竷灞€锛堜竴娆℃€э紝闈炴瘡甯э級銆?*/
+        /*
+ * 阶段11：内联脚本也要读得到布局（浏览器里布局对 JS 是同步可见的，读 clientHeight 立即有值）。
+ * 本外壳原本是"脚本先跑、最后才 render"，于是脚本里读到的几何全是 0——几何 API 一上线就会
+ * 被这个顺序绊住。所以脚本这棵树先 render 一次；代价是打开文件多一次布局（一次性，非每帧）。
+ */
         if(p->doc) p->doc->render((pixel_t) width, render_all);
         prune_dead_map(p);
 
@@ -3363,9 +3760,11 @@ static page *page_create_internal(const char *html, int width, int height, const
         mini_ele::js_take_dirty(p->js);
     }
 
-    /* litehtml 蹇呴』 render() 涔嬪悗鎵嶈兘 draw()锛屽惁鍒欐墍鏈夌洅瀛愮殑鍧愭爣閮芥槸 0 */
+    /*
+ * litehtml 必须 render() 之后才能 draw()，否则所有盒子的坐标都是 0
+ */
     p->doc->render((pixel_t) width, render_all);
-    snap_take(p); /* 闃舵8锛氱涓€娆￠噸寤鸿璺熻繖浠藉竷灞€姣?*/
+    snap_take(p); /* 阶段8：第一次重建要跟这份布局比 */
     g_active_page = p;
     return p;
 }
@@ -3381,11 +3780,13 @@ static void page_destroy_internal(page *p)
     const bool diag = getenv("WEBGLANCE_DIAG") != nullptr;
     if(diag) { std::fprintf(stderr, "[destroy] begin %p depth=%d\n", (void *) p, p->frame_depth); std::fflush(stderr); }
     if(g_active_page == p) g_active_page = nullptr;
-    /* 闃舵49锛氬厛閿€姣佸瓙甯с€傚瓙 page 鐨?parent_page 鏄８鎸囬拡锛岀埗 page 杩樻椿鐫€鏃跺畠鎵嶆湁鏁堛€?*/
+    /*
+ * 阶段49：先销毁子帧。子 page 的 parent_page 是裸指针，父 page 还活着时它才有效。
+ */
     destroy_frames(p);
     if(diag) { std::fprintf(stderr, "[destroy] frames done %p\n", (void *) p); std::fflush(stderr); }
     /* 椤哄簭瑕佺揣锛氬厛鏀?JS锛堢洃鍚櫒閲岀殑鍑芥暟瀵硅薄鎸囧悜 context锛夛紝鍐嶆斁鏂囨。涓?DOM */
-    mini_ele::js_engine_destroy(p->js); /* 閲岄潰宸茬粡椤烘墜 canvas_forget_document锛堥樁娈?4锛?*/
+    mini_ele::js_engine_destroy(p->js); /* 里面已经顺手 canvas_forget_document（阶段14） */
     if(diag) { std::fprintf(stderr, "[destroy] js done %p\n", (void *) p); std::fflush(stderr); }
     /* JS 寤轰笉璧锋潵锛堥檷绾ц矾寰勶級鏃剁敾甯冧篃鍙兘瀛樺湪杩囷紝杩欓噷鍐嶄繚闄╀竴娆♀€斺€旀寜鏂囨。娓呮槸骞傜瓑鐨?*/
     mini_ele::canvas_forget_document(p->lex);
@@ -3427,12 +3828,20 @@ void page_set_viewport(page_t *p, int width, int height)
 
 /* ------------------------------ 闃舵4锛氳緭鍏?------------------------------ */
 
-/* 鎶?litehtml 鍛戒腑鐨勫厓绱犵炕鎴?Lexbor 鑺傜偣锛涙嬁涓嶅埌灏辫繑鍥?nullptr锛堢偣鍦ㄧ┖鐧藉锛?*/
+/*
+ * 把 litehtml 命中的元素翻成 Lexbor 节点；拿不到就返回 nullptr（点在空白处）
+ */
 static lxb_dom_node_t *hit_node(page *p, int x, int y, const litehtml::element *el)
 {
     if(!p || !p->doc) return nullptr;
 
-    /* 闃舵17 绗簩鐗囷細**鎸夊潗鏍囪嚜宸卞懡涓竴娆?*锛屼笉鍐嶅彧渚濊禆 `get_over_element()`銆?     * 鍚庤€呭彧鏈?鐪?hover"锛圡OTION锛夋墠浼氬埛鏂帮紱鑷姩鍖栭噷 `Warp` 鍑烘潵鐨勭偣鍑汇€佽剼鏈垰寤哄嚭鏉ョ殑鑺傜偣锛?     * 瀹冨彲鑳借繕鍋滃湪 `body` 涓娾€斺€旂棁鐘舵槸"鐐瑰湪鎸夐挳涓婏紝mousedown 鍗存姤 target=BODY"銆?     * 鐢ㄧ殑姝ｆ槸 litehtml 鑷繁鍦?on_mouse_over 閲岄偅濂楋細浠庢覆鏌撴爲鏍规寜鐐规壘鏈€娣卞厓绱犮€?     * 鍧愭爣鍙ｅ緞涓?on_lbutton_down 涓€鑷达紙绗竴涓?y 鏄枃妗ｅ潗鏍囷紝绗簩涓槸瑙嗗彛鍧愭爣锛夈€?*/
+    /*
+ * 阶段17 第二片：**按坐标自己命中一次**，不再只依赖 `get_over_element()`。
+ * 后者只有"真 hover"（MOTION）才会刷新；自动化里 `Warp` 出来的点击、脚本刚建出来的节点，
+ * 它可能还停在 `body` 上——症状是"点在按钮上，mousedown 却报 target=BODY"。
+ * 用的正是 litehtml 自己在 on_mouse_over 里那套：从渲染树根按点找最深元素。
+ * 坐标口径与 on_lbutton_down 一致（第一个 y 是文档坐标，第二个是视口坐标）。
+ */
     std::shared_ptr<litehtml::element> by_point;
     if(std::shared_ptr<litehtml::render_item> root = p->doc->root_render())
     {
@@ -3450,7 +3859,11 @@ static lxb_dom_node_t *hit_node(page *p, int x, int y, const litehtml::element *
     return mini_ele::lexbor_node_for_element(p->map, pick);
 }
 
-/* 闃舵17 绗竷鐗囷細`document.elementFromPoint(x, y)` 鐨勫涓诲疄鐜般€? * 鍙ｅ緞涓?hit_node 瀹屽叏涓€鑷达紙x 瑙嗗彛妯潗鏍囥€亂 瑙嗗彛绾靛潗鏍囷紝鍐呴儴鑷繁鍔犻〉闈㈡粴鍔級锛? * 鍖哄埆鍙湁涓€鐐癸細**娌℃湁 el 鍙互閫€**鈥斺€旂偣鍦ㄧ┖鐧藉灏变氦鍥?nullptr锛堟祻瑙堝櫒缁?null锛夈€?*/
+/*
+ * 阶段17 第七片：`document.elementFromPoint(x, y)` 的宿主实现。
+ * 口径与 hit_node 完全一致（x 视口横坐标、y 视口纵坐标，内部自己加页面滚动），
+ * 区别只有一点：**没有 el 可以退**——点在空白处就交回 nullptr（浏览器给 null）。
+ */
 static lxb_dom_node_t *host_hit_test(void *user, int x, int y)
 {
     page *p = static_cast<page *>(user);
@@ -3463,7 +3876,10 @@ static lxb_dom_node_t *host_hit_test(void *user, int x, int y)
     return mini_ele::lexbor_node_for_element(p->map, at.get());
 }
 
-/* 闃舵17 绗叓鐗囷細`caretPositionFromPoint` 鐨勬í鍧愭爣 鈫?瀛楄妭涓嬫爣銆? * 澶嶇敤鐐瑰嚮钀界偣閭ｅ锛坄edit_byte_at_x`锛屾寜姣忎釜鍓嶇紑瀹藉害鍙栨渶杩戣竟鐣岋級锛涗笉鏄紪杈戞缁?-1銆?*/
+/*
+ * 阶段17 第八片：`caretPositionFromPoint` 的横坐标 → 字节下标。
+ * 复用点击落点那套（`edit_byte_at_x`，按每个前缀宽度取最近边界）；不是编辑框给 -1。
+ */
 static int host_caret_at_x(void *user, lxb_dom_node_t *node, int x, int *byte_offset)
 {
     page *p = static_cast<page *>(user);
@@ -3474,11 +3890,14 @@ static int host_caret_at_x(void *user, lxb_dom_node_t *node, int x, int *byte_of
     return 0;
 }
 
-/* 闃舵17 绗崄鐗囷細`getComputedStyle` 鐨勫涓诲疄鐜般€? *
- * 鍙炕璇?litehtml `css_properties` 鐪熸湁鐨勫瓧娈碉紙display / position / 棰滆壊 / 瀛楀彿 / 琛岄珮 / 鐩掓ā鍨?/
- * 鍋忕Щ / 婧㈠嚭 / 鍙鎬?/ z-index / 鏂囨湰瀵归綈锛夈€傛病瀛樼殑瀛楁锛坒ont-family銆乫ont-weight銆乷pacity銆? * transform锛変竴寰嬭繑鍥?-1锛孞S 灞傜粰绌轰覆鈥斺€?*涓嶇紪鍊?*锛屽惁鍒欑粍浠跺簱鎷跨潃鍋囧€煎仛鍒嗘敮姣旀嬁涓嶅埌鏇寸碂銆? *
- * 闀垮害鍙ｅ緞锛氳兘鎷垮埌 render_item 鐨勭敤**甯冨眬鍚庣殑鍍忕礌**锛坵idth/height锛夛紝鍏朵綑鐢?css_length 鐨勫瓧绗︿覆
- * 锛堝彲鑳芥槸 `0` / `10px` / `50%`锛屼笌娴忚鍣?computed value 鍦ㄧ櫨鍒嗘瘮涓婄殑宸紓鍐欒繘 ROADMAP 杈圭晫锛夈€?*/
+/*
+ * 阶段17 第十片：`getComputedStyle` 的宿主实现。
+ * 只翻译 litehtml `css_properties` 真有的字段（display / position / 颜色 / 字号 / 行高 / 盒模型 /
+ * 偏移 / 溢出 / 可见性 / z-index / 文本对齐）。没存的字段（font-family、font-weight、opacity、
+ * transform）一律返回 -1，JS 层给空串——**不编值**，否则组件库拿着假值做分支比拿不到更糟。
+ * 长度口径：能拿到 render_item 的用**布局后的像素**（width/height），其余用 css_length 的字符串
+ * （可能是 `0` / `10px` / `50%`，与浏览器 computed value 在百分比上的差异写进 ROADMAP 边界）。
+ */
 static const char *computed_display_text(int v)
 {
     switch(v)
@@ -3563,7 +3982,10 @@ static void computed_color_text(const web_color &c, char *buf, int cap)
                       (unsigned) c.blue, (double) c.alpha / 255.0);
 }
 
-/* 闀垮害 鈫?computed 鏂囨湰銆俵itehtml 鐨?`to_string()` 缁欑殑鏄?"200.000000(px)" 杩欑璋冭瘯鏍煎紡锛? * 娴忚鍣ㄥ彛寰勬槸 `200px`锛屾墍浠ヨ嚜宸辨寜 `val()/units()` 鎷硷紙% 缁?`50%`锛岄瀹氫箟鍊肩粰 `auto`锛夈€?*/
+/*
+ * 长度 → computed 文本。litehtml 的 `to_string()` 给的是 "200.000000(px)" 这种调试格式，
+ * 浏览器口径是 `200px`，所以自己按 `val()/units()` 拼（% 给 `50%`，预定义值给 `auto`）。
+ */
 static void computed_length_text(const css_length &len, char *buf, int cap)
 {
     if(len.is_predefined())
@@ -3759,7 +4181,9 @@ static int host_computed_style(void *user, lxb_dom_node_t *node, const char *pro
     if(name == "right") return put_len(css.get_offsets().right);
     if(name == "bottom") return put_len(css.get_offsets().bottom);
     if(name == "left") return put_len(css.get_offsets().left);
-    /* opacity 鐜板湪鍙備笌缁樺埗锛泃ransform 浠嶅彧鏀寔 translate 瀛愰泦锛宑omputed 鍏堜繚鎸?none銆?*/
+    /*
+ * opacity 现在参与绘制；transform 仍只支持 translate 子集，computed 先保持 none。
+ */
     if(name == "opacity")
     {
         std::snprintf(buf, (size_t) cap, "%g", css.get_opacity());
@@ -3782,8 +4206,13 @@ static int host_computed_style(void *user, lxb_dom_node_t *node, const char *pro
     return -1;
 }
 
-/* 闃舵10锛氭暣妫甸噸寤轰細鎹㈡帀鍏ㄩ儴鍏冪礌锛屽鍣ㄦ粴鍔ㄤ綅缃繀椤绘寜**鑺傜偣**鎼繃鍘汇€? * 涓轰粈涔堥渶瑕佽繖涓€姝ワ細litehtml 鐨?restore_scroll_views 鍙椿鍦ㄥ畠鑷繁鐨?rebuild_render_tree 閲岋紝
- * 鎴戜滑璧扮殑鏄?Lexbor DOM 鈫?鏂板缓涓€妫?document"锛岄偅鏉¤矾涓嶆惉婊氬姩浣嶇疆銆傜棁鐘跺緢鍏蜂綋锛? * 椤甸潰鍦?scroll 鐩戝惉鍣ㄩ噷鏀逛竴涓瓧锛堚啋 瑙﹀彂閲嶅缓锛夛紝瀹瑰櫒绔嬪埢璺冲洖椤堕儴锛屾粴鍔ㄦ潯绛変簬"涓€纰板氨鍥炲脊"銆? * 鑺傜偣鎸囬拡鍦ㄤ袱娆￠噸寤轰箣闂翠笉鍙橈紙DOM 甯搁┗锛夛紝鎵€浠ヨ妭鐐瑰氨鏄挜鍖欍€?*/
+/*
+ * 阶段10：整棵重建会换掉全部元素，容器滚动位置必须按**节点**搬过去。
+ * 为什么需要这一步：litehtml 的 restore_scroll_views 只活在它自己的 rebuild_render_tree 里，
+ * 我们走的是"Lexbor DOM → 新建一棵 document"，那条路不搬滚动位置。症状很具体：
+ * 页面在 scroll 监听器里改一个字（→ 触发重建），容器立刻跳回顶部，滚动条等于"一碰就回弹"。
+ * 节点指针在两次重建之间不变（DOM 常驻），所以节点就是钥匙。
+ */
 static void scroll_state_save(page *p)
 {
     if(!p) return;
@@ -3795,7 +4224,7 @@ static void scroll_state_save(page *p)
         if(!ri) continue;
         int top  = (int) ri->get_scroll_top();
         int left = (int) ri->get_scroll_left();
-        if(top == 0 && left == 0) continue; /* 鍥炲埌 0 鐨勫鍣ㄤ笉鐢ㄦ惉锛屾柊鏍戞湰鏉ュ氨鍦?0 */
+        if(top == 0 && left == 0) continue; /* 回到 0 的容器不用搬，新树本来就在 0 */
         page_scroll_state s;
         s.node = kv.second;
         s.top  = top;
@@ -3804,7 +4233,10 @@ static void scroll_state_save(page *p)
     }
 }
 
-/* 閲嶅缓 + render 涔嬪悗鎶婁綅缃惉鍥炴柊鏍戙€傚繀椤荤瓑 render 璺戝畬鈥斺€攕croll_view 鏄湪甯冨眬閲屾墠寤哄嚭鏉ョ殑銆? * 杩欓噷浠?0 寮€濮嬫粴鍒扮洰鏍囧€硷紙鏂版爲鐨?scroll_view 鍒濆€间竴瀹氭槸 0锛夛紝澶瑰彇浠嶇劧鐢?litehtml 璐熻矗銆?*/
+/*
+ * 重建 + render 之后把位置搬回新树。必须等 render 跑完——scroll_view 是在布局里才建出来的。
+ * 这里从 0 开始滚到目标值（新树的 scroll_view 初值一定是 0），夹取仍然由 litehtml 负责。
+ */
 static void scroll_state_restore(page *p)
 {
     if(!p || p->scroll_state.empty()) return;
@@ -3818,8 +4250,10 @@ static void scroll_state_restore(page *p)
     p->scroll_state.clear();
 }
 
-/* 浜嬩欢鍥炶皟鍙兘鏀逛簡 DOM锛坱extContent / style / 灞炴€э級銆俵itehtml 鐨勬爲鐪嬩笉鍒拌繖浜涙敼鍔紝
- * 鍙兘鏁存５閲嶅缓鈥斺€斿拰闃舵3 鑴氭湰鎵ц鍚庣殑澶勭悊涓€鑷淬€傝繑鍥?1 琛ㄧず閲嶅缓杩囥€?*/
+/*
+ * 事件回调可能改了 DOM（textContent / style / 属性）。litehtml 的树看不到这些改动，
+ * 只能整棵重建——和阶段3 脚本执行后的处理一致。返回 1 表示重建过。
+ */
 static int rebuild_if_dirty(page *p)
 {
     if(!p || !p->js) return 0;
@@ -3828,7 +4262,9 @@ static int rebuild_if_dirty(page *p)
     /* 闃舵8锛?*涓嶈鍦ㄨ繖閲岄噸鎷嶅揩鐓?*銆侸S 宸茬粡鏀瑰畬 DOM 鎵嶈蛋鍒拌繖閲岋紝姝ゅ埢鎷嶄笅鏉ョ殑
      * 鎸囩汗鍜岄噸寤哄悗鐨勬寚绾归兘鏄?鏂?鐨勶紝姣斿嚭鏉ユ案杩滄槸 0锛堢涓€鐗堝氨鏄繖涔堟妸鑷繁缁曡繘鍘荤殑锛?     * 鐐瑰嚮鍚?backtround 鏄庢槑鍙樹簡锛岃剰鍖哄嵈绠楁垚"娌″彉鍖?锛夈€?     * 蹇収鍙湪涓婁竴娆?render 涔嬪悗鎷嶁€斺€旈偅鏃跺畠鎵嶄唬琛?灞忓箷涓婄幇鍦ㄧ敾鐫€鐨勯偅涓牱瀛?锛?     * 涔熸鏄噸寤哄悗瑕佹嬁鏉ュ姣旂殑鏃х姸鎬併€?*/
 
-    /* 闃舵10锛氬厛鎶婃棫鏍戦噷鍚勫鍣ㄧ殑婊氬姩浣嶇疆璁颁笅鏉ワ紙涓嬮潰杩欒浼氭妸 p->map 鎹㈡垚鏂版爲鐨勶級 */
+    /*
+ * 阶段10：先把旧树里各容器的滚动位置记下来（下面这行会把 p->map 换成新树的）
+ */
     scroll_state_save(p);
 
     document::ptr rebuilt =
@@ -3846,12 +4282,18 @@ static int rebuild_if_dirty(page *p)
     /* 闃舵17 绗崄涓冪墖锛?*涓嶅啀娓呯┖鍖呰瀵硅薄缂撳瓨**銆俁eact 鎶?fiber 鎸囬拡浠?`__reactFiber$鈥
      * 涔嬬被鐨勫睘鎬х洿鎺ユ寕鍦?DOM 鍖呰瀵硅薄涓婏紱姣忔閲嶅缓閮芥崲鏂板寘瑁呭璞★紝鐐瑰嚮鏃?React 鎵句笉鍒?     * 鐩爣 fiber锛屼簨浠跺氨闈欓粯涓嶈Е鍙戯紙Vue 涓嶅彈褰卞搷锛屽洜涓哄畠涓嶄緷璧栧寘瑁呭璞¤韩浠斤級銆?     * Lexbor 鍒犻櫎鑺傜偣鍙槸浠庣埗閾炬憳涓嬫潵锛岃妭鐐瑰唴瀛橀殢鏂囨。鐢熷懡鍛ㄦ湡鍥炴敹锛屽洜姝や繚鐣欐槧灏勬槸瀹夊叏鐨勩€?*/
 
-    /* 椤哄簭寰堝叧閿細**鍏?render 鍐嶅す婊氬姩**銆傚垰寤哄嚭鏉ョ殑 document 楂樺害杩樻槸 0锛?     * 濡傛灉鍏堝す鍙栵紝max_scroll 浼氱畻鎴?0锛屾妸 JS 鍒氳鐨?scrollTop 鎵撳洖 0锛堥樁娈? 瀹炴祴韪╁埌锛夈€?     * 婊氬姩涓嶅奖鍝嶅竷灞€锛屾墍浠?render 涔嬪悗鍐嶅す涓嶇敤閲嶆柊鎺掍竴娆°€?*/
+    /*
+ * 顺序很关键：**先 render 再夹滚动**。刚建出来的 document 高度还是 0，
+ * 如果先夹取，max_scroll 会算成 0，把 JS 刚设的 scrollTop 打回 0（阶段7 实测踩到）。
+ * 滚动不影响布局，所以 render 之后再夹不用重新排一次。
+ */
     p->doc->render((pixel_t) p->width);
     prune_dead_map(p);
     scroll_state_restore(p);
-    /* 闃舵50锛欴OM 閲嶅缓鍚庡悓姝ュ瓙甯ф爲鈥斺€旀柊澧?鍒犻櫎 iframe銆佹敼 src/srcdoc/sandbox
-     * 閮藉湪杩欓噷钀藉湴锛涘瓙甯х粨鏋勪笉鍙備笌鐖堕〉甯冨眬锛屾墍浠ユ斁鍦?render 涔嬪悗鍗冲彲銆?*/
+    /*
+ * 阶段50：DOM 重建后同步子帧树——新增/删除 iframe、改 src/srcdoc/sandbox
+ * 都在这里落地；子帧结构不参与父页布局，所以放在 render 之后即可。
+ */
     sync_iframes(p);
 
     int max_scroll = (int) p->doc->height() - p->height;
@@ -3859,8 +4301,10 @@ static int rebuild_if_dirty(page *p)
     if(p->scroll_y > max_scroll) p->scroll_y = max_scroll;
     p->cont->scroll_y = p->scroll_y;
 
-    /* 閲嶅缓鎶婃偓鍋滅姸鎬佹竻鎺変簡銆傛寚閽堟病鍔ㄣ€佹病鏈夋柊鐨?motion锛屽氨寰楁寜鏈€鍚庝綅缃噸鏂板垽涓€娆★紝
-     * 鍚﹀垯 :hover 涓庢墜鍨嬪厜鏍囧湪"瀹氭椂鍣ㄦ敼 DOM"鐨勯〉闈笂浼氫竴鐩存槸姝荤殑 */
+    /*
+ * 重建把悬停状态清掉了。指针没动、没有新的 motion，就得按最后位置重新判一次，
+ * 否则 :hover 与手型光标在"定时器改 DOM"的页面上会一直是死的
+ */
     if(p->has_mouse)
     {
         p->doc->on_mouse_over((pixel_t) p->last_mx, (pixel_t) (p->last_my + p->scroll_y), (pixel_t) p->last_mx,
@@ -3868,11 +4312,19 @@ static int rebuild_if_dirty(page *p)
         p->over_node = hit_node(p, p->last_mx, p->last_my, p->doc->get_over_element().get());
     }
 
-    /* 鏁存５閲嶅缓 = 鎵€鏈夊厓绱犲潗鏍囬兘鍙兘鍙橈紝浣?*鐢婚潰涓婄湡鐨勫彉浜嗙殑鍦版柟**閫氬父鍙湁鍑犱釜鐩掑瓙銆?     * 闃舵8锛氭寜蹇収 diff 鍙爣閭ｅ潡鑴忓尯锛涙病鍙樺寲灏辫繛閲嶇粯閮界渷鎺夛紙杩斿洖 0锛夈€?*/
+    /*
+ * 整棵重建 = 所有元素坐标都可能变，但**画面上真的变了的地方**通常只有几个盒子。
+ * 阶段8：按快照 diff 只标那块脏区；没变化就连重绘都省掉（返回 0）。
+ */
     int need = dirty_from_diff(p);
     snap_take(p); /* 鏂板竷灞€鎴愪负涓嬩竴娆℃瘮杈冪殑鍩虹嚎 */
 
-    /* 闃舵15 绗簩鐗囷細婊氬姩涔嬪悗鍙堝彂鐢熶簡 DOM 鍙樺寲 鈥斺€?blit 鐨勫墠鎻愭病浜嗐€?     * 鍘熸潵鐨勫儚绱犳槸"婊氬姩涔嬪墠鐨勭敾闈?锛岄噷闈㈡病鏈夎繖娆″彉鍖栵紱鑰?dirty_from_diff 鏍囧嚭鐨勭洅瀛?     * 鍥犱负 dirty_full 宸茬粡绔嬭捣鏉ヨ涓㈡帀浜嗭紙鑰佹暣灞忚矾寰勪笉闇€瑕佸畠浠紝鐜板湪闇€瑕侊級銆?     * 杩欓噷鐩存帴閫€鍥炴暣灞忛噸缁橈紝鍒嬁"鎼儚绱?+ 琛ユ潯"鍘昏祵閭ｅ嚑鍗佷釜鍍忕礌閿欎綅銆?*/
+    /*
+ * 阶段15 第二片：滚动之后又发生了 DOM 变化 —— blit 的前提没了。
+ * 原来的像素是"滚动之前的画面"，里面没有这次变化；而 dirty_from_diff 标出的盒子
+ * 因为 dirty_full 已经立起来被丢掉了（老整屏路径不需要它们，现在需要）。
+ * 这里直接退回整屏重绘，别拿"搬像素 + 补条"去赌那几十个像素错位。
+ */
     if(need && p->dirty_scroll)
     {
         p->dirty_scroll = 0;
@@ -3883,16 +4335,23 @@ static int rebuild_if_dirty(page *p)
 
 /* ------------------------------ 闃舵10锛氬厓绱犵骇婊氬姩锛坥verflow 瀹瑰櫒锛?------------------------------ */
 
-/* 涓€涓鍣ㄦ粴瀹屼箣鍚庤鍋氫笁浠朵簨锛氬彧鑴忓畠鑷繁鐨勭洅瀛愩€侀€氱煡 JS銆佽 JS 鏀圭殑 DOM 鐢熸晥銆? * 涓轰粈涔堣剰鐩掑瓙鐢?get_placement()锛氬鍣ㄨ嚜宸辩殑浣嶇疆涓嶄細鍥犱负"鑷繁鍐呴儴婊氬姩"鑰屽彉
- * 锛堝彉鐨勬槸瀹冮噷闈㈢殑瀛愬厓绱狅紝缁樺埗鏃舵寜 scroll_view 鐨勫亸绉昏鍓悗閲嶇敾锛夈€? * 涓轰粈涔?scroll 浜嬩欢涓嶅啋娉★細娴忚鍣ㄩ噷鍏冪礌鐨?scroll 涓嶄細鍐掑埌 document锛屽啋浜嗕細璁? * "鐩戝惉 document scroll"鐨勪唬鐮佷互涓烘暣椤靛湪婊氾紙瑙?R34锛夈€?*/
+/*
+ * 一个容器滚完之后要做三件事：只脏它自己的盒子、通知 JS、让 JS 改的 DOM 生效。
+ * 为什么脏盒子用 get_placement()：容器自己的位置不会因为"自己内部滚动"而变
+ * （变的是它里面的子元素，绘制时按 scroll_view 的偏移裁剪后重画）。
+ * 为什么 scroll 事件不冒泡：浏览器里元素的 scroll 不会冒到 document，冒了会让
+ * "监听 document scroll"的代码以为整页在滚（见 R34）。
+ */
 static void after_elem_scroll(page *p, const std::shared_ptr<element> &el, lxb_dom_node_t *node)
 {
     if(!p || !el) return;
 
-    position box = el->get_placement(); /* 鏂囨。鍧愭爣 */
+    position box = el->get_placement(); /* 文档坐标 */
     int x0 = (int) box.x, y0 = (int) box.y - p->scroll_y;
     int x1 = x0 + (int) box.width, y1 = y0 + (int) box.height;
-    /* 杈圭紭鐣?2 px锛屼笌 R31 鍚屽彛寰勶紙瀹瑰櫒杈圭晫涓婂悓鏍锋湁鎶楅敮榻挎孩鍑猴級 */
+    /*
+ * 边缘留 2 px，与 R31 同口径（容器边界上同样有抗锯齿溢出）
+ */
     x0 -= 2;
     y0 -= 2;
     x1 += 2;
@@ -3914,8 +4373,11 @@ static void after_elem_scroll(page *p, const std::shared_ptr<element> &el, lxb_d
                      y1 - y0);
     }
 
-    /* 蹇収閲嶆媿锛氬鍣ㄩ噷鐨勫瓙鍏冪礌浣嶇疆宸茬粡鍙樹簡锛屼絾**鐢婚潰椹笂灏变細琚繖鍧楄剰鍖鸿ˉ涓?*锛?     * 鎵€浠ユ鍒荤殑鏍戝氨鏄?鍗冲皢鐢诲嚭鏉ョ殑鏍峰瓙"銆備笉閲嶆媿鐨勮瘽锛屼笅涓€娆★紙姣斿鐩戝惉鍣ㄦ敼鏂囧瓧瑙﹀彂鐨勶級
-     * 閲嶅缓浼氭嬁婊氬姩鍓嶇殑鏃у潗鏍囧仛鍩虹嚎锛宒iff 浼氭姤"20 涓洅瀛愬叏鍔ㄤ簡"閫€鎴愭暣灞忛噸缁橈紙闃舵10 瀹炴祴锛夈€?*/
+    /*
+ * 快照重拍：容器里的子元素位置已经变了，但**画面马上就会被这块脏区补上**，
+ * 所以此刻的树就是"即将画出来的样子"。不重拍的话，下一次（比如监听器改文字触发的）
+ * 重建会拿滚动前的旧坐标做基线，diff 会报"20 个盒子全动了"退成整屏重绘（阶段10 实测）。
+ */
     snap_take(p);
 
     if(p->js && node && p->scroll_depth < 2)
@@ -3927,8 +4389,11 @@ static void after_elem_scroll(page *p, const std::shared_ptr<element> &el, lxb_d
     }
 }
 
-/* JS 璇诲厓绱犳粴鍔ㄤ綅缃細0 = 绾靛悜锛涗笉鏄粴鍔ㄥ鍣?/ 鎵句笉鍒板厓绱犻兘杩斿洖 -1锛圝S 灞傛寜 0 浜ゅ洖锛夈€? * 娉ㄦ剰鍒敤 element::v_scroll(0) 褰撹鎺ュ彛鈥斺€斿畠鏄?婊氬灏?鐨勫姩浣滐紝涓嶆槸"婊氬埌鍝簡"鐨勭姸鎬侊紝
- * 浼?0 姘歌繙杩斿洖 0銆傜湡瀹炲亸绉诲湪 render_item 涓婏紙scroll_view::get_top / get_left锛夈€?*/
+/*
+ * JS 读元素滚动位置：0 = 纵向；不是滚动容器 / 找不到元素都返回 -1（JS 层按 0 交回）。
+ * 注意别用 element::v_scroll(0) 当读接口——它是"滚多少"的动作，不是"滚到哪了"的状态，
+ * 传 0 永远返回 0。真实偏移在 render_item 上（scroll_view::get_top / get_left）。
+ */
 static int host_elem_scroll(void *user, lxb_dom_node_t *node, int horizontal)
 {
     page *p = static_cast<page *>(user);
@@ -3940,7 +4405,10 @@ static int host_elem_scroll(void *user, lxb_dom_node_t *node, int horizontal)
     return horizontal ? (int) ri->get_scroll_left() : (int) ri->get_scroll_top();
 }
 
-/* JS 鍐欏厓绱犳粴鍔ㄤ綅缃細缁濆鍊?鈫?澧為噺浜ょ粰 v_scroll/h_scroll锛堝す鍙栧湪 litehtml 鐨?scroll_view 閲岋級锛? * 鐪熺殑鍔ㄤ簡鎵嶆爣鑴?+ 娲惧彂 scroll锛堝拰娴忚鍣ㄤ竴鑷达細璁惧埌鍚屼竴涓€间笉鍙戜簨浠讹級銆?*/
+/*
+ * JS 写元素滚动位置：绝对值 → 增量交给 v_scroll/h_scroll（夹取在 litehtml 的 scroll_view 里），
+ * 真的动了才标脏 + 派发 scroll（和浏览器一致：设到同一个值不发事件）。
+ */
 static void host_set_elem_scroll(void *user, lxb_dom_node_t *node, int horizontal, int value)
 {
     page *p = static_cast<page *>(user);
@@ -3956,8 +4424,10 @@ static void host_set_elem_scroll(void *user, lxb_dom_node_t *node, int horizonta
     int moved = horizontal ? (int) el->h_scroll((pixel_t) delta) : (int) el->v_scroll((pixel_t) delta);
     if(moved == 0)
     {
-        /* 鍒拌竟鐣岋紝鎴栬€呰繖涓厓绱犲帇鏍逛笉鏄?overflow 瀹瑰櫒銆傚拰娴忚鍣ㄤ竴鏍烽潤榛樺す鍙栵紝
-         * 浣嗗ご鍑犳鎵撲竴鍙ワ紝鍏嶅緱 JS 浣滆€呬互涓?璁句簡娌″弽搴?鏄?bug */
+        /*
+ * 到边界，或者这个元素压根不是 overflow 容器。和浏览器一样静默夹取，
+ * 但头几次打一句，免得 JS 作者以为"设了没反应"是 bug
+ */
         if(p->elem_scroll_warn < 3)
         {
             std::fprintf(stderr,
@@ -3970,7 +4440,13 @@ static void host_set_elem_scroll(void *user, lxb_dom_node_t *node, int horizonta
     after_elem_scroll(p, el->shared_from_this(), node);
 }
 
-/* 闃舵11锛氫竴涓鍣ㄧ殑**鏈€澶ф粴鍔ㄤ綅缃?*锛堝唴瀹瑰昂瀵?- 瑙嗗彛灏哄锛夈€? * litehtml 鐨?scroll_view 鏈?get_max_v_scroll/h_scroll锛屼絾 m_scroll_view 鏄?protected銆? * render_item 娌℃妸瀹冮湶鍑烘潵锛圧1 涓嶈兘鏀瑰簱婧愮爜锛夈€傚彲 v_scroll/h_scroll **鑷甫澶瑰彇骞惰繑鍥炲疄闄? * 绉诲姩閲?*锛屼簬鏄?婊氬埌鏋佽繙鍐嶆粴鍥炴潵"灏辫兘鎷垮埌绮剧‘涓婄晫锛氫袱娆¤皟鐢ㄤ弗鏍间簰閫嗭紙m_top 绮剧‘鍥炲埌鍘熷€硷級锛? * 鏈熼棿涓嶈Е鍙戦噸缁樸€佷笉鍙戜簨浠躲€佷笉鎷嶅揩鐓с€備笉鏄粴鍔ㄥ鍣ㄦ椂 v_scroll 鎭掕繑鍥?0锛屼笂鐣屽氨鏄?0銆?*/
+/*
+ * 阶段11：一个容器的**最大滚动位置**（内容尺寸 - 视口尺寸）。
+ * litehtml 的 scroll_view 有 get_max_v_scroll/h_scroll，但 m_scroll_view 是 protected、
+ * render_item 没把它露出来（R1 不能改库源码）。可 v_scroll/h_scroll **自带夹取并返回实际
+ * 移动量**，于是"滚到极远再滚回来"就能拿到精确上界：两次调用严格互逆（m_top 精确回到原值），
+ * 期间不触发重绘、不发事件、不拍快照。不是滚动容器时 v_scroll 恒返回 0，上界就是 0。
+ */
 static int scroll_max_of(render_item &ri, int horizontal)
 {
     int     cur   = horizontal ? (int) ri.get_scroll_left() : (int) ri.get_scroll_top();
@@ -3980,7 +4456,10 @@ static int scroll_max_of(render_item &ri, int horizontal)
     return cur + moved;
 }
 
-/* offsetParent锛氭渶杩戠殑瀹氫綅绁栧厛锛坧osition != static锛夛紝鎴?body / table-cell銆? * fixed 鍏冪礌鍜?body/html 鑷繁娌℃湁 offsetParent銆?*/
+/*
+ * offsetParent：最近的定位祖先（position != static），或 body / table-cell。
+ * fixed 元素和 body/html 自己没有 offsetParent。
+ */
 static litehtml::element *offset_parent_of(litehtml::element *el)
 {
     if(!el) return nullptr;
@@ -3997,14 +4476,22 @@ static litehtml::element *offset_parent_of(litehtml::element *el)
     return nullptr;
 }
 
-/* 闃舵11锛氬厓绱犲嚑浣曘€俢lient/offset 鐩存帴鍙栧竷灞€鐩掑瓙锛坙itehtml 鐨?m_pos 灏辨槸瀹冭嚜宸辩殑婊氬姩瑙嗗彛锛? * 鎵€浠?scrollHeight = clientHeight + 鏈€澶ф粴鍔?涓?v_scroll 鐨勫す鍙栧彛寰?*鑷唇**锛氭粴鍒板簳鏃? * scrollTop + clientHeight 涓€瀹氱瓑浜?scrollHeight锛夈€俹ffsetLeft/Top 鐩稿 offsetParent 鐨? * 澶栬竟妗嗭紙娴忚鍣ㄥ彛寰勶級锛実etBoundingClientRect 鍙﹁蛋鏂囨。鍧愭爣锛坖s_metric_doc_*锛夈€? * 宸茬煡杩戜技锛歰verflow:hidden / visible 鐨勫厓绱犳病鏈?scroll_view锛宻crollHeight 鍙兘浜ゅ洖鐩掑瓙楂樺害
- * 锛堟祻瑙堝櫒閭ｈ竟浼氱粰鍑哄唴瀹归珮搴︼紝鏈伐绋嬫病鏈?鍐呭灏哄"鐨勫叕寮€鎺ュ彛锛夈€?*/
+/*
+ * 阶段11：元素几何。client/offset 直接取布局盒子（litehtml 的 m_pos 就是它自己的滚动视口，
+ * 所以 scrollHeight = clientHeight + 最大滚动 与 v_scroll 的夹取口径**自洽**：滚到底时
+ * scrollTop + clientHeight 一定等于 scrollHeight）。offsetLeft/Top 相对 offsetParent 的
+ * 外边框（浏览器口径），getBoundingClientRect 另走文档坐标（js_metric_doc_*）。
+ * 已知近似：overflow:hidden / visible 的元素没有 scroll_view，scrollHeight 只能交回盒子高度
+ * （浏览器那边会给出内容高度，本工程没有"内容尺寸"的公开接口）。
+ */
 static int host_elem_metric(void *user, lxb_dom_node_t *node, int which)
 {
     page *p = static_cast<page *>(user);
     if(!p || !p->doc || !node) return -1;
-    /* React/Ant 鐨?portal 瀛愭爲鏄垰 append 杩涙潵鐨勶細姝ゅ埢 litehtml 杩樺仠鍦ㄤ笂涓€甯х殑鏍戯紝
-     * getBoundingClientRect 浼氳鎴愬叏 0銆傛祻瑙堝櫒鏄悓姝ュ竷灞€锛岃繖閲屼篃鍏堟妸鑴忔爲閲嶅缓鎺夈€?*/
+    /*
+ * React/Ant 的 portal 子树是刚 append 进来的：此刻 litehtml 还停在上一帧的树，
+ * getBoundingClientRect 会读成全 0。浏览器是同步布局，这里也先把脏树重建掉。
+ */
     rebuild_if_dirty(p);
     litehtml::element *el = mini_ele::lexbor_element_for_node(p->map, node);
     if(!el) return -1;
@@ -4013,7 +4500,11 @@ static int host_elem_metric(void *user, lxb_dom_node_t *node, int which)
 
     const int cw = (int) ri->pos().width;
     const int ch = (int) ri->pos().height;
-    /* litehtml 鐨?pos() 鏄?content-box锛涙祻瑙堝櫒 getBoundingClientRect()/offsetWidth 鏄?border-box锛?     * clientWidth 鏄?padding-box銆備箣鍓嶄笁鑰呴兘鐩存帴浜?content-box锛屽甫 padding 鐨勫崱鐗?杈撳叆妗?     * 浣嶇疆浼氬亸銆侀珮搴︿細灏戜竴鎴紝缁勪欢搴撴嵁姝ょ畻寮瑰眰浣嶇疆灏变細閿欎綅銆?*/
+    /*
+ * litehtml 的 pos() 是 content-box；浏览器 getBoundingClientRect()/offsetWidth 是 border-box，
+ * clientWidth 是 padding-box。之前三者都直接交 content-box，带 padding 的卡片/输入框
+ * 位置会偏、高度会少一截，组件库据此算弹层位置就会错位。
+ */
     const margins &pad = ri->get_paddings();
     const margins &bor = ri->get_borders();
     const position placement = ri->get_placement();
@@ -4056,8 +4547,11 @@ static int host_elem_metric(void *user, lxb_dom_node_t *node, int which)
         }
     }
 
-    /* offsetLeft/Top 鏄浉瀵?offsetParent 鐨勫竷灞€浣嶇疆锛屼笉鏄枃妗ｅ潗鏍囷紝涔熶笉鍚?transform 鐨勮瑙変綅绉汇€?     * 缁勪欢搴撲細鐢?`selected.offsetLeft` 绠楁粦鍧?娓告爣浣嶇Щ锛涗箣鍓嶇洿鎺ョ粰鏂囨。 x锛岃缃潰鏉挎粦鍔ㄥ悗
-     * 鎷垮埌鐨勮繕鏄睆骞曞潗鏍囷紙Element Plus 鐨?segmented 鍥犳鎶婃粦鍧?translate 鍒拌鍙ｅ锛夈€?*/
+    /*
+ * offsetLeft/Top 是相对 offsetParent 的布局位置，不是文档坐标，也不含 transform 的视觉位移。
+ * 组件库会用 `selected.offsetLeft` 算滑块/游标位移；之前直接给文档 x，设置面板滑动后
+ * 拿到的还是屏幕坐标（Element Plus 的 segmented 因此把滑块 translate 到视口外）。
+ */
     int offset_left = border_left - (int) ri->transform_dx();
     int offset_top  = border_top - (int) ri->transform_dy();
     if(litehtml::element *op = offset_parent_of(el))
@@ -4088,7 +4582,9 @@ static int host_elem_metric(void *user, lxb_dom_node_t *node, int which)
     return -1;
 }
 
-/* offsetParent 鐨?DOM 鑺傜偣鐗堟湰锛岀粰 JS 灞傜殑 `element.offsetParent` 鐢ㄣ€?*/
+/*
+ * offsetParent 的 DOM 节点版本，给 JS 层的 `element.offsetParent` 用。
+ */
 static lxb_dom_node_t *host_offset_parent(void *user, lxb_dom_node_t *node)
 {
     page *p = static_cast<page *>(user);
@@ -4100,8 +4596,12 @@ static lxb_dom_node_t *host_offset_parent(void *user, lxb_dom_node_t *node)
     return mini_ele::lexbor_node_for_element(p->map, op);
 }
 
-/* 闃舵14锛歝anvas 鐢诲畬涓€涓?鈫?鍙妸杩欎釜鍏冪礌鐨勭洅瀛愭爣鑴忋€? * 杩欓噷**涓嶅缓鏍戙€佷笉缃?dirty**锛氱敾甯冩瘡甯ч兘鍦ㄥ彉锛岄噸寤烘覆鏌撴爲浼氭妸 60fps 鍙樻垚涓綅鏁般€? * 鐩掑瓙鍙栧竷灞€缁欏嚭鐨勬枃妗ｅ潗鏍囷紙pos()锛夛紝鍑忔粴鍔ㄥ亸绉绘崲鎴愯鍙ｅ潗鏍囷紱
- * 鐢诲竷杩樻病鏈?render_item锛堟瘮濡?CSS 閲?display:none锛夋椂浠€涔堥兘涓嶅仛鈥斺€斿弽姝ｄ篃鐪嬩笉瑙併€?*/
+/*
+ * 阶段14：canvas 画完一下 → 只把这个元素的盒子标脏。
+ * 这里**不建树、不置 dirty**：画布每帧都在变，重建渲染树会把 60fps 变成个位数。
+ * 盒子取布局给出的文档坐标（pos()），减滚动偏移换成视口坐标；
+ * 画布还没有 render_item（比如 CSS 里 display:none）时什么都不做——反正也看不见。
+ */
 static void host_invalidate_node(void *user, lxb_dom_node_t *node)
 {
     page *p = static_cast<page *>(user);
@@ -4134,7 +4634,13 @@ static void host_invalidate_node(void *user, lxb_dom_node_t *node)
     dirty_union_view(p, x0, y0, x0 + (int) box.width, y0 + (int) box.height);
 }
 
-/* 闃舵15锛歚document.title = "鈥?` 鐨勮惤鐐广€? * 鍙妸鏂囧瓧瀛樿繘 page::title锛?*杩欓噷涓嶇 SDL**锛圧2锛氶〉闈㈠眰涓嶈璇嗙獥鍙ｏ級銆? * 涓诲惊鐜瘡甯ф嬁 page_title() 璺?涓婃璁捐繃鐨勬爣棰?姣斾竴娆★紝鍙樹簡鎵嶈皟 SDL_SetWindowTitle鈥斺€? * 姣?鏀逛竴娆″氨鍥炶皟涓€娆?SDL"鐪佷簨锛屼篃椤烘墜瑕嗙洊浜?鑴氭湰鍒氳窇瀹屾爣棰樺氨瀹氫笅鏉?鐨勮浇鍏ヨ矾寰勩€? * 鎴柇鏃惰鍒版渶鍚庝竴涓畬鏁?UTF-8 瀛楃锛堜笉鑳芥妸涓枃瀛楄妭鍔堜袱鍗婏紝绐楀彛鏍囬浼氬彉涔辩爜锛夈€?*/
+/*
+ * 阶段15：`document.title = "…"` 的落点。
+ * 只把文字存进 page::title，**这里不碰 SDL**（R2：页面层不认识窗口）。
+ * 主循环每帧拿 page_title() 跟"上次设过的标题"比一次，变了才调 SDL_SetWindowTitle——
+ * 比"改一次就回调一次 SDL"省事，也顺手覆盖了"脚本刚跑完标题就定下来"的载入路径。
+ * 截断时裁到最后一个完整 UTF-8 字符（不能把中文字节劈两半，窗口标题会变乱码）。
+ */
 static void host_set_title(void *user, const char *text)
 {
     page *p = static_cast<page *>(user);
@@ -4146,14 +4652,19 @@ static void host_set_title(void *user, const char *text)
     if(len > cap)
     {
         len = cap;
-        /* 寰€鍥為€€鍒板瓧绗﹁捣鐐癸細杩炵画瀛楄妭 10xxxxxx 涓嶇畻璧风偣 */
+        /*
+ * 往回退到字符起点：连续字节 10xxxxxx 不算起点
+ */
         while(len > 0 && (text[len] & 0xC0) == 0x80) len--;
     }
     memcpy(p->title, text, len);
     p->title[len] = '\0';
 }
 
-/* 闃舵35锛歠ile:/// URL 鈫?Windows 璺緞锛涜法鏂囨。瀵艰埅鍜屾枃妗ｇ骇鍥為€€鍏辩敤銆? * query/hash 涓嶅睘浜庢枃浠跺悕锛屼涪鎺夛紱%xx 杩樺師锛? 杞?\ 缁熶竴銆?*/
+/*
+ * 阶段35：file:/// URL → Windows 路径；跨文档导航和文档级回退共用。
+ * query/hash 不属于文件名，丢掉；%xx 还原；/ 转 \ 统一。
+ */
 int page_url_to_path(const char *url, char *out, int cap)
 {
     if(!url || !out || cap <= 0) return 0;
@@ -4196,7 +4707,9 @@ int page_get_href(page_t *p, char *out, int cap)
     return js_engine_get_href(p->js, out, cap);
 }
 
-/* 闃舵34锛欽S 璺ㄦ枃妗ｅ鑸?鈫?鍙鎰忓浘锛屼笉閿€姣侀〉闈€?*/
+/*
+ * 阶段34：JS 跨文档导航 → 只记意图，不销毁页面。
+ */
 static int host_request_navigation(void *user, const char *url, int replace)
 {
     page *p = static_cast<page *>(user);
@@ -4207,7 +4720,9 @@ static int host_request_navigation(void *user, const char *url, int replace)
 
     if(http_url)
     {
-        /* 闃舵37锛欻TTP 鏂囨。娌℃湁鈥滄湰鍦拌矾寰勨€濊繖閬撳伐搴忥紝URL 鏈韩灏辨槸杞藉叆鐩爣銆?*/
+        /*
+ * 阶段37：HTTP 文档没有“本地路径”这道工序，URL 本身就是载入目标。
+ */
         p->pending_nav         = u;
         p->pending_nav_url     = u;
         p->pending_nav_replace = replace ? 1 : 0;
@@ -4235,7 +4750,9 @@ static int host_request_reload(void *user)
     return 1;
 }
 
-/* 闃舵35锛歨istory 鏍堣蛋鍒版湰椤佃竟鐣?鈫?璁颁竴绗?delta锛屼富寰幆鎸夋爣绛剧殑鏂囨。鏍堥噸寤恒€?*/
+/*
+ * 阶段35：history 栈走到本页边界 → 记一笔 delta，主循环按标签的文档栈重建。
+ */
 static int host_request_history_go(void *user, int delta)
 {
     page *p = static_cast<page *>(user);
@@ -4251,7 +4768,10 @@ static int host_history_length(void *user)
     return p ? p->doc_history_len : 0;
 }
 
-/* 闃舵36/37锛歚<a target="_blank">` 鎺ュ彈鏈湴鏂囦欢鍜?http(s)銆傝繖閲屽彧璁?URL锛? * 鎻掓爣绛?杞藉叆鐢变富寰幆鍋氾紱鏂囦欢璺緞瑙ｇ爜涔熷湪涓诲惊鐜紝閬垮厤椤甸潰灞傜淮鎶や袱濂楀垎鏀€?*/
+/*
+ * 阶段36/37：`<a target="_blank">` 接受本地文件和 http(s)。这里只记 URL，
+ * 插标签/载入由主循环做；文件路径解码也在主循环，避免页面层维护两套分支。
+ */
 static int host_request_new_tab(void *user, const char *url)
 {
     page *p = static_cast<page *>(user);
@@ -4351,7 +4871,9 @@ int page_mouse_move(page_t *p, int x, int y)
     p->last_my   = y;
     p->has_mouse = 1;
 
-    /* litehtml 鐨勫潗鏍囨槸鏂囨。鍧愭爣锛屽懡涓祴璇曡鍏堟妸婊氬姩鍋忕Щ鍔犲洖鏉?*/
+    /*
+ * litehtml 的坐标是文档坐标，命中测试要先把滚动偏移加回来
+ */
     bool need = p->doc->on_mouse_over((pixel_t) x, (pixel_t) (y + p->scroll_y), (pixel_t) x, (pixel_t) y,
                                       [p](const position &box) { dirty_doc_box(p, box); });
 
@@ -4367,7 +4889,10 @@ int page_mouse_move(page_t *p, int x, int y)
         need         = true;
     }
 
-    /* 闃舵68锛氳ˉ涓婇€氱敤 mousemove銆傛鍓嶅彧娲惧彂 mouseover/out锛岄〉闈㈤噷鐨勬嫋鎷?     * 锛坈anvas 鏃嬭浆銆佽嚜瀹氫箟婊戝潡锛夋敹涓嶅埌绉诲姩銆傚啋娉＄敱 js_dispatch 澶勭悊銆?*/
+    /*
+ * 阶段68：补上通用 mousemove。此前只派发 mouseover/out，页面里的拖拽
+ * （canvas 旋转、自定义滑块）收不到移动。冒泡由 js_dispatch 处理。
+ */
     if(p->js && node) mini_ele::js_dispatch(p->js, node, "mousemove", x, y, 0);
 
     if(rebuild_if_dirty(p)) need = true;
@@ -4396,7 +4921,9 @@ int page_mouse_leave(page_t *p)
     return need ? 1 : 0;
 }
 
-/* 闃舵17 绗崄浜岀墖锛氳繖涓や釜杈呭姪瀹氫箟鍦ㄧ紪杈戝潡锛堟洿鍚庨潰锛夛紝鍙屽嚮閫夎瑕佸厛澹版槑銆?*/
+/*
+ * 阶段17 第十二片：这两个辅助定义在编辑块（更后面），双击选行要先声明。
+ */
 static size_t line_start_of(const std::string &s, size_t caret);
 static size_t line_end_of(const std::string &s, size_t caret);
 static std::string input_value(lxb_dom_node_t *n);
@@ -4406,8 +4933,10 @@ int page_mouse_down(page_t *p, int x, int y, int button)
 {
     if(!p || !p->doc) return 0;
 
-    /* 闃舵50锛氬厛鐪嬫槸涓嶆槸鐐瑰湪瀛愬抚婊氬姩鏉′笂銆傚懡涓氨鐢辩埗椤垫帴绠℃嫋鍔紝涓嶆妸浜嬩欢
-     * 鎶曠粰瀛愰〉锛堝瓙椤垫牴鏈笉鐭ラ亾杩欐潯 overlay 婊氬姩鏉＄殑瀛樺湪锛夈€?*/
+    /*
+ * 阶段50：先看是不是点在子帧滚动条上。命中就由父页接管拖动，不把事件
+ * 投给子页（子页根本不知道这条 overlay 滚动条的存在）。
+ */
     int local_sy = 0;
     embedded_frame *sb = frame_scrollbar_at(p, x, y, &local_sy);
     if(sb && sb->child && button == 0)
@@ -4454,8 +4983,12 @@ int page_mouse_down(page_t *p, int x, int y, int button)
 
     if(p->js && node) mini_ele::js_dispatch(p->js, node, "mousedown", x, y, button);
 
-    /* 闃舵16 绗簩鐗囷細娴忚鍣?鐐硅繘杈撳叆妗?鏄袱鏉￠粯璁ゅ姩浣溾€斺€旇仛鐒?+ 鎸夌偣鍑荤殑 x 瀹氬厜鏍囥€?     * 椤哄簭寰堥噸瑕侊細鍏堣仛鐒︼紙閲岄潰浼氳蛋 edit_begin锛屾妸鍏夋爣鏀惧埌鏈熬锛夛紝鍐嶆寜 x 瑕嗙洊鎺夛紝
-     * 鍚﹀垯鐐硅繘涓€涓凡鏈夊唴瀹圭殑妗嗕細姘歌繙钀藉埌鏈熬锛堥樁娈?6 绗竴鐗囧氨鏄偅涓幇鍦猴級銆?     * 鐐瑰埌杈撳叆妗嗕互澶栧垯澶辩劍锛堟祻瑙堝櫒鍦?mousedown 闃舵灏?blur锛屼笉绛?mouseup锛夈€?*/
+    /*
+ * 阶段16 第二片：浏览器"点进输入框"是两条默认动作——聚焦 + 按点击的 x 定光标。
+ * 顺序很重要：先聚焦（里面会走 edit_begin，把光标放到末尾），再按 x 覆盖掉，
+ * 否则点进一个已有内容的框会永远落到末尾（阶段16 第一片就是那个现场）。
+ * 点到输入框以外则失焦（浏览器在 mousedown 阶段就 blur，不等 mouseup）。
+ */
     lxb_dom_node_t *input = input_ancestor(node);
     if(input)
     {
@@ -4477,7 +5010,9 @@ int page_mouse_down(page_t *p, int x, int y, int button)
     return (need || node) ? 1 : 0;
 }
 
-/* 闃舵17 绗崄浜岀墖锛氬弻鍑婚€夎瘝 / 涓夊嚮閫夎銆傚彧鏈夌紪杈戞閲屾湁鎰忎箟锛涘叾浠栧湴鏂逛繚鎸佹櫘閫氱偣鍑汇€?*/
+/*
+ * 阶段17 第十二片：双击选词 / 三击选行。只有编辑框里有意义；其他地方保持普通点击。
+ */
 int page_mouse_down_clicks(page_t *p, int x, int y, int button, int clicks)
 {
     if(!p || !p->doc) return 0;
@@ -4564,7 +5099,11 @@ int page_mouse_up(page_t *p, int x, int y, int button)
     lxb_dom_node_t *node = hit_node(p, x, y, p->doc->get_over_element().get());
     if(p->js && node) mini_ele::js_dispatch(p->js, node, "mouseup", x, y, button);
 
-    /* 鎸変笅涓庢姮璧疯惤鍦ㄥ悓涓€涓妭鐐逛笂鎵嶇畻 click锛堝拰娴忚鍣ㄤ竴鑷达紱鎷栧嚭鍘诲啀鏉炬墜涓嶇畻锛夈€?     * 闃舵16 绗簩鐗囪ˉ涓€鏉★細鐐硅繘 `<input>` 鏃舵寜涓?鎶捣鍙兘鍒嗗埆鍛戒腑"鍏冪礌"涓?瀹冨唴閮ㄧ殑鏂囨湰鑺傜偣"锛?     * 鑺傜偣鎸囬拡涓嶅悓浣嗕粛鏄悓涓€涓緭鍏ユ 鈥斺€?鐪熷疄娴忚鍣ㄦ寜"鏈€杩戠殑鍏叡绁栧厛"鍒ゅ畾锛岃繖閲屾瘮鍒?input 绁栧厛銆?*/
+    /*
+ * 按下与抬起落在同一个节点上才算 click（和浏览器一致；拖出去再松手不算）。
+ * 阶段16 第二片补一条：点进 `<input>` 时按下/抬起可能分别命中"元素"与"它内部的文本节点"，
+ * 节点指针不同但仍是同一个输入框 —— 真实浏览器按"最近的公共祖先"判定，这里比到 input 祖先。
+ */
     bool same = (node && node == p->down_node);
     if(!same && node && p->down_node)
     {
@@ -4599,13 +5138,20 @@ int page_scroll(page_t *p, int delta_y)
 
     p->scroll_y       = next;
     p->cont->scroll_y = next;
-    /* 婊氬姩鍚庡師鏉ユ偓鍋滅殑鍏冪礌鍙兘宸茬粡涓嶅湪榧犳爣涓嬶紝浜ょ粰涓嬩竴娆?mouse_move 閲嶆柊鍒ゅ畾 */
+    /*
+ * 滚动后原来悬停的元素可能已经不在鼠标下，交给下一次 mouse_move 重新判定
+ */
     p->over_node = nullptr;
-    /* 鏁村睆鍐呭閮藉钩绉讳簡锛岃剰鍖哄彧鑳界粰鍏ㄥ睆锛涗絾鏍囨垚"鍙惉"鈥斺€?     * 涓嬩竴甯?page_render_dirty 浼氬厛鎶婂儚绱犳寜浣嶇Щ鎼竴娆★紝鍐嶈ˉ闇插嚭鏉ョ殑閭ｄ竴鏉?*/
+    /*
+ * 整屏内容都平移了，脏区只能给全屏；但标成"可搬"——
+ * 下一帧 page_render_dirty 会先把像素按位移搬一次，再补露出来的那一条
+ */
     dirty_all_scroll(p);
 
-    /* 闃舵7锛氶€氱煡 JS锛坰croll 浜嬩欢鍦?document 涓婃槸鍐掓场缁堢偣锛屾墍浠?document.addEventListener("scroll")
-     * 鑳芥敹鍒帮級銆傚洖璋冮噷鍙兘鏀?DOM锛屼篃鍙兘鍐嶆敼 scrollTop鈥斺€旀繁搴︽尅涓€灞傞槻浜掔浉瑙﹀彂 */
+    /*
+ * 阶段7：通知 JS（scroll 事件在 document 上是冒泡终点，所以 document.addEventListener("scroll")
+ * 能收到）。回调里可能改 DOM，也可能再改 scrollTop——深度挡一层防互相触发
+ */
     if(p->js && p->lex && p->scroll_depth < 2)
     {
         p->scroll_depth++;
@@ -4621,18 +5167,24 @@ int page_scroll_y(page_t *p)
     return p ? p->scroll_y : 0;
 }
 
-/* 闃舵15锛氭妸婊氬姩浣嶇疆璁炬垚缁濆鍊硷紙閲嶈浇/鍒囬〉鍚庢仮澶嶄綅缃敤锛夈€? * 璧?page_scroll 鐨勫閲忔帴鍙ｏ紝澶瑰彇銆佹爣鑴忋€佺粰 JS 娲惧彂 scroll 鍏ㄥ湪閭ｄ竴澶勶紝涓嶉噸澶嶅疄鐜扮浜屽銆?*/
+/*
+ * 阶段15：把滚动位置设成绝对值（重载/切页后恢复位置用）。
+ * 走 page_scroll 的增量接口，夹取、标脏、给 JS 派发 scroll 全在那一处，不重复实现第二套。
+ */
 void page_scroll_to(page_t *p, int y)
 {
     if(!p || !p->doc) return;
     if(y < 0) y = 0;
-    page_scroll(p, y - p->scroll_y); /* 宸茬粡鍦ㄧ洰鏍囦綅缃椂瀹冭嚜宸辫繑鍥?0锛屼笉鐧芥爣鑴?*/
+    page_scroll(p, y - p->scroll_y); /* 已经在目标位置时它自己返回 0，不白标脏 */
 }
 
-/* 闃舵7锛氭粴杞€傚厛鎶?wheel 浜嬩欢鎶曠粰 JS锛堢洰鏍?= 褰撳墠鎮仠鍏冪礌锛屾病鏈夊氨鎶曠粰 document锛夛紝
- * 鍥炶皟閲?preventDefault 浜嗗氨涓嶆粴鈥斺€斿拰娴忚鍣ㄤ竴鑷淬€? * 鐩爣涓轰粈涔堢敤 over_node锛氭粴杞嚜甯﹀潗鏍囷紝浣?杩欎釜鍧愭爣涓嬫槸鍝釜鍏冪礌"瑕侀潬 litehtml 鍛戒腑涓€娆★紱
- * 娌℃湁 motion 鐨勬粴杞紙鑷姩鍖栬剼鏈級娌℃湁 over_node锛屾鏃堕€€鍖栨垚婊?document锛堜笉鍋氬懡涓祴璇曪紝
- * 鍏嶅緱鎶婃偓鍋滅姸鎬佹悶鑴忥紝R24 鐨勫彧璇荤簿绁烇級銆?*/
+/*
+ * 阶段7：滚轮。先把 wheel 事件投给 JS（目标 = 当前悬停元素，没有就投给 document），
+ * 回调里 preventDefault 了就不滚——和浏览器一致。
+ * 目标为什么用 over_node：滚轮自带坐标，但"这个坐标下是哪个元素"要靠 litehtml 命中一次；
+ * 没有 motion 的滚轮（自动化脚本）没有 over_node，此时退化成滚 document（不做命中测试，
+ * 免得把悬停状态搞脏，R24 的只读精神）。
+ */
 int page_wheel(page_t *p, int x, int y, int delta_y)
 {
     if(!p || !p->doc || delta_y == 0) return 0;
@@ -4659,8 +5211,13 @@ int page_wheel(page_t *p, int x, int y, int delta_y)
 
     if(prevented) return need;
 
-    /* 闃舵9/10锛氬厛闂?litehtml鈥斺€旀寚閽堜笅鏈夋病鏈?鑳藉悆鎺夎繖娆℃粴鍔?鐨?overflow 瀹瑰櫒銆?     * 鍛戒腑瑙勫垯鍜?litehtml 鐨?document::on_scroll() 涓€瀛椾笉宸細浠庢寚閽堢偣鍑哄彂鎵炬渶鍐呭眰
-     * is_v_scrollable(dy) 鐨勭洅瀛愩€?*杩欓噷娌＄敤 on_scroll() 鐨勫師鍥?*锛氬畠鍙洖琚粴鐩掑瓙鐨?     * placement锛屼笉鍥炲厓绱狅紱闃舵10 瑕佺粰 JS 娲惧彂 scroll 浜嬩欢锛屽繀椤绘嬁鍒板厓绱犳湰韬?     * 锛堟墠鑳藉弽鏌ヨ妭鐐癸級銆傛墍浠ヨ嚜宸辫皟涓€娆″懡涓祴璇?+ v_scroll锛岃涓轰笌 on_scroll 绛変环銆?*/
+    /*
+ * 阶段9/10：先问 litehtml——指针下有没有"能吃掉这次滚动"的 overflow 容器。
+ * 命中规则和 litehtml 的 document::on_scroll() 一字不差：从指针点出发找最内层
+ * is_v_scrollable(dy) 的盒子。**这里没用 on_scroll() 的原因**：它只回被滚盒子的
+ * placement，不回元素；阶段10 要给 JS 派发 scroll 事件，必须拿到元素本身
+ * （才能反查节点）。所以自己调一次命中测试 + v_scroll，行为与 on_scroll 等价。
+ */
     {
         std::shared_ptr<render_item> root = p->doc->root_render();
         element::ptr                  hit_el;
@@ -4677,7 +5234,9 @@ int page_wheel(page_t *p, int x, int y, int delta_y)
             pixel_t moved = hit_el->v_scroll((pixel_t) delta_y);
             if(moved != 0_px)
             {
-                /* 婊氬姩鍚庡鍣ㄩ噷鐨勫唴瀹规暣浣撲綅绉伙紝鎮仠鍏冪礌瑕侀噸鍒わ紙涓庢暣椤垫粴鍔ㄥ悓涓€鏉¤鐭╋級 */
+                /*
+ * 滚动后容器里的内容整体位移，悬停元素要重判（与整页滚动同一条规矩）
+ */
                 p->over_node = nullptr;
                 lxb_dom_node_t *node = mini_ele::lexbor_node_for_element(p->map, hit_el.get());
                 after_elem_scroll(p, hit_el, node);
@@ -4690,20 +5249,26 @@ int page_wheel(page_t *p, int x, int y, int delta_y)
     return need;
 }
 
-/* ---------------- 闃舵12 绗笁鐗囷細鍗曡杈撳叆妗嗭紙鍊?/ 鍏夋爣 / 缂栬緫锛?----------------
- * litehtml **娌℃湁浠讳綍琛ㄥ崟鍏冪礌绫?*锛坉eps 涓?input/textarea/select 鐩稿叧鐨?.cpp 涓€涓兘娌℃湁锛夛紝
- * `<input>` 鍦ㄥ畠鐪奸噷灏辨槸涓櫘閫氬潡鐩掋€傛墍浠ヨ繖閲岀殑鍙栬垗鏄細
- *   路 value 鍙瓨鍦?DOM 鐨勯偅涓枃鏈瓙鑺傜偣閲?鈥斺€?鎺掔増銆佹崲琛屻€佽鍓叏浜ょ粰 litehtml锛屽紩鎿庝笉鑷繁鐢诲瓧锛? *   路 鍏夋爣涓嬫爣瀛樺湪 page::edit_caret锛屽厜鏍囩嚎鐢卞紩鎿庡湪缁樺埗闃舵琛ヤ竴鏉?2px 绔栫嚎锛坉raw_edit_caret锛夛紱
- *   路 `input` 浜嬩欢鍦ㄨ繖閲屾淳鍙戯紙鍐掓场锛夛紝`change` 鍦?绂诲紑杈撳叆妗嗕笖鍊煎彉杩?鏃舵淳鍙戯紱
- *   路 涓嶅仛閫夊尯銆佷笉鍋?IME銆佷笉鍋氬琛屻€佷笉鍋氬瘑鐮佹鐨勫渾鐐癸紙閮芥槑纭垝鍒板悗闈級銆? * 鍏夋爣**涓嶉棯**锛氶棯鐑佽闈犲畾鏃跺櫒姣?500ms 閲嶇敾涓€娆★紝涓?绌洪棽涓嶉噸缁?鐨勭渷鐢靛彛寰勫啿绐侊紝
- * 鑰屼笖鑷閲屼細鍙樻垚涓€鍫嗗亣鑴忓尯銆傜湡闂暀缁欓樁娈?5銆?*/
+/*
+ * ---------------- 阶段12 第三片：单行输入框（值 / 光标 / 编辑） ----------------
+ * litehtml **没有任何表单元素类**（deps 下 input/textarea/select 相关的 .cpp 一个都没有），
+ * `<input>` 在它眼里就是个普通块盒。所以这里的取舍是：
+ *   · value 只存在 DOM 的那个文本子节点里 —— 排版、换行、裁剪全交给 litehtml，引擎不自己画字；
+ *   · 光标下标存在 page::edit_caret，光标线由引擎在绘制阶段补一条 2px 竖线（draw_edit_caret）；
+ *   · `input` 事件在这里派发（冒泡），`change` 在"离开输入框且值变过"时派发；
+ *   · 不做选区、不做 IME、不做多行、不做密码框的圆点（都明确划到后面）。
+ * 光标**不闪**：闪烁要靠定时器每 500ms 重画一次，与"空闲不重绘"的省电口径冲突，
+ * 而且自检里会变成一堆假脏区。真闪留给阶段15。
+ */
 static bool node_is_input(lxb_dom_node_t *n)
 {
     return n && (mini_ele::lexbor_node_tag_is(n, "input") || mini_ele::lexbor_node_tag_is(n, "textarea"));
 }
 
-/* 闃舵17 绗崄浜岀墖锛歚contenteditable` 涔熻繘缂栬緫閾俱€俙contenteditable=""` / `true` / `plaintext-only`
- * 閮界畻鍙紪杈戯紙涓庢祻瑙堝櫒涓€鑷达級锛沗false` 涓嶇畻銆傛淳鐢熺殑 `isContentEditable` 杩樻病鍋氥€?*/
+/*
+ * 阶段17 第十二片：`contenteditable` 也进编辑链。`contenteditable=""` / `true` / `plaintext-only`
+ * 都算可编辑（与浏览器一致）；`false` 不算。派生的 `isContentEditable` 还没做。
+ */
 static bool node_is_contenteditable(lxb_dom_node_t *n)
 {
     if(!n || !mini_ele::lexbor_node_is_element(n)) return false;
@@ -4717,7 +5282,10 @@ static bool node_is_editable(lxb_dom_node_t *n)
     return node_is_input(n) || node_is_contenteditable(n);
 }
 
-/* 鍚戜笂鎵炬渶杩戠殑缂栬緫鍏冪礌锛氬懡涓殑鍙兘鏄厓绱犺嚜宸憋紝涔熷彲鑳芥槸瀹冨唴閮ㄧ殑鏂囨湰鑺傜偣/鍚庝唬銆? * 闄?12 灞傞槻鐜紙DOM 鏍戞槸鏍戯紝姝ｅ父 3~4 灞傚氨鍒伴《浜嗭級銆?*/
+/*
+ * 向上找最近的编辑元素：命中的可能是元素自己，也可能是它内部的文本节点/后代。
+ * 限 12 层防环（DOM 树是树，正常 3~4 层就到顶了）。
+ */
 static lxb_dom_node_t *input_ancestor(lxb_dom_node_t *n)
 {
     int guard = 0;
@@ -4726,7 +5294,9 @@ static lxb_dom_node_t *input_ancestor(lxb_dom_node_t *n)
     return nullptr;
 }
 
-/* 缂栬緫妗嗗綋鍓嶇殑鍊硷紙== DOM 鏂囨湰锛夈€傞潪缂栬緫鍏冪礌杩斿洖绌轰覆锛屽拰娴忚鍣?element.value 涓€鑷淬€?*/
+/*
+ * 编辑框当前的值（== DOM 文本）。非编辑元素返回空串，和浏览器 element.value 一致。
+ */
 static std::string input_value(lxb_dom_node_t *n)
 {
     std::string v;
@@ -4741,16 +5311,20 @@ static int caret_clamp(int caret, size_t len)
     return caret;
 }
 
-/* ---------------- 闃舵16 绗竴鐗囷細UTF-8 鐮佺偣涓嬫爣 ----------------
- * 鍏夋爣涓嬫爣鏄?*瀛楄妭鍋忕Щ**锛堟彃鍏?鍒犻櫎閮界洿鎺ョ敤 std::string 鐨勫瓧鑺傚亸绉伙紝鏈€鐪佷簨锛夛紝
- * 浣?鎸竴鏍?"鍒犱竴涓瓧绗?蹇呴』鎸?*鐮佺偣**璧帮紝鍚﹀垯涓枃鎸変竴涓嬮€€鏍煎彧鍒犳帀涓夊垎涔嬩竴涓瓧銆? * JS 閭ｈ竟锛坰electionStart/setSelectionRange锛夌湅鍒扮殑鏄?*鐮佺偣涓嬫爣**鈥斺€旀祻瑙堝櫒缁欑殑鏄?UTF-16 鐮佸厓锛? * 鍙湁澧炶ˉ骞抽潰锛坋moji 杩欑被锛変袱鑰呮墠涓嶅悓锛岃繖涓€鐗堜笉澶勭悊锛屽啓杩?R47銆?*/
+/*
+ * ---------------- 阶段16 第一片：UTF-8 码点下标 ----------------
+ * 光标下标是**字节偏移**（插入/删除都直接用 std::string 的字节偏移，最省事），
+ * 但"挪一格""删一个字符"必须按**码点**走，否则中文按一下退格只删掉三分之一个字。
+ * JS 那边（selectionStart/setSelectionRange）看到的是**码点下标**——浏览器给的是 UTF-16 码元，
+ * 只有增补平面（emoji 这类）两者才不同，这一版不处理，写进 R47。
+ */
 static int u8_len(unsigned char c)
 {
     if(c < 0x80) return 1;
     if((c & 0xE0) == 0xC0) return 2;
     if((c & 0xF0) == 0xE0) return 3;
     if((c & 0xF8) == 0xF0) return 4;
-    return 1; /* 闈炴硶璧峰ご瀛楄妭鎸?1 璧帮紝瀹佸彲澶氬垹涓€涓瓧鑺備篃涓嶆寰幆 */
+    return 1; /* 非法起头字节按 1 走，宁可多删一个字节也不死循环 */
 }
 
 static size_t u8_next(const std::string &s, size_t i)
@@ -4805,7 +5379,9 @@ static int u8_cp_of_byte(const std::string &s, size_t byte)
     return n;
 }
 
-/* 闃舵17 绗崄浜岀墖锛氬琛岀殑琛屽垪鎹㈢畻锛堝彧鎸?'\n' 鍒囷紝涓嶅仛杞崲琛屸€斺€攍itehtml 鐨勬崲琛屼綅缃繖閲屾嬁涓嶅埌锛夈€?*/
+/*
+ * 阶段17 第十二片：多行的行列换算（只按 '\n' 切，不做软换行——litehtml 的换行位置这里拿不到）。
+ */
 static size_t line_start_of(const std::string &s, size_t caret)
 {
     if(caret > s.size()) caret = s.size();
@@ -4820,7 +5396,9 @@ static size_t line_end_of(const std::string &s, size_t caret)
     return (p == std::string::npos) ? s.size() : p;
 }
 
-/* 鏈鍐呬粠琛岄鍒?caret 鏈夊灏戜釜鐮佺偣锛堝垪鍙凤級銆?*/
+/*
+ * 本行内从行首到 caret 有多少个码点（列号）。
+ */
 static int line_column_of(const std::string &s, size_t caret)
 {
     size_t start = line_start_of(s, caret);
@@ -4840,7 +5418,9 @@ static size_t line_at_column(const std::string &s, size_t line_start, int col)
     return i;
 }
 
-/* 涓婁竴涓?涓嬩竴涓‖鎹㈣鐨勫悓鍒椾綅缃€傛病鏈変笂涓€琛?涓嬩竴琛屽氨杩斿洖鍘?caret锛堟祻瑙堝櫒涔熸槸杩欎釜琛屼负锛夈€?*/
+/*
+ * 上一个/下一个硬换行的同列位置。没有上一行/下一行就返回原 caret（浏览器也是这个行为）。
+ */
 static size_t line_move_vertical(const std::string &s, size_t caret, int dir)
 {
     int    col   = line_column_of(s, caret);
@@ -4856,8 +5436,11 @@ static size_t line_move_vertical(const std::string &s, size_t caret, int dir)
     return line_at_column(s, end + 1, col);
 }
 
-/* ---------------- 闃舵16 绗簩鐗囷細閫夊尯锛堥敋鐐?+ 娲诲姩绔級 ----------------
- * 鍙瓨涓€涓敋鐐癸紙瀛楄妭涓嬫爣锛夛紝娲诲姩绔鐢?edit_caret 鈥斺€?"Shift 鎵╅€夊悗缂╁洖鍘熷"灏辫嚜鐒堕€€鍖栥€? * 璧锋閮芥寜**瀛楄妭**锛屽澶栫殑鐮佺偣鎹㈢畻鍙湪 JS 閽╁瓙涓庢祴璇曞彧璇绘帴鍙ｉ噷鍋氥€?*/
+/*
+ * ---------------- 阶段16 第二片：选区（锚点 + 活动端） ----------------
+ * 只存一个锚点（字节下标），活动端复用 edit_caret —— "Shift 扩选后缩回原处"就自然退化。
+ * 起止都按**字节**，对外的码点换算只在 JS 钩子与测试只读接口里做。
+ */
 static bool edit_sel_range(page *p, const std::string &val, size_t *lo, size_t *hi)
 {
     if(!p || p->edit_sel_anchor < 0) return false;
@@ -4869,7 +5452,9 @@ static bool edit_sel_range(page *p, const std::string &val, size_t *lo, size_t *
     return true;
 }
 
-/* 鎶婅緭鍏ユ鐨勭洅瀛愭暣鍧楁爣鑴忥紙鏂囨。鍧愭爣 鈫?瑙嗗彛鍧愭爣锛夈€傛寰堝皬锛屾瘮绠椾袱娆″厜鏍囦綅缃究瀹溿€?*/
+/*
+ * 把输入框的盒子整块标脏（文档坐标 → 视口坐标）。框很小，比算两次光标位置便宜。
+ */
 static void dirty_edit_box(page *p)
 {
     if(!p || !p->edit_node || !p->doc) return;
@@ -4880,7 +5465,10 @@ static void dirty_edit_box(page *p)
                      (int) (box.y + box.height) - p->scroll_y);
 }
 
-/* 鐒︾偣杩涘叆杈撳叆妗嗭細鎶婂€艰杩涘壇鏈€佸厜鏍囨斁鍒版湯灏撅紙娴忚鍣ㄧ偣杩涚┖妗嗘槸杩欐牱锛涚偣杩涙湁鍊肩殑妗嗘寜鐐瑰嚮浣嶇疆锛? * 閭ｆ潯璺緞鍦?page_mouse_down 閲岀洿鎺ユ敼 edit_caret锛屼笉璧拌繖閲岋級銆?*/
+/*
+ * 焦点进入输入框：把值读进副本、光标放到末尾（浏览器点进空框是这样；点进有值的框按点击位置，
+ * 那条路径在 page_mouse_down 里直接改 edit_caret，不走这里）。
+ */
 static void edit_begin(page *p, lxb_dom_node_t *node)
 {
     if(!p || !node_is_editable(node)) return;
@@ -4893,13 +5481,17 @@ static void edit_begin(page *p, lxb_dom_node_t *node)
     p->preedit_sel_start = p->preedit_sel_len = -1;
 }
 
-/* 鐒︾偣绂诲紑杈撳叆妗嗭細鍊煎彉杩囧氨娲?change锛堟祻瑙堝櫒鍦?blur 涔嬪墠鍙?change锛夈€?*/
+/*
+ * 焦点离开输入框：值变过就派 change（浏览器在 blur 之前发 change）。
+ */
 static void edit_end(page *p, lxb_dom_node_t *node)
 {
     if(!p || !node || node != p->edit_node) return;
     if(p->edit_changed && p->js && node_is_input(node)) mini_ele::js_dispatch_simple(p->js, node, "change");
-    /* 鍏夋爣绾挎槸"寮曟搸琛ョ敾"鐨勫儚绱狅紝绂诲紑鏃跺鏋滀笉鎶婃棫妗嗘爣鑴忥紝閭ｆ潯 2px 绔栫嚎浼氱暀鍦ㄥ睆骞曚笂
-     * 锛堢獥鍙ｆ€佸疄娴嬫挒鍒帮細Tab 宸插垏鍒颁笅涓€涓锛屾棫妗嗘湯灏捐繕鎸傜潃鍏夋爣锛夈€?*/
+    /*
+ * 光标线是"引擎补画"的像素，离开时如果不把旧框标脏，那条 2px 竖线会留在屏幕上
+ * （窗口态实测撞到：Tab 已切到下一个框，旧框末尾还挂着光标）。
+ */
     dirty_edit_box(p);
     p->edit_node    = nullptr;
     p->edit_changed = 0;
@@ -4909,8 +5501,10 @@ static void edit_end(page *p, lxb_dom_node_t *node)
 
 }
 
-/* 闃舵17 绗崄浜岀墖锛氳緭鍏ョ害鏉熴€俙disabled` / `readonly` 闃绘浠讳綍淇敼锛堝厜鏍囦粛鍙繘銆佸彲閫変腑锛夛紱
- * `maxlength` 鎸?*鐮佺偣**璁℃暟锛堟祻瑙堝櫒鎸?UTF-16 鐮佸厓锛宔moji 浼氬樊 1锛屼笌 selectionStart 鍚屼竴鏉¤竟鐣岋級銆?*/
+/*
+ * 阶段17 第十二片：输入约束。`disabled` / `readonly` 阻止任何修改（光标仍可进、可选中）；
+ * `maxlength` 按**码点**计数（浏览器按 UTF-16 码元，emoji 会差 1，与 selectionStart 同一条边界）。
+ */
 static bool edit_has_attr(lxb_dom_node_t *n, const char *name)
 {
     std::string v;
@@ -4930,7 +5524,9 @@ static int edit_maxlength(lxb_dom_node_t *n)
     return n2 >= 0 ? n2 : -1;
 }
 
-/* 杩欐鎻掑叆 / 鏇挎崲涔嬪悗浼氫笉浼氳秴杩?maxlength銆俛dd 鏄?鏂板鐨勭爜鐐规暟"锛宒el 鏄?鍏堣鍒犳帀鐨勭爜鐐规暟"銆?*/
+/*
+ * 这次插入 / 替换之后会不会超过 maxlength。add 是"新增的码点数"，del 是"先被删掉的码点数"。
+ */
 static bool edit_over_max(lxb_dom_node_t *n, const std::string &val, size_t del, int add)
 {
     int max = edit_maxlength(n);
@@ -4939,8 +5535,11 @@ static bool edit_over_max(lxb_dom_node_t *n, const std::string &val, size_t del,
     return after > max;
 }
 
-/* 鏂囨湰搴﹂噺锛歝ontent box 宸﹁竟銆侀琛屾枃瀛楃殑椤躲€佸瓧浣撹楂樸€佸瓧浣撳彞鏌勩€? * 鍏夋爣銆侀€夊尯銆佺偣鍑昏惤鐐广€両ME 缁勫悎涓?*鍥涘閮借鍚屼竴濂楁暟**锛屾墍浠ユ娊鎴愪竴涓粨鏋勶紝
- * 鍏嶅緱姣忓閮芥妱涓€閬?padding/border/font_metrics锛堟妱閿欎竴澶勫氨鏄?2px 鐨勯敊浣嶏級銆?*/
+/*
+ * 文本度量：content box 左边、首行文字的顶、字体行高、字体句柄。
+ * 光标、选区、点击落点、IME 组合串**四处都要同一套数**，所以抽成一个结构，
+ * 免得每处都抄一遍 padding/border/font_metrics（抄错一处就是 2px 的错位）。
+ */
 struct edit_metrics
 {
     bool               ok      = false;
@@ -4960,8 +5559,12 @@ static edit_metrics edit_box_metrics(page *p)
     const litehtml::css_properties &css = el->css();
     position                        box = el->get_placement();
 
-    /* get_placement() 缁欑殑鏄?*鍐呭鐩?*锛坙itehtml 鐨?element::m_pos 鍦ㄥ竷灞€缁撴潫鏃跺凡缁忔槸鍐呭
-     * 浣嶇疆锛夛紝杈规涓庡唴杈硅窛閮藉湪澶栭潰銆傝繖閲屼竴搴﹀張鍔犱簡涓€閬?border + padding锛岀粨鏋滃厜鏍囨暣浣?     * 鍙冲亸 8px銆侀€夊尯鍧楄惤鍦ㄦ枃瀛楁湯灏惧彸杈圭殑绌虹櫧閲屸€斺€斿鐫€ stage16b_mark 鐨勬爣灏烘墠鐪嬪嚭鏉ャ€?     * 鍐呭鏄?鍐呭鐩?锛屾墍浠ヤ笅闈笁琛岀洿鎺ョ敤 box锛屼笉鍐嶈ˉ border/padding銆?*/
+    /*
+ * get_placement() 给的是**内容盒**（litehtml 的 element::m_pos 在布局结束时已经是内容
+ * 位置），边框与内边距都在外面。这里一度又加了一遍 border + padding，结果光标整体
+ * 右偏 8px、选区块落在文字末尾右边的空白里——对着 stage16b_mark 的标尺才看出来。
+ * 内容是"内容盒"，所以下面三行直接用 box，不再补 border/padding。
+ */
 
     int content_h = (int) box.height;
     int fh        = (int) css.get_font_metrics().height;
@@ -4972,7 +5575,7 @@ static edit_metrics edit_box_metrics(page *p)
     m.content_x = (int) box.x;
     std::string cur = input_value(p->edit_node);
     if(cur.find('\n') != std::string::npos)
-        m.text_y = (int) box.y; /* 澶氳锛氱涓€琛岃创鍐呭鐩掗《閮紝涓嶆寜鍗曡鍨傜洿灞呬腑 */
+        m.text_y = (int) box.y; /* 多行：第一行贴内容盒顶部，不按单行垂直居中 */
     else
         m.text_y = (int) box.y + (content_h > fh ? (content_h - fh) / 2 : 0);
     m.font_h    = fh;
@@ -4985,7 +5588,10 @@ static int edit_text_w(page *p, litehtml::uint_ptr font, const std::string &s)
     return (font && p) ? (int) p->cont->text_width(s.c_str(), font) : 0;
 }
 
-/* 鍏夋爣绾跨殑浣嶇疆锛?*鏂囨。鍧愭爣**锛夛細content box 宸﹁竟 + 鍓嶇紑鏂囨湰瀹藉害锛屽瀭鐩村眳涓€? * 瀛椾綋鍙ユ焺涓庡害閲忛兘鏄?litehtml 鑷繁绠楀ソ鐨勶紙element::css() 鏄叕寮€鐨勶紝R1 涓嶇婧愮爜锛夈€?*/
+/*
+ * 光标线的位置（**文档坐标**）：content box 左边 + 前缀文本宽度，垂直居中。
+ * 字体句柄与度量都是 litehtml 自己算好的（element::css() 是公开的，R1 不碰源码）。
+ */
 static bool edit_caret_rect(page *p, int *x, int *y, int *height)
 {
     edit_metrics m = edit_box_metrics(p);
@@ -5004,7 +5610,11 @@ static bool edit_caret_rect(page *p, int *x, int *y, int *height)
     return true;
 }
 
-/* 鐐瑰嚮 x 鈫?鏈€杩戠殑鐮佺偣杈圭晫锛堝瓧鑺備笅鏍囷級銆傚仛娉曟槸閲忔瘡涓墠缂€鐨勫搴︺€佸彇 |x - 杈圭晫x| 鏈€灏忕殑閭ｄ釜銆? * 鍗曡杈撳叆妗嗘渶澶氬嚑鍗佷釜瀛楃锛孫(n虏) 娆?text_width 鍦ㄨ繖涓噺绾т笂涓嶅€煎緱浼樺寲锛? * 鎹㈡垚"鎸夊钩鍧囧瓧瀹戒及涓€涓瓧绗?鍙嶈€屼細鍦ㄤ腑鑻辨贩鎺掓椂鍋忎竴涓や釜瀛椼€?*/
+/*
+ * 点击 x → 最近的码点边界（字节下标）。做法是量每个前缀的宽度、取 |x - 边界x| 最小的那个。
+ * 单行输入框最多几十个字符，O(n²) 次 text_width 在这个量级上不值得优化；
+ * 换成"按平均字宽估一个字符"反而会在中英混排时偏一两个字。
+ */
 static int edit_byte_at_x(page *p, lxb_dom_node_t *node, int doc_x)
 {
     if(!p || !p->doc || !p->cont || !node) return -1;
@@ -5037,8 +5647,10 @@ static int edit_byte_at_x(page *p, lxb_dom_node_t *node, int doc_x)
     return best;
 }
 
-/* 閫夊尯搴曡壊銆傚儚绱犳牸寮?0xAABBGGRR锛堜綆瀛楄妭 R锛夛紝鍙?#A8D4FF 閭ｇ娴呰摑锛氭瘮娴忚鍣ㄩ粯璁ょ殑
- * 绯荤粺楂樹寒娣′竴妗ｏ紝鍘嬩綇鐧藉簳鍙堜笉浼氱洊鎺夐粦瀛楋紙鏈伐绋嬩笉鍋?alpha 娣峰悎锛屽彧鑳芥寫涓腑闂磋壊锛夈€?*/
+/*
+ * 选区底色。像素格式 0xAABBGGRR（低字节 R），取 #A8D4FF 那种浅蓝：比浏览器默认的
+ * 系统高亮淡一档，压住白底又不会盖掉黑字（本工程不做 alpha 混合，只能挑个中间色）。
+ */
 static void draw_edit_selection(page *p, render_ctx_t *ctx)
 {
     edit_metrics m = edit_box_metrics(p);
@@ -5056,7 +5668,11 @@ static void draw_edit_selection(page *p, render_ctx_t *ctx)
     if(x2 <= x1) return;
     render_fill_rect(ctx, x1, vy, x2 - x1, m.font_h, 0xFFFFD4A8u);
 
-    /* 搴曡壊閾哄湪**鏂囧瓧涔嬩笂**锛堣繖涓€鐗堟病鏈?alpha 娣峰悎锛屼篃娌℃硶鍦ㄦ枃瀛椾箣鍓嶆彃涓€灞傦級锛?     * 鎵€浠ラ摵瀹屽繀椤绘妸琚洊浣忕殑杩欎竴娈甸噸鏂扮敾涓€閬嶏紝鍚﹀垯閫変腑鐨勫瓧浼氭暣娈垫秷澶便€?     * 娴忚鍣?楂樹寒鍦ㄥ瓧鍚庨潰"鐨勮鎰熼潬鐨勫氨鏄繖涓€姝ワ細搴曡壊 + 涓€娆″悓鑹查噸缁樸€?*/
+    /*
+ * 底色铺在**文字之上**（这一版没有 alpha 混合，也没法在文字之前插一层），
+ * 所以铺完必须把被盖住的这一段重新画一遍，否则选中的字会整段消失。
+ * 浏览器"高亮在字后面"的观感靠的就是这一步：底色 + 一次同色重绘。
+ */
     if(m.font)
     {
         render_font_metrics fm{};
@@ -5065,8 +5681,12 @@ static void draw_edit_selection(page *p, render_ctx_t *ctx)
         render_draw_text(ctx, (render_font_t *) m.font, sel.c_str(), x1, vy + fm.ascent, 0xFF37291Fu);
     }
 }
-/* 缁樺埗闃舵琛ュ厜鏍囷細2px 绔栫嚎銆傚彧鍦?鐒︾偣姝ｈ惤鍦ㄨ繖涓緭鍏ユ"鏃剁敾銆? * 闃舵16锛欼ME 缁勫悎涓蹭篃鐢诲湪杩欓噷鈥斺€斿厜鏍囧閾轰竴灞傜櫧搴曠洊浣忓悗闈㈢殑姝ｆ枃锛堣繖涓€鐗堜笉鍋?鏂囧瓧鍙崇Щ"锛夛紝
- * 缁勫悎涓插甫涓嬪垝绾匡紝鍏夋爣钀藉湪缁勫悎涓插唴鐨勯€夊尯璧风偣涓娿€傝繖鏍锋嫾闊?鍊欓€夊瓧鐪嬪緱瑙侊紝浣嶇疆涔熻创鐫€鐪熷疄瀛楃銆? * 闃舵16 绗簩鐗囷細鍏堥摵閫夊尯搴曡壊鍐嶇敾鍏夋爣锛屼袱娈靛儚绱犻兘鍦ㄥ悓涓€濂楀害閲忛噷绠椼€?*/
+/*
+ * 绘制阶段补光标：2px 竖线。只在"焦点正落在这个输入框"时画。
+ * 阶段16：IME 组合串也画在这里——光标处铺一层白底盖住后面的正文（这一版不做"文字右移"），
+ * 组合串带下划线，光标落在组合串内的选区起点上。这样拼音/候选字看得见，位置也贴着真实字符。
+ * 阶段16 第二片：先铺选区底色再画光标，两段像素都在同一套度量里算。
+ */
 static void draw_edit_caret(page *p, render_ctx_t *ctx)
 {
     if(!ctx) return;
@@ -5086,7 +5706,7 @@ static void draw_edit_caret(page *p, render_ctx_t *ctx)
             if(el) f = (render_font_t *) el->css().get_font();
         }
         int w = f ? (int) render_text_width(f, p->edit_preedit.c_str()) : 0;
-        if(w <= 0) w = (int) p->edit_preedit.size() * 8; /* 娌″瓧浣撳彞鏌勬椂鐨勫厹搴曞搴?*/
+        if(w <= 0) w = (int) p->edit_preedit.size() * 8; /* 没字体句柄时的兜底宽度 */
 
         render_fill_rect(ctx, x, vy, w + 4, h, 0xFFFFFFFFu);
         if(f)
@@ -5095,7 +5715,7 @@ static void draw_edit_caret(page *p, render_ctx_t *ctx)
             render_font_get_metrics(f, &m);
             render_draw_text(ctx, f, p->edit_preedit.c_str(), x + 1, vy + m.ascent, 0xFF37291Fu);
         }
-        render_fill_rect(ctx, x, vy + h - 1, w + 4, 1, 0xFFE2904Au); /* 涓嬪垝绾?#4A90E2 */
+        render_fill_rect(ctx, x, vy + h - 1, w + 4, 1, 0xFFE2904Au); /* 下划线 #4A90E2 */
 
         int cx = x;
         if(f && p->preedit_sel_start > 0 && (size_t) p->preedit_sel_start <= p->edit_preedit.size())
@@ -5110,7 +5730,13 @@ static void draw_edit_caret(page *p, render_ctx_t *ctx)
     render_fill_rect(ctx, x, vy, 2, h, 0xFF000000u);
 }
 
-/* 涓€涓寜閿杈撳叆妗嗙殑**榛樿鍔ㄤ綔**锛堟祻瑙堝櫒閲岃繖灞傚湪 keydown 娲惧彂瀹屼箣鍚庢墠鍋氾級锛? * Backspace/Delete 鍒?*涓€涓爜鐐?*銆佹柟鍚戦敭涓?Home/End 鎸夌爜鐐圭Щ鍏夋爣銆? * 鍙墦鍗板瓧绗︿粛鐒朵粠杩欓噷鎻掍竴娆★紝浣?*鐪熸鐨勫瓧绗︿互 TEXT_INPUT 涓哄噯**锛堣 page_text_input 鐨勫幓閲嶏級鈥斺€? * 鎸夐敭閭ｈ竟鍙湁"灏忓啓鍚嶅瓧"锛圫DLK_Z 涓€寰嬬粰 "z"锛夛紝Shift 鎵撳ぇ鍐欒闈?TEXT_INPUT 绾犳銆? * 杩斿洖 1 琛ㄧず鍊煎彉浜嗭紙璋冪敤鏂规嵁姝ら噸寤烘覆鏌撴爲锛夈€侰trl/Alt/Meta 缁勫悎涓嶆彃瀛楋紙鐣欑粰澶栧３蹇嵎閿級銆?*/
+/*
+ * 一个按键对输入框的**默认动作**（浏览器里这层在 keydown 派发完之后才做）：
+ * Backspace/Delete 删**一个码点**、方向键与 Home/End 按码点移光标。
+ * 可打印字符仍然从这里插一次，但**真正的字符以 TEXT_INPUT 为准**（见 page_text_input 的去重）——
+ * 按键那边只有"小写名字"（SDLK_Z 一律给 "z"），Shift 打大写要靠 TEXT_INPUT 纠正。
+ * 返回 1 表示值变了（调用方据此重建渲染树）。Ctrl/Alt/Meta 组合不插字（留给外壳快捷键）。
+ */
 static int edit_apply_key(page *p, const char *key, int mods)
 {
     if(!p || !p->edit_node || p->edit_node != p->focus_node || !key) return 0;
@@ -5120,8 +5746,10 @@ static int edit_apply_key(page *p, const char *key, int mods)
     bool        changed = false, moved = false;
     bool        shift   = (mods & 1) != 0;
 
-    /* Ctrl+A = 鍏ㄩ€夈€傚畠涓嶆槸"鎻掑瓧"锛屾墍浠ヨ鍦?Ctrl 缁勫悎涓€寰嬫斁琛岀粰澶栧３"閭ｉ亾闂镐箣鍓嶅鐞嗭紱
-     * 澶栧３鑷繁鐨?Ctrl+A 娌＄敤锛堥€変腑鍏ㄩ儴鏂囨湰鏄紪杈戞鐨勫湴鐩橈紝鍜屾祻瑙堝櫒涓€鑷达級銆?*/
+    /*
+ * Ctrl+A = 全选。它不是"插字"，所以要在"Ctrl 组合一律放行给外壳"那道闸之前处理；
+ * 外壳自己的 Ctrl+A 没用（选中全部文本是编辑框的地盘，和浏览器一致）。
+ */
     if((mods & 2) && !(mods & (4 | 8)) && (key[0] == 'a' || key[0] == 'A') && key[1] == '\0')
     {
         if(!val.empty() && (p->edit_sel_anchor != 0 || p->edit_caret != (int) val.size()))
@@ -5129,12 +5757,14 @@ static int edit_apply_key(page *p, const char *key, int mods)
             p->edit_sel_anchor = 0;
             p->edit_caret      = (int) val.size();
             dirty_edit_box(p);
-            return 1; /* 鍊兼病鍙橈紝浣嗙敾闈㈠彉浜嗭紙閫夊尯瑕佺敾鍑烘潵锛?*/
+            return 1; /* 值没变，但画面变了（选区要画出来） */
         }
         return 0;
     }
 
-    /* 鍏朵綑 Ctrl/Alt/Meta 缁勫悎鐣欑粰澶栧３蹇嵎閿紙R28 鍙ｅ緞锛?*/
+    /*
+ * 其余 Ctrl/Alt/Meta 组合留给外壳快捷键（R28 口径）
+ */
     if(mods & (2 | 4 | 8)) return 0;
 
     size_t sel_lo = 0, sel_hi = 0;
@@ -5143,7 +5773,10 @@ static int edit_apply_key(page *p, const char *key, int mods)
     bool   multiline = mini_ele::lexbor_node_tag_is(p->edit_node, "textarea") ||
                        node_is_contenteditable(p->edit_node);
 
-    /* Shift+绉诲姩 = 鎵╅€夛細绗竴娆℃寜涓嬫椂鎶婇敋鐐归拤鍦ㄥ綋鍓嶅厜鏍囦笂锛屼箣鍚庢椿鍔ㄧ璺熸墜璧般€?     * 涓嶆寜 Shift 绉诲姩鍒欐竻鎺夐敋鐐癸紙鍜屾祻瑙堝櫒"鏉炬墜鍚庡啀鐐规柟鍚戦敭灏卞彇娑堥€夊尯"涓€鑷达級銆?*/
+    /*
+ * Shift+移动 = 扩选：第一次按下时把锚点钉在当前光标上，之后活动端跟手走。
+ * 不按 Shift 移动则清掉锚点（和浏览器"松手后再点方向键就取消选区"一致）。
+ */
     if(shift && !has_sel && p->edit_sel_anchor < 0) p->edit_sel_anchor = (int) caret;
 
     if(std::strcmp(key, "Backspace") == 0)
@@ -5179,7 +5812,9 @@ static int edit_apply_key(page *p, const char *key, int mods)
     {
         if(has_sel && !shift)
         {
-            /* 鏈夐€夊尯鏃舵寜涓€涓嬪乏閿細鍏夋爣钀藉埌閫夊尯**宸︾**锛堟祻瑙堝櫒鍙ｅ緞锛夛紝涓嶆槸宸︾Щ涓€鏍?*/
+            /*
+ * 有选区时按一下左键：光标落到选区**左端**（浏览器口径），不是左移一格
+ */
             caret = sel_lo;
             moved = true;
         } else if(caret > 0)
@@ -5249,12 +5884,12 @@ static int edit_apply_key(page *p, const char *key, int mods)
         if(edit_over_max(p->edit_node, val, del, 1)) return 0;
         if(has_sel)
         {
-            val.erase(sel_lo, sel_hi - sel_lo); /* 鏈夐€夊尯鏃舵墦瀛?鏇挎崲鏁存 */
+            val.erase(sel_lo, sel_hi - sel_lo); /* 有选区时打字=替换整段 */
             caret = sel_lo;
         }
         val.insert(caret, 1, key[0]);
         caret++;
-        p->edit_key_char = (int) (unsigned char) key[0]; /* 缁?TEXT_INPUT 鍘婚噸鐢?*/
+        p->edit_key_char = (int) (unsigned char) key[0]; /* 给 TEXT_INPUT 去重用 */
         changed          = true;
     }
 
@@ -5262,14 +5897,14 @@ static int edit_apply_key(page *p, const char *key, int mods)
 
     p->edit_caret = (int) caret;
     if(!shift) p->edit_sel_anchor = -1;
-    dirty_edit_box(p); /* 鏃у厜鏍?鏃ч€夊尯閭ｄ竴鍧椾篃寰楅噸鐢伙紝鏁存鏍囪剰鏈€鐪佷簨 */
+    dirty_edit_box(p); /* 旧光标/旧选区那一块也得重画，整框标脏最省事 */
 
     if(!changed) return 0;
 
     p->edit_sel_anchor = -1;
     mini_ele::lexbor_node_set_text(p->edit_node, val.c_str(), val.size());
     p->edit_changed = 1;
-    p->edit_preedit.clear(); /* 鏈夊瓧杩涙潵 = 缁勫悎宸茬粨鏉?*/
+    p->edit_preedit.clear(); /* 有字进来 = 组合已结束 */
     p->preedit_sel_start = p->preedit_sel_len = -1;
     if(p->js)
     {
@@ -5279,13 +5914,18 @@ static int edit_apply_key(page *p, const char *key, int mods)
     return 1;
 }
 
-/* 闃舵16 绗竴鐗囷細鎶婁竴娈靛凡鎻愪氦鐨勬枃鏈彃鍒板厜鏍囧锛圫DL_EVENT_TEXT_INPUT 鐨勮惤鐐癸級銆? * 杩欐槸**鍞竴**鑳芥彃闈?ASCII 鐨勯€氶亾锛氫腑鏂?emoji/甯﹂煶鏍囩殑瀛楁瘝閮戒粠杩欓噷杩?DOM銆? * 鍘婚噸瑙勫垯瑙佷笂闈?edit_apply_key 鐨勬敞閲婏細鍚屼竴娆℃寜閿細鍚屾椂鏉?keydown 鍜?TEXT_INPUT锛? * 鎸夐敭璺緞宸茬粡鎻掕繃鍚屼竴涓瓧绗︽椂锛岃繖閲屽彧璐熻矗"鎶婂ぇ灏忓啓绾犳鎴?TEXT_INPUT 缁欑殑瀛楃"銆?*/
+/*
+ * 阶段16 第一片：把一段已提交的文本插到光标处（SDL_EVENT_TEXT_INPUT 的落点）。
+ * 这是**唯一**能插非 ASCII 的通道：中文/emoji/带音标的字母都从这里进 DOM。
+ * 去重规则见上面 edit_apply_key 的注释：同一次按键会同时来 keydown 和 TEXT_INPUT，
+ * 按键路径已经插过同一个字符时，这里只负责"把大小写纠正成 TEXT_INPUT 给的字符"。
+ */
 int page_text_input(page_t *p, const char *utf8)
 {
     if(!p || !utf8 || !utf8[0]) return 0;
     if(p->active_frame && p->active_frame->child)
         return page_text_input(p->active_frame->child, utf8);
-    if(!p->edit_node || p->edit_node != p->focus_node) return 0; /* 娌℃湁鍙紪杈戞帶浠讹細涓嶆帴 */
+    if(!p->edit_node || p->edit_node != p->focus_node) return 0; /* 没有可编辑控件：不接 */
     if(edit_readonly(p->edit_node)) return 0;
 
     std::string val   = input_value(p->edit_node);
@@ -5295,7 +5935,9 @@ int page_text_input(page_t *p, const char *utf8)
                             node_is_contenteditable(p->edit_node);
     if(!multiline)
     {
-        /* 鍗曡杈撳叆妗嗙矘璐村琛屾枃鏈椂锛屾祻瑙堝櫒鎶婃崲琛屼涪鎺夛紙涓嶆槸鎻掕繘鍘伙級 */
+        /*
+ * 单行输入框粘贴多行文本时，浏览器把换行丢掉（不是插进去）
+ */
         std::string flat;
         flat.reserve(ins.size());
         for(char ch : ins) if(ch != '\r' && ch != '\n') flat.push_back(ch);
@@ -5315,7 +5957,7 @@ int page_text_input(page_t *p, const char *utf8)
         {
             if(kc == tc)
             {
-                return 0; /* 鍚屼竴涓瓧绗︼細鎸夐敭閭ｈ竟宸茬粡鎻掑ソ浜嗭紝鍒啀鎻掍竴閬?*/
+                return 0; /* 同一个字符：按键那边已经插好了，别再插一遍 */
             }
             /* 鍙槸澶у皬鍐欎笉鍚岋細灏卞湴鎹㈡垚 TEXT_INPUT 鐨勫瓧绗︼紝鍚屼竴娆℃寜閿笉鍙︽淳 input */
             std::fprintf(stderr, "[ime] 鎸夐敭缁欑殑鏄?'%c'锛孴EXT_INPUT 缁欑殑鏄?'%c' 鈫?鎸夊悗鑰呯籂姝ｅぇ灏忓啓\n", kc, tc);
@@ -5327,7 +5969,10 @@ int page_text_input(page_t *p, const char *utf8)
         }
     }
 
-    /* 闃舵16 绗簩鐗囷細鏈夐€夊尯鏃讹紝杈撳叆鐨勭涓€浠朵簨鏄?鎶婇€変腑鐨勯偅涓€娈垫崲鎺?锛堟祻瑙堝櫒鍗宠繖鏍凤級銆?     * 鍏堝仛杩欎竴姝ュ啀鎻掞紝insert 钀藉湪鍒犲畬涔嬪悗鐨勭┖妗ｄ笂锛屽拰"鏈夐€夊尯鏃舵寜閿墦瀛?鍚屼竴鏉¤矾瀛愩€?*/
+    /*
+ * 阶段16 第二片：有选区时，输入的第一件事是"把选中的那一段换掉"（浏览器即这样）。
+ * 先做这一步再插，insert 落在删完之后的空档上，和"有选区时按键打字"同一条路子。
+ */
     size_t sel_lo = 0, sel_hi = 0;
     if(edit_sel_range(p, val, &sel_lo, &sel_hi))
     {
@@ -5340,7 +5985,7 @@ int page_text_input(page_t *p, const char *utf8)
     val.insert(caret, ins);
     p->edit_caret = (int) (caret + ins.size());
     p->edit_sel_anchor = -1;
-    p->edit_preedit.clear(); /* 鎻愪氦鍚庣粍鍚堜覆蹇呴』娑堝け锛屽惁鍒欐嫾闊充細涓€鐩存寕鍦ㄥ瓧娈甸噷 */
+    p->edit_preedit.clear(); /* 提交后组合串必须消失，否则拼音会一直挂在字段里 */
     p->preedit_sel_start = p->preedit_sel_len = -1;
     mini_ele::lexbor_node_set_text(p->edit_node, val.c_str(), val.size());
     dirty_edit_box(p);
@@ -5354,7 +5999,10 @@ int page_text_input(page_t *p, const char *utf8)
     return 1;
 }
 
-/* IME 缁勫悎鎬侊細鍙涓嬫潵鐢ㄤ簬鏄剧ず锛?*涓嶅啓 DOM**锛堝啓杩涘幓 JS 鐨?input 閲屽氨浼氳鍒版嫾闊筹級銆? * SDL 姣忔缁勫悎鍐呭鍙樺寲閮戒細鏉ヤ竴鏉★紱鎻愪氦鏃剁郴缁熷厛鍙戜竴鏉＄┖涓诧紝鍐嶅彂 TEXT_INPUT銆?*/
+/*
+ * IME 组合态：只记下来用于显示，**不写 DOM**（写进去 JS 的 input 里就会读到拼音）。
+ * SDL 每次组合内容变化都会来一条；提交时系统先发一条空串，再发 TEXT_INPUT。
+ */
 int page_text_editing(page_t *p, const char *utf8, int sel_start, int sel_len)
 {
     if(!p) return 0;
@@ -5403,13 +6051,18 @@ int page_caret_rect(page_t *p, int *x, int *y, int *w, int *h)
     int cx = 0, cy = 0, ch = 0;
     if(!edit_caret_rect(p, &cx, &cy, &ch)) return 0;
     if(x) *x = cx;
-    if(y) *y = cy - p->scroll_y; /* 鏂囨。鍧愭爣 鈫?瑙嗗彛鍧愭爣锛圫DL 瑕佺殑鏄獥鍙ｅ潗鏍囷級 */
+    if(y) *y = cy - p->scroll_y; /* 文档坐标 → 视口坐标（SDL 要的是窗口坐标） */
     if(w) *w = 2;
     if(h) *h = ch;
     return 1;
 }
 
-/* 闃舵16 绗簩鐗囷細宸﹂敭鎸変綇鎷栧姩 = 绉诲姩閫夊尯鐨?*娲诲姩绔?*锛堥敋鐐逛笉鍔級銆? * 涓诲惊鐜湪"宸﹂敭杩樺帇鐫€"鐨勬瘡娆￠紶鏍囩Щ鍔ㄩ噷璋冨畠锛圫DL_EVENT_MOTION 鐨?state 甯﹀乏閿綅锛夈€? * 绗竴娆℃嫋杩涙潵鏃堕敋鐐硅繕绌虹潃锛屽氨閽夊湪褰撳墠鍏夋爣涓娾€斺€斿拰娴忚鍣?鎸変笅閭ｄ竴鍒诲氨鏄敋鐐?鍚屼箟锛? * 鍥犱负鎸変笅閭ｄ竴涓嬪凡缁忔妸鍏夋爣瀹氬埌钀界偣浜嗐€?*/
+/*
+ * 阶段16 第二片：左键按住拖动 = 移动选区的**活动端**（锚点不动）。
+ * 主循环在"左键还压着"的每次鼠标移动里调它（SDL_EVENT_MOTION 的 state 带左键位）。
+ * 第一次拖进来时锚点还空着，就钉在当前光标上——和浏览器"按下那一刻就是锚点"同义，
+ * 因为按下那一下已经把光标定到落点了。
+ */
 int page_mouse_drag(page_t *p, int x, int y)
 {
     if(!p || !p->doc) return 0;
@@ -5428,8 +6081,10 @@ int page_mouse_drag(page_t *p, int x, int y)
         return need;
     }
     (void) y;
-    /* 闃舵68锛氭嫋鍔ㄤ腑涔熸淳鍙?mousemove銆備紭鍏堟姇缁欐寜涓嬫椂鐨勮妭鐐癸紝妯℃嫙娴忚鍣ㄧ殑
-     * 闅愬紡鎸囬拡鎹曡幏鈥斺€攃anvas 涓婃寜浣忔嫋鍑虹敾甯冧篃鑳界户缁敹鍒颁簨浠躲€?*/
+    /*
+ * 阶段68：拖动中也派发 mousemove。优先投给按下时的节点，模拟浏览器的
+ * 隐式指针捕获——canvas 上按住拖出画布也能继续收到事件。
+ */
     lxb_dom_node_t *node = p->down_node ? p->down_node : hit_node(p, x, y, p->doc->get_over_element().get());
     bool moved = false;
     if(p->js && node) moved = mini_ele::js_dispatch(p->js, node, "mousemove", x, y, 0);
@@ -5447,7 +6102,9 @@ int page_mouse_drag(page_t *p, int x, int y)
     return 1;
 }
 
-/* 娴嬭瘯鐢ㄥ彧璇伙細褰撳墠閫夊尯鐨勭爜鐐瑰尯闂达紙璧?<= 姝級銆傛病鏈夐€夊尯/涓嶅湪缂栬緫鎬佽繑鍥?0銆?*/
+/*
+ * 测试用只读：当前选区的码点区间（起 <= 止）。没有选区/不在编辑态返回 0。
+ */
 int page_sel_cp(page_t *p, int *start, int *end)
 {
     if(start) *start = 0;
@@ -5463,7 +6120,9 @@ int page_sel_cp(page_t *p, int *start, int *end)
     return 1;
 }
 
-/* 娴嬭瘯鐢ㄥ彧璇伙細鎶婇€夊尯鍘熸枃鎷疯繘 out锛圲TF-8锛夛紝杩斿洖瀛楄妭鏁般€傛病鏈夐€夊尯杩斿洖 0銆?*/
+/*
+ * 测试用只读：把选区原文拷进 out（UTF-8），返回字节数。没有选区返回 0。
+ */
 int page_sel_text(page_t *p, char *out, int cap)
 {
     if(!p || !p->edit_node) return 0;
@@ -5482,16 +6141,23 @@ int page_sel_text(page_t *p, char *out, int cap)
     return n;
 }
 
-/* 闃舵17 绗崄浜旂墖锛氶〉闈㈢骇 Selection 鐨勭函鏂囨湰銆傜紪杈戞娌℃湁閫夊尯鏃舵墠杞埌瀹冦€?*/
+/*
+ * 阶段17 第十五片：页面级 Selection 的纯文本。编辑框没有选区时才轮到它。
+ */
 int page_selection_text(page_t *p, char *out, int cap)
 {
     if(!p || !p->js) return 0;
     return mini_ele::js_selection_text(p->js, out, cap);
 }
 
-/* ---------------- 闃舵12 绗簩鐗囷細鐒︾偣閾?----------------
- * 鐒︾偣鍙瓨涓€涓寚閽堬紙page::focus_node锛夛紝娌℃湁鏍堛€佹病鏈夐『搴忕粍銆佹病鏈?inert銆? * 鎹㈢劍鐐规椂娲惧彂 blur锛堟棫鐨勶級/ focus锛堟柊鐨勶級锛?*閮戒笉鍐掓场**銆? * 鐩戝惉鍣ㄩ噷鍐嶈皟 focus() 浼氶€犳垚鍚屾閲嶅叆锛氭祻瑙堝櫒鎶婅繖绫昏皟鐢ㄦ帓鍒颁簨浠跺惊鐜噷锛岃繖閲岀敤 g_focus_depth
- * 鎸′綇鈥斺€旈噸鍏ラ偅娆″彧鏀规寚閽堛€佷笉鍐嶅彂浜嬩欢锛岄伩鍏?blur 閲?focus 鍒殑鍏冪礌"鏃朵簨浠跺濞冦€? * 鎹㈢劍鐐规湰韬笉浜х敓鑴忓尯锛堝紩鎿庝笉鐢?focus 鐜級锛岃剰鍖哄彧鏉ヨ嚜鐩戝惉鍣ㄨ嚜宸辨敼鐨勬牱寮?DOM銆?*/
+/*
+ * ---------------- 阶段12 第二片：焦点链 ----------------
+ * 焦点只存一个指针（page::focus_node），没有栈、没有顺序组、没有 inert。
+ * 换焦点时派发 blur（旧的）/ focus（新的），**都不冒泡**。
+ * 监听器里再调 focus() 会造成同步重入：浏览器把这类调用排到事件循环里，这里用 g_focus_depth
+ * 挡住——重入那次只改指针、不再发事件，避免"blur 里 focus 别的元素"时事件套娃。
+ * 换焦点本身不产生脏区（引擎不画 focus 环），脏区只来自监听器自己改的样式/DOM。
+ */
 static int g_focus_depth = 0;
 
 static int page_focus_set(page *p, lxb_dom_node_t *node)
@@ -5501,7 +6167,10 @@ static int page_focus_set(page *p, lxb_dom_node_t *node)
     lxb_dom_node_t *old = p->focus_node;
     p->focus_node       = node;
 
-    /* 闃舵12 绗笁鐗囷細缂栬緫鎬佽窡鐫€鐒︾偣璧般€俢hange 鍦?blur 涔嬪墠鍙戯紙娴忚鍣ㄩ『搴忥級锛?     * 鑰屼笖**閲嶅叆鏃朵篃瑕佹崲缂栬緫鎬?*鈥斺€旇櫧鐒跺彂涓嶄簡浜嬩欢锛屾寚閽堜笉鑳界暀鍦ㄦ棫杈撳叆妗嗕笂銆?*/
+    /*
+ * 阶段12 第三片：编辑态跟着焦点走。change 在 blur 之前发（浏览器顺序），
+ * 而且**重入时也要换编辑态**——虽然发不了事件，指针不能留在旧输入框上。
+ */
     if(g_focus_depth > 0)
     {
         p->edit_node    = node_is_editable(node) ? node : nullptr;
@@ -5534,13 +6203,16 @@ static int host_set_focus(void *user, lxb_dom_node_t *node)
     return page_focus_set(static_cast<page *>(user), node);
 }
 
-/* 闃舵12 绗笁鐗囷細JS 渚?element.value / selectionStart 鐨勪袱涓挬瀛愩€? * 鍊肩殑鐪熸簮姘歌繙鏄?DOM 鏂囨湰瀛愯妭鐐癸紝鎵€浠?set_value 瑕佸悓鏃舵敼 DOM銆佺疆鑴忋€佸す鍏夋爣銆?*/
+/*
+ * 阶段12 第三片：JS 侧 element.value / selectionStart 的两个钩子。
+ * 值的真源永远是 DOM 文本子节点，所以 set_value 要同时改 DOM、置脏、夹光标。
+ */
 static size_t host_get_value(void *user, lxb_dom_node_t *node, char *out, int cap)
 {
     (void) user;
     if(!node || !node_is_input(node)) return 0;
     std::string v = input_value(node);
-    if(cap <= 0) return v.size(); /* 涓ゆ寮忚鍙栫殑绗竴姝ワ細鍙闀垮害 */
+    if(cap <= 0) return v.size(); /* 两段式读取的第一步：只要长度 */
     if(!out) return 0;
     int n = (int) v.size();
     if(n > cap - 1) n = cap - 1;
@@ -5555,20 +6227,24 @@ static void host_set_value(void *user, lxb_dom_node_t *node, const char *text)
     if(!p || !node || !node_is_input(node) || !text) return;
 
     std::string old = input_value(node);
-    if(old == text) return; /* 娌″彉灏变笉鍔?DOM锛屽厤寰楃櫧閲嶅缓涓€鏁存５娓叉煋鏍?*/
+    if(old == text) return; /* 没变就不动 DOM，免得白重建一整棵渲染树 */
 
     mini_ele::lexbor_node_set_text(node, text, std::strlen(text));
     int len = (int) std::strlen(text);
     if(node == p->edit_node)
     {
-        /* 绋嬪簭鍖栬祴鍊兼椂鎶婂厜鏍囦笌缁勫悎鎬佷竴璧锋敹鎷惧共鍑€锛氬€奸兘鎹簡锛屾棫鍏夋爣/鏃ф嫾闊虫病鏈夋剰涔?*/
+        /*
+ * 程序化赋值时把光标与组合态一起收拾干净：值都换了，旧光标/旧拼音没有意义
+ */
         p->edit_caret = caret_clamp(p->edit_caret, (size_t) len);
         p->edit_preedit.clear();
         p->preedit_sel_start = p->preedit_sel_len = -1;
         p->edit_key_char = 0;
         dirty_edit_box(p);
     }
-    /* 绋嬪簭鍖栬祴鍊间篃瑕侀噸寤猴紝鍚﹀垯鐢婚潰鍋滃湪鏃ф枃瀛椾笂锛涗絾**涓嶆淳 input 浜嬩欢**锛堟祻瑙堝櫒鍚屽彛寰勶級銆?*/
+    /*
+ * 程序化赋值也要重建，否则画面停在旧文字上；但**不派 input 事件**（浏览器同口径）。
+ */
     if(p->js) js_mark_dirty(p->js);
 }
 
@@ -5576,9 +6252,12 @@ static int host_get_caret(void *user, lxb_dom_node_t *node)
 {
     page *p = static_cast<page *>(user);
     if(!p || !node) return -1;
-    /* 闃舵16锛氬澶栫粰**鐮佺偣涓嬫爣**锛堝唴閮ㄥ瓨鐨勬槸瀛楄妭涓嬫爣锛夈€備腑鏂囦竴涓瓧绗﹀崰 3 瀛楄妭锛?     * 鐩存帴婕忓瓧鑺備細璁?JS 渚х殑"杩樿兘鎵撳嚑涓瓧"涔嬬被缁熺粺瀵逛笉涓娿€?*/
+    /*
+ * 阶段16：对外给**码点下标**（内部存的是字节下标）。中文一个字符占 3 字节，
+ * 直接漏字节会让 JS 侧的"还能打几个字"之类统统对不上。
+ */
     if(node == p->edit_node) return u8_cp_of_byte(input_value(node), (size_t) caret_clamp(p->edit_caret, input_value(node).size()));
-    return -1; /* 涓嶅湪缂栬緫鎬侊細JS 灞傛寜"鍊兼湯灏?澶勭悊 */
+    return -1; /* 不在编辑态：JS 层按"值末尾"处理 */
 }
 
 static void host_set_caret(void *user, lxb_dom_node_t *node, int caret)
@@ -5587,7 +6266,10 @@ static void host_set_caret(void *user, lxb_dom_node_t *node, int caret)
     if(!p || !node) return;
     if(node != p->edit_node)
     {
-        /* 娌″湪缂栬緫杩欎釜妗嗭細鎸夋祻瑙堝櫒鍙ｅ緞鍏堜笉鎶㈢劍鐐癸紝鍙妸鍏夋爣璁颁笅鏉ユ槸鍋氫笉鍒扮殑锛堟病鏈夋Ы浣嶏級鈥斺€?         * 杩欓噷鐩存帴蹇界暐锛孞S 渚т細璇诲洖"鍊兼湯灏?锛屼笉浼氶潤榛樻敼鍧忓埆鐨勪笢瑗裤€?*/
+        /*
+ * 没在编辑这个框：按浏览器口径先不抢焦点，只把光标记下来是做不到的（没有槽位）——
+ * 这里直接忽略，JS 侧会读回"值末尾"，不会静默改坏别的东西。
+ */
         return;
     }
     std::string v = input_value(node);
@@ -5596,15 +6278,21 @@ static void host_set_caret(void *user, lxb_dom_node_t *node, int caret)
     if(old != p->edit_caret) dirty_edit_box(p);
 }
 
-/* 闃舵16 绗簩鐗囷細閫夊尯閽╁瓙銆備袱绔兘鎹㈢畻鎴愮爜鐐逛氦缁?JS锛坰electionStart/selectionEnd 鐨勫彛寰勶級锛? * 鍐欏洖鏃舵寜鐮佺偣鎵惧瓧鑺傝竟鐣屻€?*涓嶅湪缂栬緫鎬佺殑鑺傜偣杩斿洖 -1**锛欽S 灞備細鎶婁袱绔兘褰撴垚"鍊兼湯灏?锛? * 涓?娌＄偣杩涙潵鏃惰 selectionStart"鐨勬祻瑙堝櫒瑙傛劅涓€鑷达紙鐪熷疄娴忚鍣ㄧ粰 0锛岃繖閲屾部鐢ㄧ涓€鐗囩殑鍙栬垗锛夈€?*/
+/*
+ * 阶段16 第二片：选区钩子。两端都换算成码点交给 JS（selectionStart/selectionEnd 的口径），
+ * 写回时按码点找字节边界。**不在编辑态的节点返回 -1**：JS 层会把两端都当成"值末尾"，
+ * 与"没点进来时读 selectionStart"的浏览器观感一致（真实浏览器给 0，这里沿用第一片的取舍）。
+ */
 static int host_get_sel(void *user, lxb_dom_node_t *node, int *start, int *end)
 {
     page *p = static_cast<page *>(user);
     if(!p || !node) return -1;
     if(node != p->edit_node)
     {
-        /* 涓嶅湪缂栬緫鎬侊細涓ょ閮藉啓 -1锛岃 JS 灞傜煡閬?杩欎笉鏄竴鏉￠€夊尯璇绘暟"锛堝啓 0 浼氳褰撴垚
-         * "鍏夋爣鍦?0" 鈥斺€?闃舵16 绗簩鐗囧氨鏄繖涔堟妸 t2.selectionStart 璇绘垚 0 鐨勶級銆?*/
+        /*
+ * 不在编辑态：两端都写 -1，让 JS 层知道"这不是一条选区读数"（写 0 会被当成
+ * "光标在 0" —— 阶段16 第二片就是这么把 t2.selectionStart 读成 0 的）。
+ */
         if(start) *start = -1;
         if(end) *end = -1;
         return -1;
@@ -5647,8 +6335,11 @@ static void host_set_sel(void *user, lxb_dom_node_t *node, int start, int end)
     dirty_edit_box(p);
 }
 
-/* Tab / Shift+Tab 璧颁竴鏍笺€傞『搴忓彇 DOM 鏂囨。椤哄簭閲?鍙?Tab"鐨勫厓绱狅紙瑙佹ˉ鎺ュ眰鐨?collect_tabbables锛夛紝
- * 鍒板ご鍥炵粫锛堟祻瑙堝櫒鍦ㄥ湴鍧€鏍?UI 涓婂洖缁曪紝杩欓噷鍙湪椤甸潰鍐呭洖缁曗€斺€斿澹虫病鏈夊彲鑱氱劍鎺т欢锛屼笉鍐茬獊锛夈€? * 褰撳墠鐒︾偣涓嶅湪鍒楄〃閲岋紙姣斿鐐逛簡绌虹櫧銆佹垨鐒︾偣鍏冪礌琚垹浜嗭級鏃讹細姝ｅ悜浠庣涓€涓紑濮嬨€佸弽鍚戜粠鏈€鍚庝竴涓紑濮嬨€?*/
+/*
+ * Tab / Shift+Tab 走一格。顺序取 DOM 文档顺序里"可 Tab"的元素（见桥接层的 collect_tabbables），
+ * 到头回绕（浏览器在地址栏/UI 上回绕，这里只在页面内回绕——外壳没有可聚焦控件，不冲突）。
+ * 当前焦点不在列表里（比如点了空白、或焦点元素被删了）时：正向从第一个开始、反向从最后一个开始。
+ */
 int page_focus_step(page_t *p, int backwards)
 {
     if(!p || !p->lex) return 0;
@@ -5677,7 +6368,9 @@ int page_focus_step(page_t *p, int backwards)
     return page_focus_set(p, list[next]);
 }
 
-/* 娴嬭瘯鐢ㄥ彧璇伙細褰撳墠鐒︾偣鍏冪礌鐨?id锛坄--selftest-js` 鐢ㄥ畠鏍稿 Tab 鐪熺殑鎸簡锛夈€?*/
+/*
+ * 测试用只读：当前焦点元素的 id（`--selftest-js` 用它核对 Tab 真的挪了）。
+ */
 int page_focus_id(page_t *p, char *out, int cap)
 {
     if(!p || !out || cap <= 0) return 0;
@@ -5690,8 +6383,13 @@ int page_focus_id(page_t *p, char *out, int cap)
     return 1;
 }
 
-/* 闃舵12锛氶敭鐩樸€備簨浠剁洰鏍囧彇 `p->focus_node`锛堢浜岀墖璧风敱鐒︾偣閾剧淮鎶わ級锛屾病鏈夊氨鎶曠粰 document 鏍? * 鈥斺€攄ocument 涓婄殑鐩戝惉鍣ㄤ竴瀹氫細鏀跺埌锛屽厓绱犱笂鐨勭洃鍚櫒闈犲啋娉℃敹鍒般€傚洖璋冩敼浜?DOM 灏遍噸寤猴紙鑴忓尯鐢?diff 鍐冲畾锛夛紝
- * 杩斿洖 1 琛ㄧず闇€瑕侀噸缁樸€俆ab 娌¤ preventDefault 鏃跺湪杩欓噷璧颁竴鏍肩劍鐐癸紙瑙佷笅锛夈€? * 娉ㄦ剰锛氬澹宠嚜宸辩殑蹇嵎閿紙F5 / Ctrl+O / Ctrl+Q锛夊湪 main.c 閲?*鍏堜簬**椤甸潰澶勭悊锛? * 椤甸潰 preventDefault 鎷︿笉浣忓畠浠紙涓庢祻瑙堝櫒閲?缃戦〉鎷︿笉浣忔祻瑙堝櫒蹇嵎閿?鍚屼晶锛夈€?*/
+/*
+ * 阶段12：键盘。事件目标取 `p->focus_node`（第二片起由焦点链维护），没有就投给 document 根
+ * ——document 上的监听器一定会收到，元素上的监听器靠冒泡收到。回调改了 DOM 就重建（脏区由 diff 决定），
+ * 返回 1 表示需要重绘。Tab 没被 preventDefault 时在这里走一格焦点（见下）。
+ * 注意：外壳自己的快捷键（F5 / Ctrl+O / Ctrl+Q）在 main.c 里**先于**页面处理，
+ * 页面 preventDefault 拦不住它们（与浏览器里"网页拦不住浏览器快捷键"同侧）。
+ */
 int page_key(page_t *p, int down, const char *key, int key_code, int mods, int repeat, int *prevented_out)
 {
     if(!p || !key) return 0;
@@ -5712,11 +6410,17 @@ int page_key(page_t *p, int down, const char *key, int key_code, int mods, int r
     mini_ele::js_dispatch_key(p->js, target, down, &info, &prevented);
     if(prevented_out) *prevented_out = prevented ? 1 : 0;
 
-    /* 闃舵12 绗簩鐗囷細Tab 璧扮劍鐐广€傛祻瑙堝櫒璇箟鈥斺€旈〉闈?preventDefault 浜嗗氨涓嶈蛋銆?     * 鍙 keydown锛坘eyup 涓婄殑 Tab 涓嶆尓鐒︾偣锛夈€係hift 浣?= 1 鏃跺弽鍚戙€?*/
+    /*
+ * 阶段12 第二片：Tab 走焦点。浏览器语义——页面 preventDefault 了就不走。
+ * 只认 keydown（keyup 上的 Tab 不挪焦点）。Shift 位 = 1 时反向。
+ */
     int stepped = 0;
     if(down && !prevented && std::strcmp(key, "Tab") == 0) stepped = page_focus_step(p, (mods & 1) ? 1 : 0);
 
-    /* 闃舵12 绗笁鐗囷細鐒︾偣钀藉湪 `<input>` 涓婃椂锛宬eydown 娲惧彂瀹屼箣鍚庢墽琛?鎻掑叆/鍒犻櫎/绉诲厜鏍?鐨勯粯璁ゅ姩浣?     * 鈥斺€旈『搴忎笌娴忚鍣ㄤ竴鑷达紙椤甸潰鑳藉厛 preventDefault 鎷︽帀锛夈€俴eyup 涓嶅仛鍔ㄤ綔锛屽惁鍒欎竴娆℃寜閿垹涓や釜瀛椼€?*/
+    /*
+ * 阶段12 第三片：焦点落在 `<input>` 上时，keydown 派发完之后执行"插入/删除/移光标"的默认动作
+ * ——顺序与浏览器一致（页面能先 preventDefault 拦掉）。keyup 不做动作，否则一次按键删两个字。
+ */
     int edited = 0;
     if(down && !prevented && p->edit_node) edited = edit_apply_key(p, key, mods);
 
@@ -5725,14 +6429,20 @@ int page_key(page_t *p, int down, const char *key, int key_code, int mods, int r
     return (need > 0 || edited > 0) ? 1 : stepped;
 }
 
-/* 闃舵7锛氭瘡甯ф帹涓€娆″畾鏃跺櫒锛坰etTimeout / requestAnimationFrame锛夈€? * 杩斿洖 1 琛ㄧず鍥炶皟鏀逛簡 DOM銆佸凡缁忛噸寤烘覆鏌撴爲锛涢樁娈? 璧疯剰鍖虹敱 diff 鍐冲畾锛屼笉鍐嶆槸鏁村睆銆?*/
+/*
+ * 阶段7：每帧推一次定时器（setTimeout / requestAnimationFrame）。
+ * 返回 1 表示回调改了 DOM、已经重建渲染树；阶段8 起脏区由 diff 决定，不再是整屏。
+ */
 int page_tick(page_t *p, double now_ms)
 {
     if(!p) return 0;
     int need = 0;
     bool msg  = false;
 
-    /* 闃舵49锛氬厛鎺掔┖鏈〉鐨勮法甯ф秷鎭紝鍐嶆帹鏈〉瀹氭椂鍣紝鏈€鍚庨€掑綊瀛愬抚銆?     * 娑堟伅闃熷垪鍙湪椤甸潰灞傦紝JS 灞備笉鐩存帴鏀瑰彟涓€涓?realm銆?*/
+    /*
+ * 阶段49：先排空本页的跨帧消息，再推本页定时器，最后递归子帧。
+ * 消息队列只在页面层，JS 层不直接改另一个 realm。
+ */
     for(int i = 0; i < 64 && !p->inbox.empty(); ++i)
     {
         frame_message m = std::move(p->inbox.front());
@@ -5740,7 +6450,10 @@ int page_tick(page_t *p, double now_ms)
         if(p->js)
         {
             mini_ele::js_deliver_frame_message(p->js, m.json.c_str(), m.origin.c_str(), m.source_id.c_str());
-            /* 涓嶈兘鍦ㄨ繖閲?js_take_dirty锛氬畠浼氭妸鑴忔爣璁版竻鎺夛紝绋嶅悗 rebuild_if_dirty 鍐嶅彇灏?             * 鎷夸笉鍒帮紝璺ㄥ抚娑堟伅閲屾敼鐨?DOM 姘歌繙涓嶄細閲嶅缓锛堥樁娈?9 瀹炴祴锛夈€備氦缁?rebuild 鍘绘秷璐广€?*/
+            /*
+ * 不能在这里 js_take_dirty：它会把脏标记清掉，稍后 rebuild_if_dirty 再取就
+ * 拿不到，跨帧消息里改的 DOM 永远不会重建（阶段49 实测）。交给 rebuild 去消费。
+ */
             p->dirty = 1;
             need = 1;
             msg  = true;
@@ -5749,23 +6462,36 @@ int page_tick(page_t *p, double now_ms)
 
     if(p->js)
     {
-        /* 闃舵16锛氭寜閿幓閲嶆爣璁板彧鍦?涓€娆℃寜閿?鍐呮湁鎰忎箟銆俆EXT_INPUT 涓?keydown 鎬诲湪鍚屼竴鎵逛簨浠堕噷锛?         * 鍒颁笅涓€甯ц繕娌¤娑堣垂鎺夊氨鏄繃鏈熺殑鈥斺€旂暀鐫€浼氳鍚炴帀鍚庨潰鐨勮緭鍏ユ硶瀛楃銆?*/
+        /*
+ * 阶段16：按键去重标记只在"一次按键"内有意义。TEXT_INPUT 与 keydown 总在同一批事件里，
+ * 到下一帧还没被消费掉就是过期的——留着会误吞掉后面的输入法字符。
+ */
         p->edit_key_char = 0;
-        /* 闃舵24 璇婃柇锛氫竴娆?tick 閲岀殑鑴氭湰鎵ц鏈€澶氱粰 6 绉掞紝瓒呬簡鐢?QuickJS 鎶涘紓甯镐腑鏂紝
-         * 鍏嶅緱鏁磋繘绋嬫寕姝诲彧鑳界瓑澶栭儴鏉€锛圵EBGLANCE_DIAG 娌″紑鏃惰繖琛屾槸绌烘搷浣滐級銆?*/
+        /*
+ * 阶段24 诊断：一次 tick 里的脚本执行最多给 6 秒，超了由 QuickJS 抛异常中断，
+ * 免得整进程挂死只能等外部杀（WEBGLANCE_DIAG 没开时这行是空操作）。
+ */
         mini_ele::js_diag_arm(6000.0);
         auto tick_t0 = std::chrono::steady_clock::now();
         bool ran = mini_ele::js_tick(p->js, now_ms) > 0;
         auto tick_t1 = std::chrono::steady_clock::now();
-        /* 闃舵14锛氳剼鏈病璺戜篃瑕佺湅鐢诲竷鈥斺€旈〉闈㈠彲鑳藉湪鍒锛堟瘮濡?load 涔嬪悗鐨勪竴娆＄粯鍒躲€?         * 鎴栬€呬笂涓€甯ц创鍥炬椂鐢诲竷鍙堝彉浜嗭級鐣欎笅 canvas_pending銆傝繖鏃惰繑鍥?1 璁╄皟鐢ㄦ柟閲嶇粯锛?         * 鐪熸瑕佷笉瑕侀噸寤烘覆鏌撴爲浠嶇敱 dirty 璇翠簡绠楋紙rebuild_if_dirty 閲岃嚜宸卞垽鏂級銆?*/
+        /*
+ * 阶段14：脚本没跑也要看画布——页面可能在别处（比如 load 之后的一次绘制、
+ * 或者上一帧贴图时画布又变了）留下 canvas_pending。这时返回 1 让调用方重绘；
+ * 真正要不要重建渲染树仍由 dirty 说了算（rebuild_if_dirty 里自己判断）。
+ */
         if(ran || msg || p->canvas_pending)
         {
             /* 鐢诲竷鍐呭姣忓抚閮藉湪鍙橈紝鑰岃剰鍖虹煩褰㈡槸鎸夊厓绱犵洅瀛愮畻鐨勶紱鐢诲竷鐩掑瓙鎷夸笉鍒版椂
              * 灞€閮ㄩ噸缁樼殑瑁佸壀浼氭妸璐村浘瑁佹帀銆傛湁鐢诲竷寰呰创灏辩洿鎺ヨ蛋鏁村睆璺緞銆?*/
             if(p->canvas_pending) p->dirty_full = 1;
-            /* 闃舵17 绗崄涓冪墖锛氫笉瑕佸啀鎷?p->dirty锛堥噸缁樿剰鍖猴級褰撻噸寤哄墠鎻愩€俁eact/Ant 鐨?DOM
-             * 鎻愪氦鍙戠敓鍦ㄥ井浠诲姟/瀹氭椂鍣ㄩ噷锛宍js_tick` 璺戝畬鏃?p->dirty 鍙兘杩樻槸 0锛岃€?JS 渚?             * dirty 宸茬粡绔嬭捣鏉ヤ簡锛涚敤 p->dirty 鎸′竴閬撳氨浼氭妸杩欐閲嶅缓楗挎帀锛岄〉闈㈠仠鍦ㄦ棫娓叉煋鏍戯紝
-             * 涔嬪悗閲忓埌鐨勬寜閽?鍗＄墖鍑犱綍鍏ㄦ槸 0銆佺偣鍑讳篃鍛戒腑涓嶅埌銆傚璺戝嚑杞槸涓轰簡璁┿€岄噸寤烘湰韬?             * 鍙堣Е鍙戜簡涓嬩竴鎵瑰井浠诲姟銆嶄篃鑳借惤鍦帮紝涓婇檺闃叉椤甸潰鑷縺銆?*/
+            /*
+ * 阶段17 第十七片：不要再拿 p->dirty（重绘脏区）当重建前提。React/Ant 的 DOM
+ * 提交发生在微任务/定时器里，`js_tick` 跑完时 p->dirty 可能还是 0，而 JS 侧
+ * dirty 已经立起来了；用 p->dirty 挡一道就会把这次重建饿掉，页面停在旧渲染树，
+ * 之后量到的按钮/卡片几何全是 0、点击也命中不到。多跑几轮是为了让「重建本身
+ * 又触发了下一批微任务」也能落地，上限防止页面自激。
+ */
             for(int i = 0; i < 4 && rebuild_if_dirty(p); i++) need = 1;
             if(p->canvas_pending) need = 1;
         }
@@ -5781,8 +6507,11 @@ int page_tick(page_t *p, double now_ms)
         }
         else
         {
-            /* 闃舵50锛氬涓?`webglance_eval` 鐩存帴鏀?DOM 鏃?JS 渚ц剰鏍囪宸茬粡绔嬭捣鏉ワ紝
-             * 浣嗚繖涓€鍒讳笉涓€瀹氭湁瀹氭椂鍣ㄥ湪璺戯紝`js_tick` 鍙兘杩斿洖 0銆備笉鑳借鍔ㄦ€佸鍒?             * iframe 绛夊埌涓嬩竴娆¤剼鏈椿鍔ㄦ墠鐢熸晥锛屾墍浠ヨ繖閲屽啀鎺竴娆★紱鏃犺剰鏍囪鏃堕浂鎴愭湰銆?*/
+            /*
+ * 阶段50：宿主 `webglance_eval` 直接改 DOM 时 JS 侧脏标记已经立起来，
+ * 但这一刻不一定有定时器在跑，`js_tick` 可能返回 0。不能让动态增删
+ * iframe 等到下一次脚本活动才生效，所以这里再探一次；无脏标记时零成本。
+ */
             if(rebuild_if_dirty(p)) need = 1;
         }
     }
@@ -5796,7 +6525,10 @@ int page_tick(page_t *p, double now_ms)
     return need;
 }
 
-/* 闃舵7锛氭祴璇曠敤鍙鎺ュ彛鈥斺€斿彇鏌愪釜 id 鍏冪礌鐨?textContent銆? * 鍙粰鑷鐢紙`--selftest-js`锛夛紝浜у搧璺緞涓嶄緷璧栧畠銆?*/
+/*
+ * 阶段7：测试用只读接口——取某个 id 元素的 textContent。
+ * 只给自检用（`--selftest-js`），产品路径不依赖它。
+ */
 int page_element_text(page_t *p, const char *id, char *out, int cap)
 {
     if(!p || !p->js || !id || !out || cap <= 0) return 0;
@@ -5812,7 +6544,10 @@ int page_cursor(page_t *p)
     return 0;
 }
 
-/* 璇婃柇鐢細QuickJS 鍒嗛厤鍣ㄥ綋鍓嶅崰鐢紙--churn 閲屾瘡 200 甯ф墦涓€琛岋級銆? * 浜у搧璺緞涓嶈皟锛屽瓨鍦ㄧ殑鍞竴鐞嗙敱鏄?鎶婂唴瀛樺闀垮垎鎴?JS 鍫嗕笌 C++ 渚т袱鍗?銆?*/
+/*
+ * 诊断用：QuickJS 分配器当前占用（--churn 里每 200 帧打一行）。
+ * 产品路径不调，存在的唯一理由是"把内存增长分成 JS 堆与 C++ 侧两半"。
+ */
 size_t page_js_memory(page_t *p)
 {
     if(!p || !p->js) return 0;
@@ -5858,17 +6593,23 @@ unsigned page_console_version(page_t *p)
     return (p && p->js) ? mini_ele::js_console_version(p->js) : 0;
 }
 
-/* ---------------------------------------------------------------- 闃舵24锛欵ruda DevTools
- *
- * 褰㈡€侊細**鎯版€ф敞鍏?*銆傞〉闈㈠姞杞芥椂涓嶇瀹冿紝绗竴娆℃寜 F12锛堟垨 --devtools锛夋墠鎶婂唴宓岀殑 eruda.js
- * 姹傚€艰繘椤甸潰鍏ㄥ眬锛岀劧鍚?init锛涗箣鍚庡啀鎸?F12 鍙皟 show()/hide()銆? * 涓轰粈涔堟儼鎬э細eruda 鑷韩瑕佸缓涓€妫靛嚑鐧捐妭鐐圭殑闈㈡澘鏍戯紝杩樿璺?MutationObserver锛? * 娌′汉瑕?DevTools 鐨勯〉闈笉璇ヤ粯杩欑瑪閽憋紙鎵撳紑閫熷害銆佸唴瀛樸€佷互鍙婄粰寮曟搸澶氬帇涓€澶勫吋瀹归潰锛夈€? *
- * 宸茬煡杈圭晫锛堝啓杩?ADMISSION锛夛細eruda 渚濊禆鐨?API 閲?CSS.supports 涓€寰?false銆? * screen 浠ヨ鍙ｈ繎浼笺€乄ebSocket 杩炴帴鍗冲け璐モ€斺€旈兘鏄瘹瀹為檷绾э紝闈㈡澘鏈韩鍙敤銆? */
+/*
+ * ---------------------------------------------------------------- 阶段24：Eruda DevTools
+ * 形态：**惰性注入**。页面加载时不碰它，第一次按 F12（或 --devtools）才把内嵌的 eruda.js
+ * 求值进页面全局，然后 init；之后再按 F12 只调 show()/hide()。
+ * 为什么惰性：eruda 自身要建一棵几百节点的面板树，还要跑 MutationObserver；
+ * 没人要 DevTools 的页面不该付这笔钱（打开速度、内存、以及给引擎多压一处兼容面）。
+ * 已知边界（写进 ADMISSION）：eruda 依赖的 API 里 CSS.supports 一律 false、
+ * screen 以视口近似、WebSocket 连接即失败——都是诚实降级，面板本身可用。
+ */
 static bool devtools_eval(page_t *p, const char *code, const char *name)
 {
     return mini_ele::js_eval_global(p->js, code, std::strlen(code), name);
 }
 
-/* 鎶?eruda.js 娉ㄥ叆椤甸潰骞?init銆傛垚鍔熻繑鍥?true锛堟鏃堕潰鏉垮凡 show锛夈€?*/
+/*
+ * 把 eruda.js 注入页面并 init。成功返回 true（此时面板已 show）。
+ */
 static bool devtools_inject(page_t *p)
 {
     if(!p || !p->js || p->degraded) return false;
@@ -5884,8 +6625,10 @@ static bool devtools_inject(page_t *p)
         std::fprintf(stderr, "[devtools] eruda.js 姹傚€煎け璐ワ紝DevTools 涓嶅彲鐢╘n");
         return false;
     }
-    /* displaySize 鏄惧紡缁?80锛歟ruda 鐨勯厤缃細浠?localStorage['eruda-dev-tools'] 璇诲洖鏃у€硷紝
-     * 鏃╂湡鎺㈤拡寰€閲屽啓杩?displaySize:0锛岃剰鍊间細璁╅潰鏉块珮搴︾畻鎴?0锛堥樁娈?4 鎺掗殰韪╄繃锛夈€?*/
+    /*
+ * displaySize 显式给 80：eruda 的配置会从 localStorage['eruda-dev-tools'] 读回旧值，
+ * 早期探针往里写过 displaySize:0，脏值会让面板高度算成 0（阶段24 排障踩过）。
+ */
     static const char kInit[] =
         "(function(){"
         "if(typeof eruda==='undefined'||!eruda)return;"
@@ -5898,7 +6641,9 @@ static bool devtools_inject(page_t *p)
     }
     p->devtools_injected = 1;
     p->devtools_visible  = 1;
-    /* init 浼氫竴鍙ｆ皵寤烘爲锛岃繖閲屽厛鎶婇噸寤鸿窇鎺夛紝鍏嶅緱璋冪敤鏂规嬁鍒?闈㈡澘杩樻病杩涙覆鏌撴爲"鐨勪竴甯с€?*/
+    /*
+ * init 会一口气建树，这里先把重建跑掉，免得调用方拿到"面板还没进渲染树"的一帧。
+ */
     for(int i = 0; i < 4 && rebuild_if_dirty(p); i++) { }
     page_invalidate(p);
     std::fprintf(stderr, "[devtools] eruda 宸叉敞鍏ワ紙%zu 瀛楄妭锛塡n", len);
@@ -5908,7 +6653,10 @@ static bool devtools_inject(page_t *p)
 int page_devtools_toggle(page_t *p)
 {
     if(!p) return 0;
-    /* 绗竴娆℃寜 F12 鍙礋璐ｆ敞鍏ワ細inject 鍐呴儴宸茬粡 init + show 杩囦簡锛?     * 杩欓噷涓嶈兘鍐嶇炕涓€娆＄姸鎬侊紙鍚﹀垯"鎸?F12 鎵撳紑"瀹為檯鎵ц鎴?show 鍐?hide锛岄潰鏉夸竴闂氨鏀惰捣鏉ワ級銆?*/
+    /*
+ * 第一次按 F12 只负责注入：inject 内部已经 init + show 过了，
+ * 这里不能再翻一次状态（否则"按 F12 打开"实际执行成 show 再 hide，面板一闪就收起来）。
+ */
     if(!p->devtools_injected)
     {
         if(!devtools_inject(p)) return 0;
@@ -5948,7 +6696,10 @@ int page_devtools_hide(page_t *p)
     return p->devtools_visible;
 }
 
-/* 璇婃柇鐢細涓嶅仛浠讳綍 JS/浜嬩欢锛岀函绮?寤烘爲 + render + 涓㈡棫鏍?閲嶅 N 娆°€? * 鐢ㄦ潵鎶婇噸寤洪摼鐨勬垚鏈拰 JS銆乨iff銆佺粯鍒跺交搴曞垎寮€閲忋€?*/
+/*
+ * 诊断用：不做任何 JS/事件，纯粹"建树 + render + 丢旧树"重复 N 次。
+ * 用来把重建链的成本和 JS、diff、绘制彻底分开量。
+ */
 int page_rebuild_bench(page_t *p, int n)
 {
     if(!p || !p->lex || !p->cont) return 0;
@@ -5964,7 +6715,9 @@ int page_rebuild_bench(page_t *p, int n)
     return n;
 }
 
-/* 璇婃柇鐢細鍙缓鏍戜笉 render锛岀増鏈悓涓?*/
+/*
+ * 诊断用：只建树不 render，版本同上
+ */
 int page_build_only_bench(page_t *p, int n)
 {
     if(!p || !p->lex || !p->cont) return 0;
@@ -5985,7 +6738,11 @@ size_t page_element_count(page_t *p)
     return p->map.size();
 }
 
-/* R18锛歀exbor 瑙ｆ瀽澶辫触鍥為€€ gumbo 鍚庯紝鑴氭湰涓庝簨浠堕兘涓嶅彲鐢ㄣ€傜敾闈㈤《閮ㄧ敾涓€鏉℃彁绀烘潯锛? * 璁╀汉涓€鐪肩湅鍑?杩欐槸闄嶇骇妯″紡"锛岃€屼笉鏄妸"鐐逛笉鍔?褰撴垚浜嬩欢绯荤粺鐨?bug銆? * 鎻愮ず鏉＄敾鍦ㄦ枃妗ｄ箣涓娿€佷笉鍙備笌甯冨眬涓庡懡涓祴璇曪紙浣嶇疆鍥哄畾锛屼笉闅忔粴鍔ㄧЩ鍔級銆?*/
+/*
+ * R18：Lexbor 解析失败回退 gumbo 后，脚本与事件都不可用。画面顶部画一条提示条，
+ * 让人一眼看出"这是降级模式"，而不是把"点不动"当成事件系统的 bug。
+ * 提示条画在文档之上、不参与布局与命中测试（位置固定，不随滚动移动）。
+ */
 static void draw_degraded_banner(page *p, render_ctx_t *ctx, int width)
 {
     if(!p || !p->degraded || !ctx || !p->cont) return;
@@ -6064,8 +6821,11 @@ static void draw_canvases(page *p, render_ctx_t *ctx, std::vector<litehtml::posi
             continue;
         }
 
-        /* 鐢?get_placement()锛堟枃妗ｅ潗鏍囷級鑰屼笉鏄?pos()锛歭itehtml 瀵规病鏈夊唴閮ㄧ洅瀛愮殑鍏冪礌
-         * 锛坈anvas 閫€鍖栨垚鏅€氬潡鐩掞級pos() 浜ゅ洖鐨勬槸"涓婁竴涓洅瀛愮殑浣嶇疆"锛屼笁鍧楃敾甯冧細鎷垮埌鍚屼竴缁?         * 鍧愭爣锛堝疄娴?1,23锛夈€俫et_placement() 鏄粷瀵逛綅缃紝鍜屽厓绱犲嚑浣?API 閲?offsetLeft/Top 鍚屾簮銆?*/
+        /*
+ * 用 get_placement()（文档坐标）而不是 pos()：litehtml 对没有内部盒子的元素
+ * （canvas 退化成普通块盒）pos() 交回的是"上一个盒子的位置"，三块画布会拿到同一组
+ * 坐标（实测 1,23）。get_placement() 是绝对位置，和元素几何 API 里 offsetLeft/Top 同源。
+ */
         const position &box = ri->get_placement();
         int box_x = (int) box.x, box_y = (int) box.y - p->scroll_y;
         int box_w = (int) box.width, box_h = (int) box.height;
@@ -6334,10 +7094,13 @@ static void redraw_canvas_overlays(page *p, render_ctx_t *ctx,
         render_pop_clip(ctx);
     }
 }
-/* 闃舵17 绗簩鍗佸叚鐗囷細鍐呰仈 SVG 鍥炬爣銆? *
- * litehtml 涓嶇敾 `<svg>`锛孍lement Plus / pure-admin 鐨勮彍鍗曘€佸脊绐楀叧闂€佷笅鎷夌澶撮兘鏄? * 鍐呰仈 path銆傝繖閲屾妸 DOM 瀛愭爲閲嶆柊搴忓垪鍖栨垚涓€娈电嫭绔?SVG锛屼氦缁?nanosvg 鍏夋爡鍖栵紝鍐嶆寜
- * 鍏冪礌鑷繁鐨?placement 璐村洖鐢诲竷銆傚彧鎵胯鍥炬爣瀛愰泦锛歱ath 濉厖 / viewBox / transform /
- * currentColor锛涙笎鍙樸€乧lipPath銆乵ask銆丼VG 鏂囨湰涓嶅湪鎵胯鍐呫€?*/
+/*
+ * 阶段17 第二十六片：内联 SVG 图标。
+ * litehtml 不画 `<svg>`，Element Plus / pure-admin 的菜单、弹窗关闭、下拉箭头都是
+ * 内联 path。这里把 DOM 子树重新序列化成一段独立 SVG，交给 nanosvg 光栅化，再按
+ * 元素自己的 placement 贴回画布。只承诺图标子集：path 填充 / viewBox / transform /
+ * currentColor；渐变、clipPath、mask、SVG 文本不在承诺内。
+ */
 static void svg_append_escaped(std::string &out, const char *s, size_t n)
 {
     for(size_t i = 0; i < n; ++i)
@@ -6378,7 +7141,7 @@ static void svg_serialize_node(page *p, lxb_dom_node_t *node, std::string &out, 
     if(node->type == LXB_DOM_NODE_TYPE_TEXT || node->type == LXB_DOM_NODE_TYPE_CDATA_SECTION)
     {
         lxb_dom_character_data_t *d = lxb_dom_interface_character_data(node);
-        return; /* 鍥炬爣涓嶅惈鏈夋剰涔夌殑鏂囨湰鑺傜偣锛岃烦杩囧厤杞箟寮€閿€ */
+        return; /* 图标不含有意义的文本节点，跳过免转义开销 */
     }
     if(node->type != LXB_DOM_NODE_TYPE_ELEMENT) return;
 
@@ -6390,7 +7153,9 @@ static void svg_serialize_node(page *p, lxb_dom_node_t *node, std::string &out, 
     if(tag == "script" || tag == "style" || tag == "defs" || tag == "symbol" || tag == "clipPath" || tag == "mask")
         return;
 
-    /* `<use href="#id">`锛氭寜 DOM 閲岀殑 id 鎵剧洰鏍囷紝灞曞紑鐩爣瀛愭爲銆傚浘鏍囩簿鐏靛父瑙佽繖绉嶅啓娉曘€?*/
+    /*
+ * `<use href="#id">`：按 DOM 里的 id 找目标，展开目标子树。图标精灵常见这种写法。
+ */
     if(tag == "use")
     {
         const char *href = nullptr;
@@ -6490,7 +7255,11 @@ static void compat_draw_svg_icons(page *p, render_ctx_t *ctx, const position &cl
            el->css().get_visibility() != litehtml::visibility_visible)
             continue;
 
-        /* 涓ょ被涓嶆槸"椤甸潰鍥炬爣"鐨?SVG锛?         *  - iconify 鐨?sprite 瀹瑰櫒锛氱洿鎺ユ寕鍦?body 涓娿€?,0銆佷笉鍙锛?         *  - `<img>` 閲岀殑 fallback SVG锛氬浘鐗囨湰韬敱瀹夸富缁樺埗锛岄噷闈㈢殑 svg 涓嶈兘鍐嶆寜鍥炬爣璐翠竴娆°€?*/
+        /*
+ * 两类不是"页面图标"的 SVG：
+ *  - iconify 的 sprite 容器：直接挂在 body 上、0,0、不可见；
+ *  - `<img>` 里的 fallback SVG：图片本身由宿主绘制，里面的 svg 不能再按图标贴一次。
+ */
         litehtml::element *par0 = el->parent().get();
         const char       *ptag = par0 ? par0->get_tagName() : nullptr;
         const char       *pcls = par0 ? par0->get_attr("class") : nullptr;
@@ -6515,9 +7284,11 @@ static void compat_draw_svg_icons(page *p, render_ctx_t *ctx, const position &cl
         int x = (int) pos.x;
         int y = (int) pos.y - p->scroll_y;
 
-        /* 鑿滃崟椤规槸 `el-icon + span` 鐨?flex 琛岋紱涓婃父 flex 甯冨眬鎶婂浘鏍囨帓鍒颁簡鏂囧瓧鍙宠竟
-         * 锛堝疄娴?x鈮?00锛岃€屾枃瀛椾粠 pos.x+40 璧凤級銆傚吋瀹圭粯鍒跺凡缁忔寜"宸﹀浘鏍?+ 鍙虫枃瀛?
-         * 瀹氫簡鍙ｅ緞锛岃繖閲屾妸鍥炬爣缁熶竴鏀惧洖宸︿晶 12px 鐨勫浘鏍囨Ы锛?6px 灞呬腑銆?*/
+        /*
+ * 菜单项是 `el-icon + span` 的 flex 行；上游 flex 布局把图标排到了文字右边
+ * （实测 x≈100，而文字从 pos.x+40 起）。兼容绘制已经按"左图标 + 右文字"
+ * 定了口径，这里把图标统一放回左侧 12px 的图标槽，16px 居中。
+ */
         litehtml::element *menu = svg_menu_item(el);
         bool               menu_active = false;
         if(menu)
@@ -6536,7 +7307,9 @@ static void compat_draw_svg_icons(page *p, render_ctx_t *ctx, const position &cl
            y + h <= (int) clip.y)
             continue;
 
-        /* currentColor 鍙栧厓绱犺嚜宸辩殑 color锛涘浘鏍囦竴鑸户鎵跨埗绾с€?*/
+        /*
+ * currentColor 取元素自己的 color；图标一般继承父级。
+ */
         litehtml::web_color col = el->css().get_color();
         if(menu_active) col = litehtml::web_color(64, 158, 255, 255);
         if(col.alpha == 0) col = litehtml::web_color(0, 0, 0, 255);
@@ -6583,8 +7356,12 @@ static void compat_draw_svg_icons(page *p, render_ctx_t *ctx, const position &cl
         std::fprintf(stderr, "[svg] 鍥炬爣 %d 涓凡缁樺埗锛?d 涓厜鏍呭寲澶辫触\n", drawn, failed);
 }
 
-/* Element Plus 鐨?`.el-menu-item` 鏄?`<a><li>` 缁撴瀯閲岀殑鍧楋細litehtml 浼氱粰瀹冨缓鍑? * render_item锛屼絾 `document::draw` 璧颁笉鍒拌繖涓€鏀紙鑿滃崟椤规暣鍧椾笉杩涚粯鍒讹紝鑳屾櫙鑹叉祴璇? * 涔熻瘉鏄庝笉鏄鐖剁骇鐩栦綇锛夈€傝繖閲屾寜**鏄庣‘鏀寔鐨勫瓙闆?*鍏滃簳锛氬彧瀵瑰甫 `el-menu-item`
- * 绫荤殑鍏冪礌琛ヤ竴娆¤儗鏅?+ 鏂囨湰锛屽嚑浣曚粛鍙?litehtml 鑷繁绠楀嚭鐨?placement锛屼笉鍔ㄧ涓夋柟婧愮爜銆?*/
+/*
+ * Element Plus 的 `.el-menu-item` 是 `<a><li>` 结构里的块：litehtml 会给它建出
+ * render_item，但 `document::draw` 走不到这一支（菜单项整块不进绘制，背景色测试
+ * 也证明不是被父级盖住）。这里按**明确支持的子集**兜底：只对带 `el-menu-item`
+ * 类的元素补一次背景 + 文本，几何仍取 litehtml 自己算出的 placement，不动第三方源码。
+ */
 static void compat_draw_menu_items(page *p, render_ctx_t *ctx, const position &clip)
 {
     if(!p || !p->doc) return;
@@ -6603,8 +7380,10 @@ static void compat_draw_menu_items(page *p, render_ctx_t *ctx, const position &c
             continue;
 
         const litehtml::css_properties &css = el->css();
-        /* 閫変腑鎬佷篃蹇呴』璧?CSS 璁＄畻鍊硷細浠ュ墠杩欓噷纭紪鐮?#ecf5ff/#409eff锛屾繁鑹蹭富棰樹笅
-         * 浼氭妸棣栭」鐢绘垚娴呰摑搴曪紝鍜屼晶鏍忓涓嶄笂銆侰SS 鍙橀噺鐜板湪鑳藉姩鎬佽В鏋愶紝灏变笉鍐嶅厹搴曡壊銆?*/
+        /*
+ * 选中态也必须走 CSS 计算值：以前这里硬编码 #ecf5ff/#409eff，深色主题下
+ * 会把首项画成浅蓝底，和侧栏对不上。CSS 变量现在能动态解析，就不再兜底色。
+ */
         litehtml::web_color bg = css.get_bg().m_color;
         float               opacity = css.get_effective_opacity();
         if(bg.alpha != 0)
@@ -6629,8 +7408,11 @@ static void compat_draw_menu_items(page *p, render_ctx_t *ctx, const position &c
     }
 }
 
-/* 鏍圭骇 filter 鐨勬槑纭瓙闆嗭細grayscale() / invert()銆? * pure-admin 鐨勨€滅伆鑹叉ā寮?鑹插急妯″紡鈥濆彧缁?<html> 鍔?filter锛宭itehtml 涓嶅鐞嗭紝
- * 杩欓噷鍦ㄩ〉闈㈠唴瀹圭敾瀹屽悗鎸?0xAABBGGRR 鍍忕礌鍋氫竴娆″悗澶勭悊锛涘師鐢熸í骞呬笉鍙備笌銆?*/
+/*
+ * 根级 filter 的明确子集：grayscale() / invert()。
+ * pure-admin 的“灰色模式/色弱模式”只给 <html> 加 filter，litehtml 不处理，
+ * 这里在页面内容画完后按 0xAABBGGRR 像素做一次后处理；原生横幅不参与。
+ */
 static float compat_filter_amount(const std::string &filter, const char *name)
 {
     std::string lower = filter;
@@ -6708,7 +7490,9 @@ static void compat_apply_element_filters(page *p, uint32_t *pixels, int width, i
     compat_collect_filters(root, 0, filters);
     if(filters.empty()) return;
 
-    /* 娣辩殑瀛╁瓙鍏堝鐞嗭紝鐖跺鍣ㄥ悗澶勭悊鈥斺€斿祵濂?filter 鎵嶈兘鎸?CSS 缁勫悎鐢熸晥銆?*/
+    /*
+ * 深的孩子先处理，父容器后处理——嵌套 filter 才能按 CSS 组合生效。
+ */
     std::stable_sort(filters.begin(), filters.end(),
                      [](const std::pair<int, std::shared_ptr<litehtml::element>> &a,
                         const std::pair<int, std::shared_ptr<litehtml::element>> &b) { return a.first > b.first; });
@@ -6730,7 +7514,13 @@ static void compat_apply_element_filters(page *p, uint32_t *pixels, int width, i
     }
 }
 
-/* 闃舵61锛歱osition:sticky 鐨勯《閮ㄥ瓙闆嗐€? * litehtml 鐜板湪鑳借瘑鍒?sticky锛屼絾瀹冨彧鎶婂厓绱犵暀鍦ㄦ枃妗ｆ祦閲岋紝涓嶇煡閬撻〉闈㈡粴鍔ㄣ€? * 姣忔缁樺埗鍓嶆寜鈥滄枃妗?y - scroll_y鈥濈畻瀹冩槸鍚﹀凡缁忛《鍒拌鍙ｄ笂娌匡紝鎶婂樊鍊煎啓杩? * render_item锛沴itehtml 鍦?draw_positioned 鍒嗘敮缁欐暣妫靛瓙鏍戠粺涓€鍔犺繖涓亸绉汇€? * 鍙敮鎸?top:0锛堟垨 top:Npx锛夛紱宸﹀彸 / bottom / 宓屽婊氬姩瀹瑰櫒鏆備笉澶勭悊銆?*/
+/*
+ * 阶段61：position:sticky 的顶部子集。
+ * litehtml 现在能识别 sticky，但它只把元素留在文档流里，不知道页面滚动。
+ * 每次绘制前按“文档 y - scroll_y”算它是否已经顶到视口上沿，把差值写进
+ * render_item；litehtml 在 draw_positioned 分支给整棵子树统一加这个偏移。
+ * 只支持 top:0（或 top:Npx）；左右 / bottom / 嵌套滚动容器暂不处理。
+ */
 static void sticky_apply_offset(const std::shared_ptr<litehtml::render_item> &ri, page_t *p)
 {
     if(!ri || !p) return;
@@ -6807,20 +7597,24 @@ int page_render(page_t *p, uint32_t *pixels, int width, int height, int stride_p
     redraw_canvas_overlays(p, ctx, canvas_boxes);
     draw_edit_caret(p, ctx);
     compat_apply_element_filters(p, pixels, width, height, stride_px);
-    /* 闃舵49锛氬瓙椤电敾鍦ㄧ埗椤靛唴瀹逛箣涓婏紱鐖堕〉鐨?filter 涓嶅簲浣滅敤鍒?iframe 鍐呴儴銆?*/
+    /*
+ * 阶段49：子页画在父页内容之上；父页的 filter 不应作用到 iframe 内部。
+ */
     draw_frames(p, pixels, width, height, stride_px, 0, 0, width, height);
     draw_degraded_banner(p, ctx, width);
 
     p->cont->ctx = nullptr;
     render_destroy(ctx);
 
-    /* 鏁村睆閮界敾杩囦簡锛岃剰鍖烘竻绌?*/
+    /*
+ * 整屏都画过了，脏区清空
+ */
     p->canvas_pending = 0;
     p->dirty      = 0;
     p->dirty_full = 0;
     p->dirty_rect_count = 0;
     p->dirty_scroll     = 0;
-    p->last_scroll_y    = p->scroll_y; /* 闃舵15 绗簩鐗囷細缁欎笅涓€甯х殑 blit 瀵硅处 */
+    p->last_scroll_y    = p->scroll_y; /* 阶段15 第二片：给下一帧的 blit 对账 */
     p->last_w           = width;
     p->last_h           = height;
     p->dirty_why  = NULL;
@@ -6851,9 +7645,15 @@ int page_render_dirty(page_t *p, uint32_t *pixels, int width, int height, int st
             for(int x = 0; x < 120 && x < width; ++x) pixels[(size_t) y * (size_t) stride_px + x] = 0xFFFF00FFu;
     }
 
-    /* --- 闃舵15 绗簩鐗囷細婊氬姩鎼儚绱狅紙blit-scroll锛?--
-     * 鏁撮〉婊氬姩鏄敮涓€涓€绉?鏃х敾闈㈠嚑涔庡叏鏈夌敤"鐨勮剰灞忥細鍐呭鍙槸鏁翠綋骞崇Щ浜?dy銆?     * 鎵€浠ュ厛鎶婄紦鍐插尯閲岀殑椤甸潰鍍忕礌鎸?dy 鎼竴娆★紝鍐嶆妸闇插嚭鏉ョ殑閭ｆ潯閲嶇敾銆?     * 鍙湪**姣忎竴椤归兘鑳芥牳瀵?*鏃舵墠鎼紝鍚﹀垯閫€鍥炴暣灞忥細
-     *   - 鑴忓尯绾补鏉ヨ嚜婊氬姩锛坉irty_scroll锛夛紝娌℃湁娣疯繘 DOM 閲嶅缓 / canvas 鍍忕礌锛?     *   - 杩樻槸鍚屼竴鍧楃紦鍐层€佸悓涓€涓鍙ｏ紙涓婃娓叉煋鐨?w/h 涓庢湰娆′竴鑷达級锛?     *   - 涓婃鐪熺殑鐢昏繃锛坙ast_scroll_y != -1锛夛紝浣嶇Щ娌¤秴杩囧彲瑙侀珮銆?*/
+    /*
+ * --- 阶段15 第二片：滚动搬像素（blit-scroll）---
+ * 整页滚动是唯一一种"旧画面几乎全有用"的脏屏：内容只是整体平移了 dy。
+ * 所以先把缓冲区里的页面像素按 dy 搬一次，再把露出来的那条重画。
+ * 只在**每一项都能核对**时才搬，否则退回整屏：
+ *   - 脏区纯粹来自滚动（dirty_scroll），没有混进 DOM 重建 / canvas 像素；
+ *   - 还是同一块缓冲、同一个视口（上次渲染的 w/h 与本次一致）；
+ *   - 上次真的画过（last_scroll_y != -1），位移没超过可见高。
+ */
     int blit_dy = 0;
     if(p->dirty_full && p->dirty_scroll && !p->degraded && p->dirty_rect_count == 0 &&
        !p->canvas_pending && p->last_scroll_y >= 0 && p->last_w == width && p->last_h == height &&
@@ -6872,7 +7672,9 @@ int page_render_dirty(page_t *p, uint32_t *pixels, int width, int height, int st
         size_t pitch = (size_t) stride_px * 4;
         if(blit_dy > 0)
         {
-            /* 鍐呭涓婄Щ锛氱 y 琛?鈫?鍘熸潵鐨勭 y+dy 琛岋紱闇插嚭鐨勬槸搴曢儴 blit_dy 琛?*/
+            /*
+ * 内容上移：第 y 行 ← 原来的第 y+dy 行；露出的是底部 blit_dy 行
+ */
             std::memmove(pixels + (size_t) page_top * stride_px,
                          pixels + (size_t) (page_top + blit_dy) * stride_px,
                          (size_t) rows * pitch);
@@ -6880,7 +7682,9 @@ int page_render_dirty(page_t *p, uint32_t *pixels, int width, int height, int st
             p->dirty_rects[0].y0 = height - blit_dy;
         } else
         {
-            /* 鍐呭涓嬬Щ锛氱 y 琛?鈫?鍘熸潵鐨勭 y+dy 琛岋紙dy 璐熸暟锛屾簮鍦ㄤ笂闈級锛涢湶鍑虹殑鏄《閮?blit_dy 琛?*/
+            /*
+ * 内容下移：第 y 行 ← 原来的第 y+dy 行（dy 负数，源在上面）；露出的是顶部 blit_dy 行
+ */
             std::memmove(pixels + (size_t) (page_top - blit_dy) * stride_px,
                          pixels + (size_t) page_top * stride_px,
                          (size_t) rows * pitch);
@@ -6914,7 +7718,9 @@ int page_render_dirty(page_t *p, uint32_t *pixels, int width, int height, int st
     double blit_ms = 0.0;
     if(p->dirty_full || p->degraded)
     {
-        /* 鏁村睆璺緞锛氬拰 page_render 瀹屽叏涓€鑷达紙闄嶇骇鎻愮ず鏉¤妯法鏁村睆锛屼篃璧拌繖閲岋級 */
+        /*
+ * 整屏路径：和 page_render 完全一致（降级提示条要横跨整屏，也走这里）
+ */
         render_clear(ctx, p->background);
         position clip((pixel_t) 0, (pixel_t) p->scroll_y, (pixel_t) width, (pixel_t) ctx_h);
         p->doc->draw((uint_ptr) ctx, 0, 0, &clip);
@@ -6934,14 +7740,21 @@ int page_render_dirty(page_t *p, uint32_t *pixels, int width, int height, int st
                      p->dirty_why ? p->dirty_why : (p->degraded ? "闄嶇骇" : "棣栧抚"));
     } else if(p->dirty_rect_count <= 0)
     {
-        /* 鏋佺鎯呭喌锛歞irty 绔嬭捣鏉ヤ簡浣嗙煩褰竴涓病璁颁綇锛堢煩褰㈠叏鍦ㄨ鍙ｅ琚涪寮冿級銆?         * 姝ゆ椂缂撳啿鍖哄叾瀹炰粛鐒舵湁鏁堬紝鎸?娌℃湁鑴忓尯"澶勭悊锛屽埆鐧界敾涓€閬嶃€?*/
+        /*
+ * 极端情况：dirty 立起来了但矩形一个没记住（矩形全在视口外被丢弃）。
+ * 此时缓冲区其实仍然有效，按"没有脏区"处理，别白画一遍。
+ */
         p->dirty = 0;
         p->dirty_full = 0;
         return 1;
     } else
     {
-        /* 闃舵15 绗簩鐗囷細閫愪釜鐭╁舰閲嶇敾銆備袱灞?clip 缂轰竴涓嶅彲锛?         * 鈶?ctx 鐨勮鍓爤锛堣鍙ｅ潗鏍囷級淇濊瘉涓嶄細鏈夊厓绱犵敾鍒拌剰鍖哄闈紱
-         * 鈶?浼犵粰 document::draw 鐨?clip锛堟枃妗ｅ潗鏍囷級璁?litehtml 鑷繁璺宠繃涓嶅湪鑴忓尯閲岀殑鐩掑瓙锛?         *    杩欐牱灞€閮ㄩ噸缁樻墠鐪熺殑鐪佷笅宸ヤ綔閲忥紝鑰屼笉鏄?鐢诲叏灞忓啀瑁佷竴閬?銆?*/
+        /*
+ * 阶段15 第二片：逐个矩形重画。两层 clip 缺一不可：
+ * ① ctx 的裁剪栈（视口坐标）保证不会有元素画到脏区外面；
+ * ② 传给 document::draw 的 clip（文档坐标）让 litehtml 自己跳过不在脏区里的盒子，
+ *    这样局部重绘才真的省下工作量，而不是"画全屏再裁一遍"。
+ */
         long long area = 0;
         for(int i = 0; i < p->dirty_rect_count; i++)
         {
@@ -6971,7 +7784,9 @@ int page_render_dirty(page_t *p, uint32_t *pixels, int width, int height, int st
             render_pop_clip(ctx);
         }
 
-        /* 鏃ュ織鍚屾牱鏀舵暃锛氬畾鏃跺櫒椤甸潰姣忕 4 娆″眬閮ㄩ噸缁橈紝閫愭潯鎵撳氨鏄埛灞忥紙闃舵7 鐨?1839 琛屽氨鏄繖涔堟潵鐨勶級 */
+        /*
+ * 日志同样收敛：定时器页面每秒 4 次局部重绘，逐条打就是刷屏（阶段7 的 1839 行就是这么来的）
+ */
         ++p->repaint_count;
         if(p->repaint_count <= 3 || (p->repaint_count % 64) == 0)
         {
@@ -7002,7 +7817,7 @@ int page_render_dirty(page_t *p, uint32_t *pixels, int width, int height, int st
     p->dirty_full = 0;
     p->dirty_rect_count = 0;
     p->dirty_scroll     = 0;
-    p->last_scroll_y    = p->scroll_y; /* 闃舵15 绗簩鐗囷細缁欎笅涓€甯х殑 blit 瀵硅处 */
+    p->last_scroll_y    = p->scroll_y; /* 阶段15 第二片：给下一帧的 blit 对账 */
     p->last_w           = width;
     p->last_h           = height;
     p->dirty_why  = NULL;
@@ -7020,8 +7835,10 @@ int page_drop_file(page_t *p, const char *path, int x, int y)
 {
     if(!p || !p->js || !path || !path[0]) return 0;
 
-    /* 璧颁竴娆＄湡瀹炵殑 hover 鍛戒腑锛屽潗鏍囧彛寰勫拰榧犳爣鐐瑰嚮瀹屽叏涓€鑷达紱
-     * 钀界偣娌℃湁鍏冪礌鏃跺啀鎸夌偣鎵句竴娆★紝閬垮厤 over_node 杩樺仠鍦ㄤ笂涓€甯с€?*/
+    /*
+ * 走一次真实的 hover 命中，坐标口径和鼠标点击完全一致；
+ * 落点没有元素时再按点找一次，避免 over_node 还停在上一帧。
+ */
     page_mouse_move(p, x, y);
     lxb_dom_node_t *target = p->over_node;
     if(!target) target = hit_node(p, x, y, nullptr);
@@ -7059,13 +7876,17 @@ int page_document_height(page_t *p)
     return (int) p->doc->height();
 }
 
-/* 闃舵6锛氭枃妗ｆ爣棰橈紙绐楀彛鏍囬鐢級銆傛病鏈?`<title>` 杩斿洖绌轰覆锛岀敱璋冪敤鏂瑰喅瀹氬厹搴曟枃妗?*/
+/*
+ * 阶段6：文档标题（窗口标题用）。没有 `<title>` 返回空串，由调用方决定兜底文案
+ */
 const char *page_title(page_t *p)
 {
     return p ? p->title : "";
 }
 
-/* 闃舵17 绗洓鍗佺墖锛氱粰 img.naturalWidth / naturalHeight / complete 鏌ュ師濮嬪昂瀵搞€?*/
+/*
+ * 阶段17 第四十片：给 img.naturalWidth / naturalHeight / complete 查原始尺寸。
+ */
 int page_active_image_size(const char *src, int *out_w, int *out_h)
 {
     if(out_w) *out_w = 0;
