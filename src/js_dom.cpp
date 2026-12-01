@@ -1900,7 +1900,8 @@ JSValue style_set_css_text(JSContext* ctx, JSValueConst this_val, int, JSValueCo
     return JS_UNDEFINED;
 }
 
-/* ---------------------------------------------------------------- element 方法 */
+// EN: ------------------------------------------------------------ element methods
+// ZH: ------------------------------------------------------------ element 方法
 static void ascii_lower_attr_name(std::string& name);
 static bool element_is_html(lxb_dom_element_t* element);
 
@@ -1910,22 +1911,34 @@ JSValue element_get_attribute(JSContext* ctx, JSValueConst this_val, int argc, J
     if(!element || argc < 1) return JS_NULL;
     std::string name = js_to_string(ctx, argv[0]);
     if(element_is_html(element)) ascii_lower_attr_name(name);
-    if(!has_attr(element, name.c_str())) return JS_NULL; /* 真没有 → null；有但空串 → "" */
+    // EN: Truly missing -> null; present but empty -> "".
+    // ZH: 真没有 → null；有但空串 → ""。
+    if(!has_attr(element, name.c_str())) return JS_NULL;
     std::string value = get_attr_string(element, name.c_str());
     return JS_NewString(ctx, value.c_str());
 }
 
-/* on* 属性在浏览器里是"可调用的处理器槽位"。React 初始化时会
- * `div.setAttribute('oninput','return;')` 再判断 `typeof div.oninput === 'function'`，
- * 探不到就把 input 事件当不支持、退回 IE 的 keyup 轮询。这里给一个空函数占位。 */
+// EN: In browsers, on* attributes are "callable handler slots". React setup does
+//     `div.setAttribute('oninput','return;')` and then checks
+//     `typeof div.oninput === 'function'`; if it is not callable, React treats
+//     input events as unsupported and falls back to IE-era keyup polling. This
+//     stub provides an empty function.
+// ZH: on* 属性在浏览器里是“可调用的处理器槽位”。React 初始化时会
+//     `div.setAttribute('oninput','return;')` 再判断
+//     `typeof div.oninput === 'function'`，探不到就把 input 事件当不支持、退回
+//     IE 的 keyup 轮询。这里给一个空函数占位。
 static JSValue noop_event_handler(JSContext*, JSValueConst, int, JSValueConst*)
 {
     return JS_UNDEFINED;
 }
 
-/* `input.type` 这类反射属性：浏览器从 content attribute 取值。React 的
- * ChangeEventPlugin 用 `elem.type` 判断是不是文本输入框，读到 undefined 就
- * 不给 onChange 接线（表单受控状态永远不更新）。 */
+// EN: Reflected properties such as `input.type`: browsers read them from the
+//     content attribute. React's ChangeEventPlugin uses `elem.type` to decide
+//     whether an input is a text field; undefined means it does not wire onChange
+//     and controlled form state never updates.
+// ZH: `input.type` 这类反射属性：浏览器从 content attribute 取值。React 的
+//     ChangeEventPlugin 用 `elem.type` 判断是不是文本输入框，读到 undefined 就
+//     不给 onChange 接线（表单受控状态永远不更新）。
 static JSValue element_get_type_attr(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
 {
     lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
@@ -1952,9 +1965,14 @@ static JSValue element_set_type_attr(JSContext* ctx, JSValueConst this_val, int 
     return JS_UNDEFINED;
 }
 
-/* <input type=file> 的 files 列表。阶段17 第三十六片：C 侧只在选中后
- * 往元素上写一个 data-mini-file 绝对路径，这里按路径现场构造 File 对象；
- * 不做 FileList 的 mutation，Element Plus 只读 [0]/length/name/size/type。 */
+// EN: The files list for `<input type=file>`. Stage 17, part 36: after selection,
+//     the C side writes one data-mini-file absolute path onto the element, and
+//     this builds File objects from those paths on demand.
+// ZH: <input type=file> 的 files 列表。阶段17 第三十六片：C 侧只在选中后往元素
+//     上写一个 data-mini-file 绝对路径，这里按路径现场构造 File 对象。
+// EN: FileList mutation is not implemented; Element Plus only reads
+//     [0]/length/name/size/type.
+// ZH: 不做 FileList 的 mutation，Element Plus 只读 [0]/length/name/size/type。
 static const char* mime_for_file(const std::string& path)
 {
     size_t dot = path.find_last_of('.');
@@ -2033,9 +2051,16 @@ JSValue element_set_attribute(JSContext* ctx, JSValueConst this_val, int argc, J
     return JS_UNDEFINED;
 }
 
-/* SVG / 命名空间属性：iconify 给 <use> 写 `xlink:href`，Vue 的 patchAttr 走
- * `setAttributeNS`——元素上没有这个方法就直接 "not a function"，整个 icon 渲染失败。
- * 本引擎的 Lexbor 树只按限定名存属性，命名空间参数忽略，前缀剥掉用本地名。 */
+// EN: SVG / namespaced attributes: iconify writes `xlink:href` on <use>, and
+//     Vue's patchAttr calls `setAttributeNS`; without that method on the element
+//     it throws "not a function" and the whole icon render fails.
+// ZH: SVG / 命名空间属性：iconify 给 <use> 写 `xlink:href`，Vue 的 patchAttr 走
+//     `setAttributeNS`——元素上没有这个方法就直接 "not a function"，整个 icon
+//     渲染失败。
+// EN: This engine's Lexbor tree stores attributes by qualified name only;
+//     namespace arguments are ignored and the prefix is stripped to the local
+//     name.
+// ZH: 本引擎的 Lexbor 树只按限定名存属性，命名空间参数忽略，前缀剥掉用本地名。
 static std::string ns_local_name(JSContext* ctx, JSValueConst v)
 {
     std::string name = js_to_string(ctx, v);
@@ -2063,9 +2088,15 @@ JSValue element_set_attribute_ns(JSContext* ctx, JSValueConst this_val, int argc
         std::string key = local;
         for(char& c : key) { if(c >= 'A' && c <= 'Z') c = (char)(c + 32); }
 
-        /* Lexbor 的 HTML 属性名会把大小写和 prefix 归一化；WPT 的 createElementNS /
-         * setAttributeNS 需要保留原始 qualifiedName / prefix / localName。把规范字段
-         * 挂到元素包装对象上，Attr 视图（attributes[0] / getAttributeNodeNS）再取回。 */
+        // EN: Lexbor normalizes case and prefix in HTML attribute names; WPT's
+        //     createElementNS / setAttributeNS need the original qualifiedName /
+        //     prefix / localName. Store the spec fields on the element wrapper and
+        //     let the Attr view (attributes[0] / getAttributeNodeNS) read them
+        //     back.
+        // ZH: Lexbor 的 HTML 属性名会把大小写和 prefix 归一化；WPT 的
+        //     createElementNS / setAttributeNS 需要保留原始 qualifiedName /
+        //     prefix / localName。把规范字段挂到元素包装对象上，Attr 视图
+        //     （attributes[0] / getAttributeNodeNS）再取回。
         JSValue meta = JS_GetPropertyStr(ctx, this_val, "__wgNSMeta");
         if(!JS_IsObject(meta))
         {
@@ -2129,9 +2160,13 @@ JSValue element_get_attribute_ns(JSContext* ctx, JSValueConst this_val, int argc
     }
     JS_FreeValue(ctx, meta);
 
-    /* getAttributeNS 的大小写敏感：即使底层 Lexbor 的 HTML 属性查找对
-     * 大小写不敏感，也不能把 "ALIGN" 当成 "align"。按原始 qualifiedName
-     * 逐项做精确比较；命名空间查询已经在上面走 __wgNSMeta。 */
+    // EN: getAttributeNS is case-sensitive: even though Lexbor's HTML attribute
+    //     lookup ignores case, "ALIGN" must not be treated as "align". Compare
+    //     each original qualifiedName exactly; namespace queries already go
+    //     through __wgNSMeta above.
+    // ZH: getAttributeNS 的大小写敏感：即使底层 Lexbor 的 HTML 属性查找对大小写
+    //     不敏感，也不能把 "ALIGN" 当成 "align"。按原始 qualifiedName 逐项做精确
+    //     比较；命名空间查询已经在上面走 __wgNSMeta。
     if(!query_ns_null) return JS_NULL;
     for(lxb_dom_attr_t* attr = lxb_dom_element_first_attribute(element); attr;
         attr = lxb_dom_element_next_attribute(attr))
@@ -2158,14 +2193,23 @@ JSValue element_remove_attribute_ns(JSContext* ctx, JSValueConst this_val, int a
     return JS_UNDEFINED;
 }
 
-/* 浏览器里 <link>/<img>/<a> 的 href/rel/src 是**反射属性**：写 `link.rel = "stylesheet"`
- * 等价于 setAttribute，append 之后读 attribute 才算数。Vite 的 __vitePreload 正是用
- * 属性赋值建 stylesheet link；只存成 JS 自有属性的话，引擎看不到 rel，动态 CSS 永远不生效。 */
+// EN: In browsers, href/rel/src on <link>/<img>/<a> are **reflected properties**:
+//     `link.rel = "stylesheet"` is equivalent to setAttribute, and the attribute
+//     is what counts after append. Vite's __vitePreload builds stylesheet links by
+//     assigning these properties; if they were stored only as JS own properties,
+//     the engine would never see rel and dynamic CSS would never apply.
+// ZH: 浏览器里 <link>/<img>/<a> 的 href/rel/src 是反射属性：写
+//     `link.rel = "stylesheet"` 等价于 setAttribute，append 之后读 attribute 才
+//     算数。Vite 的 __vitePreload 正是用属性赋值建 stylesheet link；只存成 JS
+//     自有属性的话，引擎看不到 rel，动态 CSS 永远不生效。
 static std::string url_resolve(const std::string& base, const std::string& spec);
 static const char* kReflectedAttrs[] = {"href", "rel", "src"};
 
-/* 浏览器把 href/src 当 URL 属性：读出来是绝对 URL，`getAttribute` 才是原文。
- * 用页面自己的 document URL 解析；data:/blob:/# 片段原样返回。 */
+// EN: Browsers treat href/src as URL properties: reading returns an absolute URL,
+//     while `getAttribute` returns the original text. Resolve against the page's
+//     own document URL; data:/blob:/# fragments are returned unchanged.
+// ZH: 浏览器把 href/src 当 URL 属性：读出来是绝对 URL，`getAttribute` 才是原文。
+//     用页面自己的 document URL 解析；data:/blob:/# 片段原样返回。
 static std::string absolute_property_url(const std::string& raw)
 {
     if(raw.empty() || raw[0] == '#') return raw;
@@ -2183,9 +2227,13 @@ JSValue element_get_reflected_attr(JSContext* ctx, JSValueConst this_val, int, J
     const lxb_char_t* value = lxb_dom_element_get_attribute(
         element, reinterpret_cast<const lxb_char_t*>(kReflectedAttrs[magic]),
         std::strlen(kReflectedAttrs[magic]), &len);
-    /* 浏览器里没写 src/href 的元素读出来是空串而不是 null：tdl 的 base.js 用
-     * `script.src.length` 找自身路径，返回 null 会直接抛 TypeError，
-     * 结果 basePath 算不出来、所有 tdl.require 的模块都按相对路径 404。 */
+    // EN: In browsers, elements without src/href read back as an empty string,
+    //     not null: tdl's base.js uses `script.src.length` to find its own path,
+    //     and null throws a TypeError. basePath then cannot be computed and every
+    //     tdl.require module 404s as a relative path.
+    // ZH: 浏览器里没写 src/href 的元素读出来是空串而不是 null：tdl 的 base.js 用
+    //     `script.src.length` 找自身路径，返回 null 会直接抛 TypeError，结果
+    //     basePath 算不出来、所有 tdl.require 的模块都按相对路径 404。
     if(!value) return JS_NewString(ctx, "");
     std::string text = to_std(value, len);
     if(magic != 1) text = absolute_property_url(text);
@@ -2198,9 +2246,14 @@ JSValue element_set_reflected_attr(JSContext* ctx, JSValueConst this_val, int ar
     if(!element || argc < 1 || magic < 0 || magic > 2) return JS_UNDEFINED;
     if(set_attr_string(element, kReflectedAttrs[magic], js_to_string(ctx, argv[0]))) mark_dirty(g_engine);
 
-    /* 阶段17 第四十二片：img.src 写完后按能否解出原始尺寸派发 load / error。
-     * 本地文件和 data URI 是同步解码的，所以这里同步派发；http(s) 不在属性写入里
-     * 等网络，也不贸然报 error。 */
+    // EN: Stage 17, part 42: after img.src is written, dispatch load / error
+    //     depending on whether the intrinsic size can be decoded. Local files and
+    //     data URIs decode synchronously, so dispatch is synchronous here; http(s)
+    //     does not wait for the network inside the attribute write and does not
+    //     report error prematurely.
+    // ZH: 阶段17 第四十二片：img.src 写完后按能否解出原始尺寸派发 load / error。
+    //     本地文件和 data URI 是同步解码的，所以这里同步派发；http(s) 不在属性
+    //     写入里等网络，也不贸然报 error。
     if(magic == 2 && g_engine)
     {
         size_t            nlen = 0;
