@@ -637,11 +637,22 @@ static void mark_dirty(js_engine* e)
     if(e) e->dirty = true;
 }
 
-/* ======================= 阶段17 第六片：变异账本 =======================
- * MutationObserver 的记账放在**纯 C**这一层：每次 DOM 真变了（属性、子节点、文本数据）
- * 就往 observer 的 pending 里压一条 `mut_record`，筛不筛由 mut_note 现算。
- * 这里绝不调 JS——回调是微任务，统一在 drain_microtasks 里发（与浏览器一致）。
- * 记录里的节点指针都是"摘链不销毁"策略下仍然有效的节点（见第二片"移除节点只摘链"）。 */
+// EN: =================== Stage 17, part 6: mutation ledger ===================
+// ZH: =================== 阶段17 第六片：变异账本 ===================
+// EN: MutationObserver bookkeeping lives at the **pure C** layer: every real DOM
+//     change (attributes, child nodes, text data) pushes a `mut_record` into
+//     the observer's pending queue, and mut_note decides relevance on the spot.
+// ZH: MutationObserver 的记账放在纯 C 这一层：每次 DOM 真变了（属性、子节点、
+//     文本数据）就往 observer 的 pending 里压一条 `mut_record`，筛不筛由
+//     mut_note 现算。
+// EN: Nothing here calls JS: callbacks are microtasks and are dispatched
+//     uniformly in drain_microtasks, matching browser behavior.
+// ZH: 这里绝不调 JS——回调是微任务，统一在 drain_microtasks 里发（与浏览器
+//     一致）。
+// EN: Node pointers in records remain valid under the "unlink, do not destroy"
+//     policy (see part 2, "removing a node only unlinks it").
+// ZH: 记录里的节点指针都是“摘链不销毁”策略下仍然有效的节点（见第二片“移除
+//     节点只摘链”）。
 enum
 {
     MUT_CHILD_LIST = 0,
@@ -657,11 +668,19 @@ struct mut_record
     std::vector<lxb_dom_node_t*> removed;
     std::string                  attr_name;
     std::string                  old_value;
-    bool                         has_old = false; /* 观察者要了 oldValue 才置真（否则 JS 那边给 null） */
+    // EN: Set only when the observer asked for oldValue; otherwise JS receives
+    //     null.
+    // ZH: 观察者要了 oldValue 才置真（否则 JS 那边给 null）。
+    bool                         has_old = false;
 };
 
-/* 一个 observer 可以对多个节点各带一套选项（浏览器就是这么存的）。
- * 早先把选项记在 observer 上，第二次 observe 别的节点会把第一套冲掉——B15 撞出来的。 */
+// EN: One observer can hold a separate option set for each node (that is how
+//     browsers store it).
+// ZH: 一个 observer 可以对多个节点各带一套选项（浏览器就是这么存的）。
+// EN: Options used to live on the observer; observing a second node overwrote
+//     the first set (hit by B15).
+// ZH: 早先把选项记在 observer 上，第二次 observe 别的节点会把第一套冲掉——
+//     B15 撞出来的。
 struct mut_target
 {
     lxb_dom_node_t* node       = nullptr;
@@ -675,17 +694,30 @@ struct mut_target
 struct mut_observer
 {
     js_engine*                   engine = nullptr;
-    /* 只持 self 的强引；**回调挂在 self 的属性上**（`__mocb`），由 JS 对象自己持有。
-     * 这样"谁负责释放"只有一条线：C 放掉 self → 对象 refcount 归零 → finalizer 删掉这条记录。
-     * 早先的写法是 C 同时持 callback 与 self，销毁时两边都放，直接 double free 崩在退出路径上。 */
+    // EN: Only the strong self reference is held here; the **callback hangs off
+    //     a property of self** (`__mocb`) and is owned by the JS object.
+    // ZH: 只持 self 的强引；回调挂在 self 的属性上（`__mocb`），由 JS 对象自己
+    //     持有。
+    // EN: This leaves a single ownership line: C drops self, the object refcount
+    //     reaches zero, and the finalizer deletes this record.
+    // ZH: 这样“谁负责释放”只有一条线：C 放掉 self → 对象 refcount 归零 →
+    //     finalizer 删掉这条记录。
+    // EN: The earlier version had C hold both callback and self and release both
+    //     on destroy, which double-freed on the exit path.
+    // ZH: 早先的写法是 C 同时持 callback 与 self，销毁时两边都放，直接 double
+    //     free 崩在退出路径上。
     JSValue                      self = JS_UNDEFINED;
     std::vector<mut_target>      targets;
     bool                         active = true;
     std::vector<mut_record>      pending;
 };
 
-/* node 是不是 root 的后代（含自己）。父链万一成环，这里必须有上限——
- * 没有上限就是整进程挂死，有了上限只是这次判断失败（成环本身已被插入口拦住）。 */
+// EN: Is node a descendant of root (including itself)? If the parent chain ever
+//     cycles, this needs a limit: without it the whole process hangs; with it
+//     only this check fails, because insertion already blocks cycles.
+// ZH: node 是不是 root 的后代（含自己）。父链万一成环，这里必须有上限——
+//     没有上限就是整进程挂死，有了上限只是这次判断失败（成环本身已被插入口
+//     拦住）。
 static bool node_in_subtree(lxb_dom_node_t* root, lxb_dom_node_t* node)
 {
     int guard = 0;
@@ -697,8 +729,13 @@ static bool node_in_subtree(lxb_dom_node_t* root, lxb_dom_node_t* node)
     return false;
 }
 
-/* 阶段24：ancestor 是不是 node 的祖先（含 node 自己）。用于插入前拦成环。
- * 父链万一已经成环，走满上限就返回 true——宁可拒绝插入，也不让遍历继续转。 */
+// EN: Stage 24: is ancestor an ancestor of node (including node itself)? Used to
+//     block cycles before insertion.
+// ZH: 阶段24：ancestor 是不是 node 的祖先（含 node 自己）。用于插入前拦成环。
+// EN: If the parent chain is already cyclic, returning true at the limit is safer
+//     than continuing: reject the insertion rather than keep walking.
+// ZH: 父链万一已经成环，走满上限就返回 true——宁可拒绝插入，也不让遍历继续
+//     转。
 static bool node_is_ancestor_of(lxb_dom_node_t* ancestor, lxb_dom_node_t* node)
 {
     int guard = 0;
@@ -710,17 +747,30 @@ static bool node_is_ancestor_of(lxb_dom_node_t* ancestor, lxb_dom_node_t* node)
     return false;
 }
 
-/* 记一笔。观察者是否关心在这里筛：target 命中（含 subtree） + 该类型的开关 + 是否要 oldValue。
- * 一次 DOM 操作可以同时有 added 与 removed（replaceChild、innerHTML 赋值），
- * 规范是**一条记录带两个列表**，所以这里收的是数组，不是单节点。 */
+// EN: Record one mutation. Observer relevance is filtered here: target match
+//     (including subtree), the type switch, and whether oldValue is wanted.
+// ZH: 记一笔。观察者是否关心在这里筛：target 命中（含 subtree）+ 该类型的
+//     开关 + 是否要 oldValue。
+// EN: One DOM operation can have both added and removed (replaceChild, innerHTML
+//     assignment); the spec says **one record carries both lists**, so this
+//     takes arrays, not a single node.
+// ZH: 一次 DOM 操作可以同时有 added 与 removed（replaceChild、innerHTML 赋值），
+//     规范是一条记录带两个列表，所以这里收的是数组，不是单节点。
 void mut_note_nodes(js_engine* e, lxb_dom_node_t* target, const std::vector<lxb_dom_node_t*>& added,
                     const std::vector<lxb_dom_node_t*>& removed, const char* attr_name,
                     const std::string* old_value, int kind = MUT_CHILD_LIST)
 {
     diag_bump(DIAG_MUT_NOTE);
-    /* 选择器索引按变更类型增量维护：属性只更新该节点的桶，子节点增减走子树
-       增删；querySelectorAll 结果缓存始终按代际失效。放在 observer early-return
-       之前，保证没有 MutationObserver 的页面也会更新。 */
+    // EN: Maintain the selector index incrementally by mutation type: attributes
+    //     update only that node's bucket; child additions and removals walk the
+    //     subtree; querySelectorAll result caches always invalidate by
+    //     generation.
+    // ZH: 选择器索引按变更类型增量维护：属性只更新该节点的桶，子节点增减走子树
+    //     增删；querySelectorAll 结果缓存始终按代际失效。
+    // EN: Keep this before the observer early-return so pages without
+    //     MutationObserver still update.
+    // ZH: 放在 observer early-return 之前，保证没有 MutationObserver 的页面也会
+    //     更新。
     wg_jit_selector_note_mutation(kind, target, added, removed, attr_name,
                                   old_value ? old_value->c_str() : nullptr,
                                   old_value ? old_value->size() : 0);
@@ -770,24 +820,35 @@ void mut_note(js_engine* e, int kind, lxb_dom_node_t* target, lxb_dom_node_t* ad
     mut_note_nodes(e, target, adds, rems, attr_name, old_value, kind);
 }
 
-/* 阶段7 的定时器入口要在 js_engine_create 之前挂到全局，先声明 */
+// EN: The stage 7 timer entry points must be attached to the global before
+//     js_engine_create, so declare them first.
+// ZH: 阶段7 的定时器入口要在 js_engine_create 之前挂到全局，先声明。
 JSValue timer_set_timeout(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue timer_clear_timeout(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue timer_set_interval(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue timer_request_frame(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue timer_cancel_frame(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
-/* 事件派发定义在文件后段；前面的 DOM 变更 / job 收尾要用，先声明在匿名命名空间外。 */
+// EN: Event dispatch is defined later in the file; earlier DOM changes and job
+//     cleanup need it, so declare it outside the anonymous namespace.
+// ZH: 事件派发定义在文件后段；前面的 DOM 变更 / job 收尾要用，先声明在匿名
+//     命名空间外。
 bool dispatch_event(js_engine* engine, lxb_dom_node_t* target, const char* type, int client_x, int client_y,
                     int button, int delta_y, bool has_delta, bool bubbles, bool* prevented_out,
                     const js_key_event* key);
 
-/* WPT testdriver 的 click 适配：用原生 trusted 鼠标序列（mousedown → mouseup → click），
- * 供离线跑器在 testdriver-vendor.js 里调用。 */
+// EN: WPT testdriver click adapter: uses the native trusted mouse sequence
+//     (mousedown -> mouseup -> click), called by the offline runner from
+//     testdriver-vendor.js.
+// ZH: WPT testdriver 的 click 适配：用原生 trusted 鼠标序列（mousedown →
+//     mouseup → click），供离线跑器在 testdriver-vendor.js 里调用。
 static JSValue wg_test_driver_click(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 static JSValue wg_test_driver_event(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
-/* 资源读取与脚本目录：定义在"脚本 / 模块"一节，动态 <link> 的样式读取要用。 */
+// EN: Resource reads and script directories: defined in the "scripts / modules"
+//     section; dynamic <link> style reads need it.
+// ZH: 资源读取与脚本目录：定义在“脚本 / 模块”一节，动态 <link> 的样式读取
+//     要用。
 static std::string page_dir_of(js_engine* engine)
 {
     std::string dir;
@@ -815,7 +876,9 @@ static std::string page_dir_of(js_engine* engine)
 namespace
 {
 
-/* 阶段17 第五十五片：label / radio / checkbox 默认动作，定义在事件一节。 */
+// EN: Stage 17, part 55: default actions for label / radio / checkbox, defined
+//     in the events section.
+// ZH: 阶段17 第五十五片：label / radio / checkbox 默认动作，定义在事件一节。
 static void default_click_action(js_engine* engine, lxb_dom_node_t* target);
 static std::string node_local_name(lxb_dom_node_t* node);
 static std::string input_type(lxb_dom_node_t* node);
@@ -823,8 +886,11 @@ static bool input_checked(lxb_dom_node_t* node);
 static void set_input_checked(lxb_dom_node_t* node, bool checked);
 static bool set_checked_attr(lxb_dom_node_t* node, bool checked);
 
-/* 阶段17 第六片：异步与观察者。定义在"异步与观察者"一节（文件后段），
- * 但这些名字在 define_element_class / js_engine_create 里就要用，先声明。 */
+// EN: Stage 17, part 6: async and observers. Defined in the "async and
+//     observers" section later in the file, but these names are needed by
+//     define_element_class / js_engine_create, so declare them first.
+// ZH: 阶段17 第六片：异步与观察者。定义在“异步与观察者”一节（文件后段），
+//     但这些名字在 define_element_class / js_engine_create 里就要用，先声明。
 JSValue js_queue_microtask(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue event_constructor(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 static JSValue throw_dom_exception(JSContext* ctx, const char* name, const char* message);
@@ -836,15 +902,28 @@ bool    dispatch_js_event(js_engine* engine, lxb_dom_node_t* target, JSValueCons
 void    define_observer_class(JSContext* ctx);
 void    drain_microtasks(js_engine* engine);
 
-/* 单进程只有一个页面（阶段4），C 回调靠文件级指针拿到引擎，免得把上下文塞进每个 JS 对象 */
+// EN: Single-process builds have only one page (stage 4); C callbacks get the
+//     engine through a file-level pointer instead of stuffing the context into
+//     every JS object.
+// ZH: 单进程只有一个页面（阶段4），C 回调靠文件级指针拿到引擎，免得把上下文
+//     塞进每个 JS 对象。
 js_engine*           g_engine    = nullptr;
-/* 阶段13 第三片：同一进程里可能同时有多个引擎（自检就是两个页面实例）。
- * 这张表只为 `storage` 事件服务：写库的一方要能找到"同一个库的别的页面"。 */
+// EN: Stage 13, part 3: one process may host multiple engines at once (the
+//     self-check runs two page instances).
+// ZH: 阶段13 第三片：同一进程里可能同时有多个引擎（自检就是两个页面实例）。
+// EN: This table serves only the `storage` event: the writer must find "other
+//     pages of the same store".
+// ZH: 这张表只为 `storage` 事件服务：写库的一方要能找到“同一个库的别的页面”。
 std::vector<js_engine*> g_engines;
 
-/* 阶段49：同一进程里现在会同时存在父页和子帧两个引擎。
- * 事件派发/脚本求值期间的原生回调必须落到“当前上下文所属引擎”，
- * 否则子帧里 dispatchEvent 会拿父页的 g_engine，跨 realm 调用直接崩。 */
+// EN: Stage 49: one process now hosts both a parent page and child-frame
+//     engines.
+// ZH: 阶段49：同一进程里现在会同时存在父页和子帧两个引擎。
+// EN: Native callbacks during event dispatch / script evaluation must land on
+//     the engine that owns the current context; otherwise dispatchEvent inside
+//     a child frame would grab the parent's g_engine and crash across realms.
+// ZH: 事件派发/脚本求值期间的原生回调必须落到“当前上下文所属引擎”，否则子帧
+//     里 dispatchEvent 会拿父页的 g_engine，跨 realm 调用直接崩。
 static js_engine* engine_for_ctx(JSContext* ctx)
 {
     if(!ctx) return g_engine;
@@ -852,7 +931,10 @@ static js_engine* engine_for_ctx(JSContext* ctx)
         if(g_engines[i] && g_engines[i]->ctx == ctx) return g_engines[i];
     return g_engine;
 }
-/* 阶段15 第三片：原来的全局 g_dirty 已移进 js_engine（每台引擎一份，见 struct）。 */
+// EN: Stage 15, part 3: the old global g_dirty moved into js_engine (one per
+//     engine; see the struct).
+// ZH: 阶段15 第三片：原来的全局 g_dirty 已移进 js_engine（每台引擎一份，见
+//     struct）。
 JSClassID            g_element_class = 0;
 JSClassID            g_style_class   = 0;
 JSClassID            g_canvas_class  = 0; /* 阶段14：CanvasRenderingContext2D */
@@ -869,10 +951,15 @@ std::string to_std(const lxb_char_t* s, size_t len)
     return std::string(reinterpret_cast<const char*>(s), len);
 }
 
-/* WebIDL DOMString 允许孤立代理项，但 USVString 必须把未配对代理项换成
- * U+FFFD。QuickJS 的 JS_ToCStringLen 会把未配对代理项按 CESU-8 原样输出
- * （ED A0..BF 三字节），直接交给 Lexbor 会变成非法 UTF-8，读回来就是
- * 一个孤立代理项。所有经 JS→C++ 的 DOM/URL 字符串统一在这里收口。 */
+// EN: WebIDL DOMString allows lone surrogates, but USVString must replace
+//     unpaired surrogates with U+FFFD. QuickJS's JS_ToCStringLen emits unpaired
+//     surrogates as CESU-8 (ED A0..BF three-byte sequences); handing that to
+//     Lexbor produces invalid UTF-8, and reading it back yields a lone surrogate.
+//     All JS-to-C++ DOM/URL strings funnel through here.
+// ZH: WebIDL DOMString 允许孤立代理项，但 USVString 必须把未配对代理项换成
+//     U+FFFD。QuickJS 的 JS_ToCStringLen 会把未配对代理项按 CESU-8 原样输出
+//     （ED A0..BF 三字节），直接交给 Lexbor 会变成非法 UTF-8，读回来就是一个
+//     孤立代理项。所有经 JS→C++ 的 DOM/URL 字符串统一在这里收口。
 std::string usv_replace_unpaired_surrogates(const std::string& in)
 {
     std::string out;
@@ -884,7 +971,9 @@ std::string usv_replace_unpaired_surrogates(const std::string& in)
         {
             const unsigned char c1 = (unsigned char) in[i + 1];
             const unsigned char c2 = (unsigned char) in[i + 2];
-            /* ED A0 80 – ED BF BF 覆盖 U+D800–U+DFFF 的 CESU-8 编码。 */
+            // EN: ED A0 80 - ED BF BF covers the CESU-8 encoding of
+            //     U+D800-U+DFFF.
+            // ZH: ED A0 80 – ED BF BF 覆盖 U+D800–U+DFFF 的 CESU-8 编码。
             if((c1 & 0xE0) == 0xA0 && (c2 & 0xC0) == 0x80)
             {
                 out.append("\xEF\xBF\xBD", 3);
@@ -906,10 +995,17 @@ std::string js_to_string(JSContext* ctx, JSValueConst value)
     return usv_replace_unpaired_surrogates(out);
 }
 
-/* 阶段17：异常文本带上 stack。
- * 起因是探路 Vue 时只看到 "TypeError: not a function"——不知道是谁不是函数，
- * 排查全靠猜。QuickJS 的错误对象自带 stack 属性（"    at <eval> (script:12)"），
- * 打出来才能一眼定位到缺失的 API。stack 里通常已含消息本身，不重复拼。 */
+// EN: Stage 17: exception text includes the stack.
+// ZH: 阶段17：异常文本带上 stack。
+// EN: While exploring Vue we only saw "TypeError: not a function" and could not
+//     tell which function was missing; debugging was guesswork. QuickJS error
+//     objects carry a stack property ("    at <eval> (script:12)"), which points
+//     straight at the missing API. The stack usually contains the message, so do
+//     not duplicate it.
+// ZH: 起因是探路 Vue 时只看到 "TypeError: not a function"——不知道是谁不是
+//     函数，排查全靠猜。QuickJS 的错误对象自带 stack 属性（"    at <eval>
+//     (script:12)"），打出来才能一眼定位到缺失的 API。stack 里通常已含消息
+//     本身，不重复拼。
 std::string js_exception_text(JSContext* ctx, JSValueConst exception)
 {
     std::string msg = js_to_string(ctx, exception);
