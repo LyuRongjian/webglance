@@ -2630,13 +2630,12 @@ JSValue element_set_dimension(JSContext* ctx, JSValueConst this_val, int argc, J
 }
 
 // Stage 17, part 55: input.checked / defaultChecked. Element Plus / Ant
-//     Design radio, checkbox, and switch components read `input.checked`
-//     directly; previously it was undefined, v-model could not read the selected
-//     state, and interactions such as theme switching stayed at the initial
-//     value.
+// Design radio, checkbox, and switch components read `input.checked` directly.
+// It used to be undefined, so v-model could not read the selected state and
+// interactions such as theme switching stayed at the initial value.
 // 阶段17 第五十五片：input.checked / defaultChecked。Element Plus / Ant
-//     Design 的 radio、checkbox、switch 都直接读 `input.checked`；之前这个属性
-//     是 undefined，`v-model` 取不到选中态，主题切换等交互永远停在初始值。
+// Design 的 radio、checkbox、switch 都直接读 `input.checked`；之前这个属性
+// 是 undefined，`v-model` 取不到选中态，主题切换等交互永远停在初始值。
 JSValue element_get_checked(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
@@ -2688,8 +2687,11 @@ JSValue element_has_attribute(JSContext* ctx, JSValueConst this_val, int argc, J
     return JS_NewBool(ctx, has_attr(element, name.c_str()));
 }
 
-/* `toggleAttribute(name, force?)`：只翻转"在不在"，不管值（浏览器语义）。
- * 加进去时值给空串，与 `<div hidden>` 同形。 */
+// `toggleAttribute(name, force?)` only flips presence, not the value, matching
+// browser semantics. When adding, the value is an empty string, same as
+// `<div hidden>`.
+// `toggleAttribute(name, force?)`：只翻转"在不在"，不管值（浏览器语义）。
+// 加进去时值给空串，与 `<div hidden>` 同形。
 JSValue element_toggle_attribute(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
@@ -2715,7 +2717,10 @@ JSValue element_toggle_attribute(JSContext* ctx, JSValueConst this_val, int argc
     return JS_NewBool(ctx, want);
 }
 
-/* `getAttributeNames()`：给 `element.attributes` 的"只要名字"版本，组件库判 `data-*` 前缀时用 */
+// `getAttributeNames()` is the names-only view of `element.attributes`; UI
+// libraries use it to check `data-*` prefixes.
+// `getAttributeNames()`：给 `element.attributes` 的"只要名字"版本，组件库判
+// `data-*` 前缀时用。
 JSValue element_get_attribute_names(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
 {
     lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
@@ -2732,18 +2737,34 @@ JSValue element_get_attribute_names(JSContext* ctx, JSValueConst this_val, int, 
     return arr;
 }
 
-/* ============================ 阶段17 第七片：NamedNodeMap ============================
- * 第五片的 `element.attributes` 是**快照数组**（够 `for`/`.length`/`[i].name` 用），
- * 但组件库里真正会写的形态是 `el.attributes.getNamedItem('x')`、`removeNamedItem`，
- * 以及"拿到 map 之后再改 DOM，`map.length` 要跟着变"（活视图）。这一片把它补成 NamedNodeMap：
- *
- *   实现 = Proxy（和 dataset 同一套手法）：`func_data[0]` 是这个 map 所属的元素对象，
- *   `get` 拦 `length` 与数字下标，另外四个 trap 维持"目标对象上的方法"，
- *   `item / getNamedItem / removeNamedItem / setNamedItem` 是带 magic 的 C 方法。
- *
- * 为什么不做成真 JSClass：需要 `map[0]` 这种**索引访问**与活 `length`，
- * 普通对象属性做不到"每次读都重算"，Proxy 可以；而且第五片的验收页就是按下标遍历的
- * （`for (i<attrs.length) attrs[i].name`），换实现不能把那条已有的写法弄坏。 */
+// Stage 17, part 7: NamedNodeMap.
+// Part 5 exposed `element.attributes` as a snapshot array, which is enough for
+// `for`, `.length`, and `[i].name`. Real component libraries also call
+// `el.attributes.getNamedItem('x')` and `removeNamedItem`, and expect
+// `map.length` to track later DOM changes (a live view). This part upgrades it
+// to a proper NamedNodeMap.
+// The implementation is a Proxy, the same technique as dataset. `func_data[0]`
+// is the element object that owns the map; `get` intercepts `length` and
+// numeric indices; the other four traps keep methods on the target;
+// `item` / `getNamedItem` / `removeNamedItem` / `setNamedItem` are C methods
+// carrying a magic number.
+// Why not a real JSClass? We need indexed access such as `map[0]` and a live
+// `length`; ordinary object properties cannot recompute on every read, while a
+// Proxy can. The part-5 acceptance page also iterates by index
+// (`for (i < attrs.length) attrs[i].name`), so the new implementation must not
+// break that existing pattern.
+// 阶段17 第七片：NamedNodeMap。
+// 第五片的 `element.attributes` 是快照数组，够 `for`/`.length`/`[i].name` 用；
+// 但组件库真正会写的是 `el.attributes.getNamedItem('x')`、`removeNamedItem`，
+// 以及"拿到 map 之后再改 DOM，`map.length` 要跟着变"（活视图）。这一片把它
+// 补成 NamedNodeMap。
+// 实现用 Proxy（和 dataset 同一套手法）：`func_data[0]` 是这个 map 所属的
+// 元素对象，`get` 拦 `length` 与数字下标，另外四个 trap 维持"目标对象上的
+// 方法"，`item / getNamedItem / removeNamedItem / setNamedItem` 是带 magic
+// 的 C 方法。
+// 为什么不做成真 JSClass：需要 `map[0]` 这种索引访问与活 `length`，普通对象
+// 属性做不到"每次读都重算"，Proxy 可以；而且第五片的验收页就是按下标遍历
+// （`for (i<attrs.length) attrs[i].name`），换实现不能把那条已有的写法弄坏。
 static JSValue attr_item_object(JSContext* ctx, lxb_dom_attr_t* attr, JSValueConst owner)
 {
     JSValue item = JS_NewObject(ctx);
@@ -2768,8 +2789,13 @@ static JSValue attr_item_object(JSContext* ctx, lxb_dom_attr_t* attr, JSValueCon
     JS_SetPropertyStr(ctx, item, "nodeType", JS_NewInt32(ctx, 2));
     JS_SetPropertyStr(ctx, item, "specified", JS_TRUE);
 
-    /* setAttributeNS 的原始 prefix/localName 大小写会被 Lexbor 的 HTML 属性名归一化吃掉；
-     * C++ 侧在元素上留了 __wgNSMeta（按小写 local 索引），这里把规范字段贴回 Attr 对象。 */
+    // Lexbor's HTML attribute-name normalization drops the original
+    // prefix/localName case used by setAttributeNS. C++ stores `__wgNSMeta` on
+    // the element, indexed by lowercase local name, and this code copies the
+    // spec fields back onto the Attr object.
+    // setAttributeNS 的原始 prefix/localName 大小写会被 Lexbor 的 HTML 属性名
+    // 归一化吃掉；C++ 侧在元素上留了 __wgNSMeta（按小写 local 索引），这里把
+    // 规范字段贴回 Attr 对象。
     JSValue meta = JS_GetPropertyStr(ctx, owner, "__wgNSMeta");
     if(JS_IsObject(meta))
     {
@@ -2814,7 +2840,10 @@ static int attr_count(lxb_dom_element_t* element)
     return n;
 }
 
-/* magic：0 get / 1 set / 2 has / 3 deleteProperty / 4 ownKeys / 5 getOwnPropertyDescriptor */
+// Trap magic numbers: 0 get, 1 set, 2 has, 3 deleteProperty, 4 ownKeys,
+// 5 getOwnPropertyDescriptor.
+// trap 的 magic 编号：0 取属性、1 写属性、2 判断存在、3 删除属性、
+// 4 枚举键、5 取属性描述符。
 JSValue named_map_trap(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int magic,
                        JSValueConst* func_data)
 {
@@ -2824,7 +2853,9 @@ JSValue named_map_trap(JSContext* ctx, JSValueConst, int argc, JSValueConst* arg
 
     const int count = attr_count(element);
 
-    if(magic == 4) /* ownKeys：下标 + length */
+    // ownKeys: numeric indices plus `length`.
+    // ownKeys：下标 + length。
+    if(magic == 4)
     {
         JSValue arr = JS_NewArray(ctx);
         if(JS_IsException(arr)) return arr;
@@ -2847,8 +2878,11 @@ JSValue named_map_trap(JSContext* ctx, JSValueConst, int argc, JSValueConst* arg
             lxb_dom_attr_t* attr = attr_at(element, std::atoi(prop.c_str()));
             return attr ? attr_item_object(ctx, attr, func_data[0]) : JS_UNDEFINED;
         }
-        /* 先查 NamedNodeMap 自身与原型上的方法/属性；只有普通名字才回落到元素属性。
-         * 这样名为 item / setNamedItem / toString 的属性不会盖掉方法。 */
+        // Check NamedNodeMap and its prototype first; only ordinary names fall
+        // back to element attributes. This keeps attributes named item /
+        // setNamedItem / toString from shadowing methods.
+        // 先查 NamedNodeMap 自身与原型上的方法/属性；只有普通名字才回落到元素属性。
+        // 这样名为 item / setNamedItem / toString 的属性不会盖掉方法。
         JSAtom  atom = JS_NewAtom(ctx, prop.c_str());
         JSValue v    = JS_GetProperty(ctx, argv[0], atom);
         JS_FreeAtom(ctx, atom);
@@ -2862,13 +2896,19 @@ JSValue named_map_trap(JSContext* ctx, JSValueConst, int argc, JSValueConst* arg
         }
         return JS_UNDEFINED;
     }
-    if(magic == 1) /* set：下标只读、其它照写（方法写坏了也别拦） */
+    // set: indices are read-only; other names are written through, even if that
+    // overwrites a method.
+    // set：下标只读、其它照写（方法写坏了也别拦）。
+    if(magic == 1)
     {
         if(is_index || prop == "length") return JS_TRUE;
         JS_SetPropertyStr(ctx, argv[0], prop.c_str(), JS_DupValue(ctx, argv[2]));
         return JS_TRUE;
     }
-    if(magic == 2) /* has */
+    // has: `length`, numeric indices, or a property present on the map or its
+    // prototype.
+    // has：长度、数字下标，或 map/原型上确实存在的属性。
+    if(magic == 2)
     {
         if(prop == "length") return JS_TRUE;
         if(is_index) return JS_NewBool(ctx, std::atoi(prop.c_str()) < count);
@@ -2879,13 +2919,16 @@ JSValue named_map_trap(JSContext* ctx, JSValueConst, int argc, JSValueConst* arg
         JS_FreeValue(ctx, v);
         return JS_NewBool(ctx, found);
     }
-    if(magic == 3) /* deleteProperty：下标与 length 不许删 */
+    // deleteProperty: neither indices nor `length` may be deleted.
+    // deleteProperty：下标与 length 不许删。
+    if(magic == 3)
     {
         if(prop == "length" || is_index) return JS_FALSE;
         return JS_TRUE;
     }
 
-    /* 5 getOwnPropertyDescriptor */
+    // Trap 5 returns the property descriptor for an index or `length`.
+    // 第 5 个 trap 返回下标或 length 的属性描述符。
     if(is_index)
     {
         lxb_dom_attr_t* attr = attr_at(element, std::atoi(prop.c_str()));
@@ -2909,7 +2952,10 @@ JSValue named_map_trap(JSContext* ctx, JSValueConst, int argc, JSValueConst* arg
     return JS_UNDEFINED;
 }
 
-/* NamedNodeMap 的方法。magic：0 item / 1 getNamedItem / 2 removeNamedItem / 3 setNamedItem */
+// NamedNodeMap methods. magic: 0 item / 1 getNamedItem / 2 removeNamedItem /
+// 3 setNamedItem.
+// NamedNodeMap 的方法。magic：0 item / 1 getNamedItem / 2 removeNamedItem /
+// 3 setNamedItem。
 JSValue named_map_method(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int magic,
                          JSValueConst* func_data)
 {
@@ -2935,13 +2981,17 @@ JSValue named_map_method(JSContext* ctx, JSValueConst, int argc, JSValueConst* a
         if(!attr) return JS_NULL;
         if(magic == 1) return attr_item_object(ctx, attr, func_data[0]);
 
-        /* removeNamedItem：真删属性（同时是一条变异，账本照记） */
+        // removeNamedItem: actually remove the attribute; this is also a
+        // mutation and is recorded in the ledger.
+        // removeNamedItem：真删属性（同时是一条变异，账本照记）。
         remove_attr_string(element, name.c_str());
         mark_dirty(g_engine);
         return JS_NULL;
     }
 
-    /* setNamedItem(attr)：本工程的 Attr 是普通对象（name / value），就地读它 */
+    // setNamedItem(attr): this engine's Attr is a plain object with `name` and
+    // `value`, so read those fields directly.
+    // setNamedItem(attr)：本工程的 Attr 是普通对象（name / value），就地读它。
     JSValue node = argv[0];
     if(!JS_IsObject(node)) return JS_NULL;
     JSValue nv = JS_GetPropertyStr(ctx, node, "name");
@@ -2990,10 +3040,17 @@ JSValue element_get_attributes(JSContext* ctx, JSValueConst this_val, int, JSVal
     return proxy;
 }
 
-/* ---------------------------------------------------------------- 输入框（阶段12 第三片） */
-/* value / selectionStart 的真源在页面层的 DOM 文本节点里，JS 层不存副本：
- * 读就当场问宿主，写就交给宿主（宿主负责改 DOM、置脏、夹光标）。
- * 拿不到宿主时退回空串，与"元素不是输入框"同口径（浏览器读普通 div 的 value 也是空串）。 */
+// ---------------------------------------------------------------- input fields (stage 12, part 3)
+// ---------------------------------------------------------------- 输入框（阶段12 第三片）
+// The source of truth for `value` / `selectionStart` is the page layer's DOM
+// text node; the JS layer keeps no copy. Reads ask the host, writes are handed
+// to the host, which updates the DOM, marks it dirty, and clamps the caret.
+// When the host is unavailable, return an empty string, matching a non-input
+// element: browsers also read `div.value` as an empty string.
+// value / selectionStart 的真源在页面层的 DOM 文本节点里，JS 层不存副本：
+// 读就当场问宿主，写就交给宿主（宿主负责改 DOM、置脏、夹光标）。
+// 拿不到宿主时退回空串，与"元素不是输入框"同口径（浏览器读普通 div 的 value
+// 也是空串）。
 JSValue element_get_value(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
 {
     lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
@@ -3001,7 +3058,9 @@ JSValue element_get_value(JSContext* ctx, JSValueConst this_val, int, JSValueCon
     lxb_dom_node_t* node = lxb_dom_interface_node(element);
     if(!g_engine || !g_engine->host || !g_engine->host->get_value) return JS_NewString(ctx, "");
 
-    /* 两段式：先问长度、再按长度取——输入框的值可以很长，不设固定上限 */
+    // Two-step read: ask for the length first, then fetch by length. Input values
+    // can be very long, so there is no fixed cap.
+    // 两段式：先问长度、再按长度取——输入框的值可以很长，不设固定上限。
     size_t n = g_engine->host->get_value(g_engine->host->user, node, nullptr, 0);
     if(n == 0) return JS_NewString(ctx, "");
     std::string buf(n, '\0');
@@ -3019,10 +3078,17 @@ JSValue element_set_value(JSContext* ctx, JSValueConst this_val, int argc, JSVal
     return JS_UNDEFINED;
 }
 
-/* 光标下标。宿主返回 -1（不在编辑态）时按"值末尾"给——浏览器里未聚焦的输入框
- * selectionStart 也是个数（通常是 0 或末尾），给末尾更贴近"点了就能接着打字"。
- * 阶段16：口径是**码点下标**（宿主那边也换成码点了），所以这里数的是码点不是字节——
- * 一个中文占 3 字节，直接拿 size() 会让未聚焦时的 selectionStart 偏大两三倍。 */
+// Caret index. When the host returns -1 (not editing), use the end of the value:
+// an unfocused input still reports a numeric selectionStart in browsers
+// (usually 0 or the end), and the end better matches "click and keep typing".
+// Stage 16 uses codepoint indices because the host also switched to codepoints.
+// A Chinese character is three bytes, so using size() here would make the
+// unfocused selectionStart two or three times too large.
+// 光标下标。宿主返回 -1（不在编辑态）时按"值末尾"给——浏览器里未聚焦的输入框
+// selectionStart 也是个数（通常是 0 或末尾），给末尾更贴近"点了就能接着打字"。
+// 阶段16：口径是**码点下标**（宿主那边也换成码点了），所以这里数的是码点不是
+// 字节——一个中文占 3 字节，直接拿 size() 会让未聚焦时的 selectionStart 偏大
+// 两三倍。
 static int utf8_cp_count(const std::string& s)
 {
     int n = 0;
@@ -3045,8 +3111,11 @@ JSValue element_get_selection_start(JSContext* ctx, JSValueConst this_val, int, 
     if(!element) return JS_NewInt32(ctx, 0);
     lxb_dom_node_t* node = lxb_dom_interface_node(element);
 
-    /* 阶段16 第二片：有选区时 selectionStart 是选区起点，没有选区时是光标位置。
-     * 宿主用 get_sel 一次把两端都给出来（0 = 没有选区 / -1 = 不在编辑态）。 */
+    // Stage 16, part 2: with a selection, `selectionStart` is the selection
+    // start; without one, it is the caret position. The host returns both ends
+    // through `get_sel` (0 = no selection, -1 = not editing).
+    // 阶段16 第二片：有选区时 selectionStart 是选区起点，没有选区时是光标位置。
+    // 宿主用 get_sel 一次把两端都给出来（0 = 没有选区 / -1 = 不在编辑态）。
     int start = -1, end = -1;
     if(g_engine && g_engine->host && g_engine->host->get_sel)
         g_engine->host->get_sel(g_engine->host->user, node, &start, &end);
@@ -3075,16 +3144,27 @@ JSValue element_set_selection_start(JSContext* ctx, JSValueConst this_val, int a
     int start = 0;
     JS_ToInt32(ctx, &start, argv[0]);
 
-    /* 取舍：浏览器的 selectionStart setter 在"已有 selectionEnd"时会把选区拉出来（[start,end]），
-     * 本工程**收成光标**（start==end）。理由有两条：① 阶段16 第一片的既有语义就是"写进去=移光标"，
-     * 回归里已有断言盯着它；② 要真选区请用 setSelectionRange(start,end)，语义清楚，不靠副作用。
-     * 这条偏差记在 RULES 的已知偏差表里。 */
+    // Trade-off: the browser's `selectionStart` setter expands the selection to
+    // `[start, end]` when a `selectionEnd` already exists, but this engine
+    // collapses it to a caret (`start == end`). There are two reasons: (1) stage
+    // 16, part 1 already defined "write = move caret" and regression tests
+    // assert it; (2) use `setSelectionRange(start, end)` when a real selection is
+    // wanted, which is explicit instead of relying on a side effect. This
+    // deviation is recorded in the RULES known-deviations table.
+    // 取舍：浏览器的 selectionStart setter 在"已有 selectionEnd"时会把选区拉出来
+    // （[start,end]），本工程**收成光标**（start==end）。理由有两条：① 阶段16
+    // 第一片的既有语义就是"写进去=移光标"，回归里已有断言盯着它；② 要真选区请用
+    // setSelectionRange(start,end)，语义清楚，不靠副作用。
+    // 这条偏差记在 RULES 的已知偏差表里。
     int cur_s = -1, cur_e = -1;
     if(g_engine->host->get_sel) g_engine->host->get_sel(g_engine->host->user, node, &cur_s, &cur_e);
     if(cur_s < 0)
     {
-        /* 不在编辑态：按浏览器口径"先聚焦再定位"这版做不到（没有抢焦点的钩子），
-         * 退回成只标光标（与第一片的 setSelectionStart 同义）。 */
+        // Not editing: browsers focus first and then position, but this version
+        // has no focus-grabbing hook, so fall back to setting only the caret,
+        // same as the stage 16, part 1 `setSelectionStart`.
+        // 不在编辑态：按浏览器口径"先聚焦再定位"这版做不到（没有抢焦点的钩子），
+        // 退回成只标光标（与第一片的 setSelectionStart 同义）。
         if(g_engine->host->set_caret) g_engine->host->set_caret(g_engine->host->user, node, start);
         return JS_UNDEFINED;
     }
@@ -3122,13 +3202,18 @@ JSValue element_set_selection_end(JSContext* ctx, JSValueConst this_val, int arg
         if(g_engine->host->set_caret) g_engine->host->set_caret(g_engine->host->user, node, end);
         return JS_UNDEFINED;
     }
-    /* 与 selectionStart 同一取舍：收成光标，不靠副作用拉出选区 */
+    // Same trade-off as `selectionStart`: collapse to a caret instead of
+    // expanding a selection through a side effect.
+    // 与 selectionStart 同一取舍：收成光标，不靠副作用拉出选区。
     g_engine->host->set_sel(g_engine->host->user, node, end, end);
     return JS_UNDEFINED;
 }
 
-/* 阶段16 第二片：`setSelectionRange(start, end)` 与 `select()`。
- * 两个都是"直接设区间"——JS 侧不做夹取，宿主按码点找字节边界时自己会夹。 */
+// Stage 16, part 2: `setSelectionRange(start, end)` and `select()`.
+// Both set the range directly. The JS layer does not clamp; the host clamps
+// when it maps codepoints to byte offsets.
+// 阶段16 第二片：`setSelectionRange(start, end)` 与 `select()`。
+// 两个都是"直接设区间"——JS 侧不做夹取，宿主按码点找字节边界时自己会夹。
 JSValue element_set_selection_range(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     lxb_dom_element_t* element = as_element(this_element(ctx, this_val));
@@ -3150,7 +3235,9 @@ JSValue element_select(JSContext* ctx, JSValueConst this_val, int argc, JSValueC
     if(!element) return JS_UNDEFINED;
     if(!g_engine || !g_engine->host || !g_engine->host->set_sel) return JS_UNDEFINED;
 
-    /* 全选要的"值有多长"仍从 value 两段式读，口径是码点 */
+    // Select-all still reads the value length through the two-step `value` path,
+    // using codepoint units.
+    // 全选要的"值有多长"仍从 value 两段式读，口径是码点。
     JSValue v = element_get_value(ctx, this_val, 0, nullptr, 0);
     std::string s = js_to_string(ctx, v);
     JS_FreeValue(ctx, v);
