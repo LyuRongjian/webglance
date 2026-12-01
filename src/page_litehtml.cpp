@@ -1540,9 +1540,8 @@ class olive_container : public document_container
             int   status  = 0;
             char *headers = nullptr;
             char  err[256] = {0};
-            /*
- * 阶段47：样式表是子资源请求，SameSite 上下文用文档 URL。
- */
+            // Stage 47: a stylesheet is a subresource request; its SameSite context uses the document URL.
+            // 阶段47：样式表是子资源请求，SameSite 上下文用文档 URL。
             mini_ele_cookie_set_context(baseurl.c_str(), "GET", 0);
             int rc = mini_ele_http_request(path.c_str(), "GET", nullptr, nullptr, 0, 15000, &body, &len,
                                            &status, &headers, nullptr, err, (int) sizeof err);
@@ -1593,9 +1592,8 @@ class olive_container : public document_container
             }
             baseurl = path;
             text    = css;
-            /*
- * 样式表一进来就展开 var()：litehtml 不认变量，晚一步就整条声明失效。
- */
+            // Expand var() as soon as a stylesheet arrives: litehtml does not understand variables, and one step later the whole declaration is invalid.
+            // 样式表一进来就展开 var()：litehtml 不认变量，晚一步就整条声明失效。
             resolve_css_vars(text, css_vars);
             font_face_scan_css_with_base(text.c_str(), text.size(), path.c_str());
         } else
@@ -1607,10 +1605,9 @@ class olive_container : public document_container
 
     element::ptr create_element(const char *tag_name, const string_map &, const std::shared_ptr<document> &doc) override
     {
-        /*
- * 阶段49：iframe 交给自定义替换元素；其余标签仍返回 nullptr，
- * 让 litehtml 走它自己的 el_para / el_image / el_style 等特化类。
- */
+        // Stage 49: iframes go to the custom replaced element; all other tags still return nullptr so litehtml uses its own el_para / el_image / el_style specializations.
+        // 阶段49：iframe 交给自定义替换元素；其余标签仍返回 nullptr，
+        // 让 litehtml 走它自己的 el_para / el_image / el_style 等特化类。
         if(tag_name && std::strcmp(tag_name, "iframe") == 0)
             return std::make_shared<el_iframe>(doc);
         return nullptr;
@@ -1620,10 +1617,9 @@ class olive_container : public document_container
 } /* namespace */
 
 struct page;
-/*
- * 阶段50：iframe sandbox 位。缺省（有 sandbox 属性但不带任何 allow-*）全部关闭；
- * 没写 sandbox 属性时这些位不参与判断。
- */
+// Stage 50: iframe sandbox bits. Default (sandbox attribute present but no allow-* flags) denies everything; when the sandbox attribute is absent these bits do not participate.
+// 阶段50：iframe sandbox 位。缺省（有 sandbox 属性但不带任何 allow-*）全部关闭；
+// 没写 sandbox 属性时这些位不参与判断。
 enum
 {
     kSandboxScripts    = 1u << 0,
@@ -1635,27 +1631,35 @@ enum
     kSandboxPointer    = 1u << 6,
 };
 
-/*
- * 阶段49：一个 iframe 的宿主记录。litehtml 只给矩形，这里持有子 page 与消息身份。
- */
+// Stage 49: host record for one iframe. litehtml only provides rectangles; this record holds the child page and message identity.
+// 阶段49：一个 iframe 的宿主记录。litehtml 只给矩形，这里持有子 page 与消息身份。
 struct embedded_frame
 {
     lxb_dom_node_t *node = nullptr;
-    page           *child = nullptr; /* 子 page 由父 page own */
+    // The child page is owned by the parent page.
+    // 子 page 由父 page own
+    page           *child = nullptr;
     std::string     id;
-    std::string     src;        /* 宸茶В鏋愮殑缁濆 URL锛涘姩鎬?src 鐢ㄥ畠姣斿 */
-    std::string     srcdoc;     /* srcdoc 鍘熷€硷紱鍔ㄦ€佹敼瀹冧篃瑕侀噸杞?*/
+    // Parsed absolute URL; dynamic src is compared against it.
+    // 宸茶В鏋愮殑缁濆 URL锛涘姩鎬?src 鐢ㄥ畠姣斿
+    std::string     src;
+    // Original srcdoc value; a dynamic change reloads as well.
+    // srcdoc 鍘熷€硷紱鍔ㄦ€佹敼瀹冧篃瑕侀噸杞?
+    std::string     srcdoc;
     std::string     origin;
-    unsigned        sandbox_flags = 0; /* 阶段50：allow-* 位；0 且 present=1 表示全禁 */
+    // Stage 50: allow-* bits; zero with present=1 means everything is denied.
+    // 阶段50：allow-* 位；0 且 present=1 表示全禁
+    unsigned        sandbox_flags = 0;
     int             sandbox_present = 0;
-    int             opaque_origin   = 0; /* sandbox 未 allow-same-origin：origin 按 "null" */
+    // sandbox without allow-same-origin: origin is treated as "null".
+    // sandbox 未 allow-same-origin：origin 按 "null"
+    int             opaque_origin   = 0;
     int             failed = 0;
 };
 
-/*
- * 阶段49：跨 iframe 的消息队列。source_id 为空 = 来自父窗口；
- * 非空 = 来自某个子 frame（父页收到时用它重建 MessageEvent.source）。
- */
+// Stage 49: cross-iframe message queue. An empty source_id means the message came from the parent window; non-empty means a child frame (the parent uses it to rebuild MessageEvent.source).
+// 阶段49：跨 iframe 的消息队列。source_id 为空 = 来自父窗口；
+// 非空 = 来自某个子 frame（父页收到时用它重建 MessageEvent.source）。
 struct frame_message
 {
     std::string json;
@@ -1663,23 +1667,20 @@ struct frame_message
     std::string source_id;
 };
 
-/*
- * 阶段8：一个元素的布局快照条目（文档坐标 + 内容指纹，见 lexbor_node_signature）
- */
+// Stage 8: one element's layout snapshot entry (document coordinates + content fingerprint, see lexbor_node_signature).
+// 阶段8：一个元素的布局快照条目（文档坐标 + 内容指纹，见 lexbor_node_signature）
 struct page_snap
 {
     lxb_dom_node_t *node = nullptr;
     int             x = 0, y = 0, w = 0, h = 0;
-    /*
- * 子树实际绘制范围（含溢出的字形），用于"旧内容要擦掉多少"
- */
+    // Actual paint bounds of the subtree (including overflowing glyphs), used to decide how much old content must be erased.
+    // 子树实际绘制范围（含溢出的字形），用于"旧内容要擦掉多少"
     int             sx0 = 0, sy0 = 0, sx1 = 0, sy1 = 0;
     uint32_t        sig = 0;
 };
 
-/*
- * 阶段10：一个容器的滚动位置（重建前拍、重建后按节点搬回去，见 scroll_state_save）
- */
+// Stage 10: one container's scroll position (captured before a rebuild and restored by node afterwards, see scroll_state_save).
+// 阶段10：一个容器的滚动位置（重建前拍、重建后按节点搬回去，见 scroll_state_save）
 struct page_scroll_state
 {
     lxb_dom_node_t *node = nullptr;
@@ -1691,40 +1692,40 @@ struct page {
     document::ptr   doc;    olive_container *cont = nullptr;
     int              width = 0;
     int              height = 0;
-    uint32_t         background = 0xFFFFFFFFu;    /* 阶段3：可变 DOM 归 Lexbor 持有。JS 改完它，就按它重建 doc（litehtml 的 rebuild_render_tree 是私有的，只能整棵重建）。没有脚本时这里是 raw 解析结果。 */
+    // Stage 3: the mutable DOM is owned by Lexbor. After JS edits it, rebuild the doc from it (litehtml's rebuild_render_tree is private, so the whole tree is rebuilt). With no scripts this is the raw parse result.
+    // 阶段3：可变 DOM 归 Lexbor 持有。JS 改完它，就按它重建 doc（litehtml 的 rebuild_render_tree 是私有的，只能整棵重建）。没有脚本时这里是 raw 解析结果。
+    uint32_t         background = 0xFFFFFFFFu;
     lxb_html_document_t *lex = nullptr;
-    /*
- * 阶段4：JS 运行时随页面常驻（addEventListener 的回调要活到页面结束）
- */
+    // Stage 4: the JS runtime stays resident with the page (addEventListener callbacks must live until the page ends).
+    // 阶段4：JS 运行时随页面常驻（addEventListener 的回调要活到页面结束）
     mini_ele::js_engine *js = nullptr;
-    /*
- * 阶段7：交给 JS 的滚动位置钩子（JS 层只认这三个函数指针，不认识 litehtml）
- */
+    // Stage 7: scroll-position hooks handed to JS (the JS layer only knows these three function pointers, not litehtml).
+    // 阶段7：交给 JS 的滚动位置钩子（JS 层只认这三个函数指针，不认识 litehtml）
     mini_ele::js_host    js_host{};
-    /*
- * litehtml 元素 → Lexbor 节点；每次重建文档时重填，命中测试靠它反查
- */
+    // litehtml element -> Lexbor node; refilled on every document rebuild, and hit testing relies on it for the reverse lookup.
+    // litehtml 元素 → Lexbor 节点；每次重建文档时重填，命中测试靠它反查
     mini_ele::element_node_map map;
     int             scroll_y  = 0;
-    lxb_dom_node_t *down_node = nullptr; /* lbutton_down 鏃剁殑鐩爣锛岀敤浜庡垽瀹?click */
-    lxb_dom_node_t *over_node = nullptr; /* 褰撳墠鎮仠鐩爣锛岀敤浜?mouseover/mouseout */
-    /*
- * 阶段12：键盘事件的接收目标（焦点元素）。下一片接焦点链与 <input> 编辑时填这里；
- * 为空时键盘事件投给 document 根——document 监听器一定收到，元素靠冒泡收到。
- */
+    // Target at lbutton_down, used to decide whether this is a click.
+    // lbutton_down 鏃剁殑鐩爣锛岀敤浜庡垽瀹?click
+    lxb_dom_node_t *down_node = nullptr;
+    // Current hover target, used for mouseover/mouseout.
+    // 褰撳墠鎮仠鐩爣锛岀敤浜?mouseover/mouseout
+    lxb_dom_node_t *over_node = nullptr;
+    // Stage 12: keyboard event target (the focused element). The next part wires the focus chain and <input> editing into this field; when empty, keyboard events go to the document root -- document listeners always receive them and elements receive them by bubbling.
+    // 阶段12：键盘事件的接收目标（焦点元素）。下一片接焦点链与 <input> 编辑时填这里；
+    // 为空时键盘事件投给 document 根——document 监听器一定收到，元素靠冒泡收到。
     lxb_dom_node_t *focus_node = nullptr;
-    /*
- * 契约（R18）：Lexbor 解析失败会回退 gumbo，那条路径没有可变 DOM、脚本与事件都不可用。
- * 这种降级不能只留在控制台——画面顶部要画提示条，否则容易被误判成"能显示、点不动"的 bug。
- */
+    // Contract (R18): a Lexbor parse failure falls back to gumbo, a path with no mutable DOM and no scripts or events. That degradation must not live only in the console -- draw a notice bar at the top of the window, otherwise it looks like a "renders but does not respond" bug.
+    // 契约（R18）：Lexbor 解析失败会回退 gumbo，那条路径没有可变 DOM、脚本与事件都不可用。
+    // 这种降级不能只留在控制台——画面顶部要画提示条，否则容易被误判成"能显示、点不动"的 bug。
     int             degraded  = 0;
-    /*
- * 阶段4.5 脏矩形（**视口坐标**，不是文档坐标）：
- * dirty = 0 表示缓冲区内容仍然有效；dirty_full = 1 表示整屏要重画。
- * 鼠标入口从 litehtml 的 redraw_box（文档坐标）换算过来，滚动/resize/重建一律整屏。
- * 阶段15 第二片：从"所有变化并成一个 union"改成**最多 8 个矩形**——
- * 容器里左右两块各变一次时，老写法会把中间那一大片也并进去重画。
- */
+    // Stage 4.5 dirty rectangles (**viewport coordinates**, not document coordinates): dirty = 0 means the buffer contents are still valid; dirty_full = 1 means repaint the whole screen. Mouse entry converts litehtml's redraw_box (document coordinates) into this space; scroll/resize/rebuild always repaint everything. Stage 15, part 2: changed from "union all changes into one rectangle" to **at most 8 rectangles** -- when the left and right halves of a container change, the old approach also repainted the large middle area.
+    // 阶段4.5 脏矩形（**视口坐标**，不是文档坐标）：
+    // dirty = 0 表示缓冲区内容仍然有效；dirty_full = 1 表示整屏要重画。
+    // 鼠标入口从 litehtml 的 redraw_box（文档坐标）换算过来，滚动/resize/重建一律整屏。
+    // 阶段15 第二片：从"所有变化并成一个 union"改成**最多 8 个矩形**——
+    // 容器里左右两块各变一次时，老写法会把中间那一大片也并进去重画。
     struct dirty_rect
     {
         int x0, y0, x1, y1;
@@ -1733,18 +1734,25 @@ struct page {
     int             dirty_full = 1;
     dirty_rect      dirty_rects[8];
     int             dirty_rect_count = 0;
-    /*
- * 阶段15 第二片 blit-scroll 的账本：
- * 上次渲染用的缓冲尺寸 + 那次的 scroll_y。搬像素的前提是"同一块缓冲、同一个视口"，
- * 任何一项与本次不符就不要搬（搬错比不搬难查得多）。
- * top_inset 由 main 告知（有 Clay 顶栏时 = bar_height），搬的时候不碰这些行。
- */
+    // Stage 15, part 2 blit-scroll ledger: the buffer size used for the last render plus that render's scroll_y. Moving pixels requires the same buffer and the same viewport; if either differs from this render, do not blit (a wrong blit is much harder to diagnose than no blit). top_inset comes from main (bar_height when a Clay top bar exists); those rows are never touched while blitting.
+    // 阶段15 第二片 blit-scroll 的账本：
+    // 上次渲染用的缓冲尺寸 + 那次的 scroll_y。搬像素的前提是"同一块缓冲、同一个视口"，
+    // 任何一项与本次不符就不要搬（搬错比不搬难查得多）。
+    // top_inset 由 main 告知（有 Clay 顶栏时 = bar_height），搬的时候不碰这些行。
     int             top_inset        = 0;
-    int             last_scroll_y    = -1; /* -1 = 还没画过，没账可对 */
+    // The last painted scroll offset is unknown until the first frame, so there is no ledger yet.
+    // -1 = 还没画过，没账可对
+    int             last_scroll_y    = -1;
     int             last_w = 0, last_h = 0;
-    int             blit_count       = 0;  /* 鎼繃澶氬皯娆★紙鑷/鏃ュ織鐢級 */
-    int             dirty_scroll     = 0;  /* 1 = 鏈鑴忓尯绾补鐢?鏁撮〉婊氬姩"浜х敓锛屽彲鎼?*/
-    const char     *dirty_why = NULL; /* 鏁村睆閲嶇粯鐨勫師鍥狅紝鍙敤浜庢棩蹇楋紙R16锛?*/
+    // How many times pixels were blitted (for self-checks and logs).
+    // 鎼繃澶氬皯娆★紙鑷/鏃ュ織鐢級
+    int             blit_count       = 0;
+    // Set when this frame's dirty area comes purely from whole-page scrolling and can be blitted.
+    // 1 = 鏈鑴忓尯绾补鐢?鏁撮〉婊氬姩"浜х敓锛屽彲鎼?
+    int             dirty_scroll     = 0;
+    // Reason for the full-screen repaint; used only for logging (R16).
+    // 鏁村睆閲嶇粯鐨勫師鍥狅紝鍙敤浜庢棩蹇楋紙R16锛?
+    const char     *dirty_why = NULL;
     /*
  * 阶段6：文档标题（窗口标题用）。阶段15 起不再只认载入那一刻：
  * `JS 改 document.title` → js_host.set_title → 这里更新；主循环每帧比对，变了就 SDL_SetWindowTitle。
