@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""EN: Check bilingual comments in source files owned by this repository.
-ZH: 检查本仓库自有源码中的注释是否满足双语规范。
+"""Check bilingual comments in source files owned by this repository.
+检查本仓库自有源码中的注释是否满足双语规范。
 """
 
 from __future__ import annotations
@@ -29,8 +29,7 @@ EXCLUDED_PARTS = {
 }
 CJK_RE = re.compile(r"[\u3400-\u9fff]")
 LATIN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
-EN_LABEL_RE = re.compile(r"\bEN\s*:")
-ZH_LABEL_RE = re.compile(r"\bZH\s*:")
+LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
 DIRECTIVE_PREFIXES = (
     "clang-format",
     "clang-tidy",
@@ -74,16 +73,16 @@ class CommentBlock:
 
 
 def git_root() -> Path:
-    """EN: Return the repository root from Git.
-    ZH: 从 Git 获取仓库根目录。
+    """Return the repository root from Git.
+    从 Git 获取仓库根目录。
     """
     out = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True)
     return Path(out.strip())
 
 
 def is_owned(path: str) -> bool:
-    """EN: Return whether a repository-relative path is in style scope.
-    ZH: 判断仓库相对路径是否在规范范围内。
+    """Return whether a repository-relative path is in style scope.
+    判断仓库相对路径是否在规范范围内。
     """
     parts = Path(path).parts
     if any(p in EXCLUDED_PARTS for p in parts):
@@ -97,8 +96,8 @@ def is_owned(path: str) -> bool:
 
 
 def owned_files(root: Path, changed_only: bool) -> list[str]:
-    """EN: List owned source files, optionally only changed ones.
-    ZH: 列出自有源码文件；可只返回变更文件。
+    """List owned source files, optionally only changed ones.
+    列出自有源码文件；可只返回变更文件。
     """
     if changed_only:
         names: set[str] = set()
@@ -134,8 +133,8 @@ def _append_comment(
     style: str,
     doc: bool = False,
 ) -> None:
-    """EN: Append a comment block unless it is empty.
-    ZH: 追加非空注释块。
+    """Append a comment block unless it is empty.
+    追加非空注释块。
     """
     cleaned = text.strip()
     if cleaned:
@@ -143,8 +142,8 @@ def _append_comment(
 
 
 def scan_c_like(path: str, text: str) -> list[CommentBlock]:
-    """EN: Extract C-like line and block comments, ignoring strings.
-    ZH: 提取 C 风格的行注释和块注释，跳过字符串字面量。
+    """Extract C-like line and block comments, ignoring strings.
+    提取 C 风格的行注释和块注释，跳过字符串字面量。
     """
     blocks: list[CommentBlock] = []
     i = 0
@@ -200,8 +199,8 @@ def scan_c_like(path: str, text: str) -> list[CommentBlock]:
 
 
 def scan_hash_like(path: str, text: str) -> list[CommentBlock]:
-    """EN: Extract line comments for Python, PowerShell, and CMake.
-    ZH: 提取 Python、PowerShell 和 CMake 的行注释。
+    """Extract line comments for Python, PowerShell, and CMake.
+    提取 Python、PowerShell 和 CMake 的行注释。
     """
     blocks: list[CommentBlock] = []
     for idx, line_text in enumerate(text.splitlines(), start=1):
@@ -214,8 +213,8 @@ def scan_hash_like(path: str, text: str) -> list[CommentBlock]:
 
 
 def scan_file(path: str, text: str) -> list[CommentBlock]:
-    """EN: Dispatch the scanner by file type.
-    ZH: 按文件类型选择扫描器。
+    """Dispatch the scanner by file type.
+    按文件类型选择扫描器。
     """
     suffix = Path(path).suffix.lower()
     if suffix in HASH_EXT or path == "CMakeLists.txt" or suffix == ".cmake":
@@ -224,8 +223,8 @@ def scan_file(path: str, text: str) -> list[CommentBlock]:
 
 
 def is_directive(block: CommentBlock) -> bool:
-    """EN: Return whether a block is a tool directive rather than prose.
-    ZH: 判断注释块是否只是工具指令而非说明文字。
+    """Return whether a block is a tool directive rather than prose.
+    判断注释块是否只是工具指令而非说明文字。
     """
     text = block.text.strip()
     if not text:
@@ -240,47 +239,69 @@ def is_directive(block: CommentBlock) -> bool:
     return False
 
 
+def has_english_prose(text: str) -> bool:
+    """Require at least one line that is written in English, not just identifiers.
+    要求至少有一行是英文行文，而不只是标识符。
+    """
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or CJK_RE.search(stripped):
+            continue
+        words = LATIN_WORD_RE.findall(stripped)
+        latin_chars = len(LATIN_CHAR_RE.findall(stripped))
+        visible_chars = len(re.sub(r"\s+", "", stripped))
+        if len(words) >= 4 and latin_chars * 2 >= visible_chars:
+            return True
+    return False
+
+
+def is_divider_block(block: CommentBlock) -> bool:
+    """Section dividers are structural markers, not prose comments.
+    分节横线是结构标记，不属于散文注释。
+    """
+    lines = [line.strip() for line in block.text.splitlines() if line.strip()]
+    return bool(lines) and all(re.match(r"^[-=*#/]{3,}", line) for line in lines)
+
+
 def check_block(block: CommentBlock) -> str | None:
-    """EN: Return a violation reason, or None when the block is compliant.
-    ZH: 返回违规原因；合规时返回 None。
+    """Return a violation reason, or None when the block is compliant.
+    返回违规原因；合规时返回 None。
     """
     if is_directive(block):
         return None
+    if is_divider_block(block):
+        return None
 
     has_cjk = bool(CJK_RE.search(block.text))
-    has_latin = bool(LATIN_WORD_RE.search(block.text))
+    has_english = has_english_prose(block.text)
 
     if block.doc:
         if not has_cjk:
             return "Doxygen block is missing Chinese text / Doxygen 块缺少中文"
-        if not has_latin:
-            return "Doxygen block is missing English text / Doxygen 块缺少英文"
+        if not has_english:
+            return "Doxygen block is missing English prose / Doxygen 块缺少英文行文"
         if "@brief" not in block.text:
             return "Doxygen block is missing @brief / Doxygen 块缺少 @brief"
         return None
 
     if block.style == "line":
-        # EN: Consecutive // lines are grouped later by the caller.
-        # ZH: 连续的 // 行由调用方合并成块。
+        # Consecutive // lines are grouped later by the caller.
+        # 连续的 // 行由调用方合并成块。
         pass
-    if not EN_LABEL_RE.search(block.text):
-        return "comment is missing the EN: label / 注释缺少 EN: 标签"
-    if not ZH_LABEL_RE.search(block.text):
-        return "comment is missing the ZH: label / 注释缺少 ZH: 标签"
     if block.text.lstrip().startswith("*<"):
-        # EN: Inline field docs may be identical in both languages.
-        # ZH: 字段行内注释允许中英文内容相同（纯数字或 API 名称）。
+        # Inline field docs are Doxygen member notes, not prose blocks.
+        # 字段行内注释是 Doxygen 成员说明，不属于散文注释块。
         return None
     if not has_cjk:
         return "comment is missing Chinese text / 注释缺少中文"
-    if not has_latin:
-        return "comment is missing English text / 注释缺少英文"
+    if not has_english:
+        return "comment is missing English prose / 注释缺少英文行文"
     return None
 
 
 def merge_adjacent_line_blocks(blocks: list[CommentBlock]) -> list[CommentBlock]:
-    """EN: Merge consecutive // or # comments separated only by line breaks.
-    ZH: 合并仅被换行分隔的连续 // 或 # 注释。
+    """Merge consecutive // or # comments separated only by line breaks.
+    合并仅被换行分隔的连续 // 或 # 注释。
     """
     merged: list[CommentBlock] = []
     for block in blocks:
@@ -300,8 +321,8 @@ def merge_adjacent_line_blocks(blocks: list[CommentBlock]) -> list[CommentBlock]
 
 
 def changed_line_ranges(root: Path) -> dict[str, list[tuple[int, int]] | None]:
-    """EN: Map changed files to new-line ranges; None means every line.
-    ZH: 把变更文件映射到新行区间；None 表示整个文件。
+    """Map changed files to new-line ranges; None means every line.
+    把变更文件映射到新行区间；None 表示整个文件。
     """
     ranges: dict[str, list[tuple[int, int]] | None] = {}
     for args in (
@@ -342,8 +363,8 @@ def changed_line_ranges(root: Path) -> dict[str, list[tuple[int, int]] | None]:
 
 
 def main() -> int:
-    """EN: Run the command-line checker.
-    ZH: 运行命令行检查器。
+    """Run the command-line checker.
+    运行命令行检查器。
     """
     parser = argparse.ArgumentParser(description="Check bilingual source comments / 检查源码注释双语规范")
     parser.add_argument("--changed", action="store_true", help="Only changed files / 只检查变更文件")
@@ -367,8 +388,8 @@ def main() -> int:
             continue
         for block in merge_adjacent_line_blocks(scan_file(rel, text)):
             if args.changed:
-                # EN: Skip untouched legacy blocks so migration can proceed in slices.
-                # ZH: 跳过未改动的存量注释块，让迁移可以按切片推进。
+                # Skip untouched legacy blocks so migration can proceed in slices.
+                # 跳过未改动的存量注释块，让迁移可以按切片推进。
                 if rel not in ranges:
                     continue
                 file_ranges = ranges[rel]

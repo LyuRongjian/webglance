@@ -4,14 +4,14 @@
  *        webglance 宿主嵌入 API。
  *
  * @details
- * EN: Design constraints:
+ * Design constraints:
  * - C ABI; hosts may be C, C++, Rust, or C# through P/Invoke into webglance.dll.
  * - The parent window is passed as an opaque void* so callers do not need Windows headers.
  * - Every function must run on the UI thread that created the parent window.
  * - The page renders into its own child window; the host keeps its own message loop.
  * - There is no process isolation, sandbox, or cross-process IPC yet; treat content as
  *   trusted or semi-trusted.
- * ZH: 设计口径：
+ * 设计口径：
  * - C ABI；宿主可以是 C/C++/Rust/C#，通过 P/Invoke 加载 webglance.dll。
  * - 父窗口只以不透明 void* 传入，调用方不需要 Windows 头文件。
  * - 所有函数必须在创建父窗口的同一个 UI 线程调用。
@@ -49,21 +49,14 @@ typedef struct webglance webglance_t;
  */
 enum
 {
-    WEBGLANCE_EVENT_LOAD_STARTED = 1, /**< EN: text = URL/path. ZH: text = URL/路径。 */
-    WEBGLANCE_EVENT_LOAD_FINISHED = 2, /**< EN: code = 0 success, -1 failure; text = error or empty.
-                                            ZH: code = 0 成功、-1 失败；text = 错误或空。 */
-    WEBGLANCE_EVENT_TITLE_CHANGED = 3, /**< EN: text = new title. ZH: text = 新标题。 */
-    WEBGLANCE_EVENT_CONSOLE = 4,      /**< EN: code = 0 log, 1 warn, 2 error; text = one line.
-                                           ZH: code = 0 log、1 warn、2 error；text = 一行。 */
-    WEBGLANCE_EVENT_NAVIGATION = 5,   /**< EN: Page requested navigation; text = URL, code = 1 means replace.
-                                           ZH: 页面请求导航；text = URL，code = 1 表示 replace。 */
-    WEBGLANCE_EVENT_NEW_TAB = 6,      /**< EN: Page requested a new tab; text = URL.
-                                           ZH: 页面请求新标签；text = URL。 */
-    WEBGLANCE_EVENT_ERROR = 7,       /**< EN: Host-level error; text = description.
-                                          ZH: 宿主级错误；text = 说明。 */
-    WEBGLANCE_EVENT_LOAD_PROGRESS = 8 /**< EN: Async download progress; code = percent (-1 if total is unknown),
-                                           text = "received/total" bytes.
-                                           ZH: 异步导航下载进度；code = 百分比（total 未知时 -1），
+    WEBGLANCE_EVENT_LOAD_STARTED = 1, /**< text = URL/path（URL/路径）。 */
+    WEBGLANCE_EVENT_LOAD_FINISHED = 2, /**< code = 0 成功、-1 失败；text = 错误或空。 */
+    WEBGLANCE_EVENT_TITLE_CHANGED = 3, /**< text = 新标题。 */
+    WEBGLANCE_EVENT_CONSOLE = 4,      /**< code = 0 log、1 warn、2 error；text = 一行。 */
+    WEBGLANCE_EVENT_NAVIGATION = 5,   /**< 页面请求导航；text = URL，code = 1 表示 replace。 */
+    WEBGLANCE_EVENT_NEW_TAB = 6,      /**< 页面请求新标签；text = URL。 */
+    WEBGLANCE_EVENT_ERROR = 7,       /**< 宿主级错误；text = 说明。 */
+    WEBGLANCE_EVENT_LOAD_PROGRESS = 8 /**< 异步导航下载进度；code = 百分比（total 未知时 -1），
                                            text = "received/total" 字节数。 */
 };
 
@@ -75,15 +68,13 @@ typedef void (*webglance_event_cb)(void *user, int type, int code, const char *t
  */
 typedef struct webglance_options
 {
-    int         width;             /**< EN: 0 = 800. ZH: 0 = 800。 */
-    int         height;            /**< EN: 0 = 600. ZH: 0 = 600。 */
-    const char *font_family;       /**< EN: NULL = Microsoft YaHei. ZH: NULL = 微软雅黑。 */
-    int         default_font_size; /**< EN: 0 = 16. ZH: 0 = 16。 */
-    uint32_t    background;        /**< EN: 0xAABBGGRR; 0 = page default. ZH: 0xAABBGGRR；0 = 页面默认背景。 */
-    int         parser;            /**< EN: 0/1 = Lexbor (default), 2 = litehtml built-in.
-                                        ZH: 0/1 = Lexbor（默认），2 = litehtml 内置。 */
-    int         http_timeout_ms;   /**< EN: 0 = 15000; async navigate only; minimum 1000.
-                                        ZH: 0 = 15000；仅异步导航使用，最小 1000。 */
+    int         width;             /**< 0 = 800（默认）。 */
+    int         height;            /**< 0 = 600（默认）。 */
+    const char *font_family;       /**< NULL = Microsoft YaHei（微软雅黑）。 */
+    int         default_font_size; /**< 0 = 16（默认）。 */
+    uint32_t    background;        /**< 0xAABBGGRR；0 = 页面默认背景。 */
+    int         parser;            /**< 0/1 = Lexbor（默认），2 = litehtml 内置。 */
+    int         http_timeout_ms;   /**< 0 = 15000；仅异步导航使用，最小 1000。 */
 } webglance_options;
 
 /**

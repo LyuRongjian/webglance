@@ -8,7 +8,7 @@ Use **Chromium comment culture as the baseline**, and **Doxygen syntax only for 
 
 They are not competitors:
 
-- Chromium defines *where* comments go and *what* they should explain: why the code exists, invariants, trade-offs, and hazards. It uses `//` and avoids documentation-tag noise in implementation code.
+- Chromium defines *where* comments go and *what* they explain: why the code exists, invariants, trade-offs, and hazards. It uses `//` and avoids documentation-tag noise in implementation code.
 - Doxygen defines *machine-readable API documentation syntax*: `@brief`, `@details`, `@param`, `@return`, `@throws`, and similar tags.
 
 两者不是二选一：
@@ -39,14 +39,14 @@ Excluded:
 
 ### 3.1 Implementation comments / 实现注释
 
-Use the language's line-comment marker: `//` for C, C++, and JavaScript; `#` for Python, PowerShell, and CMake. English first, Chinese second. Keep the `EN:` and `ZH:` labels so the linter and reviewers can verify completeness.
+Use the language's line-comment marker: `//` for C, C++, and JavaScript; `#` for Python, PowerShell, and CMake. Write English first and Chinese second, inside one continuous comment block. **Do not add `EN:` / `ZH:` prefixes.**
 
-使用该语言的单行注释符：C/C++/JavaScript 用 `//`，Python/PowerShell/CMake 用 `#`。英文在前、中文在后，并保留 `EN:` / `ZH:` 标签，便于检查和审阅。
+使用该语言的单行注释符：C/C++/JavaScript 用 `//`，Python/PowerShell/CMake 用 `#`。英文在前、中文在后，写在同一个连续注释块里。**不要加 `EN:` / `ZH:` 前缀。**
 
 ```cpp
-// EN: Keep the old event alive because the nested error report must not
-//     overwrite window.event.
-// ZH: 保留旧事件，嵌套错误上报不能覆盖 window.event。
+// Keep the old event alive because the nested error report must not
+// overwrite window.event.
+// 保留旧事件，嵌套错误上报不能覆盖 window.event。
 if (engine->reporting_error) {
     ...
 }
@@ -54,26 +54,34 @@ if (engine->reporting_error) {
 
 Rules:
 
-- A comment block must contain both `EN:` and `ZH:` with non-empty content.
-- Long English lines wrap with `//     `; long Chinese lines wrap with `//     `.
+- English paragraph first, then the semantically equivalent Chinese paragraph.
+- Do not insert an empty `//` line between the two languages; that splits the block and makes it fail the checker.
+- Long lines wrap with the normal comment continuation indentation.
 - Do not use trailing `//` comments on code lines. Move the comment above the statement.
-- TODO format:
-  ```cpp
-  // TODO(alice): EN: Remove this fallback after the cross-realm bridge lands.
-  //               ZH: 跨 realm 桥接落地后删除这个回退。
-  ```
-- File headers use the same `// EN:` / `// ZH:` pair.
+- Leave one blank line between unrelated comment blocks.
 
 规则：
 
-- 每个注释块必须同时包含非空的 `EN:` 和 `ZH:`。
-- 英文和中文续行都使用 `//     ` 对齐。
+- 英文段落在前，语义等价的中文段落紧随其后。
+- 不要在两种语言之间插入空的 `//` 行；那会把注释块切断，检查器会判失败。
+- 长行按正常注释续行缩进折行。
 - 不在代码行尾写 `//` 注释；统一移到语句上方。
-- TODO 使用 `TODO(name):`，英文和中文各一行。
+- 不相关的注释块之间空一行。
+
+TODO format:
+
+```cpp
+// TODO(alice): Remove this fallback after the cross-realm bridge lands.
+// 跨 realm 桥接落地后删除这个回退。
+```
+
+File headers use the same pattern: a short English paragraph, then the Chinese paragraph. No labels.
+
+文件头也使用同样格式：先英文段落，再中文段落，不加标签。
 
 ### 3.2 Public API documentation / 公共 API 文档
 
-Public headers use Doxygen blocks. Put the English text on the tag line and the Chinese text on an indented continuation line. This keeps one tag per fact and remains valid Doxygen input.
+Public headers use Doxygen blocks. Put the English text on the tag line and the Chinese text on an indented continuation line. One tag describes one fact, and the block remains valid Doxygen input.
 
 公共头文件使用 Doxygen 块。英文写在标签行，中文写在缩进续行；一个标签只描述一个事实，同时保持 Doxygen 可解析。
 
@@ -84,8 +92,8 @@ Public headers use Doxygen blocks. Put the English text on the tag line and the 
  *        webglance 宿主嵌入 API。
  *
  * @details
- * EN: All functions must run on the UI thread that created the parent window.
- * ZH: 所有函数都必须在创建父窗口的 UI 线程调用。
+ * All functions must run on the UI thread that created the parent window.
+ * 所有函数都必须在创建父窗口的 UI 线程调用。
  */
 
 /**
@@ -96,8 +104,6 @@ Public headers use Doxygen blocks. Put the English text on the tag line and the 
  *                 有效的引擎句柄。
  * @param html     UTF-8 HTML source.
  *                 UTF-8 HTML 源码。
- * @param base_dir Resource root; NULL uses the document URL.
- *                 资源根目录；NULL 时使用文档 URL。
  * @return 0 on success, -1 on failure.
  *         成功返回 0，失败返回 -1。
  * @throws None.
@@ -143,10 +149,8 @@ Format:
 ```text
 <type>(<scope>): <English summary> / <中文摘要>
 
-EN:
 <English body>
 
-ZH:
 <中文正文>
 
 Refs: <issue/commit/URL>
@@ -156,8 +160,8 @@ Rules:
 
 - `type`: `feat`, `fix`, `refactor`, `docs`, `test`, `build`, `chore`.
 - Subject should be imperative English plus a concise Chinese summary; target 100 characters total, hard limit 120.
-- Leave one blank line between subject and body.
-- Keep `EN:` and `ZH:` sections semantically equivalent, not literal translations.
+- Leave one blank line between subject and body, and one blank line between the English and Chinese bodies.
+- Keep the English and Chinese bodies semantically equivalent, not literal translations.
 - Reference issue IDs or upstream links in `Refs:` when available.
 - **Do not rewrite existing history by default.** Historical commit messages stay as-is; rewriting changes every hash and breaks clones, tags, and links. A separate `git filter-repo` migration needs explicit approval.
 
@@ -165,8 +169,8 @@ Rules:
 
 - `type` 使用 `feat`、`fix`、`refactor`、`docs`、`test`、`build`、`chore`。
 - 标题为祈使句英文加简短中文摘要；总长目标 100 字符，硬上限 120。
-- 标题与正文之间空一行。
-- `EN:` 与 `ZH:` 语义等价，不做逐字直译。
+- 标题与正文之间空一行，英文正文与中文正文之间再空一行。
+- 英文与中文正文语义等价，不做逐字直译。
 - 有 issue 或上游链接时写入 `Refs:`。
 - **默认不重写历史提交。** 改写会改变所有哈希，破坏克隆、标签和链接；如确需迁移，单独走 `git filter-repo` 并获得明确确认。
 
@@ -179,23 +183,23 @@ Rules:
 
 - 新代码和本次修改到的注释块立即执行本规范。
 - 存量注释按模块迁移；不要把全仓注释重写与行为改动混在一个提交里。
-- 提交前使用 `tools/comment_style/check_bilingual_comments.py --changed`；基线清空后再在 CI 使用 `--strict`。
+- 提交前使用 `tools/comment_style/check_bilingual_comments.py --changed`；该模式只检查与变更行相交的注释块，基线清空后再在 CI 使用 `--strict`。
 - 生成文件和 vendored 文件不手工修改。
 
 ## 6. Baseline and order / 基线与顺序
 
-Baseline on 2026-12-01 after the first js_dom slices: **3,033 comment blocks, 2,575 violations** (initial baseline: 2,816). `include/` is clean; `js_dom.h` is clean; `js_dom.cpp` is partially migrated.
+Baseline on 2026-12-01 after removing `EN:` / `ZH:` labels and switching the checker to English-prose detection: **3,033 comment blocks, 2,411 violations**. `include/` is clean; `js_dom.h` is clean; `js_dom.cpp` is partially migrated.
 
-2026-12-01 基线（js_dom 首批切片后）：**3,033 个注释块，2,575 个违规**（初始基线为 2,816）。`include/` 已清零；`js_dom.h` 已清零；`js_dom.cpp` 部分迁移。
+2026-12-01 基线（取消 `EN:` / `ZH:` 标签并改用英文行文检测后）：**3,033 个注释块，2,411 个违规**。`include/` 已清零；`js_dom.h` 已清零；`js_dom.cpp` 部分迁移。
 
 | Area | Blocks | Violations | Order |
 | --- | ---: | ---: | --- |
 | `include/` | 34 | 0 | done |
-| `src/` | 2,845 | 2,427 | 1 |
-| `tools/` | 61 | 58 | 2 |
-| `CMakeLists.txt` | 37 | 37 | 3 |
+| `src/` | 2,845 | 2,275 | 1 |
+| `tools/` | 61 | 51 | 2 |
+| `CMakeLists.txt` | 37 | 33 | 3 |
 | `samples/` | 24 | 24 | 4 |
-| `tests/` | 20 | 18 | 5 |
+| `tests/` | 20 | 17 | 5 |
 | `cmake/` | 10 | 9 | 6 |
 | `build.ps1` | 2 | 2 | 7 |
 
