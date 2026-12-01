@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Run a deterministic shard of the existing WPT testharness scope."""
+
+import argparse
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def select_cases(scope, shard, shards):
+    cases = [line.strip() for line in scope.read_text(encoding="utf-8").splitlines()
+             if line.strip() and not line.lstrip().startswith("#")]
+    if not cases or len(set(cases)) != len(cases):
+        raise ValueError("scope must contain distinct test paths")
+    if shards < 1 or not 0 <= shard < shards or shards > len(cases):
+        raise ValueError("invalid shard index or count")
+    return cases[shard::shards]
+
+
+def classify_output(output, path, returncode):
+    if returncode != 0:
+        return {"status": "crash", "exit_code": returncode}
+    completions = []
+    failures = []
+    for line in output.splitlines():
+        if "WPTT\t" in line:
+            try:
+                test = json.loads(line.split("WPTT\t", 1)[1])
+            except json.JSONDecodeError:
+                return {"status": "invalid_result"}
+            if test.get("f") == "/" + path and test.get("s") != 0:
+                failures.append(test)
+        marker = "WPT_END\t"
+        if marker not in line:
+            continue
+        try:
+            record = json.loads(line.split(marker, 1)[1])
+        except json.JSONDecodeError:
+            return {"status": "invalid_result"}
+        if record.get("f") == "/" + path:
+            completions.append(record)
+    if len(completions) != 1:
+        return {"status": "no_result" if not completions else "invalid_result"}
+    record = completions[0]
+    total, passed, harness = record.get("total"), record.get("pass"), record.get("hs")
+    if (type(total) is not int or type(passed) is not int or type(harness) is not int
+            or total <= 0 or not 0 <= passed <= total):
+        return {"status": "invalid_result", "completion": record}
+    return {
+        "status": "pass" if harness == 0 and total == passed and not failures else "fail",
+        "total": total,
+        "pass": passed,
+        "harness_status": harness,
+        "harness_message": record.get("hm", ""),
+        "failures": failures,
+    }
+
+
+def run_case(exe, path, port, settle, timeout, screenshot):
+    command = [str(exe), "--html", f"http://127.0.0.1:{port}/{path}",
+               "--dump", str(screenshot), "--dump-log", "--settle", str(settle),
+               "--width", "800", "--height", "600"]
+    with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
+        process = subprocess.Popen(command, stdout=stdout_file, stderr=stderr_file)
+        timed_out = False
+        try:
+            process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            if sys.platform == "win32":
+                subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               check=False, timeout=10)
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=10)
+        stdout_file.seek(0)
+        stderr_file.seek(0)
+        stdout, stderr = stdout_file.read(), stderr_file.read()
+    if timed_out:
+        return {"status": "timeout", "stderr": stderr.decode("utf-8", errors="replace")[-4000:]}
+    result = classify_output(stdout.decode("utf-8", errors="replace"), path, process.returncode)
+    if result["status"] != "pass":
+        result["stderr"] = stderr.decode("utf-8", errors="replace")[-4000:]
+        if result["status"] in ("no_result", "invalid_result"):
+            result["stdout_tail"] = stdout.decode("utf-8", errors="replace")[-4000:]
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scope", type=Path, required=True)
+    parser.add_argument("--exe", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--shard", type=int, required=True)
+    parser.add_argument("--shards", type=int, required=True)
+    parser.add_argument("--port", type=int, default=8124)
+    parser.add_argument("--settle", type=int, default=20000)
+    parser.add_argument("--timeout", type=int, default=60)
+    args = parser.parse_args()
+    if not args.exe.is_file() or args.timeout <= 0 or args.settle <= 0:
+        parser.error("executable must exist and timeout and settle must be positive")
+    try:
+        cases = select_cases(args.scope, args.shard, args.shards)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    results = []
+    with tempfile.TemporaryDirectory(prefix="webglance-wpt-") as directory:
+        for path in cases:
+            result = run_case(args.exe.resolve(), path, args.port, args.settle,
+                              args.timeout, Path(directory) / "shot.png")
+            result["path"] = path
+            results.append(result)
+            print(f"[{len(results)}/{len(cases)}] {path}: {result['status']}", flush=True)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps({"scope": str(args.scope), "shard": args.shard,
+                                    "shards": args.shards, "results": results},
+                                   ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return int(any(result["status"] != "pass" for result in results))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,78 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from run_wpt_ci import classify_output, select_cases
+
+
+class ShardingTests(unittest.TestCase):
+    def test_all_cases_are_assigned_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scope = Path(directory) / "scope.txt"
+            scope.write_text("# comment\n" + "".join(f"a/{i}.html\n" for i in range(11)),
+                             encoding="utf-8")
+            shards = [select_cases(scope, index, 4) for index in range(4)]
+            self.assertEqual(len(set().union(*map(set, shards))), 11)
+            self.assertEqual(sum(map(len, shards)), 11)
+            with self.assertRaises(ValueError):
+                select_cases(scope, 4, 4)
+            scope.write_text("a.html\na.html\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                select_cases(scope, 0, 1)
+
+
+class ResultTests(unittest.TestCase):
+    def test_requires_successful_harness_and_nonempty_completion(self):
+        template = '[console:0] WPT_END\t{{"f":"/a.html","total":2,"pass":{},"hs":{}}}'
+        self.assertEqual(classify_output(template.format(2, 0), "a.html", 0)["status"], "pass")
+        self.assertEqual(classify_output(template.format(1, 0), "a.html", 0)["status"], "fail")
+        self.assertEqual(classify_output(template.format(2, 1), "a.html", 0)["status"], "fail")
+        self.assertEqual(classify_output(template.format(2, 0), "a.html", 1)["status"], "crash")
+        self.assertEqual(classify_output(template.format(2, 0), "b.html", 0)["status"], "no_result")
+        self.assertEqual(classify_output('WPT_END\t{"f":"/a.html","total":0,"pass":0,"hs":0}',
+                                         "a.html", 0)["status"], "invalid_result")
+        self.assertEqual(classify_output("WPT_END\t{", "a.html", 0)["status"], "invalid_result")
+        self.assertEqual(classify_output((template.format(2, 0) + "\n") * 2,
+                                         "a.html", 0)["status"], "invalid_result")
+        output = ('WPTT\t{"f":"/a.html","n":"failure","s":1,"m":"detail"}\n'
+                  + template.format(1, 0))
+        self.assertEqual(classify_output(output, "a.html", 0)["failures"][0]["n"], "failure")
+        self.assertEqual(classify_output(output.replace('"pass":1', '"pass":2'),
+                                         "a.html", 0)["status"], "fail")
+
+
+class RunnerTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "fixture executable uses a Unix shebang")
+    def test_command_writes_results_and_returns_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            engine = root / "engine"
+            engine.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from urllib.parse import urlparse\n"
+                "path = urlparse(sys.argv[sys.argv.index('--html') + 1]).path\n"
+                "print('WPT_END\\t' + json.dumps({'f': path, 'total': 1, "
+                "'pass': int(path != '/fail.html'), 'hs': 0}))\n",
+                encoding="utf-8")
+            engine.chmod(0o755)
+            scope = root / "scope.txt"
+            scope.write_text("pass.html\nfail.html\n", encoding="utf-8")
+            output = root / "result.json"
+            runner = Path(__file__).with_name("run_wpt_ci.py")
+            completed = subprocess.run(
+                [sys.executable, str(runner), "--scope", str(scope), "--exe", str(engine),
+                 "--out", str(output), "--shard", "0", "--shards", "1"],
+                capture_output=True, text=True, timeout=10)
+            self.assertEqual(completed.returncode, 1, completed.stderr)
+            self.assertEqual([result["status"] for result in
+                              json.loads(output.read_text(encoding="utf-8"))["results"]],
+                             ["pass", "fail"])
+
+
+if __name__ == "__main__":
+    unittest.main()

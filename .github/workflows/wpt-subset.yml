@@ -1,0 +1,84 @@
+name: WPT DOM subset (Windows)
+
+on:
+  push:
+    branches: [master, 'copilot/**']
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Windows engine
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+      - name: Configure and build
+        shell: msys2 {0}
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWEBGLANCE_WAMR_SIMD=ON -DWEBGLANCE_WAMR_GC=ON
+          cmake --build build --target webglance_glanceasy
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wpt-windows-engine
+          path: build/webglance_glanceasy.exe
+          if-no-files-found: error
+
+  test:
+    name: Windows DOM subset shard ${{ matrix.shard }}
+    needs: build
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - uses: actions/download-artifact@v4
+        with:
+          name: wpt-windows-engine
+          path: build
+      - name: Test runner
+        run: python -m unittest discover -s tools/conformance -p test_run_wpt_ci.py
+      - name: Run shard
+        shell: pwsh
+        run: |
+          $proxy = Start-Process python -ArgumentList @('tools/conformance/wpt_proxy.py', '--port', '8124') -PassThru
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              if ($proxy.HasExited) { throw 'WPT proxy exited before becoming ready' }
+              try {
+                if ((Invoke-WebRequest http://127.0.0.1:8124/__ping -TimeoutSec 2).Content -eq 'ok') {
+                  $ready = $true
+                  break
+                }
+              } catch { Start-Sleep -Seconds 1 }
+            }
+            if (-not $ready) { throw 'WPT proxy did not become ready' }
+            python tools/conformance/run_wpt_ci.py --scope tools/conformance/wpt_scope_v1.txt --exe build/webglance_glanceasy.exe --out build/wpt-results/shard-${{ matrix.shard }}.json --shard ${{ matrix.shard }} --shards 8
+            if ($LASTEXITCODE -ne 0) { throw "WPT shard failed with exit code $LASTEXITCODE" }
+          } finally {
+            if (-not $proxy.HasExited) { Stop-Process -Id $proxy.Id -Force }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wpt-windows-shard-${{ matrix.shard }}
+          path: build/wpt-results/shard-${{ matrix.shard }}.json
+          if-no-files-found: warn
