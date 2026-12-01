@@ -1,0 +1,14 @@
+# <type>(<scope>): <English summary> / <中文摘要>
+#
+# EN:
+# <English body>
+#
+# ZH:
+# <中文正文>
+#
+# Refs: <issue/commit/URL>
+#
+# Types: feat | fix | refactor | docs | test | build | chore
+# Subject target 100 chars, hard limit 120. Keep EN and ZH semantically equivalent.
+# EN: Do not rewrite history unless a separate filter-repo migration is approved.
+# ZH: 未经单独的 filter-repo 迁移确认，不要重写历史提交。
