@@ -184,15 +184,15 @@ Rules:
 
 ## 6. Baseline and order / 基线与顺序
 
-Baseline on 2026-12-01: **3,034 comment blocks, 2,816 violations**. `include/` is already clean; the rest is migration work.
+Baseline on 2026-12-01 after the first js_dom slices: **3,034 comment blocks, 2,656 violations** (initial baseline: 2,816). `include/` is clean; `js_dom.h` is clean; `js_dom.cpp` is partially migrated.
 
-2026-12-01 基线：**3,034 个注释块，2,816 个违规**。`include/` 已清零，其余是迁移量。
+2026-12-01 基线（js_dom 首批切片后）：**3,034 个注释块，2,656 个违规**（初始基线为 2,816）。`include/` 已清零；`js_dom.h` 已清零；`js_dom.cpp` 部分迁移。
 
 | Area | Blocks | Violations | Order |
 | --- | ---: | ---: | --- |
 | `include/` | 34 | 0 | done |
-| `src/` | 2,850 | 2,636 | 1 |
-| `tools/` | 58 | 58 | 2 |
+| `src/` | 2,846 | 2,508 | 1 |
+| `tools/` | 61 | 58 | 2 |
 | `CMakeLists.txt` | 37 | 37 | 3 |
 | `samples/` | 24 | 24 | 4 |
 | `tests/` | 20 | 18 | 5 |
