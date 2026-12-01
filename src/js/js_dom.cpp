@@ -14358,7 +14358,7 @@ static void define_custom_elements(JSContext* ctx)
         "  Element.prototype.replaceChild=function(n,o){ var r=nativeReplace.call(this,n,o); disconnect(o); connect(n); return r; };\n"
         "  Element.prototype.removeChild=function(n){ var r=nativeRemove.call(this,n); disconnect(n); return r; };\n"
         "  Element.prototype.remove=function(){ disconnect(this); var p=this.parentNode; if(p) nativeRemove.call(p,this); };\n"
-        "  Element.prototype.setAttribute=function(n,v){ var s=String(n); if(s==='') throw new g.DOMException('invalid character','InvalidCharacterError'); var html=(this.__wgHTMLNS!==false&&String(this.namespaceURI||'')!=='http://www.w3.org/2000/svg'); if(html) s=g.__wgAsciiLower(s); var r; try{ r=nativeSet.call(this,s,v); }finally{ attrChanged(this,s); } return r; };\n"
+        "  Element.prototype.setAttribute=function(n,v){ var s=String(n); if(s==='') throw new g.DOMException('invalid character','InvalidCharacterError'); var html=(this.__wgHTMLNS!==false&&String(this.namespaceURI||'')!=='http://www.w3.org/2000/svg'); if(html) s=g.__wgAsciiLower(s); var r; try{ r=nativeSet.call(this,s,v); if(g.__wgInvalidateAriaRef) g.__wgInvalidateAriaRef(this,s,true); }finally{ attrChanged(this,s); } return r; };\n"
         "  Element.prototype.setAttributeNode=function(a){\n"
         "    if(!a||a.nodeType!==2) throw new g.TypeError('setAttributeNode requires an Attr');\n"
         "    if(a.ownerElement&&a.ownerElement!==this) throw new g.DOMException('Attribute already in use','InUseAttributeError');\n"
@@ -14372,6 +14372,7 @@ static void define_custom_elements(JSContext* ctx)
         "      Object.defineProperty(a,'ownerElement',{value:this,writable:true,enumerable:true,configurable:true});\n"
         "      Object.defineProperty(a,'ownerDocument',{value:this.ownerDocument,writable:true,enumerable:true,configurable:true});\n"
         "    }catch(e){}\n"
+        "    if((ns===null||ns===undefined||ns==='')&&g.__wgInvalidateAriaRef) g.__wgInvalidateAriaRef(this,n,true);\n"
         "    attrChanged(this,n); return old;\n"
         "  };\n"
         "  Element.prototype.setAttributeNodeNS=function(a){ return this.setAttributeNode(a); };\n"
@@ -14380,10 +14381,11 @@ static void define_custom_elements(JSContext* ctx)
         "    if(a.ownerElement&&a.ownerElement!==this) throw new g.DOMException('Attribute not found','NotFoundError');\n"
         "    var ns=a.namespaceURI, local=a.localName||String(a.name||''); if(local.indexOf(':')>0) local=local.slice(local.indexOf(':')+1);\n"
         "    if(ns!==null&&ns!==undefined) this.removeAttributeNS(ns,local); else nativeUnset.call(this,String(a.name||a.nodeName||''));\n"
+        "    if((ns===null||ns===undefined||ns==='')&&g.__wgInvalidateAriaRef) g.__wgInvalidateAriaRef(this,local,true);\n"
         "    try{ Object.defineProperty(a,'ownerElement',{value:null,writable:true,enumerable:true,configurable:true}); }catch(e){}\n"
         "    return a;\n"
         "  };\n"
-        "  Element.prototype.removeAttribute=function(n){ var r; try{ r=nativeUnset.call(this,n); }finally{ try{ var c=this.__wgAttrCache; var k=String(n).toLowerCase(); if(c&&c[k]) c[k].ownerElement=null; }catch(e){} attrChanged(this,n); } return r; };\n"
+        "  Element.prototype.removeAttribute=function(n){ var r; try{ r=nativeUnset.call(this,n); if(g.__wgInvalidateAriaRef) g.__wgInvalidateAriaRef(this,n); }finally{ try{ var c=this.__wgAttrCache; var k=String(n).toLowerCase(); if(c&&c[k]) c[k].ownerElement=null; }catch(e){} attrChanged(this,n); } return r; };\n"
         "  var wgNativeSetNS=Element.prototype.setAttributeNS;\n"
         "  var wgNativeToggle=Element.prototype.toggleAttribute;\n"
         "  Element.prototype.toggleAttribute=function(n,force){\n"
@@ -18328,8 +18330,6 @@ static void install_web_api_shim(JSContext* ctx)
       if (!id) return null;
       var el = g.document.getElementById(id);
       if (el) return el;
-      /* 元素可能已被 remove() 摘出文档；测试只会在摘出前先读一次，
-       * 所以缓存优先；这里再扫一遍当前文档树兜底。 */
       try {
         var all = g.document.querySelectorAll('[id]');
         for (var i = 0; i < all.length; i++)
@@ -18362,59 +18362,107 @@ static void install_web_api_shim(JSContext* ctx)
       var out = [];
       for (var i = 0; i < val.length; i++)
         if (ariaRefInScope(host, val[i])) out.push(val[i]);
-      return Object.freeze(out);
+      return out;
     }
+    function invalidateAriaRef(el, name, exact) {
+      var refs = el.__wgAriaRefs;
+      if (!refs) return;
+      if (!exact && el.__wgHTMLNS !== false && String(el.namespaceURI || '') !== 'http://www.w3.org/2000/svg')
+        name = name.toLowerCase();
+      if (refs[name]) refs[name].explicit = undefined;
+    }
+    g.__wgInvalidateAriaRef = invalidateAriaRef;
+    function ariaDOMString(value) {
+      if (typeof value === 'symbol') throw new g.TypeError('Cannot convert a Symbol to a string');
+      return String(value);
+    }
+    var ariaSetAttribute = Element.prototype.setAttribute;
+    var ariaRemoveAttribute = Element.prototype.removeAttribute;
+    var ariaSetAttributeNS = Element.prototype.setAttributeNS;
+    var ariaRemoveAttributeNS = Element.prototype.removeAttributeNS;
+    Element.prototype.setAttribute = function (name, value) {
+      if (arguments.length < 2) throw new g.TypeError('setAttribute requires 2 arguments');
+      name = ariaDOMString(name);
+      value = ariaDOMString(value);
+      return ariaSetAttribute.call(this, name, value);
+    };
+    Element.prototype.removeAttribute = function (name) {
+      if (arguments.length < 1) throw new g.TypeError('removeAttribute requires 1 argument');
+      name = ariaDOMString(name);
+      return ariaRemoveAttribute.call(this, name);
+    };
+    Element.prototype.setAttributeNS = function (ns, name, value) {
+      if (arguments.length < 3) throw new g.TypeError('setAttributeNS requires 3 arguments');
+      ns = ns == null ? null : ariaDOMString(ns);
+      if (ns === '') ns = null;
+      name = ariaDOMString(name);
+      value = ariaDOMString(value);
+      var result = ariaSetAttributeNS.call(this, ns, name, value);
+      if (ns === null) invalidateAriaRef(this, name, true);
+      return result;
+    };
+    Element.prototype.removeAttributeNS = function (ns, name) {
+      if (arguments.length < 2) throw new g.TypeError('removeAttributeNS requires 2 arguments');
+      ns = ns == null ? null : ariaDOMString(ns);
+      if (ns === '') ns = null;
+      name = ariaDOMString(name);
+      var result = ariaRemoveAttributeNS.call(this, ns, name);
+      if (ns === null) invalidateAriaRef(this, name, true);
+      return result;
+    };
     function ariaRef(idl, content, single) {
       if (idl in Element.prototype) return;
-      var cacheKey = '__wg_' + idl;
       Object.defineProperty(Element.prototype, idl, {
         get: function () {
           if (!this.hasAttribute(content)) return null;
+          var refs = this.__wgAriaRefs || (this.__wgAriaRefs = {});
+          var state = refs[content] || (refs[content] = {});
           var raw = this.getAttribute(content) || '';
-          var sigKey = cacheKey + 'Sig';
-          if (this[sigKey] === raw && this[cacheKey] !== undefined)
-            return ariaScopeFilter(this, this[cacheKey], single);
+          if (raw !== '') state.explicit = undefined;
           if (single) {
-            var one = findById(raw);
-            this[cacheKey] = one;
-            this[sigKey] = raw;
+            var one = state.explicit !== undefined ? state.explicit : findById(raw);
             return ariaScopeFilter(this, one, true);
           }
-          var ids = raw.split(/\s+/), out = [];
-          for (var i = 0; i < ids.length; i++) {
-            var e = findById(ids[i]);
-            if (e) out.push(e);
+          var values = state.explicit;
+          if (values === undefined) {
+            values = [];
+            var ids = raw.split(/\s+/);
+            for (var i = 0; i < ids.length; i++) {
+              var e = findById(ids[i]);
+              if (e) values.push(e);
+            }
           }
-          this[cacheKey] = Object.freeze(out);
-          this[sigKey] = raw;
-          return ariaScopeFilter(this, this[cacheKey], false);
+          var out = ariaScopeFilter(this, values, false);
+          var old = state.cached, same = old && old.length === out.length;
+          for (var j = 0; same && j < out.length; j++)
+            if (old[j] !== out[j]) same = false;
+          if (!same) state.cached = Object.freeze(out);
+          return state.cached;
         },
         set: function (v) {
           if (single) {
             if (v === null || v === undefined) {
               this.removeAttribute(content);
-              this[cacheKey] = null;
-              this[cacheKey + 'Sig'] = null;
             } else {
               if (!(v instanceof g.Element)) throw new g.TypeError('value is not an Element');
               this.setAttribute(content, '');
-              this[cacheKey] = v;
-              this[cacheKey + 'Sig'] = '';
+              var refs = this.__wgAriaRefs || (this.__wgAriaRefs = {});
+              var state = refs[content] || (refs[content] = {});
+              state.explicit = v;
             }
             return;
           }
           if (v === null || v === undefined) {
             this.removeAttribute(content);
-            this[cacheKey] = Object.freeze([]);
-            this[cacheKey + 'Sig'] = null;
             return;
           }
           var arr = Array.from(v);
           for (var ai = 0; ai < arr.length; ai++)
             if (!(arr[ai] instanceof g.Element)) throw new g.TypeError('value is not an Element');
           this.setAttribute(content, '');
-          this[cacheKey] = Object.freeze(arr);
-          this[cacheKey + 'Sig'] = '';
+          var refs = this.__wgAriaRefs || (this.__wgAriaRefs = {});
+          var state = refs[content] || (refs[content] = {});
+          state.explicit = Object.freeze(arr);
         },
         enumerable: true, configurable: true
       });

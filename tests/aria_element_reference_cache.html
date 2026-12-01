@@ -1,0 +1,144 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ARIA element reference cache regression</title>
+<div id="aria-cache-host"></div>
+<div id="aria-cache-first" aria-activedescendant="aria-cache-target"
+     aria-controls="aria-cache-target aria-cache-later"></div>
+<div id="aria-cache-target"></div>
+<div id="aria-cache-later"></div>
+<pre id="aria-cache-result">Running</pre>
+<script>
+  (function () {
+    var host = document.getElementById('aria-cache-host');
+    var owner = document.getElementById('aria-cache-first');
+    var first = document.getElementById('aria-cache-target');
+    var later = document.getElementById('aria-cache-later');
+    var result = document.getElementById('aria-cache-result');
+    function check(ok, message) {
+      if (!ok) throw new Error(message);
+    }
+    function list(expected, message) {
+      var value = owner.ariaControlsElements;
+      check(value && value.length === expected.length, message + ' length');
+      for (var i = 0; i < expected.length; i++)
+        check(value[i] === expected[i], message + ' item ' + i);
+      check(value === owner.ariaControlsElements, message + ' identity');
+      check(Object.isFrozen(value), message + ' frozen');
+    }
+    function typeError(fn, message) {
+      try { fn(); } catch (e) {
+        check(e instanceof TypeError, message + ' wrong exception');
+        return;
+      }
+      throw new Error(message + ' did not throw');
+    }
+    try {
+      var calls = [];
+      var name = {toString: function () { calls.push('name'); return 'data-conversion'; }};
+      var value = {toString: function () { calls.push('value'); return 'converted'; }};
+      var ns = {toString: function () { calls.push('namespace'); return ''; }};
+      typeError(function () { owner.setAttribute(name); }, 'setAttribute missing value');
+      typeError(function () { owner.setAttribute(); }, 'setAttribute missing arguments');
+      typeError(function () { owner.removeAttribute(); }, 'removeAttribute missing name');
+      typeError(function () { owner.setAttributeNS(ns, name); }, 'setAttributeNS missing value');
+      typeError(function () { owner.removeAttributeNS(ns); }, 'removeAttributeNS missing name');
+      check(calls.length === 0, 'missing arguments must not be converted');
+      owner.setAttribute(name, value);
+      check(calls.join(',') === 'name,value', 'setAttribute conversion order and count');
+      check(owner.getAttribute('data-conversion') === 'converted', 'converted value');
+      calls = [];
+      owner.setAttributeNS(ns, name, value);
+      check(calls.join(',') === 'namespace,name,value', 'setAttributeNS conversion order and count');
+      calls = [];
+      owner.removeAttributeNS(ns, name);
+      check(calls.join(',') === 'namespace,name', 'removeAttributeNS conversion order and count');
+      calls = [];
+      owner.removeAttribute(name);
+      check(calls.join(',') === 'name', 'removeAttribute conversion count');
+      typeError(function () { owner.setAttribute(Symbol('name'), 'x'); }, 'symbol name');
+      typeError(function () { owner.setAttribute('data-symbol', Symbol('value')); }, 'symbol value');
+      var failure = new Error('conversion failure');
+      try {
+        owner.setAttribute('data-failure', {toString: function () { throw failure; }});
+        throw new Error('conversion did not throw');
+      } catch (e) {
+        check(e === failure, 'conversion exception preserved');
+      }
+      check(owner.ariaActiveDescendantElement === first, 'initial single');
+      list([first, later], 'initial list');
+      first.id = 'aria-cache-renamed';
+      check(owner.ariaActiveDescendantElement === null, 'changed ID');
+      list([later], 'changed ID list');
+      var added = document.createElement('span');
+      added.id = 'aria-cache-target';
+      document.body.appendChild(added);
+      check(owner.ariaActiveDescendantElement === added, 'new matching ID');
+      added.remove();
+      check(owner.ariaActiveDescendantElement === null, 'new match removed');
+      later.id = 'aria-cache-target';
+      check(owner.ariaActiveDescendantElement === later, 'replacement ID');
+      list([later], 'replacement ID list');
+      first.id = 'aria-cache-target';
+      check(owner.ariaActiveDescendantElement === first, 'first duplicate');
+      document.body.insertBefore(later, first);
+      check(owner.ariaActiveDescendantElement === later, 'reordered duplicate');
+      later.remove();
+      check(owner.ariaActiveDescendantElement === first, 'removed duplicate');
+      list([first], 'removed duplicate list');
+      owner.ariaActiveDescendantElement = first;
+      first.id = 'aria-cache-another';
+      check(owner.ariaActiveDescendantElement === first, 'explicit survives ID change');
+      owner.setAttribute('aria-activedescendant', '');
+      check(owner.ariaActiveDescendantElement === null, 'same value clears explicit');
+      owner.ariaControlsElements = [first];
+      list([first], 'explicit list');
+      try {
+        owner.setAttribute('aria-controls', {toString: function () { throw failure; }});
+        throw new Error('ARIA conversion did not throw');
+      } catch (e) {
+        check(e === failure, 'ARIA conversion exception preserved');
+      }
+      list([first], 'failed conversion preserves explicit reference');
+      owner.setAttributeNS('urn:aria-cache-test', 'other', 'value');
+      list([first], 'unrelated namespaced attribute');
+      owner.setAttributeNS(null, 'aria-controls', '');
+      list([], 'namespace set clears explicit');
+      owner.ariaControlsElements = [first];
+      owner.removeAttribute('aria-controls');
+      owner.setAttribute('aria-controls', '');
+      list([], 'remove and restore clears explicit');
+      owner.ariaControlsElements = [first];
+      var attr = document.createAttribute('aria-controls');
+      attr.value = '';
+      owner.setAttributeNode(attr);
+      list([], 'attribute node clears explicit');
+      owner.ariaControlsElements = [first];
+      attr = owner.getAttributeNode('aria-controls');
+      owner.setAttributeNode(attr);
+      list([first], 'same attribute node keeps explicit');
+      owner.removeAttributeNode(attr);
+      owner.setAttribute('aria-controls', '');
+      list([], 'attribute node removal clears explicit');
+      owner.ariaControlsElements = [first];
+      attr = document.createAttribute('aria-controls');
+      owner.setAttributeNodeNS(attr);
+      list([], 'namespace attribute node clears explicit');
+      var shadow = host.attachShadow({mode: 'open'});
+      owner.ariaActiveDescendantElement = first;
+      shadow.appendChild(first);
+      check(owner.ariaActiveDescendantElement === null, 'explicit target moved into shadow');
+      document.body.appendChild(first);
+      check(owner.ariaActiveDescendantElement === first, 'explicit target restored');
+      var hidden = document.createElement('span');
+      hidden.id = 'aria-cache-hidden';
+      shadow.appendChild(hidden);
+      owner.setAttribute('aria-activedescendant', 'aria-cache-hidden');
+      check(owner.ariaActiveDescendantElement === null, 'shadow target stays hidden');
+      result.textContent = 'PASS';
+      console.log('[aria_element_reference_cache] PASS');
+    } catch (e) {
+      result.textContent = 'FAIL: ' + e.message;
+      console.error('[aria_element_reference_cache] ' + (e.stack || e.message));
+    }
+  })();
+</script>
