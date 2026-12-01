@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+jobs:
+  comments:
+    name: Bilingual comments
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Check bilingual comments
+        run: python tools/comment_style/check_bilingual_comments.py --strict
+
+  build-windows:
+    name: Release build (MinGW)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+      - name: Configure
+        shell: msys2 {0}
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DWEBGLANCE_WAMR_SIMD=ON -DWEBGLANCE_WAMR_GC=ON
+      - name: Build
+        shell: msys2 {0}
+        run: cmake --build build
+      - name: Smoke
+        shell: msys2 {0}
+        run: ./build/webglance.exe --help

@@ -262,7 +262,7 @@ set_target_properties(sqlite3 PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
 # Single-head file, public domain or MIT -0; only playback, not decoding.
 # --- miniaudio（阶段57：WebAudio 的设备/振荡器后端）---
 # 单头文件，public domain 或 MIT-0；只编 playback，不接解码器。
-add_library(miniaudio STATIC src/audio_miniaudio.c)
+add_library(miniaudio STATIC src/platform/audio_miniaudio.c)
 target_include_directories(miniaudio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/deps/miniaudio)
 if(WIN32)
     target_link_libraries(miniaudio PUBLIC ole32)
@@ -340,43 +340,58 @@ add_custom_command(
 # 阶段43：引擎抽成 object library，exe 与 webglance.dll 共用同一批对象文件。
 # 以前所有源码只编进一个 exe，宿主无法链接；现在宿主只要 webglance.dll + webglance.h。
 set(WEBGLANCE_ENGINE_SOURCES
-    src/page_litehtml.cpp
-    src/lexbor_bridge.cpp
-    src/js_dom.cpp
+    src/browser/page_litehtml.cpp
+    src/browser/lexbor_bridge.cpp
+    src/js/js_dom.cpp
     src/jit/jit_common.cpp
     src/jit/jit_regex.cpp
     src/jit/jit_selector.cpp
     src/jit/jit_js.cpp
-    src/native_win.c
-    src/canvas_host.cpp
-    src/webgl_host.cpp
-    src/swpaint/swpaint.cpp
-    src/glsl_eval.cpp
-    src/image_win.c
-    src/svg_host.cpp
-    src/render_olive.c
-    src/font_face.cpp
-    src/storage_win.cpp
-    src/net_win.cpp
-    src/cookie_jar.cpp
-    src/sri.cpp
-    src/ws_win.cpp
-    src/wasm_host.cpp
-    src/web_api.cpp
-    src/tray.c
-    src/tray_icon.c
-    src/eruda_asset.cpp
-    src/logsink.cpp
-    src/text_encoding.cpp
+    src/platform/native_win.c
+    src/graphics/canvas_host.cpp
+    src/webgl/webgl_host.cpp
+    src/graphics/swpaint/swpaint.cpp
+    src/webgl/glsl_eval.cpp
+    src/platform/image_win.c
+    src/graphics/svg_host.cpp
+    src/graphics/render_olive.c
+    src/graphics/font_face.cpp
+    src/platform/storage_win.cpp
+    src/net/net_win.cpp
+    src/net/cookie_jar.cpp
+    src/net/sri.cpp
+    src/net/ws_win.cpp
+    src/webgl/wasm_host.cpp
+    src/js/web_api.cpp
+    src/ui/tray.c
+    src/ui/tray_icon.c
+    src/browser/eruda_asset.cpp
+    src/app/logsink.cpp
+    src/browser/text_encoding.cpp
 )
 
+# Functional source tree: every module group is on the include path so legacy `#include "page.h"` style keeps working.
+# 按功能拆分的源码树：各组目录都加入 include 路径，原有 `#include "page.h"` 写法继续可用。
+set(WEBGLANCE_SOURCE_INCLUDE_DIRS
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/app
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/browser
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/js
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/graphics
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/swpaint
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/webgl
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/net
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/platform
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/ui
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/embed
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/jit
+)
 add_library(webglance_engine OBJECT ${WEBGLANCE_ENGINE_SOURCES})
 
 # Deps/ canvas_ity : single-head file for phase 14 Canvas2D (licence, bytes introduced, rule R1)
 # deps/canvas_ity：阶段14 的单头文件 Canvas2D（ISC 许可，逐字节原样引入，规矩 R1）
 target_include_directories(webglance_engine PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/jit
+    ${WEBGLANCE_SOURCE_INCLUDE_DIRS}
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/sljit/sljit_src
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/sljit/regex_src
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/olive.c
@@ -399,15 +414,15 @@ endif()
 target_link_libraries(webglance_engine PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic libiconv sljit sljit_regex sqlite3 miniaudio)
 
 add_executable(webglance
-    src/main.c
-    src/ui_shell.c
-    src/crash.cpp
+    src/app/main.c
+    src/app/ui_shell.c
+    src/app/crash.cpp
     ${ERUDA_OBJ}
     $<TARGET_OBJECTS:webglance_engine>
 )
 
 target_include_directories(webglance PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${WEBGLANCE_SOURCE_INCLUDE_DIRS}
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/olive.c
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/stb
@@ -494,14 +509,13 @@ if(MINGW)
 endif()
 
 set(WEBGLANCE_ENGINE_SOURCES_GLANCEASY ${WEBGLANCE_ENGINE_SOURCES})
-list(REMOVE_ITEM WEBGLANCE_ENGINE_SOURCES_GLANCEASY src/webgl_host.cpp)
-list(APPEND WEBGLANCE_ENGINE_SOURCES_GLANCEASY src/webgl_host_glanceasy.cpp)
+list(REMOVE_ITEM WEBGLANCE_ENGINE_SOURCES_GLANCEASY src/webgl/webgl_host.cpp)
+list(APPEND WEBGLANCE_ENGINE_SOURCES_GLANCEASY src/webgl/webgl_host_glanceasy.cpp)
 
 add_library(webglance_glanceasy_engine OBJECT ${WEBGLANCE_ENGINE_SOURCES_GLANCEASY})
 target_include_directories(webglance_glanceasy_engine PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/glanceasy/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/jit
+    ${WEBGLANCE_SOURCE_INCLUDE_DIRS}
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/sljit/sljit_src
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/sljit/regex_src
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/olive.c
@@ -519,15 +533,15 @@ endif()
 target_link_libraries(webglance_glanceasy_engine PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic libiconv sljit sljit_regex sqlite3 miniaudio)
 
 add_executable(webglance_glanceasy
-    src/main.c
-    src/ui_shell.c
-    src/crash.cpp
+    src/app/main.c
+    src/app/ui_shell.c
+    src/app/crash.cpp
     ${ERUDA_OBJ}
     $<TARGET_OBJECTS:webglance_glanceasy_engine>
 )
 target_include_directories(webglance_glanceasy PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/glanceasy/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${WEBGLANCE_SOURCE_INCLUDE_DIRS}
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/olive.c
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/stb
@@ -553,7 +567,7 @@ if(MINGW)
 endif()
 
 add_library(webglance_embed SHARED
-    src/host_api.cpp
+    src/embed/host_api.cpp
     ${ERUDA_OBJ}
     $<TARGET_OBJECTS:webglance_engine>
 )
@@ -563,7 +577,7 @@ set_target_properties(webglance_embed PROPERTIES
     IMPORT_PREFIX ""
 )
 target_include_directories(webglance_embed PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${WEBGLANCE_SOURCE_INCLUDE_DIRS}
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/olive.c
     ${CMAKE_CURRENT_SOURCE_DIR}/deps/stb

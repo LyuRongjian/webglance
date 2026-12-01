@@ -176,7 +176,16 @@ Set-Location .\build
 
 | 路径 | 内容 |
 | --- | --- |
-| `src/` | 引擎、DOM 绑定、网络、渲染宿主、桌面外壳、宿主 API |
+| `src/app/` | 程序入口、桌面外壳、崩溃处理、日志落盘 |
+| `src/browser/` | litehtml 页面桥、Lexbor 桥、文本编码、内嵌资源 |
+| `src/js/` | QuickJS DOM 绑定、WebIDL 层、Web API |
+| `src/graphics/` | 软件光栅化、canvas/SVG 宿主、字体缓存、软件画笔 |
+| `src/webgl/` | GLSL 求值器、WebGL 宿主、WebAssembly 运行时 |
+| `src/net/` | WinHTTP 与 WebSocket 传输、cookie jar、SRI |
+| `src/platform/` | 原生窗口、存储、图片解码、音频设备 |
+| `src/ui/` | 托盘图标与托盘菜单 |
+| `src/embed/` | 公开宿主 C ABI |
+| `src/jit/` | 选择器、正则与 JS JIT 后端 |
 | `include/` | 公开 C ABI（`webglance.h`）与 GLES 头文件 |
 | `deps/` | 钉定版本的 git 子模块与 vendored 第三方库 |
 | `tools/` | 构建辅助、基准、ARM 交叉编译脚本、WPT 验收跑器 |

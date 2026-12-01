@@ -176,7 +176,16 @@ The host owns its message loop; webglance owns the child window and a 16 ms time
 
 | Path | Contents |
 | --- | --- |
-| `src/` | Engine, DOM bindings, networking, renderer host, desktop shell, host API |
+| `src/app/` | Entry point, desktop shell, crash handler, log sink |
+| `src/browser/` | litehtml page bridge, Lexbor bridge, text encoding, embedded assets |
+| `src/js/` | QuickJS DOM bindings, WebIDL layer, browser Web APIs |
+| `src/graphics/` | Software rasterizer, canvas/SVG host, font cache, software paint |
+| `src/webgl/` | GLSL evaluator, WebGL host, WebAssembly runtime |
+| `src/net/` | WinHTTP and WebSocket transports, cookie jar, SRI |
+| `src/platform/` | Native window, storage, image decoding, audio device |
+| `src/ui/` | Tray icon and tray menu |
+| `src/embed/` | Public host C ABI |
+| `src/jit/` | Selector, regex, and JS JIT backends |
 | `include/` | Public C ABI (`webglance.h`) and GLES headers |
 | `deps/` | Pinned git submodules and vendored third-party libraries |
 | `tools/` | Build helpers, benchmarks, ARM cross-build scripts, WPT conformance runner |

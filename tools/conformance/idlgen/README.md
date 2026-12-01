@@ -1,6 +1,6 @@
 # WPT IDL layer generator
 
-生成 `src/idl_layer_generated.h`，供 `src/js_dom.cpp` 的 `install_idl_layer()` 执行。
+生成 `src/js/idl_layer_generated.h`，供 `src/js/js_dom.cpp` 的 `install_idl_layer()` 执行。
 
 数据来源是冻结 WPT scope 的接口缓存：
 
@@ -17,7 +17,7 @@ node gen_layer.js
 ```
 
 `gen.js` 解析 html.idl / dom.idl，合并 `interface mixin` 与 `includes`，写出 `idl.json`；
-`gen_layer.js` 把 `idl.json` 压成 `src/idl_layer_generated.h` 的 `kIdlLayerJS`。
+`gen_layer.js` 把 `idl.json` 压成 `src/js/idl_layer_generated.h` 的 `kIdlLayerJS`。
 
 生成的 JS 层负责：
 

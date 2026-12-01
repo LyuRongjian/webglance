@@ -340,7 +340,7 @@ lines.push('  try { if (g.customElements && g.CustomElementRegistry) Object.setP
 lines.push('})(globalThis);');
 
 const text = lines.join('\n') + '\n';
-const out = path.resolve(__dirname, '..', '..', '..', 'src', 'idl_layer_generated.h');
+const out = path.resolve(__dirname, '..', '..', '..', 'src', 'js', 'idl_layer_generated.h');
 fs.writeFileSync(out,
   '#pragma once\n\nstatic const char kIdlLayerJS[] = R"IDLJS(\n' + text + ')IDLJS";\n');
 console.log('wrote', out, 'bytes', fs.statSync(out).size, 'interfaces', interfaces.length, 'members', interfaces.reduce((n, x) => n + x[2].length, 0));

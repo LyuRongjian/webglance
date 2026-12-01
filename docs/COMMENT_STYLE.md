@@ -30,7 +30,7 @@ Applies to source we own:
 Excluded:
 
 - `deps/` and other submodules or vendored upstream code.
-- Generated files such as `src/idl_layer_generated.h`.
+- Generated files such as `src/js/idl_layer_generated.h`.
 - `assets/`, build outputs, WPT caches, and third-party snapshots.
 
 适用于我们自己维护的源码；`deps/`、上游 vendored 代码、生成文件、资源和构建产物不在范围内。

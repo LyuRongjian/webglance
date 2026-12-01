@@ -2,7 +2,7 @@
   "name": "webglance-idlgen",
   "private": true,
   "version": "1.0.0",
-  "description": "Generate src/idl_layer_generated.h from the frozen WPT IDL cache.",
+  "description": "Generate src/js/idl_layer_generated.h from the frozen WPT IDL cache.",
   "dependencies": {
     "webidl2": "24.5.0"
   }
