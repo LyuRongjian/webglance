@@ -258,21 +258,31 @@ void diag_bump(int slot)
     std::fprintf(stderr, "\n");
 }
 
-/* ---------------------------------------------------------------- 引擎与状态
- * 这两个类型必须挂在 mini_ele 命名空间里：js_dom.h 前向声明的是 mini_ele::js_engine，
- * 放进匿名命名空间就会变成另一个类型，所有导出函数都对不上签名。 */
+// ---------------------------------------------------------------- Engine and state
+// ---------------------------------------------------------------- 引擎与状态
+// These two types must live in the mini_ele namespace: js_dom.h forward-declares
+// mini_ele::js_engine, and putting them in an anonymous namespace would create
+// different types, so every exported function signature would mismatch.
+// 这两个类型必须挂在 mini_ele 命名空间里：js_dom.h 前向声明的是 mini_ele::js_engine，
+// 放进匿名命名空间就会变成另一个类型，所有导出函数都对不上签名。
 struct js_listener
 {
     std::string type;
     JSValue     fn;
     bool        once      = false;
     bool        capture   = false;
-    bool        on_window = false; /* window.addEventListener 注册的（和 document 共用节点表） */
+    // Registered through window.addEventListener; shares the node table with the document.
+    // window.addEventListener 注册的（和 document 共用节点表）
+    bool        on_window = false;
 };
 
-/* 普通 JS 对象（`new EventTarget()`）上的监听器。DOM 节点走上面那张按节点指针记账的表；
- * 非节点 target 没有 lxb_dom_node_t，只能按 JS 对象指针存。对象被 GC 后指针可能复用，
- * 但引擎生命周期 = 页面生命周期，且销毁时统一释放，够用。 */
+// Listeners on plain JS objects (`new EventTarget()`). DOM nodes use the node-pointer
+// table above; non-node targets have no lxb_dom_node_t, so they are keyed by the JS
+// object pointer. The pointer may be reused after GC, but the engine lifetime equals
+// the page lifetime and everything is released on teardown, which is good enough.
+// 普通 JS 对象（`new EventTarget()`）上的监听器。DOM 节点走上面那张按节点指针记账的表；
+// 非节点 target 没有 lxb_dom_node_t，只能按 JS 对象指针存。对象被 GC 后指针可能复用，
+// 但引擎生命周期 = 页面生命周期，且销毁时统一释放，够用。
 struct js_obj_listener
 {
     std::string type;
@@ -281,23 +291,41 @@ struct js_obj_listener
     bool        capture = false;
 };
 
-/* 阶段7：定时器。到期时间用"相对引擎启动的毫秒数"，由主循环每帧 js_tick 推进 */
+// Stage 7: timers. Deadlines are milliseconds relative to engine start and are
+// advanced by js_tick on every main-loop frame.
+// 阶段7：定时器。到期时间用"相对引擎启动的毫秒数"，由主循环每帧 js_tick 推进
 struct js_timer
 {
     int    id   = 0;
     double due  = 0.0;
     JSValue fn   = JS_UNDEFINED;
-    bool    raf  = false; /* requestAnimationFrame：回调参数是当前时间戳 */
-    bool    dead = false; /* clearTimeout / cancelAnimationFrame 标的，下一次 tick 里回收 */
-    int     born_tick = 0; /* 在哪个 tick 里注册的：同一个 tick 内不许再跑一次（防 rAF 自激） */
-    int     period    = -1; /* 阶段13 第三片：setInterval 的周期（毫秒）；-1 = 一次性 */
+    // requestAnimationFrame: the callback receives the current timestamp.
+    // requestAnimationFrame：回调参数是当前时间戳
+    bool    raf  = false;
+    // Marked by clearTimeout / cancelAnimationFrame; reclaimed on the next tick.
+    // clearTimeout / cancelAnimationFrame 标的，下一次 tick 里回收
+    bool    dead = false;
+    // Tick in which it was registered; it must not run twice in the same tick,
+    // which prevents rAF from re-feeding itself.
+    // 在哪个 tick 里注册的：同一个 tick 内不许再跑一次（防 rAF 自激）
+    int     born_tick = 0;
+    // Stage 13, part 3: setInterval period in milliseconds; -1 means one-shot.
+    // 阶段13 第三片：setInterval 的周期（毫秒）；-1 = 一次性
+    int     period    = -1;
 };
 
-struct mut_observer; /* 阶段17 第六片：MutationObserver 的 C 侧记账（定义见"异步与观察者"一节） */
+// Stage 17, part 6: C-side bookkeeping for MutationObserver (defined in the async
+// and observers section).
+// 阶段17 第六片：MutationObserver 的 C 侧记账（定义见"异步与观察者"一节）
+struct mut_observer;
 
-/* 阶段17 第十一片：Range / Selection 的 C 侧状态。
- * 偏移口径与 selectionStart 一致：字符数据节点按**码点**，元素容器按**子节点下标**（0..child_count）。
- * 浏览器按 UTF-16 码元，遇 emoji 会差 1——与既有的 selectionStart 同一条边界，文档里写清。 */
+// Stage 17, part 11: C-side Range / Selection state.
+// Offsets follow selectionStart: character data counts code points, element containers
+// count child indices (0..child_count). Browsers count UTF-16 code units and differ by
+// one on emoji; this is the same boundary as selectionStart and is documented.
+// 阶段17 第十一片：Range / Selection 的 C 侧状态。
+// 偏移口径与 selectionStart 一致：字符数据节点按**码点**，元素容器按**子节点下标**（0..child_count）。
+// 浏览器按 UTF-16 码元，遇 emoji 会差 1——与既有的 selectionStart 同一条边界，文档里写清。
 struct js_range
 {
     lxb_dom_node_t* start     = nullptr;
@@ -309,14 +337,28 @@ struct js_range
 /* ---------------------------------------------------------------- 脚本收集 */
 struct script_block
 {
-    std::string code;       /* 内联脚本的源码（外链留空） */
-    std::string src;        /* 阶段17：<script src> 的地址（原样，未解析） */
-    std::string integrity;  /* 阶段47：<script integrity> 的 SRI 摘要 */
+    // Inline script source; empty for external scripts.
+    // 内联脚本的源码（外链留空）
+    std::string code;
+    // Stage 17: `<script src>` address, verbatim and unresolved.
+    // 阶段17：<script src> 的地址（原样，未解析）
+    std::string src;
+    // Stage 47: SRI digest for `<script integrity>`.
+    // 阶段47：<script integrity> 的 SRI 摘要
+    std::string integrity;
     bool        external = false;
-    bool        module   = false; /* type="module"：阶段17 第三片接上了（deferred + 静态 import） */
-    bool        importmap = false; /* 阶段17 第七片：type="importmap"（裸模块名映射表，只解析不执行） */
-    bool        executable = true; /* type 不是 JS 的脚本块只作为数据（shader 等），不送进 JS 引擎 */
-    lxb_dom_node_t* node = nullptr; /* 对应的 DOM 节点；document.write 用它定位插入点 */
+    // `type="module"`: stage 17, part 3 hooked it up (deferred plus static imports).
+    // type="module"：阶段17 第三片接上了（deferred + 静态 import）
+    bool        module   = false;
+    // Stage 17, part 7: `type="importmap"` (a bare-module-name map that is parsed but not executed).
+    // 阶段17 第七片：type="importmap"（裸模块名映射表，只解析不执行）
+    bool        importmap = false;
+    // Script blocks whose type is not JS are data only (shaders and so on) and are not fed to the JS engine.
+    // type 不是 JS 的脚本块只作为数据（shader 等），不送进 JS 引擎
+    bool        executable = true;
+    // The corresponding DOM node; document.write uses it to locate the insertion point.
+    // 对应的 DOM 节点；document.write 用它定位插入点
+    lxb_dom_node_t* node = nullptr;
 };
 
 struct js_engine
@@ -3694,7 +3736,9 @@ static void dom_move_children(lxb_dom_node_t* container, lxb_dom_node_t* parent,
     {
         lxb_dom_node_t* child = container->first_child;
         dom_insert(parent, child, ref);
-        if(container->first_child == child) break; /* 没搬动就别循环了 */
+        // Nothing moved, so stop looping.
+        // 没搬动就别循环了
+        if(container->first_child == child) break;
     }
 }
 
@@ -4732,21 +4776,35 @@ JSValue element_set_inner_html(JSContext* ctx, JSValueConst this_val, int, JSVal
     return frag ? wrap_element(ctx, frag) : JS_UNDEFINED;
 }
 
-/* ---------------------------------------------------------------- 阶段17 第五片：属性家族
- *
- * 第四片补完"查询与几何"之后，组件库（Element Plus / Ant Design Vue / 各类 UI 库）第二高频的
- * 写法就是属性操作：`classList.add/remove/toggle/contains`、`dataset.xxx`、`el.attributes`、
- * `el.outerHTML`、`insertAdjacentHTML`。这一片全落在本文件——属性本来就在 Lexbor 的 DOM 上，
- * 页面层一行不用动（R2 的口径也不受影响）。
- *
- * 三处"看起来能省、其实会错"的地方：
- *  ① `getAttribute` 不能用"值空不空"判有无（已在上面改掉）：`data-k=""`、`hidden` 都是合法空值；
- *  ② `classList` / `dataset` 必须**当场读写 `class` / `data-*` 属性**，不能缓存一份 token 列表——
- *     页面常常 `el.className = ...` 或 `setAttribute('class', ...)` 绕开 classList 改，
- *     缓存一份就会两边打架（浏览器里 classList 是活的）；
- *  ③ `dataset` 用 Proxy：键是动态的（`el.dataset.fooBar` 事先不知道有哪些），
- *     只有 Proxy 能做到"读就查属性、写就设属性"。返回快照对象会让 `el.dataset.x = 1` 静默丢。
- */
+// ---------------------------------------------------------------- Stage 17, part 5: attribute family
+// ---------------------------------------------------------------- 阶段17 第五片：属性家族
+// After part 4 finished queries and geometry, the next most common pattern in
+// component libraries (Element Plus, Ant Design Vue, and UI kits in general) is
+// attribute manipulation: `classList.add/remove/toggle/contains`, `dataset.xxx`,
+// `el.attributes`, `el.outerHTML`, and `insertAdjacentHTML`. This part lives
+// entirely in this file because attributes are already on Lexbor's DOM; the page
+// layer needs no changes and the R2 contract is unaffected.
+// Three places look skippable but would be wrong:
+//  1. `getAttribute` cannot test presence by whether the value is empty (fixed
+//     above): `data-k=""` and `hidden` are legitimate empty values.
+//  2. `classList` / `dataset` must read and write the `class` / `data-*`
+//     attributes on the spot rather than cache a token list: pages often bypass
+//     classList via `el.className = ...` or `setAttribute('class', ...)`, and a
+//     cache would fight those writes (classList is live in browsers).
+//  3. `dataset` uses a Proxy because keys are dynamic (`el.dataset.fooBar` is not
+//     known up front); only a Proxy can read through to attributes and write
+//     back. Returning a snapshot would silently drop `el.dataset.x = 1`.
+// 第四片补完"查询与几何"之后，组件库（Element Plus / Ant Design Vue / 各类 UI 库）第二高频的
+// 写法就是属性操作：`classList.add/remove/toggle/contains`、`dataset.xxx`、`el.attributes`、
+// `el.outerHTML`、`insertAdjacentHTML`。这一片全落在本文件——属性本来就在 Lexbor 的 DOM 上，
+// 页面层一行不用动（R2 的口径也不受影响）。
+// 三处"看起来能省、其实会错"的地方：
+//  ① `getAttribute` 不能用"值空不空"判有无（已在上面改掉）：`data-k=""`、`hidden` 都是合法空值；
+//  ② `classList` / `dataset` 必须**当场读写 `class` / `data-*` 属性**，不能缓存一份 token 列表——
+//     页面常常 `el.className = ...` 或 `setAttribute('class', ...)` 绕开 classList 改，
+//     缓存一份就会两边打架（浏览器里 classList 是活的）；
+//  ③ `dataset` 用 Proxy：键是动态的（`el.dataset.fooBar` 事先不知道有哪些），
+//     只有 Proxy 能做到"读就查属性、写就设属性"。返回快照对象会让 `el.dataset.x = 1` 静默丢。
 
 JSClassID g_classlist_class = 0;
 
@@ -4797,9 +4855,14 @@ static lxb_dom_node_t* this_class_list(JSContext* ctx, JSValueConst this_val)
     return static_cast<lxb_dom_node_t*>(JS_GetOpaque2(ctx, this_val, g_classlist_class));
 }
 
-/* 阶段17 第九片：DOMException 形状的错误（QuickJS 没有 DOMException 类，用 Error + name 拼）。
- * 浏览器口径：空 token → SyntaxError；token 含 ASCII 空白 → InvalidCharacterError。
- * `assert_throws_dom` 会读 `code`，所以 name 必须同时映射成旧版数字码。 */
+// Stage 17, part 9: errors shaped like DOMException (QuickJS has no DOMException class,
+// so we build one from Error plus a name).
+// Browser rules: an empty token throws SyntaxError; a token containing ASCII whitespace
+// throws InvalidCharacterError. `assert_throws_dom` reads `code`, so the name must also
+// map to the legacy numeric code.
+// 阶段17 第九片：DOMException 形状的错误（QuickJS 没有 DOMException 类，用 Error + name 拼）。
+// 浏览器口径：空 token → SyntaxError；token 含 ASCII 空白 → InvalidCharacterError。
+// `assert_throws_dom` 会读 `code`，所以 name 必须同时映射成旧版数字码。
 static int dom_exception_code(const char* name)
 {
     struct { const char* n; int code; } table[] = {
@@ -4815,7 +4878,8 @@ static int dom_exception_code(const char* name)
         { "TransactionInactiveError", 0 }, { "ReadOnlyError", 0 }, { "VersionError", 0 },
         { "OperationError", 0 }, { "NotAllowedError", 0 }, { "OptOutError", 0 }
     };
-    /* 还兼容老式全大写 token（INVALID_CHARACTER_ERR 等）。 */
+    // Also accepts the old all-caps tokens (INVALID_CHARACTER_ERR and so on).
+    // 还兼容老式全大写 token（INVALID_CHARACTER_ERR 等）。
     struct { const char* token; const char* name; } aliases[] = {
         { "INDEX_SIZE_ERR", "IndexSizeError" }, { "HIERARCHY_REQUEST_ERR", "HierarchyRequestError" },
         { "WRONG_DOCUMENT_ERR", "WrongDocumentError" }, { "INVALID_CHARACTER_ERR", "InvalidCharacterError" },
@@ -4840,8 +4904,10 @@ static int dom_exception_code(const char* name)
 
 static JSValue throw_dom_exception(JSContext* ctx, const char* name, const char* message)
 {
-    /* `assert_throws_dom` 会检查抛出对象是不是 self.DOMException 的实例，
-       所以异常对象要挂 DOMException.prototype，不能只造一个 Error。 */
+    // `assert_throws_dom` checks that the thrown object is an instance of `self.DOMException`,
+    // so the error object must inherit from `DOMException.prototype` instead of being a bare Error.
+    // `assert_throws_dom` 会检查抛出对象是不是 self.DOMException 的实例，
+    // 所以异常对象要挂 DOMException.prototype，不能只造一个 Error。
     JSValue err = JS_NewObject(ctx);
     JSValue proto = global_ctor_proto(ctx, "DOMException");
     if(JS_IsObject(proto)) JS_SetPrototype(ctx, err, proto);
@@ -4950,8 +5016,12 @@ JSValue cl_remove(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst*
     return JS_UNDEFINED;
 }
 
-/* `toggle(name, force?)`：force 给了就按 force（true=加、false=删），没给就翻转。
- * 返回值是**操作之后**在不在（浏览器语义），不是"改没改"。 */
+// `toggle(name, force?)`: when force is given it wins (true adds, false removes); otherwise
+// the token is flipped.
+// The return value is whether the token is present after the operation (browser semantics),
+// not whether it changed.
+// `toggle(name, force?)`：force 给了就按 force（true=加、false=删），没给就翻转。
+// 返回值是**操作之后**在不在（浏览器语义），不是"改没改"。
 JSValue cl_toggle(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     lxb_dom_element_t* element = as_element(this_class_list(ctx, this_val));
@@ -4998,7 +5068,8 @@ JSValue cl_replace(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst
         }
     if(hit)
     {
-        /* 去重（浏览器 replace 之后同名只留一个） */
+        // Deduplicate: browsers keep only one copy of a name after replace.
+        // 去重（浏览器 replace 之后同名只留一个）
         std::vector<std::string> dedup;
         for(const std::string& t : tokens)
         {
@@ -5043,9 +5114,13 @@ JSValue cl_to_string(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
     return JS_NewString(ctx, element ? get_attr_string(element, "class").c_str() : "");
 }
 
-/* 阶段17 第八片：把数组包成**真迭代器**（`next()` + `[Symbol.iterator]` 指向自己），
- * 这样 `for (const v of list.values())` 与 `[...list]` 都能用。
- * 迭代器逻辑写在 JS 里而不是 C 里：Symbol.iterator 是符号键，QuickJS 的 C 属性 API 只吃 atom。 */
+// Stage 17, part 8: wrap the array into a real iterator (`next()` plus `[Symbol.iterator]`
+// pointing at itself), so both `for (const v of list.values())` and `[...list]` work.
+// The iterator logic lives in JS rather than C because `Symbol.iterator` is a symbol key
+// and QuickJS's C property API only accepts atoms.
+// 阶段17 第八片：把数组包成**真迭代器**（`next()` + `[Symbol.iterator]` 指向自己），
+// 这样 `for (const v of list.values())` 与 `[...list]` 都能用。
+// 迭代器逻辑写在 JS 里而不是 C 里：Symbol.iterator 是符号键，QuickJS 的 C 属性 API 只吃 atom。
 static JSValue make_array_iterator(JSContext* ctx, JSValue arr)
 {
     if(!g_engine) return JS_UNDEFINED;
@@ -5108,7 +5183,9 @@ JSValue cl_entries(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
     return it;
 }
 
-/* `forEach(cb, thisArg?)`：回调 (value, index, list)——与浏览器 DOMTokenList 一致 */
+// `forEach(cb, thisArg?)`: the callback receives (value, index, list), matching the browser
+// DOMTokenList.
+// `forEach(cb, thisArg?)`：回调 (value, index, list)——与浏览器 DOMTokenList 一致
 JSValue cl_for_each(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     lxb_dom_element_t* element = as_element(this_class_list(ctx, this_val));
@@ -5145,7 +5222,9 @@ void define_classlist_class(JSContext* ctx)
     JS_SetPropertyStr(ctx, proto, "replace", JS_NewCFunction(ctx, cl_replace, "replace", 2));
     JS_SetPropertyStr(ctx, proto, "item", JS_NewCFunction(ctx, cl_item, "item", 1));
     JS_SetPropertyStr(ctx, proto, "toString", JS_NewCFunction(ctx, cl_to_string, "toString", 0));
-    /* 阶段17 第八片：迭代协议。values 是 [Symbol.iterator] 的默认实现（下面用一段 JS 挂符号键）。 */
+    // Stage 17, part 8: iteration protocol. `values` is the default implementation of
+    // `[Symbol.iterator]`; a small JS snippet below installs the symbol key.
+    // 阶段17 第八片：迭代协议。values 是 [Symbol.iterator] 的默认实现（下面用一段 JS 挂符号键）。
     JS_SetPropertyStr(ctx, proto, "values", JS_NewCFunction(ctx, cl_values, "values", 0));
     JS_SetPropertyStr(ctx, proto, "keys", JS_NewCFunction(ctx, cl_keys, "keys", 0));
     JS_SetPropertyStr(ctx, proto, "entries", JS_NewCFunction(ctx, cl_entries, "entries", 0));
@@ -5182,7 +5261,9 @@ void define_classlist_class(JSContext* ctx)
 
 /* ---- dataset：Proxy 做"动态键"的活属性视图 ---- */
 
-/* `fooBar` → `data-foo-bar`；已经写成 `data-foo` 的原样用（宽容，不报错）。 */
+// `fooBar` maps to `data-foo-bar`; names already written as `data-foo` are used verbatim
+// (lenient, no error).
+// `fooBar` → `data-foo-bar`；已经写成 `data-foo` 的原样用（宽容，不报错）。
 static std::string dataset_attr_name(const std::string& key)
 {
     if(key.compare(0, 5, "data-") == 0) return key;
@@ -5199,7 +5280,8 @@ static std::string dataset_attr_name(const std::string& key)
     return out;
 }
 
-/* `data-foo-bar` → `fooBar`（只处理 `data-` 前缀的那些属性） */
+// `data-foo-bar` maps back to `fooBar`; only attributes with the `data-` prefix are handled.
+// `data-foo-bar` → `fooBar`（只处理 `data-` 前缀的那些属性）
 static std::string dataset_key_name(const std::string& attr)
 {
     if(attr.size() <= 5 || attr.compare(0, 5, "data-") != 0) return std::string();
@@ -5231,7 +5313,9 @@ JSValue dataset_trap(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv,
         as_element(static_cast<lxb_dom_node_t*>(JS_GetOpaque(func_data[0], g_element_class)));
     if(!element) return magic == 1 ? JS_TRUE : JS_UNDEFINED;
 
-    if(magic == 4) /* ownKeys：列出现有 data-* 的驼峰键 */
+    // ownKeys: list the camel-case keys of the existing data-* attributes.
+    // ownKeys：列出现有 data-* 的驼峰键
+    if(magic == 4)
     {
         JSValue arr = JS_NewArray(ctx);
         if(JS_IsException(arr)) return arr;
@@ -5274,7 +5358,9 @@ JSValue dataset_trap(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv,
             mark_dirty(g_engine);
         }
         return JS_TRUE;
-    default: /* 5 getOwnPropertyDescriptor */
+    // 5: getOwnPropertyDescriptor, the default branch.
+    // 5：getOwnPropertyDescriptor（默认分支）。
+    default:
     {
         if(!present) return JS_UNDEFINED;
         JSValue desc = JS_NewObject(ctx);
@@ -5344,7 +5430,9 @@ JSValue element_get_outer_html(JSContext* ctx, JSValueConst this_val, int, JSVal
     return JS_NewStringLen(ctx, out.c_str(), out.size());
 }
 
-/* 解析一段 HTML 片段（容器归属由 context 决定，与 innerHTML 同一条路径） */
+// Parse an HTML fragment; the context decides container ownership and follows the same
+// path as innerHTML.
+// 解析一段 HTML 片段（容器归属由 context 决定，与 innerHTML 同一条路径）
 static lxb_dom_node_t* parse_fragment_html(lxb_dom_element_t* context, const std::string& html)
 {
     if(!g_engine || !g_engine->doc || !context || html.empty()) return nullptr;
@@ -5352,8 +5440,12 @@ static lxb_dom_node_t* parse_fragment_html(lxb_dom_element_t* context, const std
                                            html.size());
 }
 
-/* `outerHTML = html`：解析出来插在自己前面，再把自己摘掉（浏览器语义）。
- * 拿不到父元素时（比如直接改 `<html>`）退化成"用自己当上下文解析"，插在自己前面。 */
+// `outerHTML = html`: parse the markup, insert it before this node, then detach this
+// node (browser semantics).
+// When there is no parent element (for example, setting `<html>` directly), fall back to
+// parsing with this node as the context and insert before it.
+// `outerHTML = html`：解析出来插在自己前面，再把自己摘掉（浏览器语义）。
+// 拿不到父元素时（比如直接改 `<html>`）退化成"用自己当上下文解析"，插在自己前面。
 JSValue element_set_outer_html(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
@@ -5367,12 +5459,17 @@ JSValue element_set_outer_html(JSContext* ctx, JSValueConst this_val, int argc, 
     lxb_dom_node_t* fragment = parse_fragment_html(context, js_to_string(ctx, argv[0]));
     if(!fragment) return JS_UNDEFINED;
 
-    /* 阶段17 第六片：搬之前把 fragment 的孩子列出来（搬完容器就空了），parent 也要先存——
-     * 把自己摘掉之后 node->parent 就没了，记录得挂在原来的父上。 */
+    // Stage 17, part 6: list the fragment's children before moving them (the container is
+    // empty afterwards), and save `parent` first -- once this node is detached its `parent`
+    // is gone, so the bookkeeping must hang off the original parent.
+    // 阶段17 第六片：搬之前把 fragment 的孩子列出来（搬完容器就空了），parent 也要先存——
+    // 把自己摘掉之后 node->parent 就没了，记录得挂在原来的父上。
     std::vector<lxb_dom_node_t*> inserted;
     for(lxb_dom_node_t* child = fragment->first_child; child; child = child->next) inserted.push_back(child);
 
-    dom_move_children(fragment, parent, node); /* 逐个先摘再插，插在自己前面 */
+    // Detach and insert one by one, in front of this node.
+    // 逐个先摘再插，插在自己前面
+    dom_move_children(fragment, parent, node);
     lxb_dom_node_destroy(fragment);
     lxb_dom_node_remove(node);
     mark_dirty(g_engine);
@@ -5385,8 +5482,11 @@ JSValue element_set_outer_html(JSContext* ctx, JSValueConst this_val, int argc, 
 
 /* ---- insertAdjacentHTML / insertAdjacentText ---- */
 
-/* 四个位置：beforebegin（自己前面）/ afterbegin（第一个子节点前）/ beforeend（末尾）/
- * afterend（自己后面）。`container` 是 parse_fragment_html 给的"上下文元素"，孩子挂在它下面。 */
+// Four positions: beforebegin (before this node) / afterbegin (before the first child) /
+// beforeend (at the end) / afterend (after this node). `container` is the context element
+// supplied by parse_fragment_html, and the children hang under it.
+// 四个位置：beforebegin（自己前面）/ afterbegin（第一个子节点前）/ beforeend（末尾）/
+// afterend（自己后面）。`container` 是 parse_fragment_html 给的"上下文元素"，孩子挂在它下面。
 static bool insert_adjacent(JSContext* ctx, lxb_dom_node_t* node, const std::string& where,
                            lxb_dom_node_t* container)
 {
@@ -5394,10 +5494,14 @@ static bool insert_adjacent(JSContext* ctx, lxb_dom_node_t* node, const std::str
     if(!node || !container) return false;
     if(where != "beforebegin" && where != "afterbegin" && where != "beforeend" && where != "afterend")
         return false;
-    /* 先验位置再动手：搬了一半才发现没有父元素，会留下半截插入 */
+    // Validate the position before touching anything: discovering halfway through that there
+    // is no parent would leave a partial insertion.
+    // 先验位置再动手：搬了一半才发现没有父元素，会留下半截插入
     if((where == "beforebegin" || where == "afterend") && !node->parent) return false;
 
-    /* 阶段17 第六片：容器里的孩子马上要被搬空，记账得先把它们列出来 */
+    // Stage 17, part 6: the container's children are about to be moved out, so the bookkeeping
+    // must list them first.
+    // 阶段17 第六片：容器里的孩子马上要被搬空，记账得先把它们列出来
     std::vector<lxb_dom_node_t*> moving;
     for(lxb_dom_node_t* child = container->first_child; child; child = child->next) moving.push_back(child);
 
@@ -5435,7 +5539,9 @@ JSValue element_insert_adjacent_html(JSContext* ctx, JSValueConst this_val, int 
     lower_ascii(where);
     if(where.empty()) return JS_UNDEFINED;
 
-    /* beforebegin / afterend 的解析上下文是**父元素**（片段要跟父级的语法环境一致） */
+    // beforebegin / afterend parse in the context of the parent element, so the fragment
+    // follows the parent's syntax environment.
+    // beforebegin / afterend 的解析上下文是**父元素**（片段要跟父级的语法环境一致）
     lxb_dom_element_t* context = as_element(node);
     if(where == "beforebegin" || where == "afterend") context = as_element(node->parent);
 
@@ -5464,7 +5570,9 @@ JSValue element_insert_adjacent_text(JSContext* ctx, JSValueConst this_val, int 
                                                              text.size());
     if(!t) return JS_UNDEFINED;
 
-    /* 文本节点不能当"容器"用（它没有子节点），先塞进一个临时 fragment 再按同一套位置规则搬 */
+    // A text node cannot serve as a container (it has no children), so put the content into a
+    // temporary fragment first and then apply the same position rules.
+    // 文本节点不能当"容器"用（它没有子节点），先塞进一个临时 fragment 再按同一套位置规则搬
     lxb_dom_document_fragment_t* frag = lxb_dom_document_create_document_fragment(doc);
     if(!frag) return JS_UNDEFINED;
     lxb_dom_node_t* holder = lxb_dom_interface_node(frag);
@@ -5475,13 +5583,19 @@ JSValue element_insert_adjacent_text(JSContext* ctx, JSValueConst this_val, int 
         std::fprintf(stderr, "[js] insertAdjacentText 位置不合法：%s\n", where.c_str());
         return JS_UNDEFINED;
     }
-    lxb_dom_node_destroy(holder); /* 空了才销毁；文本节点已经搬进树 */
+    // Destroy only when empty; the text node has already moved into the tree.
+    // 空了才销毁；文本节点已经搬进树
+    lxb_dom_node_destroy(holder);
     mark_dirty(g_engine);
     return JS_UNDEFINED;
 }
 
-/* `insertAdjacentElement(where, el)`：把一个**已经在树上的元素**搬到相邻位置（浏览器语义是移动，
- * 不是拷贝）。搬之前先给旧父记一条 removed、搬完给新父记一条 added，观察者看到的是"一摘一插"。 */
+// `insertAdjacentElement(where, el)`: move an element that is already in the tree to an
+// adjacent position (browser semantics are a move, not a copy). Record a removed mutation
+// on the old parent before the move and an added mutation on the new parent after it, so
+// observers see one removal and one insertion.
+// `insertAdjacentElement(where, el)`：把一个**已经在树上的元素**搬到相邻位置（浏览器语义是移动，
+// 不是拷贝）。搬之前先给旧父记一条 removed、搬完给新父记一条 added，观察者看到的是"一摘一插"。
 JSValue element_insert_adjacent_element(JSContext* ctx, JSValueConst this_val, int argc,
                                         JSValueConst* argv)
 {
@@ -5516,9 +5630,13 @@ JSValue element_insert_adjacent_element(JSContext* ctx, JSValueConst this_val, i
         parent = node->parent;
         ref    = node->next;
     }
-    if(!parent) return JS_NULL; /* 没有父元素时 beforebegin / afterend 无处可放 */
+    // Without a parent, beforebegin / afterend have nowhere to go.
+    // 没有父元素时 beforebegin / afterend 无处可放
+    if(!parent) return JS_NULL;
 
-    /* 不许把祖先搬进自己的后代里（浏览器抛 HierarchyRequestError，这里退回 null） */
+    // An ancestor must not be moved into one of its own descendants (browsers throw
+    // HierarchyRequestError; here we return null).
+    // 不许把祖先搬进自己的后代里（浏览器抛 HierarchyRequestError，这里退回 null）
     if(node_in_subtree(child, parent)) return JS_NULL;
 
     lxb_dom_node_t* old_parent = child->parent;
@@ -5526,25 +5644,42 @@ JSValue element_insert_adjacent_element(JSContext* ctx, JSValueConst this_val, i
     dom_insert(parent, child, ref);
     mut_note(g_engine, MUT_CHILD_LIST, parent, child, nullptr, nullptr, nullptr);
     mark_dirty(g_engine);
-    /* 浏览器返回**传进来的那个对象**（`el.insertAdjacentElement(where, x) === x`）。
-     * 这里不能走 wrap_element：分离节点的包装缓存不存（见 wrap_element 的注释），
-     * 那样返回的会是另一个对象，身份比较就假了。 */
+    // The browser returns the very object that was passed in
+    // (`el.insertAdjacentElement(where, x) === x`). We cannot go through wrap_element here:
+    // detached nodes are not kept in the wrapper cache (see the wrap_element comment), so the
+    // return value would be a different object and the identity check would fail.
+    // 浏览器返回**传进来的那个对象**（`el.insertAdjacentElement(where, x) === x`）。
+    // 这里不能走 wrap_element：分离节点的包装缓存不存（见 wrap_element 的注释），
+    // 那样返回的会是另一个对象，身份比较就假了。
     return JS_DupValue(ctx, argv[1]);
 }
 
-/* ---------------------------------------------------------------- 阶段17 第二片：DOM 构造器占位
- *
- * 库靠 `el instanceof HTMLElement` / `SVGElement` / `Element` 分流（Vue 的 `patchProp` 与
- * `normalizeContainer` 都这么写），而我们的包装对象只有一个 `Element` 类。
- * 直接把这些名字定义成函数，再用 `@@hasInstance` 决定真假：
- *  - `HTMLElement` / `Element` / `Node`：本工程的元素全在 HTML 命名空间 → 真；
- *  - `SVGElement`：本工程还不支持 SVG → **假**（正好让库走 HTML 分支）；
- *  - `Text` / `Comment` / `DocumentFragment` 按节点类型判。
- * `new HTMLElement()` 不做支持，返回一个空对象（库不会这么用）。 */
+// ---------------------------------------------------------------- Stage 17, part 2: DOM constructor placeholders
+// ---------------------------------------------------------------- 阶段17 第二片：DOM 构造器占位
+// Libraries branch on `el instanceof HTMLElement` / `SVGElement` / `Element`
+// (Vue's `patchProp` and `normalizeContainer` both do), while our wrapper objects
+// only have one `Element` class. Define these names as functions and let
+// `@@hasInstance` decide:
+//  - `HTMLElement` / `Element` / `Node`: every element in this project is in the
+//    HTML namespace, so true;
+//  - `SVGElement`: SVG is not supported yet, so **false** (this steers libraries
+//    down the HTML branch);
+//  - `Text` / `Comment` / `DocumentFragment`: decided by node type.
+// `new HTMLElement()` is not supported and returns an empty object (libraries do
+// not use it that way).
+// 库靠 `el instanceof HTMLElement` / `SVGElement` / `Element` 分流（Vue 的 `patchProp` 与
+// `normalizeContainer` 都这么写），而我们的包装对象只有一个 `Element` 类。
+// 直接把这些名字定义成函数，再用 `@@hasInstance` 决定真假：
+//  - `HTMLElement` / `Element` / `Node`：本工程的元素全在 HTML 命名空间 → 真；
+//  - `SVGElement`：本工程还不支持 SVG → **假**（正好让库走 HTML 分支）；
+//  - `Text` / `Comment` / `DocumentFragment` 按节点类型判。
+// `new HTMLElement()` 不做支持，返回一个空对象（库不会这么用）。
 JSValue dom_ctor_stub(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int magic)
 {
-    /* `new Text("...")` 要真的建一个文本节点：WPT Event-dispatch-click 用
-     * 文本子节点验证 activation 只在冒泡时沿父链找。 */
+    // `new Text("...")` must actually create a text node: WPT Event-dispatch-click uses a
+    // text child to verify that activation only walks the parent chain while bubbling.
+    // `new Text("...")` 要真的建一个文本节点：WPT Event-dispatch-click 用
+    // 文本子节点验证 activation 只在冒泡时沿父链找。
     if(magic == 4)
     {
         lxb_dom_document_t* doc = engine_document();
@@ -5560,7 +5695,9 @@ JSValue dom_ctor_stub(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv
 JSValue dom_ctor_has_instance(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int magic)
 {
     if(argc < 1) return JS_FALSE;
-    if(magic == 16) /* Document：document 对象是普通 JS 对象，用不可枚举标记认 */
+    // Document: the document object is a plain JS object, recognized by a non-enumerable tag.
+    // Document：document 对象是普通 JS 对象，用不可枚举标记认
+    if(magic == 16)
     {
         JSValue marker = JS_GetPropertyStr(ctx, argv[0], "__miniDocument");
         bool is_doc = JS_ToBool(ctx, marker) > 0;
@@ -5576,7 +5713,9 @@ JSValue dom_ctor_has_instance(JSContext* ctx, JSValueConst, int argc, JSValueCon
         const lxb_char_t* name =
             lxb_dom_element_local_name(lxb_dom_interface_element(node), &len);
         std::string tag(reinterpret_cast<const char*>(name), len);
-        if(magic == 2) /* SVGElement：本引擎不记命名空间，按常见 SVG 标签认 */
+        // SVGElement: the engine does not track namespaces, so recognize it by common SVG tag names.
+        // SVGElement：本引擎不记命名空间，按常见 SVG 标签认
+        if(magic == 2)
             return (tag == "svg" || tag == "path" || tag == "g" || tag == "circle" ||
                     tag == "rect" || tag == "line" || tag == "polyline" || tag == "polygon" ||
                     tag == "text" || tag == "use") ? JS_TRUE : JS_FALSE;
@@ -5588,8 +5727,11 @@ JSValue dom_ctor_has_instance(JSContext* ctx, JSValueConst, int argc, JSValueCon
     {
         case 0: /* HTMLElement */
         {
-            /* createElementNS 造出的非 HTML 命名空间元素带 __wgHTMLNS=false；
-             * 普通 HTML 树元素没有这个标记，保持原先“全是 HTMLElement”的宽松判断。 */
+            // Elements created by createElementNS outside the HTML namespace carry `__wgHTMLNS=false`;
+            // ordinary HTML tree elements lack the flag and keep the earlier lenient all-are-HTMLElement
+            // behavior.
+            // createElementNS 造出的非 HTML 命名空间元素带 __wgHTMLNS=false；
+            // 普通 HTML 树元素没有这个标记，保持原先“全是 HTMLElement”的宽松判断。
             JSValue flag = JS_GetPropertyStr(ctx, argv[0], "__wgHTMLNS");
             bool known = !JS_IsUndefined(flag);
             bool html = known && JS_ToBool(ctx, flag) > 0;
@@ -5613,8 +5755,13 @@ JSValue dom_ctor_has_instance(JSContext* ctx, JSValueConst, int argc, JSValueCon
                               : magic == 9 ? "select" : "button";
             return tag == want ? JS_TRUE : JS_FALSE;
         }
-        case 15: /* ShadowRoot：引擎的 Shadow DOM 根不是元素包装，这里先恒 false */
-        case 17: /* DOMException：只补 instanceof 探测，不构造 */
+        // ShadowRoot: the engine's Shadow DOM roots are not element wrappers, so this is always
+        // false for now.
+        // ShadowRoot：引擎的 Shadow DOM 根不是元素包装，这里先恒 false
+        case 15:
+        // DOMException: only instanceof probing is supported, not construction.
+        // DOMException：只补 instanceof 探测，不构造
+        case 17:
             return JS_FALSE;
         case 18: /* DocumentType */
             return node->type == LXB_DOM_NODE_TYPE_DOCUMENT_TYPE ? JS_TRUE : JS_FALSE;
@@ -5626,7 +5773,9 @@ JSValue dom_ctor_has_instance(JSContext* ctx, JSValueConst, int argc, JSValueCon
                 lxb_dom_element_local_name(lxb_dom_interface_element(node), &len);
             return (len == 1 && name[0] == 'p') ? JS_TRUE : JS_FALSE;
         }
-        case 20: /* HTMLImageElement：Three.js 的纹理加载用 instanceof 探测 */
+        // HTMLImageElement: Three.js texture loading probes with instanceof.
+        // HTMLImageElement：Three.js 的纹理加载用 instanceof 探测
+        case 20:
         {
             if(node->type != LXB_DOM_NODE_TYPE_ELEMENT) return JS_FALSE;
             size_t len = 0;
@@ -5644,8 +5793,10 @@ JSValue dom_ctor_has_instance(JSContext* ctx, JSValueConst, int argc, JSValueCon
 void define_dom_ctors(JSContext* ctx)
 {
     JSValue global = JS_GetGlobalObject(ctx);
-    /* Symbol.hasInstance 的原子在 quickjs.h 里没有导出，得从运行时取：
-     * Symbol 对象的 "hasInstance" 属性就是一个 symbol，转成原子当键用。 */
+    // The Symbol.hasInstance atom is not exported in quickjs.h, so take it from the runtime:
+    // the `hasInstance` property of the Symbol object is a symbol, and its atom serves as the key.
+    // Symbol.hasInstance 的原子在 quickjs.h 里没有导出，得从运行时取：
+    // Symbol 对象的 "hasInstance" 属性就是一个 symbol，转成原子当键用。
     JSAtom has_instance_atom = JS_ATOM_NULL;
     {
         JSValue symbol_obj  = JS_GetPropertyStr(ctx, global, "Symbol");
@@ -5654,11 +5805,17 @@ void define_dom_ctors(JSContext* ctx)
         JS_FreeValue(ctx, symbol_vals);
         JS_FreeValue(ctx, symbol_obj);
     }
-    /* 阶段17 第十四片：Element / HTMLElement / SVGElement 的 prototype 不再给空对象。
-     * Custom Elements 要真的能用：`class X extends HTMLElement {}` 的实例必须继承
-     * 元素方法（addEventListener / appendChild / setAttribute…）。所以把这三个构造器
-     * 的 prototype 指到 define_element_class 建好的那份真实原型上；Node/Text 等没有实例
-     * 语义，仍是空对象。`instanceof` 仍走 Symbol.hasInstance 的 opaque 检查，不靠原型链。 */
+    // Stage 17, part 14: Element / HTMLElement / SVGElement prototypes are no longer empty
+    // objects. Custom Elements must actually work: an instance of `class X extends HTMLElement {}`
+    // has to inherit element methods (addEventListener / appendChild / setAttribute...). Point
+    // the three constructors' prototypes at the real prototype built by define_element_class;
+    // Node/Text and the rest have no instance semantics and stay empty. `instanceof` still uses
+    // the opaque Symbol.hasInstance check rather than the prototype chain.
+    // 阶段17 第十四片：Element / HTMLElement / SVGElement 的 prototype 不再给空对象。
+    // Custom Elements 要真的能用：`class X extends HTMLElement {}` 的实例必须继承
+    // 元素方法（addEventListener / appendChild / setAttribute…）。所以把这三个构造器
+    // 的 prototype 指到 define_element_class 建好的那份真实原型上；Node/Text 等没有实例
+    // 语义，仍是空对象。`instanceof` 仍走 Symbol.hasInstance 的 opaque 检查，不靠原型链。
     JSValue element_proto = JS_GetClassProto(ctx, g_element_class);
     auto def = [&](const char* name, int magic, bool real_proto) {
         /* 必须用 constructor_magic 变体：Vue 会写 `class MyEl extends HTMLElement {}`，
@@ -5671,13 +5828,19 @@ void define_dom_ctors(JSContext* ctx)
             JS_DefinePropertyValue(ctx, fn, has_instance_atom, hi, JS_PROP_CONFIGURABLE);
         else
             JS_FreeValue(ctx, hi);
-        /* C 函数默认没有 .prototype，而 `class X extends HTMLElement` 要求"父原型是对象或 null"。 */
+        // C functions have no `.prototype` by default, while `class X extends HTMLElement` requires
+        // the parent prototype to be an object or null.
+        // C 函数默认没有 .prototype，而 `class X extends HTMLElement` 要求"父原型是对象或 null"。
         JS_SetPropertyStr(ctx, fn, "prototype",
                           real_proto ? JS_DupValue(ctx, element_proto) : JS_NewObject(ctx));
         JS_SetPropertyStr(ctx, global, name, fn);
-        /* 实例的 `constructor` 沿原型链取到这里。React 的受控输入追踪会读
-         * `node.constructor.prototype` 上的 value getter/setter，缺失就退回 Object，
-         * 追踪器建不起来、onChange 也被静默跳过。统一挂到 HTMLElement 上。 */
+        // The instance's `constructor` resolves here through the prototype chain. React's
+        // controlled-input tracking reads value getters/setters on `node.constructor.prototype`;
+        // if they are missing it falls back to Object, the tracker cannot be built, and onChange is
+        // silently skipped. Install them on HTMLElement uniformly.
+        // 实例的 `constructor` 沿原型链取到这里。React 的受控输入追踪会读
+        // `node.constructor.prototype` 上的 value getter/setter，缺失就退回 Object，
+        // 追踪器建不起来、onChange 也被静默跳过。统一挂到 HTMLElement 上。
         if(std::strcmp(name, "HTMLElement") == 0)
             JS_SetPropertyStr(ctx, element_proto, "constructor", JS_DupValue(ctx, fn));
     };
@@ -5695,10 +5858,15 @@ void define_dom_ctors(JSContext* ctx)
     def("HTMLTextAreaElement", 8, true);
     def("HTMLSelectElement", 9, true);
     def("HTMLButtonElement", 10, true);
-    /* 阶段24：Node 的静态常量。luna-dom-viewer（Eruda 的 elements 面板）通篇用
-     * `node.nodeType === Node.ELEMENT_NODE` 判定，常量缺失时右边是 undefined，
-     * 所有判定永远为假——面板能开、面包屑有 html/body，但树一行都长不出来。
-     * 这不是"可选 API"：DOM 规范里这些常量是接口的一部分。 */
+    // Stage 24: Node's static constants. luna-dom-viewer (Eruda's elements panel) uses
+    // `node.nodeType === Node.ELEMENT_NODE` throughout; when the constants are missing the right
+    // side is undefined, every check is false, and the panel opens with html/body breadcrumbs
+    // but never renders a single tree row. These are not optional APIs: the DOM spec makes them
+    // part of the interface.
+    // 阶段24：Node 的静态常量。luna-dom-viewer（Eruda 的 elements 面板）通篇用
+    // `node.nodeType === Node.ELEMENT_NODE` 判定，常量缺失时右边是 undefined，
+    // 所有判定永远为假——面板能开、面包屑有 html/body，但树一行都长不出来。
+    // 这不是"可选 API"：DOM 规范里这些常量是接口的一部分。
     {
         JSValue node_fn = JS_GetPropertyStr(ctx, global, "Node");
         static const struct
@@ -5727,9 +5895,12 @@ void define_dom_ctors(JSContext* ctx)
             for(const auto &c : kNodeConsts)
             {
                 JS_SetPropertyStr(ctx, node_fn, c.name, JS_NewInt32(ctx, c.value));
-                /* 规范里这些常量同时挂在 Node.prototype 上，所以 `el.ELEMENT_NODE` 也能用。
-                 * luna 的 initTpl 写的就是 `o.nodeType === o.ELEMENT_NODE`（实例侧），
-                 * 只补静态一侧仍会漏掉 $children，elements 初始化直接抛 rmClass of undefined。 */
+                // The spec also installs these constants on Node.prototype, so `el.ELEMENT_NODE` works too.
+                // luna's initTpl uses `o.nodeType === o.ELEMENT_NODE` (instance side); filling only the static
+                // side still loses $children, and elements initialization throws `rmClass of undefined`.
+                // 规范里这些常量同时挂在 Node.prototype 上，所以 `el.ELEMENT_NODE` 也能用。
+                // luna 的 initTpl 写的就是 `o.nodeType === o.ELEMENT_NODE`（实例侧），
+                // 只补静态一侧仍会漏掉 $children，elements 初始化直接抛 rmClass of undefined。
                 JS_SetPropertyStr(ctx, element_proto, c.name, JS_NewInt32(ctx, c.value));
             }
         }
@@ -5738,7 +5909,9 @@ void define_dom_ctors(JSContext* ctx)
     def("HTMLIFrameElement", 11, true);
     def("HTMLBodyElement", 12, true);
     def("HTMLHtmlElement", 13, true);
-    def("HTMLSvgElement", 14, true); /* 非标准别名，仅补 React 的 instanceof 探测 */
+    // Non-standard alias, added only for React's instanceof probing.
+    // 非标准别名，仅补 React 的 instanceof 探测
+    def("HTMLSvgElement", 14, true);
     def("ShadowRoot", 15, false);
     def("Document", 16, false);
     def("DOMException", 17, false);
@@ -5748,13 +5921,21 @@ void define_dom_ctors(JSContext* ctx)
 
 /* ---------------------------------------------------------------- 阶段17 第四片：查询与几何 */
 
-/* Lexbor 自带完整的 CSS 选择器实现（本工程解析 CSS 的就是它），这里不自己写选择器引擎——
- * 手写选择器是"看着能用、边界全错"的典型：`>`、空格、`+`、属性、`:nth-child`、转义，
- * 每一处错法都会让页面里某个组件悄悄选不到元素。R51 的口径是"能借就借"。
- *
- * 一份 parser 挂在引擎上懒建，parse 出来的 list 用完立刻 `lxb_css_selector_list_destroy()`
- * （它把节点还给 parser 的内存池，池子本身留着复用；**不能**用 `_destroy_memory`——
- * 那会把 parser->memory 指的那块池子也销毁掉，下一次 parse 就踩野指针）。 */
+// Lexbor ships a complete CSS selector implementation (the same one this project uses to
+// parse CSS), so we do not write a selector engine here.
+// A hand-written selector engine is a classic looks-fine-but-breaks-on-edges trap: `>`,
+// descendant space, `+`, attributes, `:nth-child`, and escaping each have failure modes that
+// silently make a component select nothing. R51's rule is to borrow what we can.
+// One parser is lazily created per engine, and each parsed list is immediately
+// `lxb_css_selector_list_destroy()`d (that returns nodes to the parser's memory pool and
+// keeps the pool for reuse; do **not** use `_destroy_memory`, which also destroys the pool
+// behind `parser->memory` and leaves the next parse with a dangling pointer).
+// Lexbor 自带完整的 CSS 选择器实现（本工程解析 CSS 的就是它），这里不自己写选择器引擎——
+// 手写选择器是"看着能用、边界全错"的典型：`>`、空格、`+`、属性、`:nth-child`、转义，
+// 每一处错法都会让页面里某个组件悄悄选不到元素。R51 的口径是"能借就借"。
+// 一份 parser 挂在引擎上懒建，parse 出来的 list 用完立刻 `lxb_css_selector_list_destroy()`
+// （它把节点还给 parser 的内存池，池子本身留着复用；**不能**用 `_destroy_memory`——
+// 那会把 parser->memory 指的那块池子也销毁掉，下一次 parse 就踩野指针）。
 static lxb_css_parser_t* css_parser_for(js_engine* engine)
 {
     if(!engine) return nullptr;
@@ -5767,7 +5948,9 @@ static lxb_css_parser_t* css_parser_for(js_engine* engine)
         lxb_css_parser_destroy(parser, true);
         return nullptr;
     }
-    /* 选择器模块要单独初始化；`parser->selectors` 就是 find / match_node 要的那个对象 */
+    // The selector module must be initialized separately; `parser->selectors` is the object
+    // find / match_node needs.
+    // 选择器模块要单独初始化；`parser->selectors` 就是 find / match_node 要的那个对象
     if(lxb_css_parser_selectors_init(parser) != LXB_STATUS_OK)
     {
         if(parser->selectors) lxb_css_parser_selectors_destroy(parser);
@@ -5778,8 +5961,11 @@ static lxb_css_parser_t* css_parser_for(js_engine* engine)
     return parser;
 }
 
-/* 匹配用的那个对象（`lxb_selectors_t`）和 CSS 解析状态（`parser->selectors`）是两样东西，
- * 不能混用：前者是"拿选择器去树里找节点"的引擎，后者是解析中途的临时状态。 */
+// The matcher (`lxb_selectors_t`) and the CSS parse state (`parser->selectors`) are different
+// things and must not be mixed up: the former searches the tree with a selector, the latter
+// is temporary state during parsing.
+// 匹配用的那个对象（`lxb_selectors_t`）和 CSS 解析状态（`parser->selectors`）是两样东西，
+// 不能混用：前者是"拿选择器去树里找节点"的引擎，后者是解析中途的临时状态。
 static lxb_selectors_t* css_matcher_for(js_engine* engine)
 {
     if(!engine) return nullptr;
@@ -5820,7 +6006,9 @@ static lxb_css_selector_list_t* css_list_for(js_engine* engine, const std::strin
 struct css_hits
 {
     std::vector<lxb_dom_node_t*> nodes;
-    int                          stop_after = 0; /* 0 = 全收；>0 = 收够就停（找第一个用） */
+    // 0 = collect all; >0 = stop once that many are collected (used when looking for the first match).
+    // 0 = 全收；>0 = 收够就停（找第一个用）
+    int                          stop_after = 0;
 };
 
 static lxb_status_t css_hits_cb(lxb_dom_node_t* node, lxb_css_selector_specificity_t, void* ctx)
@@ -5831,16 +6019,22 @@ static lxb_status_t css_hits_cb(lxb_dom_node_t* node, lxb_css_selector_specifici
     return LXB_STATUS_OK;
 }
 
-/* root **本身不算**在结果里（`element.querySelectorAll` 的浏览器语义）。
- * 文档根（#document）不是元素，所以 `document.querySelectorAll` 天然一致。 */
+// `root` itself is **not** included in the results (browser semantics for
+// `element.querySelectorAll`). The document root (#document) is not an element, so
+// `document.querySelectorAll` is naturally consistent.
+// root **本身不算**在结果里（`element.querySelectorAll` 的浏览器语义）。
+// 文档根（#document）不是元素，所以 `document.querySelectorAll` 天然一致。
 static std::vector<lxb_dom_node_t*> css_find(js_engine* engine, lxb_dom_node_t* root,
                                              const std::string& selector, int stop_after)
 {
     std::vector<lxb_dom_node_t*> out;
     if(!root || selector.empty()) return out;
 
-    /* 阶段51：完整选择器链先走 SLJIT；不支持/回退时再用 Lexbor。
-       阶段55：Lexbor 的选择器解析结果按 selector 文本缓存在引擎里，避免重复 parse。 */
+    // Stage 51: full selector chains try SLJIT first and fall back to Lexbor when unsupported.
+    // Stage 55: Lexbor's parsed selector lists are cached in the engine keyed by selector text
+    // to avoid repeated parsing.
+    // 阶段51：完整选择器链先走 SLJIT；不支持/回退时再用 Lexbor。
+    // 阶段55：Lexbor 的选择器解析结果按 selector 文本缓存在引擎里，避免重复 parse。
     if(wg_jit_selector_try_find(root, selector, stop_after, out)) return out;
 
     lxb_css_parser_t*  parser  = css_parser_for(engine);
@@ -5857,7 +6051,9 @@ static std::vector<lxb_dom_node_t*> css_find(js_engine* engine, lxb_dom_node_t* 
     css_hits hits;
     hits.stop_after = stop_after;
     lxb_status_t status = lxb_selectors_find(matcher, root, list, css_hits_cb, &hits);
-    /* 匹配半路出错时不交半截结果：宁可"没找到"，也不给调用方一棵错树 */
+    // If matching fails midway, do not return a partial result: better to report nothing found
+    // than to hand the caller a wrong tree.
+    // 匹配半路出错时不交半截结果：宁可"没找到"，也不给调用方一棵错树
     if(status == LXB_STATUS_OK || status == LXB_STATUS_STOP) out.swap(hits.nodes);
     return out;
 }
@@ -5879,7 +6075,8 @@ static bool css_matches(js_engine* engine, lxb_dom_node_t* node, const std::stri
     css_hits hits;
     hits.stop_after = 1;
     lxb_status_t status = lxb_selectors_match_node(matcher, node, list, css_hits_cb, &hits);
-    /* 找到后回调返回 STOP 让引擎收手，所以 STOP 也算成功，不是错误 */
+    // The callback returns STOP after the match, telling the engine to stop, so STOP counts as success rather than an error.
+    // 找到后回调返回 STOP 让引擎收手，所以 STOP 也算成功，不是错误
     return (status == LXB_STATUS_OK || status == LXB_STATUS_STOP) && !hits.nodes.empty();
 }
 
@@ -5891,8 +6088,9 @@ static JSValue nodes_to_array(JSContext* ctx, const std::vector<lxb_dom_node_t*>
     return arr;
 }
 
-/* `document.querySelectorAll` / `element.querySelectorAll` 共用一个实现：
- * 一个传 document 根、一个传元素自己（都不含 root 自身）。 */
+// `document.querySelectorAll` and `element.querySelectorAll` share one implementation: one passes the document root, the other passes the element itself; neither includes the root.
+// `document.querySelectorAll` / `element.querySelectorAll` 共用一个实现：
+// 一个传 document 根、一个传元素自己（都不含 root 自身）。
 static JSValue query_all_from(JSContext* ctx, lxb_dom_node_t* root, JSValueConst arg)
 {
     std::string selector = js_to_string(ctx, arg);
@@ -5931,9 +6129,10 @@ JSValue element_query_selector_all(JSContext* ctx, JSValueConst this_val, int ar
     return query_all_from(ctx, node, argv[0]);
 }
 
-/* iconfont.js 这类老库会先 createElement("div")，再把 SVG 字符串塞进 innerHTML，
- * 然后在**这个 div 自己**上 getElementsByTagName("svg")。之前只给 document 注册了这两个
- * 别名，元素上没有，rAF 后的 setTimeout 回调直接 "not a function"，整页停在加载态。 */
+// Old libraries such as iconfont.js create a div, put an SVG string into innerHTML, and then call getElementsByTagName('svg') on that div itself. Previously only document had these two aliases, so the setTimeout callback after rAF threw 'not a function' and the page stayed in its loading state.
+// iconfont.js 这类老库会先 createElement("div")，再把 SVG 字符串塞进 innerHTML，
+// 然后在**这个 div 自己**上 getElementsByTagName("svg")。之前只给 document 注册了这两个
+// 别名，元素上没有，rAF 后的 setTimeout 回调直接 "not a function"，整页停在加载态。
 JSValue element_get_elements_by_tag(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
@@ -5963,7 +6162,8 @@ JSValue element_get_elements_by_class(JSContext* ctx, JSValueConst this_val, int
     return out;
 }
 
-/* `matches()`：单个节点是否匹配（`lxb_selectors_match_node` 只判一个节点，不扫子树） */
+// `matches()`: whether a single node matches; `lxb_selectors_match_node` tests one node without walking the subtree.
+// `matches()`：单个节点是否匹配（`lxb_selectors_match_node` 只判一个节点，不扫子树）
 JSValue element_matches(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
@@ -5971,7 +6171,8 @@ JSValue element_matches(JSContext* ctx, JSValueConst this_val, int argc, JSValue
     return JS_NewBool(ctx, css_matches(g_engine, node, js_to_string(ctx, argv[0])));
 }
 
-/* `closest()`：从自己往上找第一个匹配的祖先（含自己）。走到 document 就停。 */
+// `closest()`: walk up from this node to the first matching ancestor, including itself; stop at document.
+// `closest()`：从自己往上找第一个匹配的祖先（含自己）。走到 document 就停。
 JSValue element_closest(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
@@ -5987,9 +6188,12 @@ JSValue element_closest(JSContext* ctx, JSValueConst this_val, int argc, JSValue
     return JS_NULL;
 }
 
-/* 几何读数的唯一出口：`clientWidth` 这一组访问器和 `getBoundingClientRect` 都走它，
- * 免得两处各算一遍、然后某天只改了一处。文档滚动元素按视口 + scroll_max 算，普通元素问宿主。 */
-bool is_document_scroller(lxb_dom_node_t* node); /* 定义在焦点那一节，先声明 */
+// The single exit for geometry reads: the clientWidth family and getBoundingClientRect both use it, so the calculation lives in one place. The document scrolling element uses viewport plus scroll_max; ordinary elements ask the host.
+// 几何读数的唯一出口：`clientWidth` 这一组访问器和 `getBoundingClientRect` 都走它，
+// 免得两处各算一遍、然后某天只改了一处。文档滚动元素按视口 + scroll_max 算，普通元素问宿主。
+// Defined in the focus section; forward-declared here.
+// 定义在焦点那一节，先声明
+bool is_document_scroller(lxb_dom_node_t* node);
 static int metric_of(lxb_dom_node_t* node, int which)
 {
     if(!node || !g_engine) return 0;
@@ -6009,7 +6213,9 @@ static int metric_of(lxb_dom_node_t* node, int which)
         case mini_ele::js_metric_client_height: return vh;
         case mini_ele::js_metric_scroll_height:
         case mini_ele::js_metric_offset_height: return vh + maxs;
-        default:                                return 0; /* offsetLeft / offsetTop 恒 0 */
+        // offsetLeft / offsetTop are always zero.
+        // offsetLeft / offsetTop 恒 0
+        default:                                return 0;
         }
     }
 
@@ -6018,15 +6224,17 @@ static int metric_of(lxb_dom_node_t* node, int which)
     return v < 0 ? 0 : v;
 }
 
-/* `getBoundingClientRect()`：视口坐标（= 文档坐标 − 页面滚动），字段齐 DOMRect 那一套。
- * 文档坐标独立于 offsetLeft：后者相对 offsetParent，组件库拼滑块位移时要用；
- * rect 仍用文档 border-box，容器滚动时跟着走（tests\query_geometry.html 的 D1）。 */
+// `getBoundingClientRect()`: viewport coordinates (document coordinates minus page scroll), with the full DOMRect field set. Document coordinates are independent of offsetLeft, which is relative to offsetParent and needed by component libraries for slider offsets; the rect uses the document border box and follows container scrolling (tests\query_geometry.html case D1).
+// `getBoundingClientRect()`：视口坐标（= 文档坐标 − 页面滚动），字段齐 DOMRect 那一套。
+// 文档坐标独立于 offsetLeft：后者相对 offsetParent，组件库拼滑块位移时要用；
+// rect 仍用文档 border-box，容器滚动时跟着走（tests\query_geometry.html 的 D1）。
 JSValue element_get_bounding_rect(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
-    /* 浏览器里 `getBoundingClientRect` 恒有返回：元素被移除、display:none、尚未布局时
-     * 给全 0 的 DOMRect。这里不能因为拿不到节点就交 null——Floating UI 会直接读 `.left`，
-     * 一交 null 就是 `cannot read property 'left' of null` 的未处理拒绝。 */
+    // In browsers getBoundingClientRect always returns a DOMRect: a removed element, display:none, or an unlaid-out element gets an all-zero rect. We must not return null when the node is missing -- Floating UI reads `.left` directly and a null becomes an unhandled 'cannot read property left of null' rejection.
+    // 浏览器里 `getBoundingClientRect` 恒有返回：元素被移除、display:none、尚未布局时
+    // 给全 0 的 DOMRect。这里不能因为拿不到节点就交 null——Floating UI 会直接读 `.left`，
+    // 一交 null 就是 `cannot read property 'left' of null` 的未处理拒绝。
     if(!g_engine) return JS_NULL;
 
     const int scroll = (g_engine->host && g_engine->host->scroll_y)
@@ -6049,8 +6257,9 @@ JSValue element_get_bounding_rect(JSContext* ctx, JSValueConst this_val, int, JS
     return rect;
 }
 
-/* `getClientRects()`：本工程拿不到"每个行内盒"的分解，退化成单元素数组（一个 bounding rect）。
- * 组件库常用它判断"是否可见/有尺寸"（arr.length === 0 视为不渲染），这条退化能过掉大部分用法。 */
+// `getClientRects()`: this project cannot decompose per-line inline boxes, so it degrades to a single-element array containing one bounding rect. Component libraries often use it to decide visibility or size (length === 0 means do not render), and this degradation covers most uses.
+// `getClientRects()`：本工程拿不到"每个行内盒"的分解，退化成单元素数组（一个 bounding rect）。
+// 组件库常用它判断"是否可见/有尺寸"（arr.length === 0 视为不渲染），这条退化能过掉大部分用法。
 JSValue element_get_client_rects(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
@@ -6062,8 +6271,9 @@ JSValue element_get_client_rects(JSContext* ctx, JSValueConst this_val, int, JSV
     return arr;
 }
 
-/* `offsetParent`：浏览器口径是"最近的有定位的祖先 / body"。宿主按 litehtml 的
- * position 链给出节点；宿主不可用时退化成"最近的祖先元素"。 */
+// `offsetParent`: browsers define it as the nearest positioned ancestor or body. The host supplies the node from litehtml's position chain; when the host is unavailable it degrades to the nearest ancestor element.
+// `offsetParent`：浏览器口径是"最近的有定位的祖先 / body"。宿主按 litehtml 的
+// position 链给出节点；宿主不可用时退化成"最近的祖先元素"。
 JSValue element_get_offset_parent(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
@@ -6077,25 +6287,28 @@ JSValue element_get_offset_parent(JSContext* ctx, JSValueConst this_val, int, JS
         if(as_element(p)) return wrap_element(ctx, p);
     return JS_NULL;
 }
-/* 阶段17 第十片：`getComputedStyle(el)`。
- *
- * 只暴露宿主真能给出值的字段（litehtml css_properties 里有存的那些）；font-family / font-weight
- * 这类它没存进计算结果的，给空串——组件库的 `if (style.x === 'none')` 遇到空串会走"不是 none"的
- * 保守分支，比编一个假值安全。opacity / transform 是例外：litehtml 不支持，渲染事实就是 `1` / `none`。
- *
- * 值在**调用时快照**（不是活视图）：浏览器返回的是 live CSSStyleDeclaration，这里每次重新读宿主。
- * 组件库的常见用法（挂载时读一次、过渡前后各读一次）都能覆盖；跨帧持有的样式对象不会自己变。 */
-/* 内联 style 里声明过的属性，`getComputedStyle` 立刻能看到——浏览器就是这样（改 style 后马上读
- * 就是新值），而我们的 litehtml 布局要等脚本跑完才重建。所以这一步先查元素的 style 属性，
- * 有声明就用声明值，没有才问宿主。代价：`width:50%` 这种会给出声明文本而不是用后像素，
- * 与浏览器 computed value 的差异记在 ROADMAP 边界里。 */
+// Stage 17, part 10: `getComputedStyle(el)`.
+// Only expose fields the host can really provide (those stored in litehtml css_properties); font-family / font-weight and the like are not stored in the computed result and get empty strings. Checks such as `if (style.x === 'none')` take the conservative not-none branch on an empty string, which is safer than inventing a value. opacity / transform are exceptions: litehtml does not support them, so the rendering fact is `1` / `none`.
+// Values are snapshotted at call time, not a live view: browsers return a live CSSStyleDeclaration, while we re-read the host each time. Common library usage (read once on mount, read before and after a transition) is covered; a style object held across frames will not change by itself.
+// 阶段17 第十片：`getComputedStyle(el)`。
+// 只暴露宿主真能给出值的字段（litehtml css_properties 里有存的那些）；font-family / font-weight
+// 这类它没存进计算结果的，给空串——组件库的 `if (style.x === 'none')` 遇到空串会走"不是 none"的
+// 保守分支，比编一个假值安全。opacity / transform 是例外：litehtml 不支持，渲染事实就是 `1` / `none`。
+// 值在**调用时快照**（不是活视图）：浏览器返回的是 live CSSStyleDeclaration，这里每次重新读宿主。
+// 组件库的常见用法（挂载时读一次、过渡前后各读一次）都能覆盖；跨帧持有的样式对象不会自己变。
+// Properties declared in inline style are visible to getComputedStyle immediately, as in browsers (read right after changing style and you see the new value), while our litehtml layout rebuilds only after the script finishes. So check the element's style attribute first and use the declared value when present, asking the host only otherwise. The cost: `width:50%` yields the declaration text rather than used pixels; the difference from browser computed values is recorded as a ROADMAP boundary.
+// 内联 style 里声明过的属性，`getComputedStyle` 立刻能看到——浏览器就是这样（改 style 后马上读
+// 就是新值），而我们的 litehtml 布局要等脚本跑完才重建。所以这一步先查元素的 style 属性，
+// 有声明就用声明值，没有才问宿主。代价：`width:50%` 这种会给出声明文本而不是用后像素，
+// 与浏览器 computed value 的差异记在 ROADMAP 边界里。
 static std::string computed_inline_value(lxb_dom_node_t* node, const char* css)
 {
     lxb_dom_element_t* el = lxb_dom_interface_element(node);
     return el ? style_get_property(el, css) : std::string();
 }
 
-/* 颜色归一：#123456 / #abc → rgb(r, g, b)。浏览器 computed style 不给十六进制。 */
+// Color normalization: #123456 / #abc become rgb(r, g, b); browsers do not report hex in computed style.
+// 颜色归一：#123456 / #abc → rgb(r, g, b)。浏览器 computed style 不给十六进制。
 static std::string computed_normalize_color(const std::string& raw)
 {
     std::string s;
@@ -6129,8 +6342,12 @@ static std::string computed_normalize_color(const std::string& raw)
 
 struct computed_prop
 {
-    const char* css;  /* getPropertyValue 用的 kebab 名 */
-    const char* camel; /* 属性访问用的驼峰名 */
+    // Kebab-case name used by getPropertyValue.
+    // getPropertyValue 用的 kebab 名
+    const char* css;
+    // Camel-case name used by property access.
+    // 属性访问用的驼峰名
+    const char* camel;
 };
 
 static const computed_prop k_computed_props[] = {
@@ -6178,14 +6395,16 @@ static const computed_prop k_computed_props[] = {
     {"letter-spacing", "letterSpacing"},
 };
 
-/* 阶段24 第一片：UA 默认值。
- * 浏览器里 computed display / position / visibility / overflow 永远不是空串：
- * 新建、未挂载、或没有任何规则命中的元素也有一份"初始值"。我们原来对这类元素
- * 直接给空串，Vue 系库不在乎，但 Eruda 的 `show()` 依赖
- * `getComputedStyle(el).getPropertyValue('display') === 'none'` 来判断要不要恢复
- * 默认值，再靠 `document.createElement(tag)` 探测该标签的默认 display——
- * 探到的若是空串，`el.style.display = ''` 就等于没改，面板永远开不出来。
- * 这里按 HTML 规范的初始值补齐，标签相关的只做"块级 / 行内"这一档粒度。 */
+// Stage 24, part 1: UA defaults.
+// In browsers computed display / position / visibility / overflow are never empty strings: a newly created, unmounted element with no matching rule still has an initial value. We used to return an empty string for such elements; Vue-style libraries do not care, but Eruda's `show()` relies on `getComputedStyle(el).getPropertyValue('display') === 'none'` to decide whether to restore a default, then probes the tag's default display through `document.createElement(tag)`. If the probe returns an empty string, `el.style.display = ''` changes nothing and the panel never opens. Fill in the HTML initial values here, at block-versus-inline granularity for tag-specific cases.
+// 阶段24 第一片：UA 默认值。
+// 浏览器里 computed display / position / visibility / overflow 永远不是空串：
+// 新建、未挂载、或没有任何规则命中的元素也有一份"初始值"。我们原来对这类元素
+// 直接给空串，Vue 系库不在乎，但 Eruda 的 `show()` 依赖
+// `getComputedStyle(el).getPropertyValue('display') === 'none'` 来判断要不要恢复
+// 默认值，再靠 `document.createElement(tag)` 探测该标签的默认 display——
+// 探到的若是空串，`el.style.display = ''` 就等于没改，面板永远开不出来。
+// 这里按 HTML 规范的初始值补齐，标签相关的只做"块级 / 行内"这一档粒度。
 static const char* ua_default_display(const lxb_dom_node_t* node)
 {
     const lxb_dom_element_t* el = lxb_dom_interface_element((lxb_dom_node_t*) node);
@@ -6217,7 +6436,9 @@ JSValue document_get_computed_style(JSContext* ctx, JSValueConst, int argc, JSVa
     if(argc < 1 || !g_engine || !g_engine->host || !g_engine->host->computed_style) return out;
 
     lxb_dom_node_t* node = this_element(ctx, argv[0]);
-    if(!node) return out; /* 非元素（文本节点等）给空对象，浏览器会抛 TypeError，这里选宽松 */
+    // Non-elements (text nodes and so on) get an empty object; browsers throw TypeError, and we choose leniency.
+    // 非元素（文本节点等）给空对象，浏览器会抛 TypeError，这里选宽松
+    if(!node) return out;
 
     JSValue map = JS_NewObject(ctx);
     for(const computed_prop& cp : k_computed_props)
@@ -6233,7 +6454,8 @@ JSValue document_get_computed_style(JSContext* ctx, JSValueConst, int argc, JSVa
                 declared = computed_normalize_color(declared);
             v = declared;
         }
-        /* 阶段24 第一片：补 UA 初始值，别让这些字段回空串（理由见 ua_default_display） */
+        // Stage 24, part 1: fill in UA initial values so these fields do not return empty strings (see ua_default_display for why).
+        // 阶段24 第一片：补 UA 初始值，别让这些字段回空串（理由见 ua_default_display）
         if(v.empty())
         {
             if(strcmp(cp.css, "display") == 0) v = ua_default_display(node);
@@ -6246,7 +6468,8 @@ JSValue document_get_computed_style(JSContext* ctx, JSValueConst, int argc, JSVa
         JS_SetPropertyStr(ctx, map, cp.css, sv);
     }
 
-    /* getPropertyValue 用一小段固定 JS 挂上去：C 属性 API 只吃 atom，这里借闭包最省事。 */
+    // getPropertyValue is installed by a small fixed JS snippet: the C property API only accepts atoms, and a closure is the cheapest route here.
+    // getPropertyValue 用一小段固定 JS 挂上去：C 属性 API 只吃 atom，这里借闭包最省事。
     JSValue helper = JS_Eval(ctx,
                              "(function(o,m){o.getPropertyValue=function(n){var v=m[n];return v===undefined?'':v};"
                              "o.cssText='';o.length=0;o.item=function(){return ''};return o;})",
@@ -6272,8 +6495,9 @@ JSValue document_get_computed_style(JSContext* ctx, JSValueConst, int argc, JSVa
     return out;
 }
 
-/* `scrollIntoView(center?)`：只做页面级滚动（容器内滚动留给下一片）。
- * 对齐方式按浏览器最常见的那两种：默认顶对齐；传 true 时垂直居中。 */
+// `scrollIntoView(center?)`: page-level scrolling only (container scrolling is left for a later part). Follow the two most common browser alignments: top by default, vertical centering when true is passed.
+// `scrollIntoView(center?)`：只做页面级滚动（容器内滚动留给下一片）。
+// 对齐方式按浏览器最常见的那两种：默认顶对齐；传 true 时垂直居中。
 JSValue element_scroll_into_view(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
@@ -6290,10 +6514,12 @@ JSValue element_scroll_into_view(JSContext* ctx, JSValueConst this_val, int argc
     return JS_UNDEFINED;
 }
 
-/* ================= 阶段17 第七片：document.elementFromPoint / window 滚动 =================
- * `elementFromPoint(x, y)` 吃的是**视口坐标**（和 `getBoundingClientRect` 同口径），
- * 命中走宿主的 hit_test（内部自己加页面滚动）；点在空白处返回 null。
- * 这一族里 `elementsFromPoint` 与 `document.caretPositionFromPoint` 没做（边界记在 ROADMAP）。 */
+// Stage 17, part 7: document.elementFromPoint and window scrolling.
+// `elementFromPoint(x, y)` takes viewport coordinates (the same convention as getBoundingClientRect); hit testing goes through the host, which adds page scroll internally, and blank space returns null. `elementsFromPoint` and `document.caretPositionFromPoint` are not implemented in this family; the boundaries are recorded in ROADMAP.
+// ================= 阶段17 第七片：document.elementFromPoint / window 滚动 =================
+// `elementFromPoint(x, y)` 吃的是**视口坐标**（和 `getBoundingClientRect` 同口径），
+// 命中走宿主的 hit_test（内部自己加页面滚动）；点在空白处返回 null。
+// 这一族里 `elementsFromPoint` 与 `document.caretPositionFromPoint` 没做（边界记在 ROADMAP）。
 JSValue document_element_from_point(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     if(argc < 2 || !g_engine || !g_engine->host || !g_engine->host->hit_test) return JS_NULL;
@@ -6303,10 +6529,11 @@ JSValue document_element_from_point(JSContext* ctx, JSValueConst, int argc, JSVa
     return wrap_element(ctx, g_engine->host->hit_test(g_engine->host->user, (int) x, (int) y));
 }
 
-/* 阶段17 第八片：`elementsFromPoint`。
- * 命中给的是**最深的那个元素**；覆盖同一点的其余元素就是它的祖先链（祖先盒子必然包含该点），
- * 所以顺着 parent 往上收即可，不需要宿主再给一份"重叠栈"。数组顺序与浏览器一致：最深在前，
- * `document`/`html` 在后；点在空白处给空数组（不是 null）。 */
+// Stage 17, part 8: `elementsFromPoint`. The hit is the deepest element; the other elements covering the same point are its ancestor chain (an ancestor box necessarily contains the point), so walking up through parent is enough and the host need not supply a separate overlap stack. The array order matches browsers: deepest first, document/html last; blank space yields an empty array, not null.
+// 阶段17 第八片：`elementsFromPoint`。
+// 命中给的是**最深的那个元素**；覆盖同一点的其余元素就是它的祖先链（祖先盒子必然包含该点），
+// 所以顺着 parent 往上收即可，不需要宿主再给一份"重叠栈"。数组顺序与浏览器一致：最深在前，
+// `document`/`html` 在后；点在空白处给空数组（不是 null）。
 JSValue document_elements_from_point(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     JSValue arr = JS_NewArray(ctx);
@@ -6337,11 +6564,12 @@ static lxb_dom_node_t* first_text_descendant(lxb_dom_node_t* node)
     return nullptr;
 }
 
-/* 阶段17 第八片：`caretPositionFromPoint`。
- * 编辑框（input/textarea）走真的横坐标映射（复用点击落点那套，按前缀宽度取最近码点边界），
- * offset 给**码点下标**（与 `selectionStart` 同口径）。非编辑元素上没有字符级度量，
- * 退化为"该元素下第一个文本节点 + offset 0"——这是本片明确的边界，文档里如实记。
- * 空白处（命中不到）给 null。 */
+// Stage 17, part 8: `caretPositionFromPoint`. Editable fields (input/textarea) use real horizontal mapping (reusing the click-point logic and picking the nearest code-point boundary by prefix width), with offset as a code-point index (same convention as selectionStart). Non-editable elements have no character metrics, so it degrades to the first text node under the element with offset 0; this is an explicit boundary for this part and is documented. Blank space yields null.
+// 阶段17 第八片：`caretPositionFromPoint`。
+// 编辑框（input/textarea）走真的横坐标映射（复用点击落点那套，按前缀宽度取最近码点边界），
+// offset 给**码点下标**（与 `selectionStart` 同口径）。非编辑元素上没有字符级度量，
+// 退化为"该元素下第一个文本节点 + offset 0"——这是本片明确的边界，文档里如实记。
+// 空白处（命中不到）给 null。
 JSValue document_caret_position_from_point(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     if(argc < 2 || !g_engine || !g_engine->host || !g_engine->host->hit_test) return JS_NULL;
@@ -6387,7 +6615,8 @@ JSValue document_caret_position_from_point(JSContext* ctx, JSValueConst, int arg
     return obj;
 }
 
-/* 页面滚动位置：本工程只有纵向（横向恒 0），`scrollX` / `pageXOffset` 就交回 0。 */
+// Page scroll position: this project is vertical only (horizontal is always zero), so `scrollX` / `pageXOffset` return zero.
+// 页面滚动位置：本工程只有纵向（横向恒 0），`scrollX` / `pageXOffset` 就交回 0。
 static int page_scroll_now()
 {
     if(!g_engine || !g_engine->host || !g_engine->host->scroll_y) return 0;
@@ -6400,8 +6629,9 @@ JSValue window_get_scroll_y(JSContext* ctx, JSValueConst, int, JSValueConst*)
     return JS_NewInt32(ctx, page_scroll_now());
 }
 
-/* 阶段46：WebSocket 宿主胶水。句柄用十六进制字符串暴露给 JS，避免 64 位指针
- * 在 Number 里丢精度，也避免依赖 QuickJS 的 BigInt 配置。 */
+// Stage 46: WebSocket host glue. Handles are exposed to JS as hex strings, avoiding precision loss when 64-bit pointers go through Number and avoiding dependence on QuickJS BigInt configuration.
+// 阶段46：WebSocket 宿主胶水。句柄用十六进制字符串暴露给 JS，避免 64 位指针
+// 在 Number 里丢精度，也避免依赖 QuickJS 的 BigInt 配置。
 static void* ws_handle_from_js(JSContext* ctx, JSValueConst v)
 {
     std::string s = js_to_string(ctx, v);
@@ -6494,9 +6724,11 @@ JSValue js_ws_close_host(JSContext* ctx, JSValueConst, int argc, JSValueConst* a
     return JS_UNDEFINED;
 }
 
-/* 阶段17 第四十九片：window.open。子窗口是独立进程；不返回可操作的
- * WindowProxy（没有跨进程句柄），成功返回 null，调用方靠页面自身状态判断。 */
-/* 用页面里的 shim 造 WindowProxy；shim 缺失时退回 null（不会影响主流程）。 */
+// Stage 17, part 49: window.open. A child window is a separate process and we do not return an operable WindowProxy (there is no cross-process handle); success returns null and the caller relies on the page's own state.
+// 阶段17 第四十九片：window.open。子窗口是独立进程；不返回可操作的
+// WindowProxy（没有跨进程句柄），成功返回 null，调用方靠页面自身状态判断。
+// Create a WindowProxy with the page's shim; fall back to null when the shim is missing (the main flow is unaffected).
+// 用页面里的 shim 造 WindowProxy；shim 缺失时退回 null（不会影响主流程）。
 static JSValue make_popup_proxy(JSContext* ctx, const std::string& url, int popup_id = 0)
 {
     JSValue global = JS_GetGlobalObject(ctx);
@@ -6541,7 +6773,8 @@ JSValue window_open(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     std::string url = argc > 0 ? js_to_string(ctx, argv[0]) : std::string();
 
-    /* 阶段50：sandbox 没有 allow-popups 时拒绝开窗，返回 null 与浏览器一致。 */
+    // Stage 50: refuse to open a window when sandbox lacks allow-popups, returning null as browsers do.
+    // 阶段50：sandbox 没有 allow-popups 时拒绝开窗，返回 null 与浏览器一致。
     js_engine* engine = engine_for_ctx(ctx);
     if(engine && engine->host && engine->host->allow_popups &&
         !engine->host->allow_popups(engine->host->user))
@@ -6549,14 +6782,16 @@ JSValue window_open(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
         return JS_NULL;
     }
 
-    /* about:blank / 空 URL 也要给 WindowProxy（浏览器同样返回窗口对象），
-     * 只是不额外起独立窗口进程。 */
+    // about:blank / empty URLs still get a WindowProxy (browsers also return a window object); we just do not start a separate window process.
+    // about:blank / 空 URL 也要给 WindowProxy（浏览器同样返回窗口对象），
+    // 只是不额外起独立窗口进程。
     if(url.empty() || url == "about:blank" || url[0] == '#')
         return make_popup_proxy(ctx, url.empty() ? "about:blank" : url);
 
     int w = 800, h = 600;
-    /* 第三参数按浏览器顺序是 features；只认 "width=..,height=.."
-     * 或 "800x600" 这种尺寸串，name 不参与。 */
+    // The third argument is features in browser order; only 'width=..,height=..' or a size string like '800x600' is recognized, and name is ignored.
+    // 第三参数按浏览器顺序是 features；只认 "width=..,height=.."
+    // 或 "800x600" 这种尺寸串，name 不参与。
     if(argc > 2)
     {
         std::string feat = js_to_string(ctx, argv[2]);
@@ -6577,10 +6812,14 @@ JSValue window_open(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
     return make_popup_proxy(ctx, url, popup_id);
 }
 
-/* scrollTo / scrollBy：两种调用形态都收
- *   scrollTo(x, y)              —— 数字
- *   scrollTo({top: 123})        —— 对象（left 收了但忽略，behavior 忽略）
- * magic：0 scrollTo / 1 scrollBy。宿主负责夹取、标脏、发 scroll 事件。 */
+// scrollTo / scrollBy: accept both call shapes.
+//   scrollTo(x, y) -- numbers
+//   scrollTo({top: 123}) -- object (left is accepted but ignored, behavior ignored)
+// magic: 0 scrollTo / 1 scrollBy. The host clamps, marks dirty, and dispatches the scroll event.
+// scrollTo / scrollBy：两种调用形态都收
+// scrollTo(x, y)              —— 数字
+// scrollTo({top: 123})        —— 对象（left 收了但忽略，behavior 忽略）
+// magic：0 scrollTo / 1 scrollBy。宿主负责夹取、标脏、发 scroll 事件。
 JSValue window_scroll(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int magic)
 {
     if(!g_engine || !g_engine->host || !g_engine->host->set_scroll_y) return JS_UNDEFINED;
@@ -6628,8 +6867,9 @@ JSValue document_query_selector(JSContext* ctx, JSValueConst, int argc, JSValueC
     if(selector.compare(0, 8, "[object ") == 0)
         std::fprintf(stderr, "[js] document.querySelector 收到对象 selector\n");
 
-    /* 阶段17 第四片：改走 Lexbor 选择器引擎，`#id` / `.class` / `tag` 这老三样自然还认，
-     * 空格、`>`、`[attr]`、`:nth-child` 这些也一并有据可依（原来遇组合符直接返回 null）。 */
+    // Stage 17, part 4: switch to the Lexbor selector engine. The old `#id` / `.class` / `tag` forms still work, and spaces, `>`, `[attr]`, and `:nth-child` now have a real basis (previously a combinator returned null).
+    // 阶段17 第四片：改走 Lexbor 选择器引擎，`#id` / `.class` / `tag` 这老三样自然还认，
+    // 空格、`>`、`[attr]`、`:nth-child` 这些也一并有据可依（原来遇组合符直接返回 null）。
     std::vector<lxb_dom_node_t*> hits = css_find(g_engine, doc_root_node(), selector, 1);
     if(hits.empty()) return JS_NULL;
     return wrap_element(ctx, hits.front());
@@ -6642,10 +6882,13 @@ JSValue document_query_selector_all(JSContext* ctx, JSValueConst, int argc, JSVa
     return query_all_from(ctx, doc_root_node(), argv[0]);
 }
 
-/* 老库常用的两个别名，用选择器引擎转一手：
- * `getElementsByClassName("a b")` → `.a.b`（浏览器语义就是"同时含这两个类"）；
- * `getElementsByTagName("*")` → 全部元素，`"div"` → `div`。
- * 类名里带选择器特殊字符（冒号之类）的，这里不转义——那种类名在真实项目里也基本不出现。 */
+// Two aliases old libraries use, routed through the selector engine:
+// `getElementsByClassName('a b')` becomes `.a.b` (browser semantics means both classes); `getElementsByTagName('*')` becomes all elements and 'div' becomes `div`.
+// Class names containing selector metacharacters (colons and so on) are not escaped; such names virtually never occur in real projects.
+// 老库常用的两个别名，用选择器引擎转一手：
+// `getElementsByClassName("a b")` → `.a.b`（浏览器语义就是"同时含这两个类"）；
+// `getElementsByTagName("*")` → 全部元素，`"div"` → `div`。
+// 类名里带选择器特殊字符（冒号之类）的，这里不转义——那种类名在真实项目里也基本不出现。
 JSValue document_query_selector_all_by_class(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     if(argc < 1) return JS_NewArray(ctx);
@@ -6673,11 +6916,12 @@ JSValue document_query_selector_all_by_tag(JSContext* ctx, JSValueConst, int arg
     return nodes_to_array(ctx, css_find(g_engine, doc_root_node(), tag, 0));
 }
 
-/* document.implementation.createHTMLDocument：jQuery 1.x 在初始化时用它做特性探测
- * （`createHTMLDocument("").body.innerHTML = "<form></form><form></form>"`，看
- * childNodes 是否为 2）。这里返回一个惰性空文档：body 有 innerHTML/childNodes，
- * 但 innerHTML 不解析、childNodes 恒为空，因此探测结果为 false，jQuery 退回当前
- * 文档解析，不会走进需要独立 Document 的路径。 */
+// document.implementation.createHTMLDocument: jQuery 1.x uses it for a feature probe at init (`createHTMLDocument('').body.innerHTML = '<form></form><form></form>'`, checking whether childNodes is 2). Return a lazy empty document: body has innerHTML/childNodes, but innerHTML does not parse and childNodes stays empty, so the probe is false and jQuery falls back to parsing in the current document instead of needing an independent Document.
+// document.implementation.createHTMLDocument：jQuery 1.x 在初始化时用它做特性探测
+// （`createHTMLDocument("").body.innerHTML = "<form></form><form></form>"`，看
+// childNodes 是否为 2）。这里返回一个惰性空文档：body 有 innerHTML/childNodes，
+// 但 innerHTML 不解析、childNodes 恒为空，因此探测结果为 false，jQuery 退回当前
+// 文档解析，不会走进需要独立 Document 的路径。
 JSValue document_implementation_create_html_document(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     JSValue doc = JS_NewObject(ctx);
@@ -6696,9 +6940,10 @@ JSValue document_implementation_create_html_document(JSContext* ctx, JSValueCons
     return doc;
 }
 
-/* document.fonts 最小 FontFaceSet：electroShock 在 onload 里遍历 @font-face 找
- * family="hack" 建默认字体。这里只回一个 hack 面，其余 add/delete/check 走空操作，
- * 足以让初始化继续；真正的字体度量仍由引擎的字体栈负责。 */
+// document.fonts minimal FontFaceSet: electroShock walks @font-face in onload to find family='hack' and build a default font. Return only one hack face and make add/delete/check no-ops, enough for initialization to continue; real font metrics still come from the engine's font stack.
+// document.fonts 最小 FontFaceSet：electroShock 在 onload 里遍历 @font-face 找
+// family="hack" 建默认字体。这里只回一个 hack 面，其余 add/delete/check 走空操作，
+// 足以让初始化继续；真正的字体度量仍由引擎的字体栈负责。
 static JSValue document_fonts_for_each(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     if(argc < 1 || !JS_IsFunction(ctx, argv[0])) return JS_UNDEFINED;
@@ -6725,14 +6970,17 @@ static JSValue document_fonts_false(JSContext*, JSValueConst, int, JSValueConst*
  *
  * 实现上不重复造轮子：把 family + source 拼回一段 @font-face，交给
  * font_face_scan_css_with_base()——下载、woff/woff2 解包、sfnt 校验、按 family 登记全用它。 */
-JSValue promise_with(JSContext* ctx, bool resolve, JSValueConst value);  /* 定义在后面（fetch 段） */
+// Defined later, in the fetch section.
+// 定义在后面（fetch 段）
+JSValue promise_with(JSContext* ctx, bool resolve, JSValueConst value);
 
 static JSValue document_fonts_add(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     if(argc < 1) return JS_UNDEFINED;
     if(!JS_IsObject(argv[0])) return JS_UNDEFINED;
-    /* 规范里 add() 返回被加入的那个 face；electroShock 不看返回值，但别回 undefined，
-     * 免得后续 `document.fonts.add(x).status` 之类写法炸掉。 */
+    // The spec has add() return the face that was added; electroShock ignores the result, but do not return undefined or later `document.fonts.add(x).status`-style code breaks.
+    // 规范里 add() 返回被加入的那个 face；electroShock 不看返回值，但别回 undefined，
+    // 免得后续 `document.fonts.add(x).status` 之类写法炸掉。
     JSValue st = JS_GetPropertyStr(ctx, argv[0], "status");
     if(JS_IsUndefined(st) || JS_IsNull(st)) JS_SetPropertyStr(ctx, argv[0], "status", JS_NewString(ctx, "loaded"));
     JS_FreeValue(ctx, st);
@@ -6802,8 +7050,9 @@ JSValue document_get_body(JSContext* ctx, JSValueConst, int, JSValueConst*, int)
     return wrap_element(ctx, body_element());
 }
 
-/* 阶段12 第二片：`document.activeElement`。
- * 浏览器在没有焦点时交回 `<body>`，这里同口径；焦点本身存在页面层，JS 只读。 */
+// Stage 12, part 2: `document.activeElement`. Browsers return `<body>` when nothing is focused; we do the same. Focus state lives in the page layer and JS only reads it.
+// 阶段12 第二片：`document.activeElement`。
+// 浏览器在没有焦点时交回 `<body>`，这里同口径；焦点本身存在页面层，JS 只读。
 JSValue document_get_active_element(JSContext* ctx, JSValueConst, int, JSValueConst*, int)
 {
     lxb_dom_node_t* node = nullptr;
@@ -6813,13 +7062,18 @@ JSValue document_get_active_element(JSContext* ctx, JSValueConst, int, JSValueCo
     return wrap_element(ctx, node);
 }
 
-/* 阶段15：`document.title`。
- * 真源改成 **DOM 里的 `<title>` 元素**。阶段6 的 `page_title` 是"从 HTML 源码扫一遍"的静态结果，
- * JS 后来改了标题窗口也不跟（这就是 R27 记的那条限制）。现在读写都走这棵树：
- *   读 = `lexbor_node_text` 取整棵子树文本并压掉首尾空白（`<title>\n  标题\n</title>` 在浏览器里也是 trim 过的）；
- *   写 = `lexbor_node_set_text` **原地**改那个文本子节点（不新建节点，理由见阶段8 的内存事故）。
- * 找不到 `<title>` 时读回空串、写只落到页面层的标题缓存——本工程没有 createElement，
- * 不为"动态造一个 title 元素"再开一条建节点路径。 */
+// Stage 15: `document.title`.
+// The source of truth is now the `<title>` element in the DOM. Stage 6's `page_title` was a static scan of the HTML source, so JS title changes never reached the window (the R27 limitation). Reads and writes now go through the tree:
+// read = `lexbor_node_text` over the whole subtree with leading and trailing whitespace trimmed (`<title>\n  Title\n</title>` is trimmed in browsers too);
+// write = `lexbor_node_set_text` modifies the text child in place (no new node, for the stage 8 memory incident).
+// When no `<title>` exists, reads return an empty string and writes only update the page-layer title cache; this project has no createElement and will not open another node-creation path just to build a title dynamically.
+// 阶段15：`document.title`。
+// 真源改成 **DOM 里的 `<title>` 元素**。阶段6 的 `page_title` 是"从 HTML 源码扫一遍"的静态结果，
+// JS 后来改了标题窗口也不跟（这就是 R27 记的那条限制）。现在读写都走这棵树：
+// 读 = `lexbor_node_text` 取整棵子树文本并压掉首尾空白（`<title>\n  标题\n</title>` 在浏览器里也是 trim 过的）；
+// 写 = `lexbor_node_set_text` **原地**改那个文本子节点（不新建节点，理由见阶段8 的内存事故）。
+// 找不到 `<title>` 时读回空串、写只落到页面层的标题缓存——本工程没有 createElement，
+// 不为"动态造一个 title 元素"再开一条建节点路径。
 static lxb_dom_node_t* find_tag_in(lxb_dom_node_t* n, const char* tag)
 {
     if(!n || !tag) return nullptr;
@@ -6874,14 +7128,16 @@ JSValue document_set_title(JSContext* ctx, JSValueConst, int argc, JSValueConst*
     if(g_engine && g_engine->host && g_engine->host->set_title)
         g_engine->host->set_title(g_engine->host->user, text.c_str());
 
-    /* 刻意**不置 g_dirty**：`<title>` 不参与布局，改它不需要重建渲染树。
-     * 置了会变成"每改一次标题就整棵重建一次"，代价白付。 */
+    // Deliberately do **not** set g_dirty: `<title>` does not participate in layout and changing it needs no render-tree rebuild. Setting it would rebuild the whole tree on every title change for no benefit.
+    // 刻意**不置 g_dirty**：`<title>` 不参与布局，改它不需要重建渲染树。
+    // 置了会变成"每改一次标题就整棵重建一次"，代价白付。
     return JS_UNDEFINED;
 }
 
-/* 阶段17 第二十三片：`document.cookie`。js-cookie（pure-admin 的登录态）只依赖这个属性：
- * `Cookies.set` 拼 `name=value; path=/; expires=...` 写进来，`Cookies.get` 读整串再自己拆。
- * 阶段43：读写改走网络层共享 cookie jar，服务器 Set-Cookie 与 JS 写入同一份。 */
+// Stage 17, part 23: `document.cookie`. js-cookie (pure-admin's login state) depends only on this property: `Cookies.set` writes `name=value; path=/; expires=...` and `Cookies.get` reads the whole string and splits it. Stage 43: reads and writes go through the network layer's shared cookie jar, so server Set-Cookie and JS writes share one store.
+// 阶段17 第二十三片：`document.cookie`。js-cookie（pure-admin 的登录态）只依赖这个属性：
+// `Cookies.set` 拼 `name=value; path=/; expires=...` 写进来，`Cookies.get` 读整串再自己拆。
+// 阶段43：读写改走网络层共享 cookie jar，服务器 Set-Cookie 与 JS 写入同一份。
 JSValue document_get_cookie(JSContext* ctx, JSValueConst, int, JSValueConst*, int)
 {
     std::string text;
@@ -6905,8 +7161,9 @@ JSValue document_set_cookie(JSContext* ctx, JSValueConst, int argc, JSValueConst
     return JS_UNDEFINED;
 }
 
-/* 阶段12 第二片：`element.focus()` / `element.blur()`。
- * 焦点真的变了才由宿主派发 blur / focus（这里不重复发，免得监听器被叫两次）。 */
+// Stage 12, part 2: `element.focus()` / `element.blur()`. The host dispatches blur / focus only when focus actually changes (we do not dispatch again here, avoiding double listener calls).
+// 阶段12 第二片：`element.focus()` / `element.blur()`。
+// 焦点真的变了才由宿主派发 blur / focus（这里不重复发，免得监听器被叫两次）。
 JSValue element_focus(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
@@ -6919,27 +7176,31 @@ JSValue element_blur(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
     if(!node || !g_engine || !g_engine->host || !g_engine->host->set_focus) return JS_UNDEFINED;
-    /* 只有"自己就是焦点"时 blur 才有意义（浏览器语义：blur 不作用于非焦点元素） */
+    // blur only means something when this element is the focused one (browser semantics: blur does not act on a non-focused element).
+    // 只有"自己就是焦点"时 blur 才有意义（浏览器语义：blur 不作用于非焦点元素）
     lxb_dom_node_t* cur = g_engine->host->get_focus ? g_engine->host->get_focus(g_engine->host->user) : nullptr;
     if(cur == node && g_engine->host->set_focus(g_engine->host->user, nullptr)) mark_dirty(g_engine);
     return JS_UNDEFINED;
 }
 
-/* 阶段7：document 级的 addEventListener / removeEventListener。
- * 监听器挂在文档节点上——元素冒泡时最后会走到这里，所以 document 上
- * 能收到 click / wheel / scroll（和浏览器一致：事件在 document 上是冒泡终点）。 */
+// Stage 7: document-level addEventListener / removeEventListener. Listeners hang on the document node; element bubbling ends here, so document receives click / wheel / scroll (matching browsers, where document is the bubbling endpoint).
+// 阶段7：document 级的 addEventListener / removeEventListener。
+// 监听器挂在文档节点上——元素冒泡时最后会走到这里，所以 document 上
+// 能收到 click / wheel / scroll（和浏览器一致：事件在 document 上是冒泡终点）。
 JSValue document_add_event_listener(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     if(argc < 2 || !JS_IsObject(argv[1]))
     {
-        /* React 会拿一个对象监听器探测 passive 支持（`document.addEventListener('test', {}, ...)`）；
-         * 浏览器允许 EventListener 对象，这里按对象监听器注册。 */
+        // React probes passive support with an object listener (`document.addEventListener('test', {}, ...)`); browsers allow EventListener objects, so register it as an object listener.
+        // React 会拿一个对象监听器探测 passive 支持（`document.addEventListener('test', {}, ...)`）；
+        // 浏览器允许 EventListener 对象，这里按对象监听器注册。
         return JS_UNDEFINED;
     }
     std::string type = js_to_string(ctx, argv[0]);
-    /* window.addEventListener 注册到文档根节点，但要记上 on_window：派发时 currentTarget
-     * 必须是 global；document.addEventListener 也走这个函数（document 对象的方法），
-     * 用 this 是否为 global 区分两路。 */
+    // window.addEventListener registers on the document root node but records on_window: currentTarget during dispatch must be global. document.addEventListener goes through the same function (as a document method), and `this` being global distinguishes the two routes.
+    // window.addEventListener 注册到文档根节点，但要记上 on_window：派发时 currentTarget
+    // 必须是 global；document.addEventListener 也走这个函数（document 对象的方法），
+    // 用 this 是否为 global 区分两路。
     bool capture = false, once = false;
     if(argc >= 3) read_listener_options(ctx, argv[2], &capture, &once);
     JSValue global = JS_GetGlobalObject(ctx);
@@ -6956,20 +7217,25 @@ JSValue document_remove_event_listener(JSContext* ctx, JSValueConst, int argc, J
     return JS_UNDEFINED;
 }
 
-/* document.scrollingElement：本工程的滚动是"整页滚动"，直接给 documentElement，
- * 这样 document.scrollingElement.scrollTop 与 document.documentElement.scrollTop 等价 */
+// document.scrollingElement: scrolling here is whole-page scrolling, so return documentElement; thus document.scrollingElement.scrollTop equals document.documentElement.scrollTop.
+// document.scrollingElement：本工程的滚动是"整页滚动"，直接给 documentElement，
+// 这样 document.scrollingElement.scrollTop 与 document.documentElement.scrollTop 等价
 JSValue document_get_scrolling_element(JSContext* ctx, JSValueConst, int, JSValueConst*, int)
 {
     return wrap_element(ctx, document_element());
 }
 
 /* ---------------------------------------------------------------- 阶段7/10：滚动位置 */
-/* scrollTop / scrollLeft 有两套含义（和浏览器一致）：
- *  - 写在 documentElement / body 上 = 整页滚动，走 js_host 的 scroll_y / set_scroll_y；
- *  - 写在普通元素上 = 元素级滚动（阶段10）。读走 elem_scroll，**不是 overflow 容器**时宿主
- *    返回 -1，这里按 0 交回（浏览器里普通 div 的 scrollTop 就是 0）。
- * 阶段11 起 geometry 一起补上（见下面的 element_get_metric），JS 由此能算"还能滚多远"：
- * scrollHeight - scrollTop - clientHeight。 */
+// scrollTop / scrollLeft have two meanings, as in browsers:
+//  - on documentElement / body they mean whole-page scroll through js_host's scroll_y / set_scroll_y;
+//  - on ordinary elements they mean element-level scrolling (stage 10). Reads go through elem_scroll; when the element is not an overflow container the host returns -1 and we report 0 (a plain div's scrollTop is 0 in browsers).
+// Geometry was added in stage 11 (see element_get_metric below), so JS can compute how far scrolling can still go: scrollHeight - scrollTop - clientHeight.
+// scrollTop / scrollLeft 有两套含义（和浏览器一致）：
+// - 写在 documentElement / body 上 = 整页滚动，走 js_host 的 scroll_y / set_scroll_y；
+// - 写在普通元素上 = 元素级滚动（阶段10）。读走 elem_scroll，**不是 overflow 容器**时宿主
+// 返回 -1，这里按 0 交回（浏览器里普通 div 的 scrollTop 就是 0）。
+// 阶段11 起 geometry 一起补上（见下面的 element_get_metric），JS 由此能算"还能滚多远"：
+// scrollHeight - scrollTop - clientHeight。
 bool is_document_scroller(lxb_dom_node_t* node)
 {
     if(!node) return false;
@@ -7006,13 +7272,15 @@ JSValue element_set_scroll_top(JSContext* ctx, JSValueConst this_val, int argc, 
     {
         g_engine->host->set_elem_scroll(g_engine->host->user, node, 0, (int) y);
     }
-    /* 注意：滚动不是 DOM 变更，**不要**置 g_dirty。置了会让每次滚动都整棵重建渲染树。 */
+    // Note: scrolling is not a DOM mutation, so **do not** set g_dirty. Doing so would rebuild the whole render tree on every scroll.
+    // 注意：滚动不是 DOM 变更，**不要**置 g_dirty。置了会让每次滚动都整棵重建渲染树。
     return JS_UNDEFINED;
 }
 
 JSValue element_get_scroll_left(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
 {
-    /* 整页没有水平滚动（文档宽度 = 视口宽度）；容器级横向由 litehtml 的 scroll_view 决定 */
+    // The page has no horizontal scrolling (document width equals viewport width); container-level horizontal scrolling is decided by litehtml's scroll_view.
+    // 整页没有水平滚动（文档宽度 = 视口宽度）；容器级横向由 litehtml 的 scroll_view 决定
     lxb_dom_node_t* node = this_element(ctx, this_val);
     if(!node || !g_engine || !g_engine->host || !g_engine->host->elem_scroll) return JS_NewInt32(ctx, 0);
     if(is_document_scroller(node)) return JS_NewInt32(ctx, 0);
@@ -7043,14 +7311,19 @@ JSValue element_get_metric(JSContext* ctx, JSValueConst this_val, int, JSValueCo
 }
 
 /* ---------------------------------------------------------------- console */
-/* 阶段23 第一片：DevTools 控制台的宿主环形缓冲。**所有** console.* 与未捕获异常都从这里过，
- * 主循环以后面 F12 面板的形式读它；stderr 保留原样，命令行调试不受影响。 */
-/* Console echo policy.  stderr may be a pipe drained by whoever started us, or
- * a UART console on the device; either way a large write blocks the frame for
- * seconds (measured: 54 bytes ~= 6ms, 60 KB ~= 8s).  The ring buffer and the
- * log file already keep every message, so the tty echo is only a convenience:
- * on by default when stderr is a terminal, off when it is redirected, and
- * overridable with WEBGLANCE_CONSOLE_STDERR=0/1. */
+// Stage 23, part 1: the host ring buffer behind the DevTools console. **Every** console.* call and uncaught exception passes through it; the main loop later reads it for the F12 panel. stderr is left untouched so command-line debugging is unaffected.
+// 阶段23 第一片：DevTools 控制台的宿主环形缓冲。**所有** console.* 与未捕获异常都从这里过，
+// 主循环以后面 F12 面板的形式读它；stderr 保留原样，命令行调试不受影响。
+// Console echo policy. stderr may be a pipe drained by whoever started us, or
+// a UART console on the device; either way a large write blocks the frame for
+// seconds (measured: 54 bytes ~= 6ms, 60 KB ~= 8s). The ring buffer and the log
+// file already keep every message, so the tty echo is only a convenience: on by
+// default when stderr is a terminal, off when it is redirected, and overridable
+// with WEBGLANCE_CONSOLE_STDERR=0/1.
+// 控制台回显策略。stderr 可能是启动者读取的管道，也可能是设备上的串口控制台；
+// 无论哪种，一次大写入都会阻塞帧数秒（实测 54 字节约 6ms，60KB 约 8s）。
+// 环形缓冲和日志文件已经保留每条消息，因此 tty 回显只是便利功能：stderr 是终端时
+// 默认开，被重定向时默认关，可用 WEBGLANCE_CONSOLE_STDERR=0/1 覆盖。
 static bool console_echo_enabled()
 {
     static int cached = -1;
@@ -7077,7 +7350,8 @@ static void console_push(js_engine* e, int level, const std::string& line)
     e->console_lines.push_back({level, std::move(text)});
     if(e->console_lines.size() > 12000) e->console_lines.erase(e->console_lines.begin());
     e->console_version++;
-    /* 阶段28：同一条同时落盘（环形缓冲只留 600 行，磁盘那份才是完整历史）。 */
+    // Stage 28: the same line also goes to disk (the ring buffer keeps only 600 lines; the file is the complete history).
+    // 阶段28：同一条同时落盘（环形缓冲只留 600 行，磁盘那份才是完整历史）。
     log_sink_line(level, e->console_lines.back().text.c_str());
 }
 
@@ -7096,9 +7370,11 @@ static JSValue console_emit(JSContext* ctx, int level, int argc, JSValueConst* a
     const double t1 = t_on ? diag_monotonic_ms() : 0.0;
     if(!std::getenv("WEBGLANCE_CONSOLE_QUIET") && console_echo_enabled())
     {
-        /* A debug page can log a whole vertex buffer.  Never hand megabytes to
-         * the terminal: it is a blocking sink here and one such line can stall
-         * the frame for seconds, so keep only the head of the message. */
+        // A debug page can log a whole vertex buffer. Never hand megabytes to the
+        // terminal: it is a blocking sink here and one such line can stall the
+        // frame for seconds, so keep only the head of the message.
+        // 调试页可能把整个顶点缓冲打进日志。绝不能把几兆字节丢给终端：
+        // 这里终端是阻塞 sink，一行就能卡住帧数秒，所以只保留消息开头。
         if(line.size() > 4096)
             std::fprintf(stderr, "%.4090s\n[... %d bytes truncated]\n",
                          line.c_str(), (int) (line.size() - 4090));
@@ -7135,28 +7411,33 @@ static JSValue js_alert(JSContext* ctx, JSValueConst, int argc, JSValueConst* ar
     return console_emit(ctx, 0, argc, argv);
 }
 
-/* ---------------------------------------------------------------- 阶段14：canvas 2D
- *
- * 分工：位图与字体归 canvas_host.cpp（那里才 include canvas_ity 的实现），这里只做
- * ① 语义：属性/方法怎么落到 canvas_ity 上、颜色字符串怎么解析、事件式样；
- * ② 脏区：每次绘制完成后请宿主把**那个元素**的盒子标脏（不是整棵重建）。
- *
- * 刻意不支持（写在这里，免得被当成 bug）：
- *   渐变（createLinearGradient / createRadialGradient / createConicGradient）、pattern、
- *   shadow、globalCompositeOperation、clip 的返回值、toDataURL / toBlob、Image / Path2D、
- *   getLineDash / setLineDash、Uint8ClampedArray（getImageData 交回的是普通数组）。
- * 已知近似：save/restore 由 canvas_ity 负责（变换、画笔、字号都在里面），但 fillStyle 之类
- *   的**字符串**副本存在 JS 对象的隐藏属性里，restore 不会把它一起回滚。
- */
+// Stage 14: canvas 2D.
+// Division of labor: bitmaps and fonts belong to canvas_host.cpp (which includes the canvas_ity implementation); here we only do
+// 1. semantics: how attributes/methods map onto canvas_ity, how color strings parse, event behavior;
+// 2. dirty regions: after each drawing ask the host to mark **that element's** box dirty (not rebuild the tree).
+// Deliberately unsupported (recorded here so it is not mistaken for a bug):
+// gradients (createLinearGradient / createRadialGradient / createConicGradient), patterns, shadows, globalCompositeOperation, clip return values, toDataURL / toBlob, Image / Path2D, getLineDash / setLineDash, Uint8ClampedArray (getImageData returns a plain array).
+// Known approximation: save/restore is handled by canvas_ity (transforms, brushes, font sizes live there), but string copies of fillStyle and similar are kept in hidden JS object properties and restore does not roll them back.
+// ---------------------------------------------------------------- 阶段14：canvas 2D
+// 分工：位图与字体归 canvas_host.cpp（那里才 include canvas_ity 的实现），这里只做
+// ① 语义：属性/方法怎么落到 canvas_ity 上、颜色字符串怎么解析、事件式样；
+// ② 脏区：每次绘制完成后请宿主把**那个元素**的盒子标脏（不是整棵重建）。
+// 刻意不支持（写在这里，免得被当成 bug）：
+// 渐变（createLinearGradient / createRadialGradient / createConicGradient）、pattern、
+// shadow、globalCompositeOperation、clip 的返回值、toDataURL / toBlob、Image / Path2D、
+// getLineDash / setLineDash、Uint8ClampedArray（getImageData 交回的是普通数组）。
+// 已知近似：save/restore 由 canvas_ity 负责（变换、画笔、字号都在里面），但 fillStyle 之类
+// 的**字符串**副本存在 JS 对象的隐藏属性里，restore 不会把它一起回滚。
 canvas_entry* this_canvas(JSContext* ctx, JSValueConst value)
 {
     if(g_canvas_class == 0) return nullptr;
     return static_cast<canvas_entry*>(JS_GetOpaque2(ctx, value, g_canvas_class));
 }
 
-/* 一次绘制结束：位图版本 +1（渲染侧据此重新取像素），并把该元素的盒子标脏。
- * 注意**不置 g_dirty**——那是"DOM 变了要整棵重建"的旗子，画一次 canvas 就重建一页树的话，
- * 60fps 的动画页会瞬间卡死（阶段8 的快照 diff 也白做了）。 */
+// One drawing pass finished: bump the bitmap version (the renderer refetches pixels) and mark that element's box dirty. Note **do not** set g_dirty -- that flag means the DOM changed and the whole tree must rebuild; rebuilding a page per canvas draw would freeze 60fps animation pages and waste the stage 8 snapshot diff.
+// 一次绘制结束：位图版本 +1（渲染侧据此重新取像素），并把该元素的盒子标脏。
+// 注意**不置 g_dirty**——那是"DOM 变了要整棵重建"的旗子，画一次 canvas 就重建一页树的话，
+// 60fps 的动画页会瞬间卡死（阶段8 的快照 diff 也白做了）。
 void canvas_changed(canvas_entry* e)
 {
     if(!e) return;
@@ -7165,24 +7446,27 @@ void canvas_changed(canvas_entry* e)
         g_engine->host->invalidate_node(g_engine->host->user, e->node);
 }
 
-/* 阶段68：WebGL 的 clear/draw 改了 backbuf，但 webgl_touch 只 bump 了 canvas 的
- * 像素版本，没有把画布盒子标脏。窗口局部重绘会只重画底部文字，canvas 看起来
- * 一直停在第一帧。这里在每次 GL 绘制后补一次 canvas_changed。 */
+// Stage 68: WebGL clear/draw changes the backbuf, but webgl_touch only bumped the canvas pixel version and did not mark the canvas box dirty. Partial window repaint redrew only the text below, so the canvas appeared stuck on its first frame. Add a canvas_changed after every GL draw.
+// 阶段68：WebGL 的 clear/draw 改了 backbuf，但 webgl_touch 只 bump 了 canvas 的
+// 像素版本，没有把画布盒子标脏。窗口局部重绘会只重画底部文字，canvas 看起来
+// 一直停在第一帧。这里在每次 GL 绘制后补一次 canvas_changed。
 static void webgl_mark_drawn(webgl_ctx* gl)
 {
     canvas_entry* e = webgl_owner(gl);
     if(e) canvas_changed(e);
 }
 
-/* 阶段69：软件画家 一帧内只标脏一次。第一个 draw 前 frame 为空，标脏；后续 draw 不再
- * 触碰 DOM 脏区。PortableGL 保持每次 draw 标脏，行为不变。 */
+// Stage 69: the software painter marks dirty at most once per frame. Before the first draw the frame is empty and we mark; later draws do not touch the DOM dirty region. PortableGL keeps marking on every draw, unchanged.
+// 阶段69：软件画家 一帧内只标脏一次。第一个 draw 前 frame 为空，标脏；后续 draw 不再
+// 触碰 DOM 脏区。PortableGL 保持每次 draw 标脏，行为不变。
 static void webgl_after_draw(webgl_ctx* gl, int was_empty)
 {
     if(!gl) return;
     if(!webgl_is_immediate_sw(gl) || was_empty) webgl_mark_drawn(gl);
 }
 
-/* 少参数按 0 处理（浏览器对 fillRect(x,y,undefined,undefined) 也是画不出东西，不报错） */
+// Missing arguments are treated as 0 (browsers also draw nothing for fillRect(x,y,undefined,undefined) without throwing).
+// 少参数按 0 处理（浏览器对 fillRect(x,y,undefined,undefined) 也是画不出东西，不报错）
 static void arg_f64(JSContext* ctx, int argc, JSValueConst* argv, int i, double* out)
 {
     *out = 0.0;
@@ -7196,9 +7480,12 @@ static void arg_i32(JSContext* ctx, int argc, JSValueConst* argv, int i, int* ou
     *out = (int) v;
 }
 
-/* 颜色解析：只认页面里真正会写的那几种写法。
- *   #rgb / #rrggbb / #rrggbbaa  |  rgb(r,g,b) / rgba(r,g,b,a)  |  几个常用色名  |  transparent
- * 解析失败按不透明黑（和浏览器"非法值保留原样"不同：这里直接落到黑，页面能一眼看出来）。 */
+// Color parsing: only the forms pages actually write.
+// #rgb / #rrggbb / #rrggbbaa | rgb(r,g,b) / rgba(r,g,b,a) | a few common color names | transparent
+// A parse failure becomes opaque black (unlike browsers, which keep an invalid value; here black makes the mistake visible).
+// 颜色解析：只认页面里真正会写的那几种写法。
+// #rgb / #rrggbb / #rrggbbaa  |  rgb(r,g,b) / rgba(r,g,b,a)  |  几个常用色名  |  transparent
+// 解析失败按不透明黑（和浏览器"非法值保留原样"不同：这里直接落到黑，页面能一眼看出来）。
 static bool parse_css_color(const std::string& in, float out[4])
 {
     out[0] = out[1] = out[2] = 0.0f;
@@ -7425,8 +7712,9 @@ JSValue canvas_set_global_alpha(JSContext* ctx, JSValueConst this_val, int, JSVa
     return JS_UNDEFINED;
 }
 
-/* font：只解析 "Npx" 里的 N（字号）；字族/字重/斜体一律忽略——canvas_ity 只接受单个字体文件，
- * 没有 family/weight/style 的入口。 */
+// font: parse only the N in 'Npx' (the size); family, weight, and italic are ignored because canvas_ity accepts a single font file and has no family/weight/style entry point.
+// font：只解析 "Npx" 里的 N（字号）；字族/字重/斜体一律忽略——canvas_ity 只接受单个字体文件，
+// 没有 family/weight/style 的入口。
 static float parse_font_px(const std::string& s, float fallback)
 {
     const char* px = std::strstr(s.c_str(), "px");
@@ -7453,8 +7741,9 @@ JSValue canvas_set_font(JSContext* ctx, JSValueConst this_val, int, JSValueConst
     return JS_UNDEFINED;
 }
 
-/* textAlign / textBaseline / lineCap / lineJoin：都是枚举，落到 canvas_ity 的公开成员上
- * （它的状态在 save/restore 里，所以这四个跟着 ctx.save() 一起回滚，符合规范）。 */
+// textAlign / textBaseline / lineCap / lineJoin: enums mapped onto canvas_ity's public members (its state participates in save/restore, so these four roll back with ctx.save(), as the spec requires).
+// textAlign / textBaseline / lineCap / lineJoin：都是枚举，落到 canvas_ity 的公开成员上
+// （它的状态在 save/restore 里，所以这四个跟着 ctx.save() 一起回滚，符合规范）。
 JSValue canvas_set_text_align(JSContext* ctx, JSValueConst this_val, int, JSValueConst* argv, int)
 {
     std::string   s = js_to_string(ctx, argv[0]);
@@ -7744,7 +8033,8 @@ JSValue canvas_scale(JSContext* ctx, JSValueConst this_val, int argc, JSValueCon
     double x = 1.0, y = 1.0;
     arg_f64(ctx, argc, argv, 0, &x);
     arg_f64(ctx, argc, argv, 1, &y);
-    /* canvas_ity 对 0 缩放是"什么都不画"，不崩；这里照原样传下去 */
+    // canvas_ity draws nothing at zero scale and does not crash; pass it through unchanged.
+    // canvas_ity 对 0 缩放是"什么都不画"，不崩；这里照原样传下去
     e->cv->scale((float) x, (float) y);
     return JS_UNDEFINED;
 }
@@ -7853,9 +8143,10 @@ JSValue canvas_measure_text(JSContext* ctx, JSValueConst this_val, int argc, JSV
 
 /* ---------------- 像素 ---------------- */
 
-/* canvas.toDataURL()：PNG 编码成 data URI。electroShock 的 TextureMerger 会把
- * 2D canvas 合成结果转成 dataURL，再当图片源重新加载；这里给出真实 PNG，
- * 让 Image.src 的 data: 路径（net_win 的解码器）能继续工作。 */
+// canvas.toDataURL(): encode PNG into a data URI. electroShock's TextureMerger turns 2D canvas composites into dataURLs and reloads them as image sources; produce a real PNG so the data: path through Image.src (net_win's decoder) keeps working.
+// canvas.toDataURL()：PNG 编码成 data URI。electroShock 的 TextureMerger 会把
+// 2D canvas 合成结果转成 dataURL，再当图片源重新加载；这里给出真实 PNG，
+// 让 Image.src 的 data: 路径（net_win 的解码器）能继续工作。
 JSValue element_to_data_url(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
@@ -7910,8 +8201,9 @@ JSValue canvas_get_image_data(JSContext* ctx, JSValueConst this_val, int argc, J
     bool in_range = e && e->cv && x >= 0 && y >= 0 && x + w <= e->w && y + h <= e->h && w > 0 && h > 0;
     if(in_range) e->cv->get_image_data(buf.data(), w, h, w * 4, x, y);
 
-    /* 交回普通数组（不是 Uint8ClampedArray：本工程的 JS 暴露面里没有类型化数组的完整支持，
-     * 普通数组对页面脚本来说一样能下标读，`data[0]` 这种写法不受影响）。 */
+    // Return a plain array (not Uint8ClampedArray: this project's JS surface lacks full typed-array support, and a plain array still supports indexed reads, so `data[0]` is unaffected).
+    // 交回普通数组（不是 Uint8ClampedArray：本工程的 JS 暴露面里没有类型化数组的完整支持，
+    // 普通数组对页面脚本来说一样能下标读，`data[0]` 这种写法不受影响）。
     JSValue arr = JS_NewArray(ctx);
     for(int i = 0; i < w * h * 4; ++i) JS_SetPropertyUint32(ctx, arr, (uint32_t) i, JS_NewInt32(ctx, (int32_t) buf[(size_t) i]));
     JS_SetPropertyStr(ctx, obj, "data", arr);
@@ -7973,8 +8265,9 @@ JSValue canvas_draw_image(JSContext* ctx, JSValueConst this_val, int argc, JSVal
     canvas_entry*   src      = canvas_for(src_node);
     if(!src)
     {
-        /* drawImage 也接受 <img>/new Image()；之前只认 canvas，imagesphere 的
-         * 把新闻缩略图贴进离屏纹理因此只画得出标题、图像区全黑。 */
+        // drawImage also accepts <img>/new Image(); previously only canvas worked, so imagesphere's news thumbnails drawn into offscreen textures produced only titles with black image areas.
+        // drawImage 也接受 <img>/new Image()；之前只认 canvas，imagesphere 的
+        // 把新闻缩略图贴进离屏纹理因此只画得出标题、图像区全黑。
         if(src_node && node_local_name(src_node) == "img")
         {
             lxb_dom_element_t* element = as_element(src_node);
@@ -8091,13 +8384,14 @@ static JSValue canvas_create_conic_gradient(JSContext* ctx, JSValueConst, int ar
     return canvas_make_gradient(ctx, 2, argc, argv);
 }
 
-/* ---------------------------------------------------------------- 阶段62：WebGL 1
- *
- * 对象身份：shader/program/buffer/texture 在 C 侧是自增整数，JS 侧直接拿这个整数。
- * 它们是不透明句柄，页面只负责原样传回；create* 失败返回 null，和 WebGL 的 null 对齐。
- * 这不是完整的 WebGLRenderingContext：纹理只收原始 RGBA 字节，shader 只收宿主 shim
- * 能识别的形状（见 webgl_host.cpp 顶部说明）。
- */
+// Stage 62: WebGL 1.
+// Object identity: shader/program/buffer/texture are auto-incrementing integers on the C side, and JS takes that integer directly. They are opaque handles that the page only passes back; create* returns null on failure, matching WebGL's null.
+// This is not a complete WebGLRenderingContext: textures accept only raw RGBA bytes, and shaders accept only shapes the host shim understands (see the top of webgl_host.cpp).
+// ---------------------------------------------------------------- 阶段62：WebGL 1
+// 对象身份：shader/program/buffer/texture 在 C 侧是自增整数，JS 侧直接拿这个整数。
+// 它们是不透明句柄，页面只负责原样传回；create* 失败返回 null，和 WebGL 的 null 对齐。
+// 这不是完整的 WebGLRenderingContext：纹理只收原始 RGBA 字节，shader 只收宿主 shim
+// 能识别的形状（见 webgl_host.cpp 顶部说明）。
 webgl_ctx* this_webgl(JSContext* ctx, JSValueConst value)
 {
     if(g_webgl_class)
@@ -8118,9 +8412,10 @@ static JSValue js_webgl_id(JSContext* ctx, unsigned id)
     return obj;
 }
 
-/* WebGL 句柄类别：twgl 等库用 `x instanceof WebGLBuffer/Texture/Renderbuffer`
- * 做类型判断。宿主句柄是普通对象，补一个 __webgl_kind 供全局构造器的
- * Symbol.hasInstance 识别。 */
+// WebGL handle kinds: libraries such as twgl use `x instanceof WebGLBuffer/Texture/Renderbuffer` for type checks. Host handles are plain objects, so add __webgl_kind for the global constructors' Symbol.hasInstance to recognize.
+// WebGL 句柄类别：twgl 等库用 `x instanceof WebGLBuffer/Texture/Renderbuffer`
+// 做类型判断。宿主句柄是普通对象，补一个 __webgl_kind 供全局构造器的
+// Symbol.hasInstance 识别。
 static JSValue js_webgl_kind_id(JSContext* ctx, unsigned id, const char* kind)
 {
     JSValue obj = js_webgl_id(ctx, id);
@@ -8177,8 +8472,9 @@ static bool js_webgl_bytes(JSContext* ctx, JSValueConst value, std::vector<unsig
     return false;
 }
 
-/* ImageData.data：浏览器是 Uint8ClampedArray，本工程的 canvas.getImageData()
- * 返回普通数组。两条路径都收，长度不足 need 视为无效。 */
+// ImageData.data: browsers use Uint8ClampedArray, while this project's canvas.getImageData() returns a plain array. Accept both paths; a length below the needed size is invalid.
+// ImageData.data：浏览器是 Uint8ClampedArray，本工程的 canvas.getImageData()
+// 返回普通数组。两条路径都收，长度不足 need 视为无效。
 static bool js_webgl_rgba_bytes(JSContext* ctx, JSValueConst value, size_t need,
                                 std::vector<unsigned char>* out)
 {
@@ -8216,7 +8512,8 @@ static bool js_webgl_floats(JSContext* ctx, JSValueConst value, std::vector<floa
         if(n) std::memcpy(out->data(), bytes.data(), n * 4);
         return true;
     }
-    /* 普通数组：Vue/教学页偶尔会把 [1,0,0,1] 直接传给 uniform4fv */
+    // Plain arrays: Vue and tutorial pages occasionally pass [1,0,0,1] straight to uniform4fv.
+    // 普通数组：Vue/教学页偶尔会把 [1,0,0,1] 直接传给 uniform4fv
     if(!JS_IsArray(value)) return false;
     JSValue lenv = JS_GetPropertyStr(ctx, value, "length");
     int32_t n = 0;
@@ -8355,7 +8652,9 @@ static JSValue js_webgl_get_shader_parameter(JSContext* ctx, JSValueConst this_v
     unsigned s = js_webgl_arg_id(ctx, argc, argv, 0);
     int pname = js_webgl_arg_int(ctx, argc, argv, 1);
     if(pname == 0x8B4F) return JS_NewInt32(ctx, (int32_t) webgl_shader_type(gl, s));
-    if(pname == 0x8B80) return JS_FALSE; /* DELETE_STATUS：对象还在，未删除 */
+    // DELETE_STATUS: the object still exists and was not deleted.
+    // DELETE_STATUS：对象还在，未删除
+    if(pname == 0x8B80) return JS_FALSE;
     if(pname == 0x8B84) return JS_NewInt32(ctx, (int32_t) std::strlen(webgl_shader_info(gl, s)) + 1);
     return webgl_shader_compiled(gl, s) ? JS_TRUE : JS_FALSE;
 }
@@ -8411,7 +8710,9 @@ static JSValue js_webgl_get_program_parameter(JSContext* ctx, JSValueConst this_
     if(pname == 0x8B85) return JS_NewInt32(ctx, (webgl_program_shader(gl, p, 0) ? 1 : 0) +
                                                   (webgl_program_shader(gl, p, 1) ? 1 : 0));
     if(pname == 0x8B80) return JS_FALSE; /* DELETE_STATUS */
-    if(pname == 0x8B83) return JS_TRUE;  /* VALIDATE_STATUS：shim 不做真实校验 */
+    // VALIDATE_STATUS: the shim performs no real validation.
+    // VALIDATE_STATUS：shim 不做真实校验
+    if(pname == 0x8B83) return JS_TRUE;
     if(pname == 0x8B84) return JS_NewInt32(ctx, (int32_t) std::strlen(webgl_program_info(gl, p)) + 1);
     return webgl_program_linked(gl, p) ? JS_TRUE : JS_FALSE;
 }
@@ -8988,9 +9289,10 @@ static JSValue js_webgl_draw_elements(JSContext* ctx, JSValueConst this_val, int
     return JS_UNDEFINED;
 }
 
-/* gl.finish()/gl.flush() 是标准 WebGL 的帧末提示：软件画家 在这里把命令缓冲落盘。
- * 页面不调用也没关系，画布真正贴图前 webgl_pixels() 会兜底 flush。
- * 标脏已由本帧第一个 draw 或 clear 完成，这里不再重复触碰 DOM 脏区。 */
+// gl.finish()/gl.flush() are the standard end-of-frame hints: the software painter flushes its command buffer here. Pages may skip them; webgl_pixels() flushes before the canvas is actually presented. Dirty marking already happened on the first draw or clear of the frame, so this does not touch the DOM dirty region again.
+// gl.finish()/gl.flush() 是标准 WebGL 的帧末提示：软件画家 在这里把命令缓冲落盘。
+// 页面不调用也没关系，画布真正贴图前 webgl_pixels() 会兜底 flush。
+// 标脏已由本帧第一个 draw 或 clear 完成，这里不再重复触碰 DOM 脏区。
 static JSValue js_webgl_flush(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     webgl_ctx* gl = this_webgl(ctx, this_val);
@@ -9202,9 +9504,10 @@ static JSValue js_webgl_get_parameter(JSContext* ctx, JSValueConst this_val, int
         return JS_NewString(ctx, webgl_get_string(gl, (unsigned) pname));
     if(pname == 0x8D6B) /* MAX_ELEMENT_INDEX */ return JS_NewFloat64(ctx, 4294967295.0);
 
-    /* 纹理/渲染缓冲尺寸上限：宿主后端上限字段初始化失败时（软件画家 早期返回 0），
-     * three.js 会把 512×512 贴图“缩到 0×0”，随后纹理采样报 hasDiffuse 之类
-     * 的 undefined。这里给一个实际的 4096 兜底，和 软件画家 的 GL_MAX_TEXTURE_SIZE 一致。 */
+    // Texture/renderbuffer size limit: when the host backend's limit field fails to initialize (the software painter returns 0 early), three.js 'shrinks' 512x512 textures to 0x0 and texture sampling then reports undefined hasDiffuse and the like. Provide a real 4096 fallback, matching the software painter's GL_MAX_TEXTURE_SIZE.
+    // 纹理/渲染缓冲尺寸上限：宿主后端上限字段初始化失败时（软件画家 早期返回 0），
+    // three.js 会把 512×512 贴图“缩到 0×0”，随后纹理采样报 hasDiffuse 之类
+    // 的 undefined。这里给一个实际的 4096 兜底，和 软件画家 的 GL_MAX_TEXTURE_SIZE 一致。
     if(pname == 0x0D33 || pname == 0x851C || pname == 0x84E8 || pname == 0x8073)
     {
         int v = webgl_get_parameter_int(gl, (unsigned) pname, 0);
@@ -9228,11 +9531,12 @@ static JSValue js_webgl_get_string(JSContext* ctx, JSValueConst this_val, int ar
     return JS_NewString(ctx, gl ? webgl_get_string(gl, (unsigned) js_webgl_arg_int(ctx, argc, argv, 0)) : "");
 }
 
-/* WebGL1 扩展：three.js r8x 在非 WebGL2 上下文里通过
- * gl.getExtension('ANGLE_instanced_arrays') 拿实例化绘制入口，
- * 拿不到就退化成“同一份几何画一次”，导致 InstancedBufferGeometry 的大批量
- * 物体全部叠在原点（electroShock 的走廊因此只剩几个三角）。
- * 这里把引擎已经实现的 WebGL2 同名入口包成扩展对象。 */
+// WebGL1 extension: three.js r8x obtains instanced drawing through gl.getExtension('ANGLE_instanced_arrays') on non-WebGL2 contexts; without it it degrades to drawing the same geometry once, stacking every InstancedBufferGeometry object at the origin (electroShock's corridor ends up with a few triangles). Wrap the engine's existing WebGL2 entry points into the extension object.
+// WebGL1 扩展：three.js r8x 在非 WebGL2 上下文里通过
+// gl.getExtension('ANGLE_instanced_arrays') 拿实例化绘制入口，
+// 拿不到就退化成“同一份几何画一次”，导致 InstancedBufferGeometry 的大批量
+// 物体全部叠在原点（electroShock 的走廊因此只剩几个三角）。
+// 这里把引擎已经实现的 WebGL2 同名入口包成扩展对象。
 static JSValue js_webgl_get_extension(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     if(argc < 1) return JS_NULL;
@@ -9381,9 +9685,10 @@ static JSValue js_webgl_tex_image2d(JSContext* ctx, JSValueConst this_val, int a
                      (unsigned) js_webgl_arg_int(ctx, argc, argv, 0),
                      argc > 5 ? JS_IsObject(argv[5]) : -1);
 
-    /* 6 参数重载：texImage2D(target, level, internalformat, format, type, source)
-     * source 支持 canvas、<img>（走页面图片缓存）和 ImageData（含 canvas.getImageData()
-     * 返回的 `{width,height,data}` 普通数组）。 */
+    // Six-argument overload: texImage2D(target, level, internalformat, format, type, source). source supports canvas, <img> (through the page image cache), and ImageData (including the `{width,height,data}` plain array returned by canvas.getImageData()).
+    // 6 参数重载：texImage2D(target, level, internalformat, format, type, source)
+    // source 支持 canvas、<img>（走页面图片缓存）和 ImageData（含 canvas.getImageData()
+    // 返回的 `{width,height,data}` 普通数组）。
     if(argc == 6)
     {
         int target = js_webgl_arg_int(ctx, argc, argv, 0);
@@ -9477,7 +9782,8 @@ static JSValue js_webgl_tex_sub_image2d(JSContext* ctx, JSValueConst this_val, i
     webgl_ctx* gl = this_webgl(ctx, this_val);
     if(!gl) return JS_UNDEFINED;
 
-    /* 7 参数重载：texSubImage2D(target, level, xoffset, yoffset, format, type, source) */
+    // Seven-argument overload: texSubImage2D(target, level, xoffset, yoffset, format, type, source).
+    // 7 参数重载：texSubImage2D(target, level, xoffset, yoffset, format, type, source)
     if(argc == 7)
     {
         int target = js_webgl_arg_int(ctx, argc, argv, 0);
@@ -9532,7 +9838,8 @@ static JSValue js_webgl_tex_sub_image2d(JSContext* ctx, JSValueConst this_val, i
         return JS_UNDEFINED;
     }
 
-    /* 9 参数重载：texSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels) */
+    // Nine-argument overload: texSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels).
+    // 9 参数重载：texSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels)
     if(argc < 9) return JS_UNDEFINED;
     std::vector<unsigned char> bytes;
     js_webgl_bytes(ctx, argv[8], &bytes);
