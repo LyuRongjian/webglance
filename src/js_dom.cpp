@@ -4556,10 +4556,14 @@ JSValue element_substring_data(JSContext* ctx, JSValueConst this_val, int argc, 
     return JS_NewStringLen(ctx, sub.c_str(), sub.size());
 }
 
-/* ---- innerHTML / outerHTML 的序列化 ---- */
+// ---------------------------------------------------------------- innerHTML / outerHTML serialization
+// ---------------------------------------------------------------- innerHTML / outerHTML 序列化
 
-/* 自封闭元素（void）：只出开始标签，不出结束标签。少了这条，`<img>` 的 outerHTML 会写成
- * `<img …></img>`，再喂回解析器就多出一个尾标签。 */
+// Void elements emit only a start tag and no end tag. Without this, `<img>`'s
+// outerHTML becomes `<img …></img>`, and feeding it back to the parser creates an
+// extra end tag.
+// 自封闭元素（void）：只出开始标签，不出结束标签。少了这条，`<img>` 的 outerHTML 会写成
+// `<img …></img>`，再喂回解析器就多出一个尾标签。
 static bool is_void_tag(const std::string& tag)
 {
     static const char* const kVoid[] = {"area", "base", "br", "col", "embed", "hr", "img", "input",
@@ -4584,7 +4588,10 @@ static void escape_attr_value(const std::string& value, std::string& out)
 
 static void serialize_element(lxb_dom_node_t* node, std::string& out);
 
-/* 序列化：元素带属性、文本转义、注释原样。getter 里够用就行（Vue 写模板时只读 content）。 */
+// Serialization: elements keep attributes, text is escaped, comments are emitted
+// raw. This is sufficient for the getters; Vue only reads content when writing
+// templates.
+// 序列化：元素带属性、文本转义、注释原样。getter 里够用就行（Vue 写模板时只读 content）。
 static void serialize_children(lxb_dom_node_t* node, std::string& out)
 {
     for(lxb_dom_node_t* child = node->first_child; child; child = child->next)
@@ -4603,8 +4610,11 @@ static void serialize_children(lxb_dom_node_t* node, std::string& out)
             }
         } else if(child->type == LXB_DOM_NODE_TYPE_COMMENT)
         {
-            /* 注释正文在 character_data.data 里；`lexbor_node_text` 只认文本/CDATA，
-             * 拿它读注释会得到空串（序列化成 `<!---->`）——这里直接取字段。 */
+            // A comment's body lives in `character_data.data`. `lexbor_node_text`
+            // handles only text and CDATA, so reading a comment through it returns an
+            // empty string and serializes as `<!---->`; read the field directly here.
+            // 注释正文在 character_data.data 里；`lexbor_node_text` 只认文本/CDATA，
+            // 拿它读注释会得到空串（序列化成 `<!---->`）——这里直接取字段。
             lxb_dom_character_data_t* data = lxb_dom_interface_character_data(child);
             out += "<!--";
             if(data && data->data.data)
@@ -4617,9 +4627,13 @@ static void serialize_children(lxb_dom_node_t* node, std::string& out)
     }
 }
 
-/* 元素整体：开始标签（属性值转义）+ 子节点 + 结束标签。
- * `<template>` 的内容在旁表里（不在 DOM 树上），序列化时要把 content 的子节点搬进来，
- * 否则 `outerHTML` 会漏掉模板内容。 */
+// Whole element: start tag with escaped attribute values, then children, then the
+// end tag. `<template>` content lives in the side table rather than the DOM, so
+// serialization must pull the content's children in; otherwise `outerHTML` misses
+// template content.
+// 元素整体：开始标签（属性值转义）+ 子节点 + 结束标签。
+// `<template>` 的内容在旁表里（不在 DOM 树上），序列化时要把 content 的子节点搬进来，
+// 否则 `outerHTML` 会漏掉模板内容。
 static void serialize_element(lxb_dom_node_t* node, std::string& out)
 {
     lxb_dom_element_t* element = as_element(node);
@@ -4665,31 +4679,44 @@ JSValue element_set_inner_html(JSContext* ctx, JSValueConst this_val, int, JSVal
     lxb_dom_document_t* doc = engine_document();
     if(!node || !doc) return JS_UNDEFINED;
 
-    /* <template> 的 innerHTML 写进 content（与浏览器一致），普通元素写自己。 */
+    // `<template>` innerHTML writes into content, matching browsers; ordinary
+    // elements write into themselves.
+    // <template> 的 innerHTML 写进 content（与浏览器一致），普通元素写自己。
     lxb_dom_node_t* target = template_content_of(node);
     if(!target) target = node;
 
-    /* 阶段17 第六片：记账要在摘之前先把老孩子列出来（摘了虽然不销毁、但链断了找不回来） */
+    // Stage 17, part 6: list the old children before detaching. Detaching does not
+    // destroy them, but the chain is gone and they cannot be recovered afterwards.
+    // 阶段17 第六片：记账要在摘之前先把老孩子列出来（摘了虽然不销毁、但链断了找不回来）。
     std::vector<lxb_dom_node_t*> old_children;
     for(lxb_dom_node_t* child = target->first_child; child; child = child->next) old_children.push_back(child);
 
-    /* 阶段17 第二十三片：清空子节点时保留被摘下孩子之间的链，理由见
-     * detach_children_keep_chain（Tippy 内容容器的 Vue app 卸载要靠它走 nextSibling）。 */
+    // Stage 17, part 23: preserve the sibling chain between detached children when
+    // clearing the subtree. See `detach_children_keep_chain`; Tippy's content
+    // container relies on nextSibling while its Vue app unmounts.
+    // 阶段17 第二十三片：清空子节点时保留被摘下孩子之间的链，理由见
+    // detach_children_keep_chain（Tippy 内容容器的 Vue app 卸载要靠它走 nextSibling）。
     detach_children_keep_chain(target);
 
     std::string html = js_to_string(ctx, argv[0]);
     lxb_dom_element_t* context = as_element(node);
     if(!html.empty() && context)
     {
-        /* 直接在**本文档**里解析片段：建出来的节点归本文档所有，
-         * 后面 appendChild 就不用跨文档导入（参考实现见 lexbor 的 inner_html_set）。 */
+        // Parse the fragment directly in this document so the resulting nodes belong
+        // to it and later appendChild does not need a cross-document import; see
+        // Lexbor's `inner_html_set` for the reference implementation.
+        // 直接在**本文档**里解析片段：建出来的节点归本文档所有，
+        // 后面 appendChild 就不用跨文档导入（参考实现见 lexbor 的 inner_html_set）。
         lxb_dom_node_t* fragment = lxb_html_document_parse_fragment(g_engine->doc, context,
                                                                    (const lxb_char_t*) html.c_str(),
                                                                    html.size());
         if(fragment)
         {
             while(fragment->first_child) lxb_dom_node_append_child(target, fragment->first_child);
-            lxb_dom_node_destroy(fragment); /* 容器空了才销毁；里面的节点已经搬走 */
+            // Destroy only after the container is empty; its children have already
+            // moved out.
+            // 容器空了才销毁；里面的节点已经搬走。
+            lxb_dom_node_destroy(fragment);
         }
     }
     mark_dirty(g_engine);
