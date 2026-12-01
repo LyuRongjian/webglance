@@ -174,7 +174,7 @@ Rules:
 
 - New code and modified comment blocks must follow this document immediately.
 - Existing comments are migrated module by module; do not mix a whole-repository comment rewrite with behavioral changes.
-- `tools/comment_style/check_bilingual_comments.py --changed` is the pre-commit check. `--strict` is for CI after the baseline is clean.
+- `tools/comment_style/check_bilingual_comments.py --changed` checks blocks that intersect changed lines. `--strict` is for CI after the baseline is clean.
 - Generated and vendored files are never edited by hand.
 
 - 新代码和本次修改到的注释块立即执行本规范。

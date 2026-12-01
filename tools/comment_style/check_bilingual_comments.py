@@ -299,6 +299,48 @@ def merge_adjacent_line_blocks(blocks: list[CommentBlock]) -> list[CommentBlock]
     return merged
 
 
+def changed_line_ranges(root: Path) -> dict[str, list[tuple[int, int]] | None]:
+    """EN: Map changed files to new-line ranges; None means every line.
+    ZH: 把变更文件映射到新行区间；None 表示整个文件。
+    """
+    ranges: dict[str, list[tuple[int, int]] | None] = {}
+    for args in (
+        ["git", "diff", "--cached", "--unified=0", "--no-color"],
+        ["git", "diff", "--unified=0", "--no-color"],
+    ):
+        try:
+            out = subprocess.check_output(args, cwd=root, text=True)
+        except subprocess.CalledProcessError:
+            continue
+        current: str | None = None
+        for line in out.splitlines():
+            if line.startswith("+++ b/"):
+                current = line[6:]
+                if is_owned(current):
+                    ranges.setdefault(current, [])
+                continue
+            if not line.startswith("@@ ") or current is None or not is_owned(current):
+                continue
+            match = re.search(r"\+(\d+)(?:,(\d+))?", line)
+            if not match:
+                continue
+            start = int(match.group(1))
+            count = int(match.group(2) or "1")
+            if count > 0:
+                ranges[current].append((start, start + count - 1))
+
+    try:
+        out = subprocess.check_output(
+            ["git", "ls-files", "--others", "--exclude-standard"], cwd=root, text=True
+        )
+        for rel in out.splitlines():
+            if is_owned(rel):
+                ranges[rel] = None
+    except subprocess.CalledProcessError:
+        pass
+    return ranges
+
+
 def main() -> int:
     """EN: Run the command-line checker.
     ZH: 运行命令行检查器。
@@ -311,6 +353,7 @@ def main() -> int:
 
     root = git_root()
     files = owned_files(root, args.changed)
+    ranges = changed_line_ranges(root) if args.changed else {}
     violations: list[tuple[CommentBlock, str]] = []
     checked = 0
     skipped = 0
@@ -323,6 +366,17 @@ def main() -> int:
             skipped += 1
             continue
         for block in merge_adjacent_line_blocks(scan_file(rel, text)):
+            if args.changed:
+                # EN: Skip untouched legacy blocks so migration can proceed in slices.
+                # ZH: 跳过未改动的存量注释块，让迁移可以按切片推进。
+                if rel not in ranges:
+                    continue
+                file_ranges = ranges[rel]
+                if file_ranges is not None and not any(
+                    start <= block.end_line and block.start_line <= end
+                    for start, end in file_ranges
+                ):
+                    continue
             checked += 1
             reason = check_block(block)
             if reason:
