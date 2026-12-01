@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<div id="result">running</div>
+<script>
+var frame = document.createElement('iframe');
+var loads = 0;
+frame.addEventListener('load', function () {
+  loads++;
+  if (loads === 1) {
+    frame.setAttribute('srcdoc', '<p>second document</p>');
+  } else if (loads === 2) {
+    document.getElementById('result').textContent = 'FRAME_LOAD_OK';
+  } else {
+    document.getElementById('result').textContent = 'FRAME_LOAD_FAIL';
+  }
+});
+frame.setAttribute('srcdoc', '<p>first document</p>');
+document.body.appendChild(frame);
+</script>

@@ -37,6 +37,13 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'REBUILD_OK') {
             throw 'Dynamic table rebuild regression failed'
           }
+      - name: Test iframe load events
+        shell: pwsh
+        run: |
+          $output = & ./build/webglance_glanceasy.exe --html tests/frame_load_events.html --dump build/frame-load.png --dump-text result --settle 1000
+          if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'FRAME_LOAD_OK') {
+            throw 'Iframe load event regression failed'
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: wpt-windows-engine

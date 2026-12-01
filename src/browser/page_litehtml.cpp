@@ -2428,7 +2428,8 @@ static void sync_iframes(page *p)
         embedded_frame *f = find_frame_node(p, node);
         if(f)
         {
-            if(frame_descriptor_changed(p, node, f)) create_or_reload_frame(p, node, f);
+            if(frame_descriptor_changed(p, node, f) && create_or_reload_frame(p, node, f) && p->js)
+                mini_ele::js_queue_frame_load(p->js, node);
             continue;
         }
         if((int) p->frames.size() >= kMaxFrames)
@@ -2436,7 +2437,8 @@ static void sync_iframes(page *p)
             std::fprintf(stderr, "[iframe] 单页超过 %d 个 iframe，忽略剩余\n", kMaxFrames);
             break;
         }
-        create_or_reload_frame(p, node, nullptr);
+        if(create_or_reload_frame(p, node, nullptr) && p->js)
+            mini_ele::js_queue_frame_load(p->js, node);
     }
 }
 
