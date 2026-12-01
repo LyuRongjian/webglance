@@ -20,6 +20,7 @@
  *  - R14：DOM 变更用脏标记汇报，事件处理完由主循环决定何时重绘。
  */
 #include "js_dom.h"
+#include "idl_layer_generated.h"
 #include "logsink.h"
 #include "canvas_ity.hpp"  /* 阶段14：2D 上下文的绘制调用直接打到 canvas_ity 上 */
 #include "canvas_host.h"   /* 阶段14：<canvas> 的位图所有者（这里只拿 opaque 句柄） */
@@ -20273,6 +20274,22 @@ static void install_url_shim(JSContext* ctx)
     JS_FreeValue(ctx, v);
 }
 
+/* WebIDL 接口/原型层。表由 tools/conformance/idlgen/gen_layer.js 从 WPT 的
+ * html.idl + dom.idl 离线生成，运行时不依赖 Node。它只负责构造器、原型
+ * 链和成员占位；真正的行为仍由宿主 C++/既有 shim 提供。 */
+static void install_idl_layer(JSContext* ctx)
+{
+    JSValue v = JS_Eval(ctx, kIdlLayerJS, sizeof(kIdlLayerJS) - 1,
+                        "<idl-layer>", JS_EVAL_TYPE_GLOBAL);
+    if(JS_IsException(v))
+    {
+        JSValue e = JS_GetException(ctx);
+        std::fprintf(stderr, "[js] IDL 层安装失败：%s\n", js_to_string(ctx, e).c_str());
+        JS_FreeValue(ctx, e);
+    }
+    JS_FreeValue(ctx, v);
+}
+
 /* 阶段26 第二片：`<a>` 的 URL 拆解。
  *
  * 浏览器里 `document.createElement("a")` 写个 href，就能读 protocol/host/hostname/
@@ -21642,6 +21659,7 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
                       JS_NewCFunctionMagic(ctx, js_has_parent_fn, "__wgHasParent", 0,
                                            JS_CFUNC_generic_magic, 0));
     install_web_api_shim(ctx);
+    install_idl_layer(ctx);
     install_url_shim(ctx);
     install_url_parts_shim(ctx);
     install_element_url_shim(ctx);
@@ -22830,5 +22848,3 @@ size_t js_memory_bytes(js_engine* engine)
 }
 
 } // namespace mini_ele
-
-

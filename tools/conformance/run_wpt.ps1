@@ -76,11 +76,13 @@ function Invoke-Case([string] $dir, [string] $file) {
   $p = Start-Process -FilePath (Join-Path $root $Exe) -ArgumentList @(
     '--html', $url, '--dump', 'build\_wpt_tmp\shot.png', '--dump-log',
     '--settle', $Settle, '--width', '800', '--height', '600'
-  ) -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+  ) -PassThru -NoNewWindow -RedirectStandardOutput $stdout -RedirectStandardError $stderr
   $timedOut = $false
   if (-not $p.WaitForExit($TimeoutSec * 1000)) {
     $timedOut = $true
-    try { $p.Kill() } catch {}
+    # 某些页面（如 reflection-original）会把引擎卡在不可中断的 native 循环里，
+    # .NET Process.Kill 可能长期阻塞，改用 taskkill 整棵树强制收掉。
+    & taskkill /PID $p.Id /T /F 2>$null | Out-Null
     $p.WaitForExit(3000) | Out-Null
   }
   $exitCode = if ($timedOut) { $null } else { $p.ExitCode }
@@ -124,6 +126,7 @@ foreach ($c in $cases) {
     $first | Add-Member -NotePropertyName flaky -NotePropertyValue $false -Force
   }
   $results += $first
+  Write-Host ("[{0}/{1}] {2}/{3} {4} total={5} pass={6}" -f $results.Count, $cases.Count, $c.dir, $c.file, $first.status, $first.total, $first.pass)
 }
 
 $binaryPath = if ([IO.Path]::IsPathRooted($Exe)) { $Exe } else { Join-Path $root $Exe }
@@ -162,3 +165,4 @@ Write-Host ("文件 {0}：{1} 个至少一项通过，{2} 个全过，{3} 个无
 Write-Host ("用例 {0}：PASS {1} / FAIL {2}（{3:P1}）" -f $tot, $pas, ($tot - $pas), ($pas / [Math]::Max($tot, 1)))
 if ($Scope -ne '') { Write-Host ("scope {0}  binary {1}" -f $scopeSha.Substring(0,16), $binarySha.Substring(0,16)) }
 Write-Host ("结果写入 {0}" -f $Out)
+

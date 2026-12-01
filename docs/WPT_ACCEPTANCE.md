@@ -171,6 +171,19 @@ G3 三项硬指标（M/F/S）均有明显裕量；下一步继续在 v1 上抬 M
     会命中旧页索引，`querySelector('li.x.y')` 偶发返回 null。现在 `js_engine_destroy` 调用 `wg_jit_selector_reset()`，在文档释放前
     清空这两份账本；选择器编译代码缓存不持有文档指针，继续跨页复用。
 
+13. 第三十二轮 `wpt_p1_final2`（binary `B977580588849D46`，P1 WebIDL 接口/原型/成员层）
+    冻结清单 143 文件、73,695 条断言（idlharness 由 3,808 扩到 6,740，覆盖 `html.idl`+`dom.idl` 197 个接口、2,050 个成员），
+    PASS 71,797、FAIL 1,898、M 97.43%、F119、`no_result=3`、`timeout=0`、`crash=0`。
+    对照基线 `wpt_only_20261201`（68,637/2,126）：**PASS +3,160、FAIL -228**；对照 P0（68,653/2,110）：**PASS +3,144、FAIL -212**。
+    idlharness 单文件从基线 1,783/2,025 改善到 **4,982/1,758（6,740）**；`reflection-embedded` 9,429 全过，`reflection-grouping`/`metadata`/`misc`/`obsolete`/`text` 全过。
+    实现要点：真实接口构造器 + 原生 prototype 复用（只补父链与缺失成员）；`Window` EventHandler 不定义 accessor，保留 `window.onload`；
+    iframe 仅对 HTML 文档接线（排除 XML/XHTML）；anchor/area URL 分量改用字符串拆分，form/input/button URL 反射统一走 `<a>` 解析；
+    `use strict` 已撤回（会让 reflection 页在 runner 下超时）；`run_wpt.ps1` 增加 `-NoNewWindow`、逐用例进度与 `taskkill` 收尾，避免反射页卡住整批。
+    已知残差：`reflection-forms` 25、`reflection-forms-weekmonth` 21（`input.formAction` 的 NUL 控制字符与 `maxLength` 负数抛错）；
+    `Document-getElementsByTagNameNS` -3、`EventListener-handleEvent` -3、`Event-dispatch-throwing` -2、
+    `EventListener-handleEvent-not-callable-after-caught-exception` -2、`Comment-constructor` -1、`event-global` -1。
+    结果存 `build/_suites/wpt_p1_final2.json`，`scope_sha256` 仍为 `4818EF69…E674A`。
+
 ## 8. 配套护栏（WPT 之外，防止"为过 WPT 把别处搞坏"）
 
 - Octane 2.0 总分 **≥ 700**（上一代基线四次中位 1127，单次 1115–1144；第五轮二进制单次 1152）；`RegExp` 必须有 `RESULT` 且无 `Wrong checksum`。

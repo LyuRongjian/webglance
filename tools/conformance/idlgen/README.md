@@ -1,0 +1,30 @@
+# WPT IDL layer generator
+
+生成 `src/idl_layer_generated.h`，供 `src/js_dom.cpp` 的 `install_idl_layer()` 执行。
+
+数据来源是冻结 WPT scope 的接口缓存：
+
+- `build/_suites/wptcache/interfaces/html.idl`
+- `build/_suites/wptcache/interfaces/dom.idl`
+
+先确保 `npm install` 安装了 `webidl2@24.5.0`，再在仓库根目录执行：
+
+```powershell
+cd tools/conformance/idlgen
+npm install
+node gen.js
+node gen_layer.js
+```
+
+`gen.js` 解析 html.idl / dom.idl，合并 `interface mixin` 与 `includes`，写出 `idl.json`；
+`gen_layer.js` 把 `idl.json` 压成 `src/idl_layer_generated.h` 的 `kIdlLayerJS`。
+
+生成的 JS 层负责：
+
+- 构造器、`prototype`、`constructor`、`Symbol.toStringTag` 与全局接口属性；
+- 元素标签到接口原型的映射；
+- html.idl 来源接口的成员占位、参数个数检查和品牌检查；
+- `Window` 全局原型、`Document/Location/History/Navigator/CustomElementRegistry` 的原生实例桥接；
+- iframe `contentDocument`、canvas 2D/WebGL 上下文的原型接线。
+
+`idlharness` 的计数会随接口暴露增加；验收以全量 WPT 的 FAIL 绝对数和逐文件回归为准。
