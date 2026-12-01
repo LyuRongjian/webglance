@@ -84,7 +84,7 @@ def run_case(exe, path, port, settle, timeout, screenshot):
     result = classify_output(stdout.decode("utf-8", errors="replace"), path, process.returncode)
     if result["status"] != "pass":
         result["stderr"] = stderr.decode("utf-8", errors="replace")[-4000:]
-        if result["status"] in ("no_result", "invalid_result"):
+        if result["status"] in ("crash", "no_result", "invalid_result"):
             result["stdout_tail"] = stdout.decode("utf-8", errors="replace")[-4000:]
     return result
 

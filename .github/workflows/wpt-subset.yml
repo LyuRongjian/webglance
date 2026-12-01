@@ -33,7 +33,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: wpt-windows-engine
-          path: build/webglance_glanceasy.exe
+          path: |
+            build/webglance_glanceasy.exe
+            build/webglance_glanceasy.map
           if-no-files-found: error
 
   test:
@@ -76,9 +78,20 @@ jobs:
           } finally {
             if (-not $proxy.HasExited) { Stop-Process -Id $proxy.Id -Force }
           }
+      - name: Collect crash reports
+        if: always()
+        shell: pwsh
+        run: |
+          $crashDir = Join-Path $env:LOCALAPPDATA 'webglance/crash'
+          if (Test-Path $crashDir) {
+            New-Item -ItemType Directory -Force build/wpt-crashes | Out-Null
+            Get-ChildItem $crashDir -Filter 'crash-*.txt' | Copy-Item -Destination build/wpt-crashes
+          }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: wpt-windows-shard-${{ matrix.shard }}
-          path: build/wpt-results/shard-${{ matrix.shard }}.json
+          path: |
+            build/wpt-results/shard-${{ matrix.shard }}.json
+            build/wpt-crashes/*.txt
           if-no-files-found: warn
