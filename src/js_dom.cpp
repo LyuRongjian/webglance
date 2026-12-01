@@ -327,64 +327,150 @@ struct js_engine
     int  width      = 0;
     int  height     = 0;
     bool stop       = false;
-    bool immediate  = false; /* stopImmediatePropagation：同一节点剩下的监听器也不调 */
+    // EN: stopImmediatePropagation: skip the remaining listeners on the same
+    //     node too.
+    // ZH: stopImmediatePropagation：同一节点剩下的监听器也不调。
+    bool immediate  = false;
     bool prevented  = false;
-    bool cancelable = true; /* 当前派发的事件是否可取消（`preventDefault` 在 false 时必须是空操作） */
-    /* 阶段15 第三片：**每台引擎各自一份"DOM 改过"标记**。
-     * 原来是全局的 g_dirty：多标签一开，后台标签定时器改自己的 DOM 会把这个全局旗子立起来，
-     * 前台标签的 js_take_dirty() 就会误报"我也改了"→ 每次都在整棵树里白跑一遍 diff。
-     * 语义上这个旗子属于"哪个文档",不属于"哪个进程"。 */
+    // EN: Whether the currently dispatched event is cancelable (`preventDefault`
+    //     must be a no-op when false).
+    // ZH: 当前派发的事件是否可取消（`preventDefault` 在 false 时必须是空操作）。
+    bool cancelable = true;
+    // EN: Stage 15, part 3: each engine owns its own "DOM changed" flag.
+    // ZH: 阶段15 第三片：每台引擎各自一份“DOM 改过”标记。
+    // EN: It used to be a global g_dirty: with multiple tabs, a background tab's
+    //     timer changing its own DOM set the global flag, so the foreground
+    //     tab's js_take_dirty() falsely reported "I changed too" and forced a
+    //     full-tree diff every time. Semantically the flag belongs to a
+    //     document, not to a process.
+    // ZH: 原来是全局的 g_dirty：多标签一开，后台标签定时器改自己的 DOM 会把这个
+    //     全局旗子立起来，前台标签的 js_take_dirty() 就会误报“我也改了”，每次都
+    //     在整棵树里白跑一遍 diff。语义上这个旗子属于“哪个文档”，不属于“哪个
+    //     进程”。
     bool dirty      = false;
-    bool reporting_error = false; /* 防止 error 处理器自己再抛异常时无限递归 */
-    /* 文档加载事件只派发一次：DOMContentLoaded / load 是页面里启动动画循环的常见入口
-     * （aquarium 这类页面在 load 里才给 canvas 设尺寸、起 rAF），漏了就整页不动。 */
+    // EN: Prevent infinite recursion when an error handler throws again.
+    // ZH: 防止 error 处理器自己再抛异常时无限递归。
+    bool reporting_error = false;
+    // EN: Document load events fire once: DOMContentLoaded / load are common
+    //     entry points for starting animation loops (pages such as aquarium set
+    //     canvas size and start rAF in load); missing them leaves the page
+    //     frozen.
+    // ZH: 文档加载事件只派发一次：DOMContentLoaded / load 是页面里启动动画循环的
+    //     常见入口（aquarium 这类页面在 load 里才给 canvas 设尺寸、起 rAF），漏了
+    //     就整页不动。
     bool load_fired = false;
-    const js_host* host = nullptr; /* 指向页面层的钩子，生命期由 page 保证 */
-    /* 阶段19 第一片：WAMR host，跟着引擎创建/销毁；WebAssembly 全局对象挂在 ctx 上。 */
+    // EN: Hooks into the page layer; their lifetime is guaranteed by page.
+    // ZH: 指向页面层的钩子，生命期由 page 保证。
+    const js_host* host = nullptr;
+    // EN: Stage 19, part 1: WAMR host created and destroyed with the engine; the
+    //     WebAssembly global object hangs off ctx.
+    // ZH: 阶段19 第一片：WAMR host 跟着引擎创建/销毁；WebAssembly 全局对象挂在
+    //     ctx 上。
     mini_ele::wasm_host* wasm = nullptr;
     std::unordered_map<lxb_dom_node_t*, std::vector<js_listener>> listeners;
-    /* 新插入的 iframe 不在创建它的那次 DOM 重建里派发 load：contentWindow 的 JS 代理
-     * 要到下一帧才稳定，太早派发会让 async_test 里的 iframe.onload 拿到 null。 */
+    // EN: A newly inserted iframe does not fire load in the DOM rebuild that
+    //     created it: its contentWindow JS proxy is stable only on the next
+    //     frame, and firing too early makes iframe.onload return null in
+    //     async_test.
+    // ZH: 新插入的 iframe 不在创建它的那次 DOM 重建里派发 load：contentWindow 的
+    //     JS 代理要到下一帧才稳定，太早派发会让 async_test 里的 iframe.onload 拿到
+    //     null。
     std::vector<lxb_dom_node_t*> pending_frame_loads;
-    /* `new EventTarget()` 这类非节点对象的监听器（键是 JS 对象指针） */
+    // EN: Listeners on non-node objects such as `new EventTarget()` (keyed by JS
+    //     object pointer).
+    // ZH: `new EventTarget()` 这类非节点对象的监听器（键是 JS 对象指针）。
     std::unordered_map<void*, std::vector<js_obj_listener>> obj_listeners;
-    /* 阶段12 第二片：节点 → JS 包装对象（身份稳定用；持有值，重建时整批释放） */
+    // EN: Stage 12, part 2: node to JS wrapper object (stable identity; holds the
+    //     value and releases the whole batch on rebuild).
+    // ZH: 阶段12 第二片：节点 → JS 包装对象（身份稳定用；持有值，重建时整批
+    //     释放）。
     std::unordered_map<lxb_dom_node_t*, JSValue> wrappers;
-    /* 阶段17 第二片：<template> 元素 → 它的 content 片段（不挂进 DOM，见"节点"一节的说明） */
+    // EN: Stage 17, part 2: <template> element to its content fragment (not
+    //     attached to the DOM; see the "nodes" section).
+    // ZH: 阶段17 第二片：<template> 元素 → 它的 content 片段（不挂进 DOM，见
+    //     “节点”一节的说明）。
     std::unordered_map<lxb_dom_node_t*, lxb_dom_node_t*> fragments;
-    /* 阶段55：Lexbor 选择器解析结果缓存。JIT 不支持的选择器（如 :nth-child）
-       每次 query 都重新 parse 太贵；列表由 parser 的内存持有，引擎销毁时统一放掉。 */
+    // EN: Stage 55: cache of Lexbor selector parse results. Re-parsing selectors
+    //     that the JIT does not support (such as :nth-child) on every query is
+    //     too expensive; the parser owns the memory and releases it when the
+    //     engine is destroyed.
+    // ZH: 阶段55：Lexbor 选择器解析结果缓存。JIT 不支持的选择器（如 :nth-child）
+    //     每次 query 都重新 parse 太贵；列表由 parser 的内存持有，引擎销毁时统一
+    //     放掉。
     std::unordered_map<std::string, lxb_css_selector_list_t*> selector_list_cache;
-    /* 阶段14：节点 → 2D 上下文对象。`getContext('2d')` 两次必须交出**同一个**对象
-     * （浏览器就是这样，页面里 `ctx === canvas.getContext('2d')` 的写法很常见）。 */
+    // EN: Stage 14: node to 2D context object. Two `getContext('2d')` calls must
+    //     return the **same** object (browsers behave this way, and
+    //     `ctx === canvas.getContext('2d')` is a common page idiom).
+    // ZH: 阶段14：节点 → 2D 上下文对象。`getContext('2d')` 两次必须交出同一个
+    //     对象（浏览器就是这样，页面里 `ctx === canvas.getContext('2d')` 的写法
+    //     很常见）。
     std::unordered_map<lxb_dom_node_t*, JSValue> canvas_ctxs;
-    /* 阶段62：节点 → WebGL 上下文对象（同一 canvas 只能选 2D 或 WebGL） */
+    // EN: Stage 62: node to WebGL context object (a canvas can choose only 2D or
+    //     WebGL).
+    // ZH: 阶段62：节点 → WebGL 上下文对象（同一 canvas 只能选 2D 或 WebGL）。
     std::unordered_map<lxb_dom_node_t*, JSValue> webgl_ctxs;
-    /* 阶段13 第一片：localStorage。值全在内存，改一次整份落盘（页面层只管字节） */
+    // EN: Stage 13, part 1: localStorage. All values live in memory; every change
+    //     writes the whole store (the page layer only handles bytes).
+    // ZH: 阶段13 第一片：localStorage。值全在内存，改一次整份落盘（页面层只管
+    //     字节）。
     std::map<std::string, std::string> storage;
     JSValue                           storage_obj = JS_UNDEFINED;
-    /* 阶段17 第二十三片：document.cookie 的会话 cookie。js-cookie / pure-admin 的登录态
-     * 曾走这里；阶段43 已移到网络层共享 jar（见 net_win.h 的 mini_ele_cookie_*）。 */
-    /* 同一份模块可能被两种写法 import：`/static/js/x.js`（预加载）和绝对路径（路由动态
-     * import）。QuickJS 的模块缓存键是**传进来的原始名字**，两种写法会得到两份实例；
-     * Vue Router 的注入 key 是 symbol，两份实例一混，`useRouter()` 就拿到 undefined。
-     * 这里按"规范化后的绝对路径"记一份已经编译好的模块，第二个名字直接复用。 */
+    // EN: Stage 17, part 23: session cookies for document.cookie. js-cookie and
+    //     pure-admin logins once went through here; stage 43 moved them to the
+    //     shared network-layer jar (see mini_ele_cookie_* in net_win.h).
+    // ZH: 阶段17 第二十三片：document.cookie 的会话 cookie。js-cookie /
+    //     pure-admin 的登录态曾走这里；阶段43 已移到网络层共享 jar（见 net_win.h
+    //     的 mini_ele_cookie_*）。
+    // EN: The same module can be imported under two spellings:
+    //     `/static/js/x.js` (preload) and an absolute path (route dynamic import).
+    //     QuickJS keys its module cache by the **original name passed in**, so the
+    //     two spellings produce two instances. Vue Router's injection key is a
+    //     symbol; once the instances are mixed, `useRouter()` returns undefined.
+    //     This map records one compiled module under the normalized absolute
+    //     path, and the second name reuses it.
+    // ZH: 同一份模块可能被两种写法 import：`/static/js/x.js`（预加载）和绝对路径
+    //     （路由动态 import）。QuickJS 的模块缓存键是传进来的原始名字，两种写法
+    //     会得到两份实例；Vue Router 的注入 key 是 symbol，两份实例一混，
+    //     `useRouter()` 就拿到 undefined。这里按“规范化后的绝对路径”记一份已经
+    //     编译好的模块，第二个名字直接复用。
     std::map<std::string, JSModuleDef*> module_defs;
-    /* 入口模块（<script type=module src>）也走同一张表：否则它先用 JS_Eval 直接执行一遍，
-     * 路由 chunk 再 import 同一文件时 loader 查不到，会编译并执行第二遍，整份 vue 运行时
-     * 变成两份，createApp 跑两次、两个 app 抢同一个 #app，useRouter 注入随之丢失。
-     * 这里保留入口模块的 JSValue，保证 JSModuleDef 指针一直有效。 */
+    // EN: Entry modules (`<script type=module src>`) use the same table.
+    //     Otherwise the entry runs once through JS_Eval, and when a route chunk
+    //     imports the same file the loader cannot find it and compiles and runs
+    //     it again. The whole Vue runtime then exists twice, createApp runs
+    //     twice, two apps fight over #app, and the useRouter injection is lost.
+    //     Keeping the entry module's JSValue here keeps its JSModuleDef pointer
+    //     valid.
+    // ZH: 入口模块（<script type=module src>）也走同一张表：否则它先用 JS_Eval
+    //     直接执行一遍，路由 chunk 再 import 同一文件时 loader 查不到，会编译并
+    //     执行第二遍，整份 vue 运行时变成两份，createApp 跑两次、两个 app 抢同一
+    //     个 #app，useRouter 注入随之丢失。这里保留入口模块的 JSValue，保证
+    //     JSModuleDef 指针一直有效。
     std::vector<JSValue> entry_modules;
-    /* 阶段17 第十六片：document 对象本身。元素的 ownerDocument 要返回**同一个**对象，
-     * Element Plus 的 scrollbar 会走 `e.ownerDocument.body`。 */
+    // EN: Stage 17, part 16: the document object itself. An element's
+    //     ownerDocument must return the **same** object; Element Plus's
+    //     scrollbar uses `e.ownerDocument.body`.
+    // ZH: 阶段17 第十六片：document 对象本身。元素的 ownerDocument 要返回同一个
+    //     对象，Element Plus 的 scrollbar 会走 `e.ownerDocument.body`。
     JSValue                           document_obj = JS_UNDEFINED;
-    /* 阶段17 第十七片：location/history 的地址状态。hash 路由需要 pushState 真的改
-     * location.hash；只写 history.state 的话 vue-router 的 hash 模式永远停在初始地址。 */
+    // EN: Stage 17, part 17: address state for location/history. Hash routing
+    //     needs pushState to really change location.hash; writing only
+    //     history.state leaves vue-router's hash mode stuck at the initial
+    //     address.
+    // ZH: 阶段17 第十七片：location/history 的地址状态。hash 路由需要 pushState
+    //     真的改 location.hash；只写 history.state 的话 vue-router 的 hash 模式
+    //     永远停在初始地址。
     std::string                        page_hash;
     std::string                        page_search;
-    std::string                        page_href; /* 当前文档的完整 URL（location.href 的真值） */
-    /* 阶段33：history 真栈。每条记 state（JS 值，引擎持有）与当时的 URL；
-     * index 指向当前条目。pushState/replaceState/back/forward/go 都动这一份。 */
+    // EN: Full URL of the current document (the source of truth for
+    //     location.href).
+    // ZH: 当前文档的完整 URL（location.href 的真值）。
+    std::string                        page_href;
+    // EN: Stage 33: the real history stack. Each entry stores state (a JS value
+    //     owned by the engine) and the URL at the time; index points at the
+    //     current entry. pushState/replaceState/back/forward/go all mutate this.
+    // ZH: 阶段33：history 真栈。每条记 state（JS 值，引擎持有）与当时的 URL；
+    //     index 指向当前条目。pushState/replaceState/back/forward/go 都动这一份。
     struct js_history_entry
     {
         JSValue     state = JS_UNDEFINED;
@@ -393,86 +479,159 @@ struct js_engine
     std::vector<js_history_entry> history_entries;
     int                          history_index = 0;
     JSValue                           location_obj = JS_UNDEFINED;
-    /* 阶段17 第二十三片：动态插进文档的 <link>。浏览器的 stylesheet / modulepreload
-     * 链接会在 append 之后的某个时刻派发 load；Vite 的 __vitePreload 就是靠这个事件
-     * 等 CSS 就绪，再决定要不要执行 import()。引擎不派发的话，懒加载路由会永远卡在
-     * "预加载中"——首次导航整个白屏，第二次 push 因为链接已存在才侥幸通过。 */
+    // EN: Stage 17, part 23: <link> elements inserted into the document
+    //     dynamically. Browser stylesheet / modulepreload links dispatch load
+    //     some time after append; Vite's __vitePreload relies on that event to
+    //     wait for CSS before deciding to run import(). If the engine never
+    //     dispatches it, lazy routes stay stuck in "preloading" -- the first
+    //     navigation is a blank page, and only the second push gets through
+    //     because the link already exists.
+    // ZH: 阶段17 第二十三片：动态插进文档的 <link>。浏览器的 stylesheet /
+    //     modulepreload 链接会在 append 之后的某个时刻派发 load；Vite 的
+    //     __vitePreload 就是靠这个事件等 CSS 就绪，再决定要不要执行 import()。
+    //     引擎不派发的话，懒加载路由会永远卡在“预加载中”——首次导航整个白屏，
+    //     第二次 push 因为链接已存在才侥幸通过。
     std::vector<lxb_dom_node_t*>      pending_link_loads;
-    /* img.src 的 load/error 也要延到本轮脚本之后：TexturePack 在 loadTextures 的
-     * 回调里先构造贴图再写进 texturePacks，如果 load 在 src setter 里同步派发，
-     * 回调读到的 texturePacks[name] 还是 undefined（electroShock hasDiffuse 崩）。
-     * pair.second = 是否解码成功。 */
+    // EN: load/error for img.src must also be deferred until after the current
+    //     script. TexturePack builds a texture in the loadTextures callback and
+    //     only then writes it into texturePacks; if load fires synchronously in
+    //     the src setter, the callback sees texturePacks[name] as undefined
+    //     (electroShock's hasDiffuse crashes). pair.second = decode success.
+    // ZH: img.src 的 load/error 也要延到本轮脚本之后：TexturePack 在
+    //     loadTextures 的回调里先构造贴图再写进 texturePacks，如果 load 在 src
+    //     setter 里同步派发，回调读到的 texturePacks[name] 还是 undefined
+    //     （electroShock hasDiffuse 崩）。pair.second = 是否解码成功。
     std::vector<std::pair<lxb_dom_node_t*, bool>> pending_img_loads;
-    /* document.write 的插入点：正在执行的 <script> 节点。浏览器在解析期把写入内容
-     * 插到当前脚本后面；tdl/base.js 的 writeScriptTag_ 就依赖这条。 */
+    // EN: Insertion point for document.write: the <script> node currently
+    //     executing. During parsing the browser inserts written content right
+    //     after the current script; tdl/base.js's writeScriptTag_ relies on this.
+    // ZH: document.write 的插入点：正在执行的 <script> 节点。浏览器在解析期把
+    //     写入内容插到当前脚本后面；tdl/base.js 的 writeScriptTag_ 就依赖这条。
     lxb_dom_node_t*                   current_script_node = nullptr;
-    /* 阶段72：document.write 的脚本队列。tdl 一次依赖加载会写十几段
-     * <script src>；浏览器由解析器在当前脚本结束后再执行这些写入的脚本，
-     * 这里若在 document.write 里直接递归执行，调用栈会随依赖数线性增长。
-     * 改成队列后由最外层一次排空，顺序仍是"当前脚本之后"。 */
+    // EN: Stage 72: script queue for document.write. One tdl dependency load
+    //     writes a dozen `<script src>` blocks; the browser parser runs them
+    //     after the current script ends. Running them recursively inside
+    //     document.write makes the call stack grow linearly with the dependency
+    //     count. The queue is drained once by the outermost call, preserving the
+    //     "after the current script" order.
+    // ZH: 阶段72：document.write 的脚本队列。tdl 一次依赖加载会写十几段
+    //     <script src>；浏览器由解析器在当前脚本结束后再执行这些写入的脚本，
+    //     这里若在 document.write 里直接递归执行，调用栈会随依赖数线性增长。
+    //     改成队列后由最外层一次排空，顺序仍是“当前脚本之后”。
     std::deque<script_block>          pending_written_scripts;
     bool                              writing_written_scripts = false;
 
-    /* 阶段13 第三片：sessionStorage（**只活在这个引擎里**，永不落盘、不跨页面共享）
-     * + `storage` 事件需要的两样东西：库的身份（同一个 .dat 才互相通知）与库的"代"。 */
+    // EN: Stage 13, part 3: sessionStorage (lives **only in this engine**, never
+    //     persisted and never shared across pages) plus two things the `storage`
+    //     event needs: the store identity (only the same .dat notifies each
+    //     other) and the store generation.
+    // ZH: 阶段13 第三片：sessionStorage（只活在这个引擎里，永不落盘、不跨页面
+    //     共享）+ `storage` 事件需要的两样东西：库的身份（同一个 .dat 才互相通
+    //     知）与库的“代”。
     std::map<std::string, std::string> session;
     JSValue                            session_obj = JS_UNDEFINED;
     std::string                        store_ident;
     long long                          store_stamp  = 0;
     int                                poll_count   = 0;
-    bool                               storage_busy = false; /* 正在派发 storage：挡住重入 */
+    // EN: Dispatching storage: guard against re-entry.
+    // ZH: 正在派发 storage：挡住重入。
+    bool                               storage_busy = false;
 
-    /* 阶段17 第四片：CSS 选择器引擎（Lexbor 自带，`querySelectorAll` / `matches` 都用它）。
-     * **懒建**：页面不碰选择器就不付这份内存；类型写成 void* 是为了让引擎结构不必认识 Lexbor 的 CSS 头。 */
+    // EN: Stage 17, part 4: CSS selector engine (Lexbor's own; both
+    //     querySelectorAll and matches use it). It is **lazily created**: pages
+    //     that never touch selectors do not pay for this memory. The void* type
+    //     keeps the engine struct independent of Lexbor's CSS headers.
+    // ZH: 阶段17 第四片：CSS 选择器引擎（Lexbor 自带，querySelectorAll /
+    //     matches 都用它）。懒建：页面不碰选择器就不付这份内存；类型写成 void*
+    //     是为了让引擎结构不必认识 Lexbor 的 CSS 头。
     void* css_parser  = nullptr;
-    void* css_matcher = nullptr; /* 选择器匹配引擎（`lxb_selectors_t`），与 parser 不是同一个东西 */
+    // EN: Selector matcher (`lxb_selectors_t`); it is not the same object as the
+    //     parser.
+    // ZH: 选择器匹配引擎（`lxb_selectors_t`），与 parser 不是同一个东西。
+    void* css_matcher = nullptr;
 
-    /* 阶段17 第七片：import map（裸模块名 → 实际 spec）。
-     * 键与值都按文档里的原文存，解析到绝对路径的活儿交给 `path_resolve`（base = 页面目录），
-     * 这样 `<script type="importmap">` 里的相对写法与浏览器一致。 */
+    // EN: Stage 17, part 7: import map (bare module name to actual spec). Keys
+    //     and values are stored exactly as written in the document; path_resolve
+    //     resolves them to absolute paths (base = page directory), so relative
+    //     forms inside `<script type="importmap">` match browser behavior.
+    // ZH: 阶段17 第七片：import map（裸模块名 → 实际 spec）。键与值都按文档里
+    //     的原文存，解析到绝对路径的活儿交给 path_resolve（base = 页面目录），
+    //     这样 `<script type="importmap">` 里的相对写法与浏览器一致。
     std::map<std::string, std::string> import_map;
 
-    /* 阶段17 第八片：`scopes`（前缀作用域表）与模块归一化缓存。
-     * scopes 的键先按页面目录折成绝对路径再比前缀；cache 的键是 "引用方模块名\nspec"。 */
+    // EN: Stage 17, part 8: `scopes` (prefix scope table) and the module
+    //     normalization cache. Scope keys are first resolved against the page
+    //     directory and compared as absolute paths; cache keys are
+    //     "referrer module name\nspec".
+    // ZH: 阶段17 第八片：scopes（前缀作用域表）与模块归一化缓存。scopes 的键先
+    //     按页面目录折成绝对路径再比前缀；cache 的键是“引用方模块名\nspec”。
     std::map<std::string, std::map<std::string, std::string>> import_scopes;
     std::map<std::string, std::string>                        module_cache;
 
-    /* 阶段17 第八片：classList.values/keys/entries 要交出**真迭代器**（能 for-of / 展开），
-     * 迭代器用一小段固定 JS 造，按引擎缓存一份，不必每次 JS_Eval。 */
+    // EN: Stage 17, part 8: classList.values/keys/entries must return **real
+    //     iterators** (usable with for-of and spread). A small fixed JS snippet
+    //     builds them once per engine instead of running JS_Eval every time.
+    // ZH: 阶段17 第八片：classList.values/keys/entries 要交出真迭代器（能 for-of /
+    //     展开），迭代器用一小段固定 JS 造，按引擎缓存一份，不必每次 JS_Eval。
     JSValue iter_factory = JS_UNDEFINED;
 
-    /* 定时器队列（阶段7）：没有自己的线程/循环，只被 js_tick 推 */
+    // EN: Timer queue (stage 7): no thread or loop of its own; only js_tick
+    //     advances it.
+    // ZH: 定时器队列（阶段7）：没有自己的线程/循环，只被 js_tick 推。
     std::vector<js_timer> timers;
     int    next_timer_id = 1;
     double clock_base    = 0.0;
     bool   clock_started = false;
-    double now_rel       = 0.0; /* 当前相对时间（tick 时更新，setTimeout 用它当基准） */
-    int    tick_id       = 0;   /* 每次 js_tick +1，用来挡住"同一帧内被再次调度"的 rAF/0ms 定时器 */
+    // EN: Current relative time (updated on tick; setTimeout uses it as the
+    //     baseline).
+    // ZH: 当前相对时间（tick 时更新，setTimeout 用它当基准）。
+    double now_rel       = 0.0;
+    // EN: Incremented on every js_tick; blocks rAF/0 ms timers from being
+    //     scheduled again within the same frame.
+    // ZH: 每次 js_tick +1，用来挡住“同一帧内被再次调度”的 rAF/0ms 定时器。
+    int    tick_id       = 0;
 
-    /* 阶段17 第六片：queueMicrotask 排进来的函数（FIFO）。靠 drain_microtasks 跑，
-     * 与 QuickJS 的 Promise job 队列**同一次检查点**处理（浏览器里两者都是 microtask）。 */
+    // EN: Stage 17, part 6: functions queued by queueMicrotask (FIFO). They run
+    //     in drain_microtasks at the **same checkpoint** as QuickJS's Promise job
+    //     queue (both are microtasks in browsers).
+    // ZH: 阶段17 第六片：queueMicrotask 排进来的函数（FIFO）。靠
+    //     drain_microtasks 跑，与 QuickJS 的 Promise job 队列同一次检查点处理
+    //     （浏览器里两者都是 microtask）。
     std::vector<JSValue> microtasks;
-    /* MutationObserver 实例表（C 侧持有，observer 自己的 JS 对象只是壳） */
+    // EN: MutationObserver instance table (owned by C; the observer's own JS
+    //     object is just a shell).
+    // ZH: MutationObserver 实例表（C 侧持有，observer 自己的 JS 对象只是壳）。
     std::vector<mut_observer*> observers;
 
-    /* 阶段17 第十一片：window.getSelection() 只有一份（浏览器 Chrome 也是单 Range），
-     * 状态放引擎里，Range 对象只是它的一个副本。 */
+    // EN: Stage 17, part 11: window.getSelection() has only one selection
+    //     (Chrome also keeps a single Range). The state lives in the engine and
+    //     Range objects are copies of it.
+    // ZH: 阶段17 第十一片：window.getSelection() 只有一份（浏览器 Chrome 也是单
+    //     Range），状态放引擎里，Range 对象只是它的一个副本。
     js_range selection;
     bool     has_selection = false;
     JSValue  selection_obj = JS_UNDEFINED;
 
-    /* 阶段23 第一片：DevTools 控制台的环形日志。console.* 与未捕获异常都进这里，
-     * 上限 600 行、每行截到 2000 字节；页面销毁时随引擎一起释放。 */
+    // EN: Stage 23, part 1: DevTools console ring log. Both console.* and
+    //     uncaught exceptions go here; at most 600 lines, each truncated to 2000
+    //     bytes; released with the engine when the page is destroyed.
+    // ZH: 阶段23 第一片：DevTools 控制台的环形日志。console.* 与未捕获异常都进
+    //     这里，上限 600 行、每行截到 2000 字节；页面销毁时随引擎一起释放。
     struct console_line
     {
-        int         level = 0; /* 0 log/info、1 warn、2 error */
+        // EN: 0 log/info, 1 warn, 2 error.
+        // ZH: 级别取值：0 log/info、1 warn、2 error。
+        int         level = 0;
         std::string text;
     };
     std::vector<console_line> console_lines;
     unsigned                  console_version = 0;
 };
 
-/* 阶段15 第三片：DOM 变更标记统一从 g_engine 身上打（多标签 = 多引擎，旗子必须跟着引擎走） */
+// EN: Stage 15, part 3: mark DOM changes on g_engine (multiple tabs mean
+//     multiple engines, so the flag must follow the engine).
+// ZH: 阶段15 第三片：DOM 变更标记统一从 g_engine 身上打（多标签 = 多引擎，
+//     旗子必须跟着引擎走）。
 static void mark_dirty(js_engine* e)
 {
     if(e) e->dirty = true;
