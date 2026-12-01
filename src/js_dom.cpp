@@ -3868,22 +3868,33 @@ JSValue element_append_child(JSContext* ctx, JSValueConst this_val, int argc, JS
     return element_insert_before(ctx, this_val, argc, argv);
 }
 
-/* 相对自身插入：Element Plus 的标签页用 `textNode.before(el)` 把内容挪到前面，
- * 没有 before/after/remove/replaceWith 就直接 "not a function"。 */
+// Relative insertion: Element Plus tabs call `textNode.before(el)` to move
+// content to the front; without before/after/remove/replaceWith the page throws
+// "not a function".
+// 相对自身插入：Element Plus 的标签页用 `textNode.before(el)` 把内容挪到前面，
+// 没有 before/after/remove/replaceWith 就直接 "not a function"。
 static void insert_args_at(lxb_dom_node_t* parent, lxb_dom_node_t* ref, JSContext* ctx,
                            int argc, JSValueConst* argv)
 {
     if(!parent) return;
-    /* 规范要求先把所有参数转成一个 DocumentFragment，再一次性插到 ref 前。
-     * 逐个插到同一个 ref 会把 after(x, y, z) 的顺序弄反，也会让 ref 本身
-     * 在参数里时被提前挪走（WPT ChildNode-before/after/replaceWith）。 */
+    // The spec requires converting all arguments into one DocumentFragment, then
+    // inserting it before `ref` in one step. Inserting each argument before the same
+    // ref would reverse the order of after(x, y, z), and if ref itself appears in the
+    // arguments it could be moved away early (WPT
+    // ChildNode-before/after/replaceWith).
+    // 规范要求先把所有参数转成一个 DocumentFragment，再一次性插到 ref 前。
+    // 逐个插到同一个 ref 会把 after(x, y, z) 的顺序弄反，也会让 ref 本身
+    // 在参数里时被提前挪走（WPT ChildNode-before/after/replaceWith）。
     lxb_dom_document_fragment_t* frag =
         lxb_dom_document_create_document_fragment(engine_document());
     if(!frag) return;
     lxb_dom_node_t* frag_node = lxb_dom_interface_node(frag);
 
-    /* viable next sibling：跳过参数里出现的节点，否则它们先被搬进 fragment 后，
-     * ref 已不在 parent 上，dom_insert 会退化成追加到末尾。 */
+    // Viable next sibling: skip nodes that appear in the arguments. Otherwise those
+    // nodes move into the fragment first, ref is no longer on the parent, and
+    // dom_insert degrades to appending at the end.
+    // viable next sibling：跳过参数里出现的节点，否则它们先被搬进 fragment 后，
+    // ref 已不在 parent 上，dom_insert 会退化成追加到末尾。
     lxb_dom_node_t* next = ref;
     while(next)
     {
@@ -3899,8 +3910,12 @@ static void insert_args_at(lxb_dom_node_t* parent, lxb_dom_node_t* ref, JSContex
         lxb_dom_node_t* node = this_element(ctx, argv[i]);
         if(!node)
         {
-            /* append/prepend/before/after/replaceWith 的 (Node or DOMString) 参数：
-             * null/undefined 也要按 WebIDL 转成 "null"/"undefined"；空字符串也生成空文本节点。 */
+            // The (Node or DOMString) arguments of append/prepend/before/after/
+            // replaceWith: null and undefined must become "null" and "undefined"
+            // per WebIDL, and an empty string still creates an empty text node.
+            // append/prepend/before/after/replaceWith 的 (Node or DOMString) 参数：
+            // null/undefined 也要按 WebIDL 转成 "null"/"undefined"；空字符串也生成
+            // 空文本节点。
             size_t len = 0;
             const char* text = JS_ToCStringLen(ctx, &len, argv[i]);
             if(!text) continue;
@@ -3987,9 +4002,14 @@ JSValue element_remove_self(JSContext* ctx, JSValueConst this_val, int argc, JSV
 JSValue element_append_many(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     lxb_dom_node_t* self = this_element(ctx, this_val);
-    /* Document 的 append 受“最多一个 documentElement、且不能放文本”约束。
-     * 旧实现直接走元素插入，让两个元素/文本都悄悄进去，WPT append-on-Document
-     * 的 3 条 HierarchyRequestError 断言因此失败。这里先整体校验，再统一插入。 */
+    // Document append is constrained to at most one documentElement and no text.
+    // The old implementation went straight through element insertion, so two
+    // elements or a text node slipped in silently; three HierarchyRequestError
+    // assertions in WPT append-on-Document failed because of it. Validate the whole
+    // argument set first, then insert.
+    // Document 的 append 受“最多一个 documentElement、且不能放文本”约束。
+    // 旧实现直接走元素插入，让两个元素/文本都悄悄进去，WPT append-on-Document
+    // 的 3 条 HierarchyRequestError 断言因此失败。这里先整体校验，再统一插入。
     if(self && self->type == LXB_DOM_NODE_TYPE_DOCUMENT)
     {
         int elements = 0;
@@ -4022,8 +4042,12 @@ JSValue element_append_many(JSContext* ctx, JSValueConst this_val, int argc, JSV
     return JS_UNDEFINED;
 }
 
-/* `replaceChildren(...nodesOrStrings)`：先摘掉现有孩子（不销毁节点，见本段开头第 ① 条），
- * 再把参数插进去。WPT dom/nodes 的 ParentNode 用例主要盯"旧孩子全部断开"这一点。 */
+// `replaceChildren(...nodesOrStrings)`: detach all existing children without
+// destroying them (see trade-off 1 at the start of this section), then insert the
+// arguments. WPT dom/nodes ParentNode cases mainly check that every old child is
+// disconnected.
+// `replaceChildren(...nodesOrStrings)`：先摘掉现有孩子（不销毁节点，见本段开头第 ① 条），
+// 再把参数插进去。WPT dom/nodes 的 ParentNode 用例主要盯"旧孩子全部断开"这一点。
 JSValue element_replace_children(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     lxb_dom_node_t* self = this_element(ctx, this_val);
@@ -4049,7 +4073,9 @@ JSValue element_remove_child(JSContext* ctx, JSValueConst this_val, int argc, JS
     if(!parent || argc < 1) return JS_NULL;
     lxb_dom_node_t* node = this_element(ctx, argv[0]);
     if(!node || node->parent != parent) return JS_NULL;
-    lxb_dom_node_remove(node); /* 只摘链、不销毁，见本段开头第 ① 条 */
+    // Detach only, do not destroy; see trade-off 1 at the start of this section.
+    // 只摘链、不销毁，见本段开头第 ① 条。
+    lxb_dom_node_remove(node);
     mark_dirty(g_engine);
     mut_note(g_engine, MUT_CHILD_LIST, parent, nullptr, node, nullptr, nullptr);
     return JS_DupValue(ctx, argv[0]);
@@ -4062,7 +4088,10 @@ JSValue element_replace_child(JSContext* ctx, JSValueConst this_val, int argc, J
     lxb_dom_node_t* fresh = this_element(ctx, argv[0]);
     lxb_dom_node_t* old   = this_element(ctx, argv[1]);
     if(!fresh || !old || old->parent != parent) return JS_NULL;
-    dom_insert(parent, fresh, old); /* 先摘再插：老节点若还挂在别处，裸链接会留下两条链 */
+    // Detach before inserting: if the old node is still linked elsewhere, a naked
+    // link would leave two chains.
+    // 先摘再插：老节点若还挂在别处，裸链接会留下两条链。
+    dom_insert(parent, fresh, old);
     lxb_dom_node_remove(old);
     mark_dirty(g_engine);
     std::vector<lxb_dom_node_t*> adds;
@@ -4086,8 +4115,12 @@ JSValue element_clone_node(JSContext* ctx, JSValueConst this_val, int argc, JSVa
     return wrap_element(ctx, lxb_dom_node_clone(node, deep));
 }
 
-/* parentNode / firstChild / lastChild / nextSibling / previousSibling 一个 getter，magic 选字段。
- * 指向"文档节点"的父节点对 JS 不可见（浏览器那边是 document，本工程不暴露 document 对象）。 */
+// One getter for parentNode / firstChild / lastChild / nextSibling /
+// previousSibling; magic selects the field. A parent that points at the document
+// node is invisible to JS: browsers expose it as `document`, but this engine does
+// not expose a document object.
+// parentNode / firstChild / lastChild / nextSibling / previousSibling 一个 getter，magic 选字段。
+// 指向"文档节点"的父节点对 JS 不可见（浏览器那边是 document，本工程不暴露 document 对象）。
 JSValue element_get_relation(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int magic)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
@@ -4103,12 +4136,20 @@ JSValue element_get_relation(JSContext* ctx, JSValueConst this_val, int, JSValue
     }
     if(target && target->type == LXB_DOM_NODE_TYPE_DOCUMENT) return JS_NULL;
 
-    /* 阶段17 第二十三片：Lexbor 的 `next` 链在"逐个搬片段孩子"之后偶尔会断（prev 链通常
-     * 还完整）。Vue 的卸载循环靠 nextSibling 一步步走到 end anchor，链一断就抛
-     * "nextSibling of null"，把已经挂上的整棵 layout 一起卸掉。
-     * 这里只做**只读**兜底：从 parent->last_child 沿 prev 反推真实孩子顺序，目标后面还有谁
-     * 就返回谁；绝不改写 first_child/next，免得把已摘下的节点复活（上一版就是那么把 React
-     * 语料弄白的）。 */
+    // Stage 17, part 23: Lexbor's `next` chain occasionally breaks after moving
+    // fragment children one by one (the prev chain is usually intact). Vue's unmount
+    // loop walks nextSibling to the end anchor; a broken chain throws "nextSibling
+    // of null" and tears down the whole mounted layout. This is a read-only fallback:
+    // walk backwards from parent->last_child along prev to recover the real child
+    // order and return the neighbor of the target. Never rewrite first_child/next,
+    // or detached nodes could be resurrected; an earlier version did that and turned
+    // the React corpus white.
+    // 阶段17 第二十三片：Lexbor 的 `next` 链在"逐个搬片段孩子"之后偶尔会断（prev 链通常
+    // 还完整）。Vue 的卸载循环靠 nextSibling 一步步走到 end anchor，链一断就抛
+    // "nextSibling of null"，把已经挂上的整棵 layout 一起卸掉。
+    // 这里只做**只读**兜底：从 parent->last_child 沿 prev 反推真实孩子顺序，目标后面还有谁
+    // 就返回谁；绝不改写 first_child/next，免得把已摘下的节点复活（上一版就是那么把 React
+    // 语料弄白的）。
     lxb_dom_node_t* parent = node->parent;
     if(!target && parent && (magic == 3 || magic == 4))
     {
@@ -4133,8 +4174,12 @@ JSValue element_get_owner_document(JSContext* ctx, JSValueConst, int, JSValueCon
     return JS_DupValue(ctx, g_engine->document_obj);
 }
 
-/* 阶段17 第十六片：只算元素兄弟（Element Plus / Vue 用 firstElementChild 找容器）。
- * magic：0=firstElementChild 1=lastElementChild 2=nextElementSibling 3=previousElementSibling */
+// Stage 17, part 16: element-only siblings. Element Plus / Vue use
+// firstElementChild to find a container. magic: 0 firstElementChild,
+// 1 lastElementChild, 2 nextElementSibling, 3 previousElementSibling.
+// 阶段17 第十六片：只算元素兄弟（Element Plus / Vue 用 firstElementChild 找容器）。
+// magic：0=firstElementChild 1=lastElementChild 2=nextElementSibling
+// 3=previousElementSibling。
 JSValue element_get_element_sibling(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int magic)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
