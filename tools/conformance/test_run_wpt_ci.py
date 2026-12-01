@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from run_wpt_ci import classify_output, select_cases
+from run_wpt_ci import classify_crashtest, classify_output, select_cases
 
 
 class ShardingTests(unittest.TestCase):
@@ -27,6 +27,15 @@ class ShardingTests(unittest.TestCase):
 
 
 class ResultTests(unittest.TestCase):
+    def test_crashtest_requires_loaded_page_and_successful_render(self):
+        path = "dom/nodes/example-crash.html"
+        stderr = "[main] HTTP 文档最终 URL：http://127.0.0.1:8124/" + path + "（charset=utf-8）"
+        stdout = "[main] 已导出 screenshot.png"
+        self.assertEqual(classify_crashtest(stdout, stderr, path, 8124, 0)["status"], "pass")
+        self.assertEqual(classify_crashtest(stdout, stderr, path, 8124, 1)["status"], "crash")
+        self.assertEqual(classify_crashtest(stdout, "", path, 8124, 0)["status"], "no_result")
+        self.assertEqual(classify_crashtest("", stderr, path, 8124, 0)["status"], "no_result")
+
     def test_requires_successful_harness_and_nonempty_completion(self):
         template = '[console:0] WPT_END\t{{"f":"/a.html","total":2,"pass":{},"hs":{}}}'
         self.assertEqual(classify_output(template.format(2, 0), "a.html", 0)["status"], "pass")
@@ -88,7 +97,8 @@ class RunnerTests(unittest.TestCase):
                 encoding="utf-8")
             engine.chmod(0o755)
             scope = root / "scope.txt"
-            scope.write_text("pass.html\nfail.html\n", encoding="utf-8")
+            scope.write_text("pass.html\nfail.html\nhtml/dom/reflection-original.html\n",
+                             encoding="utf-8")
             output = root / "result.json"
             runner = Path(__file__).with_name("run_wpt_ci.py")
             completed = subprocess.run(
@@ -98,7 +108,7 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(completed.returncode, 1, completed.stderr)
             self.assertEqual([result["status"] for result in
                               json.loads(output.read_text(encoding="utf-8"))["results"]],
-                             ["pass", "fail"])
+                             ["pass", "fail", "not_test"])
 
 
 if __name__ == "__main__":

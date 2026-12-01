@@ -9,6 +9,13 @@ import tempfile
 from pathlib import Path
 
 
+CRASH_TESTS = frozenset({
+    "dom/nodes/DOMImplementation-createDocument-with-null-browsing-context-crash.html",
+    "dom/nodes/DOMImplementation-createHTMLDocument-with-null-browsing-context-crash.html",
+})
+SUPPORT_FILES = frozenset({"html/dom/reflection-original.html"})
+
+
 def select_cases(scope, shard, shards):
     cases = [line.strip() for line in scope.read_text(encoding="utf-8").splitlines()
              if line.strip() and not line.lstrip().startswith("#")]
@@ -59,6 +66,15 @@ def classify_output(output, path, returncode):
     }
 
 
+def classify_crashtest(output, stderr, path, port, returncode):
+    if returncode != 0:
+        return {"status": "crash", "exit_code": returncode, "type": "crashtest"}
+    expected = f"[main] HTTP 文档最终 URL：http://127.0.0.1:{port}/{path}（"
+    if expected not in stderr or "[main] 已导出 " not in output:
+        return {"status": "no_result", "type": "crashtest"}
+    return {"status": "pass", "type": "crashtest"}
+
+
 def run_case(exe, path, port, settle, timeout, screenshot):
     command = [str(exe), "--html", f"http://127.0.0.1:{port}/{path}",
                "--dump", str(screenshot), "--dump-log", "--settle", str(settle),
@@ -82,11 +98,14 @@ def run_case(exe, path, port, settle, timeout, screenshot):
         stdout, stderr = stdout_file.read(), stderr_file.read()
     if timed_out:
         return {"status": "timeout", "stderr": stderr.decode("utf-8", errors="replace")[-4000:]}
-    result = classify_output(stdout.decode("utf-8", errors="replace"), path, process.returncode)
+    stdout = stdout.decode("utf-8", errors="replace")
+    stderr = stderr.decode("utf-8", errors="replace")
+    result = (classify_crashtest(stdout, stderr, path, port, process.returncode)
+              if path in CRASH_TESTS else classify_output(stdout, path, process.returncode))
     if result["status"] != "pass":
-        result["stderr"] = stderr.decode("utf-8", errors="replace")[-4000:]
+        result["stderr"] = stderr[-4000:]
         if result["status"] in ("crash", "no_result", "invalid_result"):
-            result["stdout_tail"] = stdout.decode("utf-8", errors="replace")[-4000:]
+            result["stdout_tail"] = stdout[-4000:]
     return result
 
 
@@ -110,8 +129,9 @@ def main():
     results = []
     with tempfile.TemporaryDirectory(prefix="webglance-wpt-") as directory:
         for path in cases:
-            result = run_case(args.exe.resolve(), path, args.port, args.settle,
-                              args.timeout, Path(directory) / "shot.png")
+            result = ({"status": "not_test", "type": "support"} if path in SUPPORT_FILES
+                      else run_case(args.exe.resolve(), path, args.port, args.settle,
+                                    args.timeout, Path(directory) / "shot.png"))
             result["path"] = path
             results.append(result)
             print(f"[{len(results)}/{len(cases)}] {path}: {result['status']}", flush=True)
@@ -119,7 +139,7 @@ def main():
     args.out.write_text(json.dumps({"scope": str(args.scope), "shard": args.shard,
                                     "shards": args.shards, "results": results},
                                    ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return int(any(result["status"] != "pass" for result in results))
+    return int(any(result["status"] not in ("pass", "not_test") for result in results))
 
 
 if __name__ == "__main__":
