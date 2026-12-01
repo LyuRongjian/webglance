@@ -2265,17 +2265,28 @@ JSValue element_set_reflected_attr(JSContext* ctx, JSValueConst this_val, int ar
             int         w = 0, h = 0;
             const unsigned char* px = nullptr;
             bool ok = page_active_image_pixels(src.c_str(), &w, &h, &px) && px && w > 0 && h > 0;
-            /* 与浏览器一致：src 写入是同步的，但 load/error 是异步事件。这里挂到
-             * drain_jobs 的尾部，等当前脚本（以及监听器注册）完整跑完再派发。 */
+            // EN: Consistent with browsers: src assignment is synchronous, but
+            //     load/error are async events. Queue at the end of drain_jobs and
+            //     dispatch after the current script (and listener registration)
+            //     has fully run.
+            // ZH: 与浏览器一致：src 写入是同步的，但 load/error 是异步事件。这里
+            //     挂到 drain_jobs 的尾部，等当前脚本（以及监听器注册）完整跑完再
+            //     派发。
             g_engine->pending_img_loads.push_back({lxb_dom_interface_node(element), ok});
         }
     }
     return JS_UNDEFINED;
 }
 
-/* ======================= 阶段49：iframe JS 桥 =======================
- * 子帧有自己的 Lexbor 文档和 QuickJS realm。父页不直接拿到子 DOM 节点，只用
- * frame id 向页面层发消息/求值：页面层是唯一知道帧树的地方，JS 层不持有 page_t。 */
+// EN: ======================= Stage 49: iframe JS bridge =======================
+// ZH: ======================= 阶段49：iframe JS 桥 =======================
+// EN: Child frames have their own Lexbor document and QuickJS realm. The parent
+//     page never gets child DOM nodes directly; it only sends messages and
+//     evaluates by frame id. The page layer is the only one that knows the frame
+//     tree, and the JS layer does not hold page_t.
+// ZH: 子帧有自己的 Lexbor 文档和 QuickJS realm。父页不直接拿到子 DOM 节点，只用
+//     frame id 向页面层发消息/求值：页面层是唯一知道帧树的地方，JS 层不持有
+//     page_t。
 static int frame_node_id(JSContext* ctx, JSValueConst this_val, char* out, int cap)
 {
     out[0] = 0;
@@ -2322,8 +2333,11 @@ JSValue element_get_content_document(JSContext* ctx, JSValueConst this_val, int,
         JS_FreeValue(ctx, global);
         return JS_NULL;
     }
-    /* A freshly appended iframe has no frame record until the next layout. Browsers
-     * expose an about:blank document immediately, so return the facade rather than null. */
+    // EN: A freshly appended iframe has no frame record until the next layout.
+    //     Browsers expose an about:blank document immediately, so return the
+    //     facade rather than null.
+    // ZH: 刚 append 的 iframe 要到下一次布局才有帧记录。浏览器会立刻给出
+    //     about:blank 文档，所以这里返回门面而不是 null。
     JSValue arg = JS_NewString(ctx, id);
     JSValue ret = JS_Call(ctx, fn, global, 1, &arg);
     JS_FreeValue(ctx, arg);
@@ -2456,8 +2470,12 @@ bool deliver_frame_message_impl(js_engine* engine, const char* json, const char*
     return true;
 }
 
-/* 阶段17 第四十片：img.naturalWidth / naturalHeight / complete。
- * 只查当前页面已经解码的图片缓存；本地文件/data URI 可以当场解码，http(s) 只查缓存。 */
+// EN: Stage 17, part 40: img.naturalWidth / naturalHeight / complete.
+//     Only checks the current page's decoded image cache; local files/data URIs
+//     decode on demand, http(s) only checks the cache.
+// ZH: 阶段17 第四十片：img.naturalWidth / naturalHeight / complete。只查当前
+//     页面已经解码的图片缓存；本地文件/data URI 可以当场解码，http(s) 只查
+//     缓存。
 static int metric_of(lxb_dom_node_t* node, int which);
 
 JSValue element_get_image_metric(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int magic)
@@ -2477,10 +2495,16 @@ JSValue element_get_image_metric(JSContext* ctx, JSValueConst this_val, int, JSV
     return JS_TRUE;
 }
 
-/* 阶段17 第五十三片续：`img.width` / `img.height`。
- * 浏览器这两个属性既反射 width/height 属性，也在没写属性时给出布局值。
- * 之前只能通过 setAttribute 改尺寸，`img.width = 48` 只会写一个同名 JS 属性，
- * 图片布局不动，上传缩略图/预览组件会按 0×0 排版。 */
+// EN: Stage 17, part 53 continuation: `img.width` / `img.height`.
+//     These browser properties both reflect the width/height attributes and return
+//     a layout value when the attribute is absent.
+// ZH: 阶段17 第五十三片续：`img.width` / `img.height`。浏览器这两个属性既反射
+//     width/height 属性，也在没写属性时给出布局值。
+// EN: Previously size could only change via setAttribute; `img.width = 48` wrote
+//     only a same-named JS property, image layout did not move, and upload
+//     thumbnail/preview components laid out at 0x0.
+// ZH: 之前只能通过 setAttribute 改尺寸，`img.width = 48` 只会写一个同名 JS
+//     属性，图片布局不动，上传缩略图/预览组件会按 0×0 排版。
 JSValue element_get_dimension(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int magic)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
@@ -2492,20 +2516,28 @@ JSValue element_get_dimension(JSContext* ctx, JSValueConst this_val, int, JSValu
     const lxb_char_t* value = lxb_dom_element_get_attribute(
         element, reinterpret_cast<const lxb_char_t*>(name), strlen(name), &len);
 
-    /* 没写属性时只有 <img> 有"渲染宽度"语义；其他元素保持 undefined，和浏览器一致。 */
+    // EN: Without the attribute, only <img> has a "rendered width" semantic;
+    //     other elements stay undefined, matching browsers.
+    // ZH: 没写属性时只有 <img> 有“渲染宽度”语义；其他元素保持 undefined，和
+    //     浏览器一致。
     size_t tag_len = 0;
     const lxb_char_t* tag = lxb_dom_element_qualified_name(element, &tag_len);
     bool is_img = tag && tag_len == 3 && (tag[0] == 'i' || tag[0] == 'I') &&
                   (tag[1] == 'm' || tag[1] == 'M') && (tag[2] == 'g' || tag[2] == 'G');
 
-    /* 有布局时以布局值为准：CSS 覆盖 width/height 属性时，浏览器读到的也是渲染尺寸。 */
+    // EN: When layout exists, it wins: if CSS overrides the width/height
+    //     attribute, browsers also read the rendered size.
+    // ZH: 有布局时以布局值为准：CSS 覆盖 width/height 属性时，浏览器读到的也是
+    //     渲染尺寸。
     if(is_img)
     {
         int which = magic == 0 ? mini_ele::js_metric_offset_width : mini_ele::js_metric_offset_height;
         int metric = metric_of(node, which);
         if(metric > 0) return JS_NewInt32(ctx, metric);
 
-        /* 没有布局（new Image() 这种游离对象）时，浏览器给固有尺寸。 */
+        // EN: Without layout (a detached object such as new Image()), browsers use
+        //     the intrinsic size.
+        // ZH: 没有布局（new Image() 这种游离对象）时，浏览器给固有尺寸。
         size_t            slen  = 0;
         const lxb_char_t* sval  = lxb_dom_element_get_attribute(
             element, reinterpret_cast<const lxb_char_t*>("src"), 3, &slen);
@@ -2538,8 +2570,10 @@ JSValue element_set_dimension(JSContext* ctx, JSValueConst this_val, int argc, J
     std::string value = js_to_string(ctx, argv[0]);
     if(value.empty()) value = "0";
 
-    /* 标签判断不依赖 canvas_entry：canvas.width 常在 getContext 之前就写，
-     * 此时 canvas_for() 还是 null。 */
+    // EN: Tag detection does not depend on canvas_entry: canvas.width is often
+    //     written before getContext, when canvas_for() is still null.
+    // ZH: 标签判断不依赖 canvas_entry：canvas.width 常在 getContext 之前就写，
+    //     此时 canvas_for() 还是 null。
     size_t tag_len = 0;
     const lxb_char_t* tag = lxb_dom_element_qualified_name(element, &tag_len);
     bool is_canvas = tag && tag_len == 6 && (tag[0] == 'c' || tag[0] == 'C') &&
@@ -2548,8 +2582,12 @@ JSValue element_set_dimension(JSContext* ctx, JSValueConst this_val, int argc, J
                      (tag[5] == 's' || tag[5] == 'S');
 
     canvas_entry* canvas = canvas_for(node);
-    /* canvas.width/height 是 WebIDL unsigned long：-0 / 负数 / 超出 32 位的值
-     * 要先按 ToUint32 归一，再写属性。否则反射测试会读到原始字符串。 */
+    // EN: canvas.width/height are WebIDL unsigned long: -0, negative values, and
+    //     values beyond 32 bits must be normalized through ToUint32 before the
+    //     attribute is written. Otherwise reflection tests read the original
+    //     string.
+    // ZH: canvas.width/height 是 WebIDL unsigned long：-0 / 负数 / 超出 32 位的值
+    //     要先按 ToUint32 归一，再写属性。否则反射测试会读到原始字符串。
     if(is_canvas)
     {
         double d = 0.0;
@@ -2571,8 +2609,11 @@ JSValue element_set_dimension(JSContext* ctx, JSValueConst this_val, int argc, J
             int h = magic == 1 ? (int) v : canvas_height(canvas);
             if(w < 1) w = 1;
             if(h < 1) h = 1;
-            /* 反射测试会把 width 设到 2^31 边界；真按这个尺寸分配会直接卡死。
-             * 属性值仍保留 WebIDL 归一后的数字，只把实际绘制缓冲区封顶。 */
+            // EN: Reflection tests set width to the 2^31 boundary; allocating that
+            //     size would hang. The attribute keeps the WebIDL-normalized
+            //     number, but the actual drawing buffer is capped.
+            // ZH: 反射测试会把 width 设到 2^31 边界；真按这个尺寸分配会直接卡死。
+            //     属性值仍保留 WebIDL 归一后的数字，只把实际绘制缓冲区封顶。
             if(w > 16384) w = 16384;
             if(h > 16384) h = 16384;
             canvas_resize(canvas, w, h);
@@ -2588,9 +2629,14 @@ JSValue element_set_dimension(JSContext* ctx, JSValueConst this_val, int argc, J
     return JS_UNDEFINED;
 }
 
-/* 阶段17 第五十五片：input.checked / defaultChecked。Element Plus / Ant Design 的
- * radio、checkbox、switch 都直接读 `input.checked`；之前这个属性是 undefined，
- * `v-model` 取不到选中态，主题切换等交互永远停在初始值。 */
+// EN: Stage 17, part 55: input.checked / defaultChecked. Element Plus / Ant
+//     Design radio, checkbox, and switch components read `input.checked`
+//     directly; previously it was undefined, v-model could not read the selected
+//     state, and interactions such as theme switching stayed at the initial
+//     value.
+// ZH: 阶段17 第五十五片：input.checked / defaultChecked。Element Plus / Ant
+//     Design 的 radio、checkbox、switch 都直接读 `input.checked`；之前这个属性
+//     是 undefined，`v-model` 取不到选中态，主题切换等交互永远停在初始值。
 JSValue element_get_checked(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
