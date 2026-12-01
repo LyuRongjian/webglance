@@ -135,7 +135,7 @@ static const char kIdlLayerJS[] = R"IDLJS(
       };
       try { Object.defineProperty(gfn, "name", { value: "get " + name, configurable: true }); } catch (e) {}
       gfn.__wgIdlAttr = true;
-      var sfn = (!readonly && d.set) ? function (v) { if ((target === g && owner === "Window" && this !== g) || (target !== g && (this === target || !brand(this, owner)))) throw new g.TypeError("Illegal invocation: "+name+" owner="+owner); return d.set.call(this, v); } : undefined;
+      var sfn = (!readonly && d.set) ? function (v) { if ((target === g && owner === "Window" && this !== g) || (target !== g && (this === target || !brand(this, owner)))) throw new g.TypeError("Illegal invocation: "+name+" owner="+owner); if ((owner === "HTMLInputElement" || owner === "HTMLTextAreaElement") && (name === "maxLength" || name === "minLength") && Number(v) < 0) throw new g.DOMException("The value provided is negative.", "IndexSizeError"); if (owner === "HTMLInputElement" && name === "size" && Number(v) <= 0) throw new g.DOMException("The value provided is 0 or negative.", "IndexSizeError"); return d.set.call(this, v); } : undefined;
       if (sfn) { try { Object.defineProperty(sfn, "name", { value: "set " + name, configurable: true }); } catch (e) {} }
       try { Object.defineProperty(target, name, { get: gfn, set: sfn, enumerable: true, configurable: true }); } catch (e) {}
       return;
@@ -215,14 +215,21 @@ static const char kIdlLayerJS[] = R"IDLJS(
       })(uc.prototype, urlParts[up], uc);
     }
   }
-  var urlReflect = [["HTMLFormElement","action","action"],["HTMLInputElement","formAction","formaction"],["HTMLButtonElement","formAction","formaction"]];
+  var urlReflect = [["HTMLFormElement","action","action"],["HTMLInputElement","formAction","formaction"],["HTMLButtonElement","formAction","formaction"],["HTMLInputElement","src","src"]];
   for (var ur = 0; ur < urlReflect.length; ur++) {
     (function (ctorName, idlName, attrName) {
       var cp = g[ctorName] && g[ctorName].prototype; if (!cp) return;
-      try { Object.defineProperty(cp, idlName, { get: function () {
-        var raw = this.getAttribute(attrName); if (raw == null) raw = "";
-        var a = g.document.createElement("a"); a.setAttribute("href", String(raw)); return a.href;
-      }, set: function (v) { this.setAttribute(attrName, v); }, enumerable: true, configurable: true }); } catch (e) {}
+      try {
+        var urg = function () {
+          if (!(this instanceof g[ctorName])) throw new g.TypeError("Illegal invocation: "+idlName);
+          var raw = this.getAttribute(attrName); if (raw == null) { if (idlName === "src") return ""; raw = ""; }
+          var a = g.document.createElement("a"); a.setAttribute("href", String(raw)); return a.href;
+        };
+        var urs = function (v) { if (!(this instanceof g[ctorName])) throw new g.TypeError("Illegal invocation: "+idlName); this.setAttribute(attrName, v); };
+        try { Object.defineProperty(urg, "name", { value: "get " + idlName, configurable: true }); } catch (e) {}
+        try { Object.defineProperty(urs, "name", { value: "set " + idlName, configurable: true }); } catch (e) {}
+        Object.defineProperty(cp, idlName, { get: urg, set: urs, enumerable: true, configurable: true });
+      } catch (e) {}
     })(urlReflect[ur][0], urlReflect[ur][1], urlReflect[ur][2]);
   }
   try {

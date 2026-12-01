@@ -218,6 +218,18 @@ G3 三项硬指标（M/F/S）均有明显裕量；下一步继续在 v1 上抬 M
     `EventSource`/`Sanitizer`/`TrackEvent` 等 Illegal constructor 69 条、`NodeList`/`Element`/`HTMLCollection`
     `instanceof` 57 条；按既定约束不为 EventSource/RTCPeerConnection 造空壳。结果存 `build/_suites/wpt_p2e_full.json`。
 
+16. 第三十五轮 `wpt_p2f_full`（binary `C0D8C8B33189311F`，P2c：表单反射）
+    冻结清单 143 文件、73,695 条，PASS 72,539、FAIL 1,156、M 98.43%、F123、`no_result=3`、`timeout=0`、`crash=0`。
+    对照 P2b `wpt_p2e_full`（72,502/1,193）：**PASS +37、FAIL -37**，无回退：
+    `reflection-forms` 8,831→8,848（+17）、`reflection-forms-weekmonth` 1,597→1,614（+17）、
+    `idlharness` 5,679→5,682（+3）。改动：
+    - `HTMLInputElement.src` 走 URL 反射：属性缺失返回空串，存在时经 `<a>` 解析基准 URL、
+      去除首尾空白、支持 `//host/path`；`form.action`/`formAction` 共用反射器补 `get/set` 名称与品牌检查。
+    - `HTMLInputElement`/`HTMLTextAreaElement` 的 `maxLength`/`minLength` 赋负值抛
+      `DOMException` `IndexSizeError`；`HTMLInputElement.size` 赋 0 或负数同样抛错。
+    残差：两个 reflection-forms 文件各剩 6 条 `formAction` 内嵌 NUL 控制字符用例，
+    期望 `getAttribute()` 原样保留 NUL，当前核心属性存储会截断，未在本轮改核心字符串层。
+
 ## 8. 配套护栏（WPT 之外，防止"为过 WPT 把别处搞坏"）
 
 - Octane 2.0 总分 **≥ 700**（上一代基线四次中位 1127，单次 1115–1144；第五轮二进制单次 1152）；`RegExp` 必须有 `RESULT` 且无 `Wrong checksum`。
