@@ -3543,24 +3543,39 @@ JSValue document_create_comment(JSContext* ctx, JSValueConst, int argc, JSValueC
 
 JSValue document_create_cdata_section(JSContext* ctx, JSValueConst, int, JSValueConst*)
 {
-    /* HTML 文档不允许 CDATA section，规范要求抛 NotSupportedError；
-     * WPT Document-createCDATASection 就是断言这个异常。 */
+    // HTML documents do not allow CDATA sections; the spec requires
+    // NotSupportedError. WPT Document-createCDATASection asserts exactly this
+    // exception.
+    // HTML 文档不允许 CDATA section，规范要求抛 NotSupportedError；
+    // WPT Document-createCDATASection 就是断言这个异常。
     return throw_dom_exception(ctx, "NotSupportedError", "CDATA sections are not supported in HTML documents");
 }
 
-/* `createProcessingInstruction(target, data)`：HTML 文档里合法，但 Lexbor 的 HTML 树
- * 没有 PI 节点构造入口。这里用注释节点承载 data（WPT 只关心它是 ChildNode、能 append/remove）。 */
+// `createProcessingInstruction(target, data)` is legal in HTML documents, but
+// Lexbor's HTML tree has no constructor for PI nodes. Carry the data in a comment
+// node instead; WPT only checks that it is a ChildNode and can be appended or
+// removed.
+// `createProcessingInstruction(target, data)`：HTML 文档里合法，但 Lexbor 的 HTML 树
+// 没有 PI 节点构造入口。这里用注释节点承载 data（WPT 只关心它是 ChildNode、能
+// append/remove）。
 JSValue document_create_processing_instruction(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     JSValue data = (argc >= 2) ? argv[1] : JS_UNDEFINED;
     return document_create_comment(ctx, JS_UNDEFINED, JS_IsUndefined(data) ? 0 : 1, &data);
 }
 
-/* `document.createEvent(interfaceName)`：WPT 的 dom/events 大量用它造事件对象
- * （`Event-constants.html` 在 setup 里就取 `document.createEvent("Event")`，
- * 缺这个方法会让整页在 harness 记录任何断言之前就挂掉）。
- * 现代构造器已经齐了，这里按名字找全局构造器再 new 一个空事件即可；
- * 老式复数名（"MouseEvents"）和全小写名（"event"）按规范别名归一到构造器名。 */
+// `document.createEvent(interfaceName)`: WPT dom/events uses it heavily.
+// `Event-constants.html` calls `document.createEvent("Event")` in setup, and a
+// missing method makes the whole page fail before the harness records any
+// assertion. Modern constructors already exist, so resolve the global
+// constructor by name and construct an empty event. Legacy plural names
+// ("MouseEvents") and all-lowercase names ("event") normalize to the
+// constructor name.
+// `document.createEvent(interfaceName)`：WPT 的 dom/events 大量用它造事件对象
+// （`Event-constants.html` 在 setup 里就取 `document.createEvent("Event")`，
+// 缺这个方法会让整页在 harness 记录任何断言之前就挂掉）。
+// 现代构造器已经齐了，这里按名字找全局构造器再 new 一个空事件即可；
+// 老式复数名（"MouseEvents"）和全小写名（"event"）按规范别名归一到构造器名。
 JSValue document_create_event(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     if(argc < 1) return JS_ThrowTypeError(ctx, "createEvent requires an interface name");
@@ -3593,8 +3608,12 @@ JSValue document_create_event(JSContext* ctx, JSValueConst, int argc, JSValueCon
     return ev;
 }
 
-/* 阶段17 第二十三片：`document.createDocumentFragment()`。VueTippy 把 tooltip 内容先挂到
- * fragment 再 mount；没有这个方法，后台 layout 的侧栏 TextClamp 第一次渲染就 TypeError。 */
+// Stage 17, part 23: `document.createDocumentFragment()`. VueTippy mounts
+// tooltip content into a fragment first; without this method the sidebar
+// TextClamp throws a TypeError on its first layout render.
+// 阶段17 第二十三片：`document.createDocumentFragment()`。VueTippy 把 tooltip
+// 内容先挂到 fragment 再 mount；没有这个方法，后台 layout 的侧栏 TextClamp
+// 第一次渲染就 TypeError。
 JSValue document_create_document_fragment(JSContext* ctx, JSValueConst, int, JSValueConst*)
 {
     lxb_dom_document_t* doc = engine_document();
@@ -3603,38 +3622,70 @@ JSValue document_create_document_fragment(JSContext* ctx, JSValueConst, int, JSV
     return wrap_element(ctx, frag ? lxb_dom_interface_node(frag) : nullptr);
 }
 
-/* Lexbor 的插入 API 有两层，**语义不同**：
- *  - `lxb_dom_node_insert_before` / `insert_child` 是**裸链接**：只改指针，不先把节点从旧位置摘下来；
- *  - `lxb_dom_node_insert(parent, node, ref, false)`（以及 `append_child`）会先摘、再插，还能直接吃
- *    一个 DocumentFragment（把它的孩子整体搬过来）。
- * 搬"已经挂在树上或挂在 fragment 里"的节点必须用后者。用裸链接的后果是旧容器还指着它 →
- * `while(frag->first_child)` 永远退不出去（第五片实撞：outerHTML 写入死循环）。 */
+// Lexbor exposes two insertion APIs with different semantics.
+// `lxb_dom_node_insert_before` / `insert_child` are naked links: they only
+// change pointers and do not detach the node from its old location.
+// `lxb_dom_node_insert(parent, node, ref, false)` (and `append_child`) detaches
+// first, then inserts, and can consume a DocumentFragment by moving all of its
+// children.
+// Moving a node that is already in a tree or fragment must use the latter. With
+// a naked link the old container still points at it, so `while(frag->first_child)`
+// never exits; part 5 hit this for real when outerHTML insertion looped forever.
+// Lexbor 的插入 API 有两层，**语义不同**：
+// - `lxb_dom_node_insert_before` / `insert_child` 是**裸链接**：只改指针，不先把
+//   节点从旧位置摘下来；
+// - `lxb_dom_node_insert(parent, node, ref, false)`（以及 `append_child`）会先摘、
+//   再插，还能直接吃一个 DocumentFragment（把它的孩子整体搬过来）。
+// 搬"已经挂在树上或挂在 fragment 里"的节点必须用后者。用裸链接的后果是旧容器还
+// 指着它 → `while(frag->first_child)` 永远退不出去（第五片实撞：outerHTML 写入
+// 死循环）。
 static void dom_insert(lxb_dom_node_t* parent, lxb_dom_node_t* node, lxb_dom_node_t* ref)
 {
     if(!parent || !node) return;
-    /* 阶段24：成环的最后一道闸。只要 node 是 parent 的自称/祖先，插进去就会让父链成环，
-     * 之后 Lexbor 的 insertion-steps 子树遍历（lxb_dom_node_shadow_including_descendants）
-     * 会沿着环一直走下去——进程表面就是"点一下卡死"，栈里只有一帧 walker。
-     * 浏览器在这里抛 HierarchyRequestError；我们不抛，直接不动。 */
+    // Stage 24: the last gate against cycles. If `node` is `parent` itself or an
+    // ancestor, inserting it makes the parent chain cyclic; Lexbor's
+    // insertion-steps subtree walk then loops forever, which looks like "click and
+    // hang" with a single walker frame on the stack. Browsers throw
+    // HierarchyRequestError here; this engine does not throw and simply does
+    // nothing.
+    // 阶段24：成环的最后一道闸。只要 node 是 parent 的自称/祖先，插进去就会让父链成环，
+    // 之后 Lexbor 的 insertion-steps 子树遍历（lxb_dom_node_shadow_including_descendants）
+    // 会沿着环一直走下去——进程表面就是"点一下卡死"，栈里只有一帧 walker。
+    // 浏览器在这里抛 HierarchyRequestError；我们不抛，直接不动。
     if(parent == node || node_is_ancestor_of(node, parent))
     {
         if(g_diag_on) std::fprintf(stderr, "[diag] dom_insert 拒绝成环（node 是 parent 的祖先）\n");
         return;
     }
-    /* 阶段24：ref 必须是 parent 的孩子。浏览器对"ref 的父不是 parent"抛 NotFoundError；
-     * 我们改成退化为"追加到末尾"——因为把外面的节点当 ref 交给 Lexbor，会让它按 ref 的
-     * 兄弟链改指针，直接把整棵树的 sibling 链绕成环，之后 insertion-steps 的子树遍历
-     * 永远走不完（实撞：elements 面板一点就挂死，walker 卡在同一个文本节点上）。
-     * ref == node 的"插到自己前面"按规范是无操作，同样退化成追加。 */
+    // Stage 24: `ref` must be a child of `parent`. Browsers throw NotFoundError
+    // when ref's parent is not parent; this engine degrades to appending at the end.
+    // Handing an outside node to Lexbor as ref would make it rewrite pointers along
+    // ref's sibling chain and bend the whole tree's sibling links into a cycle, so
+    // insertion-steps subtree traversal never finishes; the elements panel hit this
+    // and hung with the walker stuck on one text node. Per spec, `ref == node`
+    // ("insert before itself") is a no-op, so it also degrades to append.
+    // 阶段24：ref 必须是 parent 的孩子。浏览器对"ref 的父不是 parent"抛 NotFoundError；
+    // 我们改成退化为"追加到末尾"——因为把外面的节点当 ref 交给 Lexbor，会让它按 ref 的
+    // 兄弟链改指针，直接把整棵树的 sibling 链绕成环，之后 insertion-steps 的子树遍历
+    // 永远走不完（实撞：elements 面板一点就挂死，walker 卡在同一个文本节点上）。
+    // ref == node 的"插到自己前面"按规范是无操作，同样退化成追加。
     if(ref && (ref->parent != parent || ref == node)) ref = nullptr;
     lxb_dom_node_insert(parent, node, ref, false);
 }
 
-/* `lxb_html_document_parse_fragment` 返回的**不是** DocumentFragment，而是"上下文元素"
- * （type = ELEMENT，孩子挂在它下面；Lexbor 自己的 inner_html_set 也是这么用的）。
- * 所以搬孩子只能一个一个来：`dom_insert` 内部会先 adopt（把节点从旧父上摘掉）再插，
- * `container->first_child` 自然往前走。万一某个孩子插不进去（adopt 报错），立刻停，
- * 绝不靠"指针有没有变"这种假设去死等——这就是第五片那条死循环的教训。 */
+// `lxb_html_document_parse_fragment` does not return a DocumentFragment. It
+// returns a context element (`type = ELEMENT`) whose children hang below it,
+// which is also how Lexbor's own `inner_html_set` consumes it. Children must
+// therefore be moved one at a time: `dom_insert` adopts first (detaches the node
+// from its old parent) and then inserts, so `container->first_child` advances
+// naturally. If a child cannot be inserted because adopt fails, stop immediately
+// and never wait on an assumption about pointer changes; that was the lesson
+// from the part-5 infinite loop.
+// `lxb_html_document_parse_fragment` 返回的**不是** DocumentFragment，而是"上下文元素"
+// （type = ELEMENT，孩子挂在它下面；Lexbor 自己的 inner_html_set 也是这么用的）。
+// 所以搬孩子只能一个一个来：`dom_insert` 内部会先 adopt（把节点从旧父上摘掉）再插，
+// `container->first_child` 自然往前走。万一某个孩子插不进去（adopt 报错），立刻停，
+// 绝不靠"指针有没有变"这种假设去死等——这就是第五片那条死循环的教训。
 static void dom_move_children(lxb_dom_node_t* container, lxb_dom_node_t* parent,
                               lxb_dom_node_t* ref)
 {
@@ -3647,15 +3698,21 @@ static void dom_move_children(lxb_dom_node_t* container, lxb_dom_node_t* parent,
     }
 }
 
-/* insertBefore(node, ref)：ref 为空就是 appendChild。child 是 DocumentFragment 时
- * 按规范搬它的**子节点**（Vue 的 insertStaticContent 就靠这条把模板内容整体插进去）。 */
+// `insertBefore(node, ref)`: an empty ref means appendChild. When `child` is a
+// DocumentFragment, move its children per spec; Vue's insertStaticContent relies
+// on this to insert template content as a block.
+// `insertBefore(node, ref)`：ref 为空就是 appendChild。child 是 DocumentFragment 时
+// 按规范搬它的**子节点**（Vue 的 insertStaticContent 就靠这条把模板内容整体插进去）。
 JSValue element_insert_before(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     lxb_dom_node_t* parent = this_element(ctx, this_val);
     if(!parent || argc < 1) return JS_NULL;
 
-    /* CharacterData（Text / Comment / PI / CDATA）不能有子节点；
-     * WPT CharacterData-appendChild 的 9 个组合都断言这里抛 HierarchyRequestError。 */
+    // CharacterData (Text / Comment / PI / CDATA) cannot have children. All nine
+    // combinations in WPT CharacterData-appendChild assert that this throws
+    // HierarchyRequestError.
+    // CharacterData（Text / Comment / PI / CDATA）不能有子节点；
+    // WPT CharacterData-appendChild 的 9 个组合都断言这里抛 HierarchyRequestError。
     if(parent->type == LXB_DOM_NODE_TYPE_TEXT ||
        parent->type == LXB_DOM_NODE_TYPE_COMMENT ||
        parent->type == LXB_DOM_NODE_TYPE_PROCESSING_INSTRUCTION ||
@@ -3669,10 +3726,16 @@ JSValue element_insert_before(JSContext* ctx, JSValueConst this_val, int argc, J
     if(argc >= 2 && !JS_IsNull(argv[1]) && !JS_IsUndefined(argv[1]))
         ref = this_element(ctx, argv[1]);
 
-    /* 阶段24：禁止把自己（或自己的祖先）插进自己的子树。
-     * 浏览器这里抛 HierarchyRequestError；我们已经真的撞上一次：不拦的话父链会成环，
-     * 之后任何 `for(p = node; p; p = p->parent)` 的遍历都变成死循环（进程直接挂住）。
-     * 拒绝时保持原状返回（与其余 DOM 方法的宽松口径一致，不抛异常打断调用方）。 */
+    // Stage 24: forbid inserting `node` itself, or one of its ancestors, into its
+    // own subtree. Browsers throw HierarchyRequestError here, and this engine has
+    // actually hit the failure: without the guard the parent chain becomes cyclic,
+    // and any `for(p = node; p; p = p->parent)` walk loops forever, hanging the
+    // process. On refusal, keep the original state and return without throwing,
+    // matching the lenient behavior of the other DOM methods.
+    // 阶段24：禁止把自己（或自己的祖先）插进自己的子树。
+    // 浏览器这里抛 HierarchyRequestError；我们已经真的撞上一次：不拦的话父链会成环，
+    // 之后任何 `for(p = node; p; p = p->parent)` 的遍历都变成死循环（进程直接挂住）。
+    // 拒绝时保持原状返回（与其余 DOM 方法的宽松口径一致，不抛异常打断调用方）。
     for(lxb_dom_node_t* p = parent; p; p = p->parent)
     {
         if(p == node)
@@ -3683,8 +3746,12 @@ JSValue element_insert_before(JSContext* ctx, JSValueConst this_val, int argc, J
         }
     }
 
-    /* 阶段17 第六片：记账要在搬之前取两次--"被搬走的节点"与"旧父"，
-     * 搬完 `node->parent` 就变成新父了。fragment 得先把孩子列出来（搬完容器就空了）。 */
+    // Stage 17, part 6: the ledger entries must be captured before the move, both
+    // the moved nodes and the old parent, because `node->parent` becomes the new
+    // parent afterwards. For a fragment, list the children first because the
+    // container is empty once they move.
+    // 阶段17 第六片：记账要在搬之前取两次--"被搬走的节点"与"旧父"，
+    // 搬完 `node->parent` 就变成新父了。fragment 得先把孩子列出来（搬完容器就空了）。
     lxb_dom_node_t*              old_parent = node->parent;
     std::vector<lxb_dom_node_t*> moved;
     if(node->type == LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT)
@@ -3697,15 +3764,25 @@ JSValue element_insert_before(JSContext* ctx, JSValueConst this_val, int argc, J
         moved.push_back(node);
     }
 
-    /* 浏览器语义：插进来的是 DocumentFragment 时，搬的是它的**孩子**，容器本身不进树。
-     * Lexbor 的 lxb_dom_node_insert 只认元素/文档/片段做 parent，把片段当 child 会报
-     * "Element object expected"（VueTippy 的 content fragment、Vue 的静态内容都走这条）。 */
+    // Browser semantics: inserting a DocumentFragment moves its children into the
+    // tree; the container itself never enters the tree. Lexbor's
+    // `lxb_dom_node_insert` accepts only an element, document, or fragment as the
+    // parent, and passing a fragment as the child reports "Element object expected".
+    // VueTippy's content fragment and Vue's static content both take this path.
+    // 浏览器语义：插进来的是 DocumentFragment 时，搬的是它的**孩子**，容器本身不进树。
+    // Lexbor 的 lxb_dom_node_insert 只认元素/文档/片段做 parent，把片段当 child 会报
+    // "Element object expected"（VueTippy 的 content fragment、Vue 的静态内容都走这条）。
     if(node->type == LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT)
     {
-        /* 阶段24：孩子没被搬走就立刻停。早先这里是 naked `while(node->first_child)`，
-         * 一次 adopt 失败（比如父节点不接受这个孩子）就原地空转——每圈还带着一次
-         * Lexbor 的 insertion-steps 子树遍历，进程看起来就是"点一下挂死"。
-         * 与 dom_move_children 同一口径：只认"搬动成功"这一个前进条件。 */
+        // Stage 24: stop as soon as a child has not moved. The earlier naked
+        // `while(node->first_child)` spun forever when one adopt failed, for
+        // example because the parent rejected the child; each round also ran
+        // Lexbor's insertion-steps subtree walk, so the process looked hung. Same
+        // rule as `dom_move_children`: only a successful move counts as progress.
+        // 阶段24：孩子没被搬走就立刻停。早先这里是 naked `while(node->first_child)`，
+        // 一次 adopt 失败（比如父节点不接受这个孩子）就原地空转——每圈还带着一次
+        // Lexbor 的 insertion-steps 子树遍历，进程看起来就是"点一下挂死"。
+        // 与 dom_move_children 同一口径：只认"搬动成功"这一个前进条件。
         while(node->first_child)
         {
             lxb_dom_node_t* child = node->first_child;
@@ -3722,9 +3799,14 @@ JSValue element_insert_before(JSContext* ctx, JSValueConst this_val, int argc, J
         mut_note_nodes(g_engine, old_parent, std::vector<lxb_dom_node_t*>(), moved, nullptr, nullptr);
     mut_note_nodes(g_engine, parent, moved, std::vector<lxb_dom_node_t*>(), nullptr, nullptr);
 
-    /* <link> 挂进文档后要像浏览器那样派发 load（见 js_engine::pending_link_loads）。
-     * 另外，`rel=stylesheet` 的样式**要真的读进来并参与布局**：Vite 的懒加载路由把
-     * 组件 CSS 放在运行时 link 里，只派 load 不应用样式，页面会有结构没排版。 */
+    // A `<link>` inserted into the document must dispatch load like a browser
+    // (see `js_engine::pending_link_loads`). For `rel=stylesheet`, the stylesheet
+    // must also be fetched and applied to layout: Vite's lazy routes put component
+    // CSS in a runtime link, and dispatching load without applying styles leaves
+    // structure without formatting.
+    // <link> 挂进文档后要像浏览器那样派发 load（见 js_engine::pending_link_loads）。
+    // 另外，`rel=stylesheet` 的样式**要真的读进来并参与布局**：Vite 的懒加载路由把
+    // 组件 CSS 放在运行时 link 里，只派 load 不应用样式，页面会有结构没排版。
     for(lxb_dom_node_t* m : moved)
     {
         if(!m || m->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
