@@ -9,16 +9,26 @@
 #include "storage_win.h"
 #include "net_win.h"
 #include "js_dom.h"
-#include "canvas_host.h" /* 闃舵14锛?canvas> 浣嶅浘娉ㄥ唽琛紙page 灞備笉 include canvas_ity.hpp锛?*/
+// Stage 14: canvas bitmap registry (the page layer does not include canvas_ity.hpp).
+// 闃舵14锛?canvas> 浣嶅浘娉ㄥ唽琛紙page 灞備笉 include canvas_ity.hpp锛?
+#include "canvas_host.h"
 // Stage 17, part 26: rasterize inline SVG icons.
 // 阶段17 第二十六片：内联 SVG 图标光栅化
 #include "svg_host.h"
 #include "lexbor_bridge.h"
 #include "render_olive.h"
-#include "eruda_asset.h" /* 闃舵24锛氬唴宓岀殑 Eruda 3.4.3锛圖evTools 闈㈡澘锛?*/
-#include "font_face.h"   /* 闃舵25/45锛欯font-face锛堝唴鑱?data URI 涓庡閮?URL 瀛椾綋锛?*/
-#include "sri.h"         /* 闃舵47锛氬閾捐祫婧?SRI 鏍￠獙 */
-#include "text_encoding.h" /* 闃舵49锛歩frame 瀛愭枃妗ｅ瓧绗﹂泦瑙ｇ爜 */
+// Stage 24: embedded Eruda 3.4.3 (the DevTools panel).
+// 闃舵24锛氬唴宓岀殑 Eruda 3.4.3锛圖evTools 闈㈡澘锛?
+#include "eruda_asset.h"
+// Stage 25/45: @font-face (inline data URI and external URL fonts).
+// 闃舵25/45锛欯font-face锛堝唴鑱?data URI 涓庡閮?URL 瀛椾綋锛?
+#include "font_face.h"
+// Stage 47: SRI verification for external resources.
+// 闃舵47锛氬閾捐祫婧?SRI 鏍￠獙
+#include "sri.h"
+// Stage 49: charset decoding for iframe child documents.
+// 闃舵49锛歩frame 瀛愭枃妗ｅ瓧绗﹂泦瑙ｇ爜
+#include "text_encoding.h"
 
 // Stage 17, part 26: an SVG icon must serialize its DOM subtree back into standalone SVG. Read the public Lexbor C API directly here (read-only; do not touch third-party sources).
 // 阶段17 第二十六片：SVG 图标要把 DOM 子树序列化回独立 SVG。这里直接读 Lexbor 的
@@ -122,7 +132,9 @@ bool expand_css_vars_once(std::string &text, const std::map<std::string, std::st
             if(text[i] == '(') depth++;
             else if(text[i] == ')') depth--;
         }
-        if(depth != 0) break; /* 括号不配，交给 litehtml 当非法值 */
+        // Unbalanced parentheses: leave it to litehtml as an invalid value.
+        // 括号不配，交给 litehtml 当非法值
+        if(depth != 0) break;
         std::string inside = text.substr(open, i - 1 - open);
         size_t      comma  = inside.find(',');
         std::string name   = trim_copy(comma == std::string::npos ? inside : inside.substr(0, comma));
@@ -426,7 +438,9 @@ class olive_container : public document_container
         }
         if(s.rfind("http://", 0) == 0 || s.rfind("https://", 0) == 0 || s.rfind("data:", 0) == 0)
         {
-            return s; /* 绝对网络资源直接交给下游（图片/HTTP 取字节已支持） */
+            // Absolute network resources go straight downstream (images/HTTP byte fetch already support them).
+            // 绝对网络资源直接交给下游（图片/HTTP 取字节已支持）
+            return s;
         }
         std::string dir = base_dir;
         if(baseurl && baseurl[0])
@@ -729,10 +743,18 @@ class olive_container : public document_container
             if(rings == 1) alpha = (uint32_t) base_alpha;
             uint32_t col = (alpha << 24) | rgb;
 
-            render_fill_rect(c, sx, sy, sw, thick, col);                      /* 涓?*/
-            render_fill_rect(c, sx, y + h + o1, sw, thick, col);              /* 涓?*/
-            render_fill_rect(c, sx, sy, thick, sh, col);                      /* 宸?*/
-            render_fill_rect(c, x + w + o1, sy, thick, sh, col);              /* 鍙?*/
+            // Top edge of the shadow ring.
+            // 涓?
+            render_fill_rect(c, sx, sy, sw, thick, col);
+            // Bottom edge of the shadow ring.
+            // 涓?
+            render_fill_rect(c, sx, y + h + o1, sw, thick, col);
+            // Left edge of the shadow ring.
+            // 宸?
+            render_fill_rect(c, sx, sy, thick, sh, col);
+            // Right edge of the shadow ring.
+            // 鍙?
+            render_fill_rect(c, x + w + o1, sy, thick, sh, col);
         }
     }
 
@@ -839,10 +861,18 @@ class olive_container : public document_container
         uint32_t rgb = ((unsigned) color.blue << 16) | ((unsigned) color.green << 8) | (unsigned) color.red;
         uint32_t alpha = (uint32_t) (color.alpha * layer.opacity);
         uint32_t col = (alpha << 24) | rgb;
-        render_fill_rect(c, ox, oy, ow, t, col);               /* 涓?*/
-        render_fill_rect(c, ox, y + h + o, ow, t, col);        /* 涓?*/
-        render_fill_rect(c, ox, oy, t, oh, col);               /* 宸?*/
-        render_fill_rect(c, x + w + o, oy, t, oh, col);        /* 鍙?*/
+        // Top edge of the border ring.
+        // 涓?
+        render_fill_rect(c, ox, oy, ow, t, col);
+        // Bottom edge of the border ring.
+        // 涓?
+        render_fill_rect(c, ox, y + h + o, ow, t, col);
+        // Left edge of the border ring.
+        // 宸?
+        render_fill_rect(c, ox, oy, t, oh, col);
+        // Right edge of the border ring.
+        // 鍙?
+        render_fill_rect(c, x + w + o, oy, t, oh, col);
     }
 
     void draw_borders(uint_ptr hdc, const borders &borders, const position &draw_pos, bool /*root*/) override
@@ -861,9 +891,8 @@ class olive_container : public document_container
         int w = (int) draw_pos.width;
         int h = (int) draw_pos.height;
 
-        /*
- * litehtml 在调用本回调前已经把四角圆角算好（见 html_tag.cpp 里 bdr.radius 的赋值）
- */
+        // litehtml has already computed the four corner radii before calling this callback (see the bdr.radius assignment in html_tag.cpp).
+        // litehtml 在调用本回调前已经把四角圆角算好（见 html_tag.cpp 里 bdr.radius 的赋值）
         render_corner cs[4];
         cs[0].rx = (float) borders.radius.top_left_x.value();
         cs[0].ry = (float) borders.radius.top_left_y.value();
@@ -892,9 +921,8 @@ class olive_container : public document_container
         render_pop_clip(c);
     }
 
-    /*
- * 把 litehtml 的 color_points 转成光栅层的 stop 数组（颜色转换只在这里做，规矩 R3）
- */
+    // Convert litehtml's color_points into the raster layer's stop array (color conversion happens only here, rule R3).
+    // 把 litehtml 的 color_points 转成光栅层的 stop 数组（颜色转换只在这里做，规矩 R3）
     static void build_stops(const std::vector<background_layer::color_point> &pts,
                             std::vector<render_gradient_stop>                &out)
     {
@@ -1013,10 +1041,9 @@ class olive_container : public document_container
 
     /* ---------------- 鍥剧墖 ---------------- */
 
-    /*
- * 阶段17 第三十一片：data:image/...;base64,... 的内联图片。
- * 只做解码，不做格式推断；解出来的字节交给 render_image_load_memory。
- */
+    // Stage 17, part 31: inline data:image/...;base64,... images. Decode only, no format inference; hand the bytes to render_image_load_memory.
+    // 阶段17 第三十一片：data:image/...;base64,... 的内联图片。
+    // 只做解码，不做格式推断；解出来的字节交给 render_image_load_memory。
     static int b64_value(char c)
     {
         if(c >= 'A' && c <= 'Z') return c - 'A';
@@ -1091,10 +1118,9 @@ class olive_container : public document_container
         }
         if(url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0)
         {
-            /*
- * 阶段17 第三十二片：远程图片走 WinHTTP 取字节，再走内存解码。
- * 单张 5 秒超时；失败就返回 nullptr，不影响整页布局。
- */
+            // Stage 17, part 32: remote images fetch bytes through WinHTTP, then decode in memory. A 5-second timeout per image; nullptr on failure, without affecting page layout.
+            // 阶段17 第三十二片：远程图片走 WinHTTP 取字节，再走内存解码。
+            // 单张 5 秒超时；失败就返回 nullptr，不影响整页布局。
             char *body = nullptr;
             char *headers = nullptr;
             int   len = 0, status = 0;
@@ -1113,11 +1139,10 @@ class olive_container : public document_container
         return render_image_load(url.c_str());
     }
 
-    /*
- * 阶段17 第四十片：给 JS 的 naturalWidth/naturalHeight 查原始尺寸。
- * 本地文件和 data URI 可以当场解码；http(s) 只查已经加载过的缓存，避免
- * 在属性读取里同步等网络。
- */
+    // Stage 17, part 40: original dimensions for JS naturalWidth/naturalHeight. Local files and data URIs decode on demand; http(s) only consults the already-loaded cache, so attribute reads never wait synchronously on the network.
+    // 阶段17 第四十片：给 JS 的 naturalWidth/naturalHeight 查原始尺寸。
+    // 本地文件和 data URI 可以当场解码；http(s) 只查已经加载过的缓存，避免
+    // 在属性读取里同步等网络。
     int intrinsic_size(const char *src, int *out_w, int *out_h)
     {
         if(!src || !src[0]) return 0;
@@ -1136,10 +1161,9 @@ class olive_container : public document_container
         return 1;
     }
 
-    /*
- * 阶段64：给 WebGL 的 HTMLImageElement 纹理源借像素。和 intrinsic_size 共用一份解码缓存，
- * 返回的指针归缓存所有。http(s) 未缓存时走同步加载，不追求浏览器的异步/CORS 语义。
- */
+    // Stage 64: lend pixels to WebGL's HTMLImageElement texture source. Shares one decode cache with intrinsic_size; the returned pointer is owned by the cache. http(s) uncached sources load synchronously; browser async/CORS semantics are not pursued.
+    // 阶段64：给 WebGL 的 HTMLImageElement 纹理源借像素。和 intrinsic_size 共用一份解码缓存，
+    // 返回的指针归缓存所有。http(s) 未缓存时走同步加载，不追求浏览器的异步/CORS 语义。
     int image_pixels(const char *src, int *out_w, int *out_h, const unsigned char **out_rgba)
     {
         if(out_w) *out_w = 0;
@@ -1201,10 +1225,9 @@ class olive_container : public document_container
         render_ctx_t *c = (render_ctx_t *) hdc;
         if(!c) return;
 
-        /*
- * litehtml 把 src 和 baseurl 分开传；images 表是按 resolve_url 后的完整路径存的，
- * 这里必须用同一口径拼一次，否则 `<img>` 永远查不到已经加载好的图像。
- */
+        // litehtml passes src and baseurl separately; the images table is keyed by the full resolve_url path, so the same convention must be applied here or `<img>` never finds an already-loaded image.
+        // litehtml 把 src 和 baseurl 分开传；images 表是按 resolve_url 后的完整路径存的，
+        // 这里必须用同一口径拼一次，否则 `<img>` 永远查不到已经加载好的图像。
         std::string key = resolve_url(url.c_str(), baseurl.c_str());
         auto        it  = images.find(key);
         if(it == images.end() || !it->second) return;
@@ -1415,28 +1438,25 @@ class olive_container : public document_container
     void on_anchor_click(const char *url, const element::ptr &el) override
     {
         if(!js || !url || !url[0]) return;
-        /*
- * 阶段36：`target=_blank` 开同一个进程里的新标签；标签自己的文档历史
- * 由主循环的 tab_slot 接管。其它 target（_self/_top/命名窗口）仍按
- * 当前标签处理，不假装有 WindowProxy。
- */
+        // Stage 36: `target=_blank` opens a new tab in the same process; the tab's own document history is owned by the main loop's tab_slot. Other targets (_self/_top/named windows) still go to the current tab and do not pretend to have a WindowProxy.
+        // 阶段36：`target=_blank` 开同一个进程里的新标签；标签自己的文档历史
+        // 由主循环的 tab_slot 接管。其它 target（_self/_top/命名窗口）仍按
+        // 当前标签处理，不假装有 WindowProxy。
         const char *target = el ? el->get_attr("target") : nullptr;
         if(target && target[0] && _stricmp(target, "_blank") == 0 &&
            mini_ele::js_engine_request_new_tab(js, url))
             return;
-        /*
- * 阶段34：交给 JS 的 location 语义。同文档（#片段）走真栈；跨文档由
- * js_host.request_navigation 记一笔，主循环下一帧重建页面。
- */
+        // Stage 34: location semantics handed to JS. Same-document (#fragment) uses the real stack; cross-document records a request through js_host.request_navigation and the main loop rebuilds the page next frame.
+        // 阶段34：交给 JS 的 location 语义。同文档（#片段）走真栈；跨文档由
+        // js_host.request_navigation 记一笔，主循环下一帧重建页面。
         mini_ele::js_engine_request_navigation(js, url, 0);
     }
 
     void on_mouse_event(const element::ptr &, mouse_event event) override
     {
-        /*
- * 阶段4：鼠标进出元素。litehtml 只给 enter/leave，JS 侧的 mouseover/mouseout
- * 由 page_mouse_move 统一派发（那里能拿到坐标，且一次移动只处理一个目标）。
- */
+        // Stage 4: mouse enters/leaves an element. litehtml only gives enter/leave; JS-side mouseover/mouseout are dispatched centrally by page_mouse_move (which has coordinates and handles one target per move).
+        // 阶段4：鼠标进出元素。litehtml 只给 enter/leave，JS 侧的 mouseover/mouseout
+        // 由 page_mouse_move 统一派发（那里能拿到坐标，且一次移动只处理一个目标）。
         if(std::getenv("WEBGLANCE_TRACE_EVENT"))
         {
             std::fprintf(stderr, "[event] %s\n", event == mouse_event_enter ? "enter" : "leave");
@@ -1450,16 +1470,14 @@ class olive_container : public document_container
 
     void transform_text(std::string &, text_transform) override
     {
-        /*
- * 阶段4 再做 text-transform
- */
+        // Stage 4: apply text-transform as well.
+        // 阶段4 再做 text-transform
     }
 
-    /*
- * 阶段47：<link rel=stylesheet integrity="..."> 的摘要。litehtml 的
- * import_css 只给 URL，不给元素属性；这里按解析后的 Lexbor 树反查。
- * 同一 URL 有多条 link 时，任一条带 integrity 就返回它。
- */
+    // Stage 47: digest for `<link rel=stylesheet integrity="...">`. litehtml's import_css only gives the URL, not element attributes; look it up in the parsed Lexbor tree. When several links share a URL, return the first one that carries integrity.
+    // 阶段47：<link rel=stylesheet integrity="..."> 的摘要。litehtml 的
+    // import_css 只给 URL，不给元素属性；这里按解析后的 Lexbor 树反查。
+    // 同一 URL 有多条 link 时，任一条带 integrity 就返回它。
     std::string link_integrity_for(const std::string &resolved, const std::string &baseurl) const
     {
         if(!lex_doc || resolved.empty()) return std::string();
@@ -1514,10 +1532,9 @@ class olive_container : public document_container
         std::string path = resolve_url(url.c_str(), baseurl.c_str());
         if(!path.empty() && (path.compare(0, 7, "http://") == 0 || path.compare(0, 8, "https://") == 0))
         {
-            /*
- * 阶段37：<link rel=stylesheet> 与 CSS @import 的网络分支。
- * 只接 2xx；样式表失败时清空 text，不让 404 的 HTML 污染样式。
- */
+            // Stage 37: network branch for `<link rel=stylesheet>` and CSS @import. Accept only 2xx; on failure clear the text so a 404's HTML cannot pollute styles.
+            // 阶段37：<link rel=stylesheet> 与 CSS @import 的网络分支。
+            // 只接 2xx；样式表失败时清空 text，不让 404 的 HTML 污染样式。
             char *body    = nullptr;
             int   len     = 0;
             int   status  = 0;
