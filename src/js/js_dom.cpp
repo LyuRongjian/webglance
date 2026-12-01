@@ -18326,20 +18326,9 @@ static void install_web_api_shim(JSContext* ctx)
       ['ariaSort','aria-sort',['ascending','descending','other','none'],{},'none']
     ].forEach(function (p) { reflectEnum(p[0], p[1], p[2], p[3], p[4]); });
 
-    function findById(id) {
-      if (!id) return null;
-      var el = g.document.getElementById(id);
-      if (el) return el;
-      try {
-        var all = g.document.querySelectorAll('[id]');
-        for (var i = 0; i < all.length; i++)
-          if (all[i].id === id) return all[i];
-      } catch (e) {}
-      return null;
-    }
-    /* aria 元素引用必须落在同一个树根里；shadow root 在引擎里是宿主下的
-     * div[data-shadow-host]，用最近的这个祖先区分 light/shadow。引用元素或宿主
-     * 未连接时一律不算。 */
+    /* Shadow roots are represented by boxes; compare their nearest boxes as
+     * well as their tree roots, including roots of detached subtrees.
+     * Shadow root 由盒子表示；除树根外还要比较最近的盒子，包括已脱离子树的根。 */
     function refShadowHost(e) {
       var p = e && e.parentElement;
       while (p) {
@@ -18355,6 +18344,19 @@ static void install_web_api_shim(JSContext* ctx)
         if (host.getRootNode() !== e.getRootNode()) return false;
       } catch (err) {}
       return true;
+    }
+    function findById(host, id) {
+      if (!id) return null;
+      var shadow = refShadowHost(host);
+      var root = shadow || host.getRootNode();
+      if (!root) return null;
+      if (!shadow && root.nodeType === 1 && root.getAttribute('id') === id)
+        return root;
+      var all = root.querySelectorAll('[id]');
+      for (var i = 0; i < all.length; i++)
+        if (all[i].getAttribute('id') === id && ariaRefInScope(host, all[i]))
+          return all[i];
+      return null;
     }
     function ariaScopeFilter(host, val, single) {
       if (single) return ariaRefInScope(host, val) ? val : null;
@@ -18420,7 +18422,7 @@ static void install_web_api_shim(JSContext* ctx)
           var raw = this.getAttribute(content) || '';
           if (raw !== '') state.explicit = undefined;
           if (single) {
-            var one = state.explicit !== undefined ? state.explicit : findById(raw);
+            var one = state.explicit !== undefined ? state.explicit : findById(this, raw);
             return ariaScopeFilter(this, one, true);
           }
           var values = state.explicit;
@@ -18428,7 +18430,7 @@ static void install_web_api_shim(JSContext* ctx)
             values = [];
             var ids = raw.split(/\s+/);
             for (var i = 0; i < ids.length; i++) {
-              var e = findById(ids[i]);
+              var e = findById(this, ids[i]);
               if (e) values.push(e);
             }
           }
