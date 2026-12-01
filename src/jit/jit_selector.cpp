@@ -81,8 +81,8 @@ struct attr_req
 struct pseudo_req
 {
     pseudo_kind                   kind = PSEUDO_FIRST_CHILD;
-    // :nth-child(an+b)
-    // :nth-儿童(an+b)
+    // Selector nth-child an plus b pattern
+    // 选择器：nth-child(an+b) 模式
     int                           a = 0;
     int                           b = 0;
     std::shared_ptr<selector_list> args;
@@ -695,8 +695,8 @@ bool parse_attr(const std::string &s, size_t &i, attr_req &out)
             else value.push_back(s[i++]);
         }
         if(i >= s.size()) return false;
-        // closing quote
-        // 关闭引号
+        // Match the closing quote character
+        // 匹配结束引号
         ++i;
     }
     else

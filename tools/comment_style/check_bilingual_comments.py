@@ -206,7 +206,7 @@ def scan_hash_like(path: str, text: str) -> list[CommentBlock]:
     blocks: list[CommentBlock] = []
     for idx, line_text in enumerate(text.splitlines(), start=1):
         stripped = line_text.lstrip()
-        if stripped.startswith("<#"):
+        if stripped.startswith("<#") or stripped.startswith("#>"):
             continue
         if stripped.startswith("#") and not stripped.startswith("#!"):
             _append_comment(blocks, path, idx, idx, stripped[1:], "hash")

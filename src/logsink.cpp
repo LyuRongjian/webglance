@@ -8,8 +8,8 @@
 
 namespace {
 
-// 1 MiB
-// 1个小米B
+// Log file size limit is one MiB
+// 日志文件大小上限为 1 MiB
 const long long kRotateAt = 1024 * 1024;
 const char *kBaseName  = "webglance.log";
 

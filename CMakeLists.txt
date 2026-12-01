@@ -213,12 +213,8 @@ target_include_directories(woff2dec PUBLIC
 target_compile_definitions(woff2dec PRIVATE __STDC_FORMAT_MACROS FONT_COMPRESSION_BIN)
 target_link_libraries(woff2dec PRIVATE brotlidec)
 
-# - - - - - - - - - - - - - - - - - - - - -
-# Main Program
-# - - - - - - - - - - - - - - - - - - - - -
-# ----------------------------------------------------------------------------
-# 主程序
-# ----------------------------------------------------------------------------
+# Main program section starts here
+# 主程序：构建、解析与运行
 
 # ---- SLJIT ------------------------------------------------------------------------------------------------------------------------------------------------------ -------------------- ---------- --------------------------------------------------------------------------
 # Only sljitLir.c; the backend of the platform and exclusive allocator are selected internally by the target.

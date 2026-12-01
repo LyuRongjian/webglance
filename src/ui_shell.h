@@ -31,8 +31,8 @@ void ui_set_bounds(int width, int height);
 void ui_set_status(int doc_height, int scroll_y, int viewport_h);
 
 int  ui_bar_height(void);
-// Expand Panel returns 1
-// 有展开面板返回 1
+// Expanded panel state returns one
+// 面板已展开时返回 1
 int  ui_is_open(void);
 
 // - -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -50,8 +50,8 @@ int  ui_take_tab_click(void);
 // Click the number of labels to close; -1 = no point
 // 点了第几个标签的关闭；-1 = 没点
 int  ui_take_tab_close(void);
-// 1 ="+"at the end.
-// 1 = 点了末尾的"+"
+// One means the trailing plus was clicked
+// 1 表示点了末尾的“+”
 int  ui_take_tab_new(void);
 
 // Read-only: rectangle of the previous frame i tag / off button /"+"(point of view). Unscheduled returns 0
@@ -123,11 +123,11 @@ enum
     // Open Local HTML (Ctrl+O)
     // 打开本地 HTML（Ctrl+O）
     UI_ACTION_OPEN   = 1,
-    // Reload current page (F5)
-    // 重新载入当前页面（F5）
+    // Reload the current page with F5
+    // 按 F5 重新载入当前页面
     UI_ACTION_RELOAD = 2,
-    // Exit (Ctrl+Q)
-    // 退出（Ctrl+Q）
+    // Exit the application with Ctrl plus Q
+    // 按 Ctrl+Q 退出程序
     UI_ACTION_QUIT   = 3
 };
 

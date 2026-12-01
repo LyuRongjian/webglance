@@ -1,5 +1,5 @@
-# 阶段27：把崩溃报告里的 `webglance.exe+0x偏移` 翻成函数名。
-# 阶段27：把崩溃报告里的 `webglance.exe+0x偏移` 翻成函数名。
+# Stage 27: symbolize crash offsets into function names
+# 阶段27：把崩溃报告里的 webglance.exe+0x 偏移翻成函数名
 #
 # Why it is needed: product exe without symbol table, addr2line cannot ask anything.
 # But each build will leave a link-period symbol list -- each symbol has a link address,
@@ -132,7 +132,7 @@ function Find-Symbol([UInt64]$vma) {
     return $cand
 }
 
-# C++filt: MinGW with
+# Use the c++filt bundled with MinGW
 # c++filt：MinGW 自带的那个
 $cxxfilt = Join-Path (Split-Path $PSScriptRoot -Parent) "codeblocks-25.03mingw-nosetup\MinGW\bin\c++filt.exe"
 if (-not (Test-Path -LiteralPath $cxxfilt)) { $cxxfilt = $null }

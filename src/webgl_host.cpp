@@ -123,8 +123,8 @@ struct uniform_info
     // Subscript for float in uniform_data
     // 在 uniform_data[] 里的 float 下标
     int         offset = -1;
-    // Float Number
-    // float 个数
+    // Number of float values
+    // 浮点值个数
     int         size   = 0;
     // Sampler2D slot, 0.3;-1 for non-sampler
     // sampler2D 的槽位，0..3；-1 表示非采样器
@@ -1438,8 +1438,8 @@ static int compile_link_shim(webgl_ctx *gl, program_obj *p)
     p->uni.color_loc = color >= 0 ? attrs[color].location : -1;
     p->uni.tex_loc   = tex >= 0 ? attrs[tex].location : -1;
 
-    // Gl_Position Expression
-    // gl_Position 表达式
+    // Parse the gl_Position expression
+    // 解析 gl_Position 表达式
     std::string vexpr;
     size_t gp = vsrc.find("gl_Position");
     if(gp != std::string::npos)
@@ -2119,8 +2119,8 @@ static size_t sw_texture_bpp(unsigned format, unsigned type)
     if(format == 0x1908u) components = 4;      /* RGBA */
     else if(format == 0x1907u) components = 3; /* RGB */
     else if(format == 0x190Au) components = 2; /* LUMINANCE_ALPHA */
-    // LUMINANCE / ALPHA
-    // 卢森堡/阿法
+    // Luminance and alpha pixel formats
+    // 亮度与 alpha 像素格式
     else if(format == 0x1909u || format == 0x1906u) components = 1;
     if(!components) return 0;
     if(type == 0x1401u) return components;       /* UNSIGNED_BYTE */
@@ -2263,8 +2263,8 @@ void webgl_bind_texture(webgl_ctx *gl, unsigned target, unsigned texture)
         // Texture subscript for PortableGL
         // PortableGL 的纹理下标
         gl->bound_textures[gl->active_unit] = id;
-        // Side object key
-        // JS 侧对象 key
+        // Key of the JS-side object
+        // JS 侧对象键
         gl->bound_texture_keys[gl->active_unit] = texture;
     }
 }
@@ -2403,8 +2403,8 @@ int webgl_framebuffer_texture2d(webgl_ctx *gl, unsigned target, unsigned attachm
     auto it = gl->textures.find(texture);
     if(gl->sw_paint)
     {
-        // COLOR / DEPTH
-        // COLOR / DEPTH 软件
+        // Color and depth attachments
+        // 颜色与深度附件
         if(attachment != 0x8CE0u && attachment != 0x8D00u) return 0;
         framebuffer_obj *fb = sw_bound_framebuffer(gl);
         if(!fb) return 0;
@@ -2729,11 +2729,11 @@ static bool sw_read_attrib(webgl_ctx *gl, int index, int vertex, float out[4])
     int comp_size = 4;
     switch(b.type)
     {
-        // BYTE / UNSIGNED_BYTE
-        // BYTE / 未签名   BYTE
+        // BYTE and UNSIGNED_BYTE component types
+        // BYTE 与 UNSIGNED_BYTE 分量类型
         case 0x1400: case 0x1401: comp_size = 1; break;
-        // SHORT / UNSIGNED_SHORT
-        // 索尔特/无标志索尔特
+        // SHORT and UNSIGNED_SHORT component types
+        // SHORT 与 UNSIGNED_SHORT 分量类型
         case 0x1402: case 0x1403: comp_size = 2; break;
         case 0x1406: comp_size = 4; break;            /* FLOAT */
         default: return false;
@@ -3656,8 +3656,8 @@ void webgl_read_pixels(webgl_ctx *gl, int x, int y, int w, int h, unsigned forma
     if(gl->sw_paint)
     {
         sw_flush(gl);
-        // RGBA / UNSIGNED_BYTE
-        // RGBA / 无标记   BYTE
+        // RGBA and UNSIGNED_BYTE readback formats
+        // RGBA 与 UNSIGNED_BYTE 读回格式
         if(format != 0x1908u || type != 0x1401u || w <= 0 || h <= 0) return;
         unsigned char *dst = (unsigned char *) out;
         swpaint::Target target = sw_target(gl);

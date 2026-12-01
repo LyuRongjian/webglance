@@ -51,8 +51,8 @@ struct import_desc {
     std::string        signature;
     bool               registered = false;
 
-    // Other Organiser
-    // memory/table limits，单位分别是页/元素
+    // Other limits are counted in pages and elements
+    // 其余限制的单位分别是页与元素
     uint32_t           min_count = 0;
     uint32_t           max_count = 0;
     bool               has_max = false;
@@ -116,8 +116,8 @@ struct table_box {
     JSContext*   ctx = nullptr;
     JSValue      owner_obj = JS_UNDEFINED;
     std::string  name;
-    // Standalone
-    // standalone 用
+    // Used in standalone builds
+    // standalone 构建使用
     std::vector<JSValue> elems;
     wasm_table_inst_t view{};
     bool         bound = false;
@@ -133,8 +133,8 @@ struct global_box {
     JSContext*   ctx = nullptr;
     JSValue      owner_obj = JS_UNDEFINED;
     std::string  name;
-    // Standalone
-    // standalone 用
+    // Used in standalone builds
+    // standalone 构建使用
     JSValue      value = JS_UNDEFINED;
     // bound：WAMR global_data
     // 绑定: WAMR 全局数据
@@ -1077,8 +1077,8 @@ JSValue wasm_to_js(wasm_valkind_t kind, JSContext* ctx, const uint64_t* args)
 
 }  // namespace
 
-// Real import callback.
-// 真正的导入回调。
+// The real import callback
+// 真正的导入回调
 extern "C" void js_import_trampoline(wasm_exec_env_t exec_env, uint64_t* args)
 {
     wasm_module_inst_t inst = wasm_runtime_get_module_inst(exec_env);
@@ -2107,8 +2107,8 @@ JSValue instantiate_module(JSContext* ctx, JSValueConst module_obj, JSValueConst
             }
         }
 
-        // Taking over ownership
-        // 接管所有权
+        // Take over the buffer ownership
+        // 接管缓冲区所有权
         box->bindings[d] = value;
     }
     JS_FreeValue(ctx, imports_obj);

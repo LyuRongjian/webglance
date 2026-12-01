@@ -662,6 +662,6 @@ void mini_ele_cookie_clear(void)
     save_locked();
 }
 
-// extern "C"
-// 外观 C
+// End of the extern C linkage block
+// extern "C" 链接块结束
 }

@@ -122,8 +122,8 @@ struct webgl_ctx
 {
     canvas_entry *owner = nullptr;
     GlanceasyContext *ctx = nullptr;
-    // Drawing Buffer
-    // drawingBuffer（可能是缩过的）
+    // Actual drawing buffer size
+    // 实际 drawingBuffer 尺寸
     int w = 0;
     int h = 0;
     // Logical dimensions seen on page
@@ -149,11 +149,11 @@ struct webgl_ctx
     std::unordered_map<GLuint, char> rb_scaled;
     std::unordered_map<GLuint, char> fbo_scaled;
 
-    // Texture level 0
-    // 纹理 level0 实际尺寸
+    // Texture level zero actual size
+    // 纹理 level 0 的实际尺寸
     std::unordered_map<GLuint, int> tex_w, tex_h;
-    // Renderbuffer Actual Size
-    // renderbuffer 实际尺寸
+    // Renderbuffer actual pixel size
+    // renderbuffer 实际像素尺寸
     std::unordered_map<GLuint, int> rb_w, rb_h;
     std::unordered_map<GLuint, fbo_stat> fbo_stats;
 };
@@ -1408,8 +1408,8 @@ int webgl_get_parameter_int(webgl_ctx *gl, unsigned pname, int fallback)
         case 0x8872: return gl->max_texture_units;     /* MAX_TEXTURE_IMAGE_UNITS */
         case 0x8B4C: return 4;                         /* MAX_VERTEX_TEXTURE_IMAGE_UNITS */
         case 0x8B4D: return gl->max_texture_units;     /* MAX_COMBINED_TEXTURE_IMAGE_UNITS */
-        // MAX_DRAW_BUFFERS
-        // MAX_DRAW_BUFFERS（Glanceasy 上限 4，这里保守按 8 暴露）
+        // MAX_DRAW_BUFFERS is exposed as eight
+        // MAX_DRAW_BUFFERS 保守按 8 暴露
         case 0x8DFC: return 8;
         case 0x8DFB: return 64;
         case 0x8DFD: return 64;

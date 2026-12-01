@@ -49,8 +49,8 @@ struct face_entry
 };
 
 std::map<std::string, face_entry> g_faces;
-// key = base|url
-// 键 = base url
+// Cache key is the base URL plus the font URL
+// 缓存键由 base URL 与字体 URL 组成
 std::map<std::string, std::vector<unsigned char>> g_external_cache;
 std::set<std::string>                             g_external_failed;
 int                                               g_generation = 0;
@@ -248,8 +248,8 @@ std::string resolve_external_url(const std::string &raw, const std::string &base
     }
     if(is_http_url(base))
         return normalize_http_path(join_url_path(base_directory(base), v));
-    // Local Path
-    // 本地路径
+    // Resolved local file path
+    // 解析后的本地路径
     return std::string();
 }
 
@@ -790,8 +790,8 @@ void font_face_stats(int *registered, int *skipped)
     if(skipped) *skipped = g_skipped;
 }
 
-// extern "C"
-// 外观 C
+// End of the extern C linkage block
+// extern "C" 链接块结束
 }
 
 

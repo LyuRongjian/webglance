@@ -18,20 +18,20 @@ typedef struct {
     // NULL : Automatic selection by system font
     // NULL：按系统字体自动选择
     const char *font_path;
-    // NULL："Microsoft YaHei"
-    // "微软雅海"
+    // NULL means Microsoft YaHei
+    // NULL 表示微软雅黑
     const char *font_family;
     // Pictures/relative resource root catalogue, available as NULL
     // 图片/相对资源根目录，可为 NULL
     const char *base_dir;
-    // 0: Default 16
-    // 0：默认 16
+    // Zero means the default size sixteen
+    // 0 表示默认字号 16
     int         default_font_size;
-    // Retention, 0
-    // 预留，0
+    // Reserved field, always zero
+    // 保留字段，固定为 0
     int         bold_font;
-    // 0x AABBGGRR; 0 for white
-    // 0xAABBGGRR；0 表示白色
+    // Color format 0xAABBGGRR; zero means white
+    // 颜色格式 0xAABBGGRR；0 表示白色
     uint32_t    background;
     // 0 = litehtml built-in gumbo; 1 = Lexbor
     // 0 = litehtml 内置 gumbo；1 = Lexbor（阶段3 起默认）

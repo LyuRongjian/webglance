@@ -128,8 +128,8 @@ struct Lexer
             t.kind = TokKind::Number;
             t.text = text;
             t.number = std::strtod(text.c_str(), nullptr);
-            // Tolerance 1.0f
-            // 容忍 1.0f
+            // Floating-point tolerance is 1.0f
+            // 浮点容差为 1.0f
             if(i < src.size() && (src[i] == 'f' || src[i] == 'F')) ++i;
             return t;
         }
@@ -211,11 +211,11 @@ struct Stmt
     // If/For/While/DoWhile condition / ExprStmt / Return value
     // 如果/为/为/为/为/为/为/为条件/为过期/为返回值
     ExprPtr expr;
-    // Assign lhs
-    // 指派 lhs
+    // Assign to the left-hand side
+    // 赋值给左值
     ExprPtr lhs;
-    // Assign op
-    // 指派任务
+    // Assign the operator token
+    // 赋值给运算符
     std::string op;
     // For initialization statement, can be empty
     // For 初始化语句，可为空
@@ -1360,8 +1360,8 @@ struct StageInfo
     std::unordered_map<std::string, int> slot_of;
     std::unordered_map<std::string, int> array_of;
     std::vector<VType>                   slot_type;
-    // Binding::Kind, -1 = local
-    // 装订: Kind, -1 = 本地
+    // Binding kind; minus one means local
+    // Binding::Kind，-1 表示局部变量
     std::vector<int>                     slot_kind;
     std::vector<InitOp>                  init_ops;
     std::vector<int>                     const_slots;
@@ -4098,8 +4098,8 @@ struct PpFunc
 
 struct PpTable
 {
-    // name -> replacement text
-    // 名称 - > 替换文本
+    // Name maps to replacement text
+    // 名称映射到替换文本
     std::unordered_map<std::string, std::string> object;
     // name -> function-like macro
     // 名称 - > 类似函数的宏
@@ -4311,8 +4311,8 @@ static void pp_process(const std::string &src, std::string &out)
             if(!function_like)
             {
                 std::string val = pp_trim(rest.substr(k));
-                // drop trailing comments
-                // 移动后端注释
+                // Drop the trailing comment text
+                // 去掉尾部注释
                 size_t sl = val.find("//");
                 if(sl != std::string::npos) val = pp_trim(val.substr(0, sl));
                 size_t bl = val.find("/*");

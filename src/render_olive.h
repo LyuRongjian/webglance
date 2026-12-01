@@ -37,17 +37,17 @@ typedef struct {
 } render_corner;
 
 typedef struct {
-    // Character (px)
-    // 字号（px）
+    // Character size in pixels
+    // 字号（像素）
     int   size;
     // Baseline to Top (positive)
     // 基线到顶部（正）
     int   ascent;
-    // Baseline bottom (positive)
-    // 基线到底部（正）
+    // Baseline distance to the bottom, positive
+    // 基线到底边的距离（正值）
     int   descent;
-    // Row height = ascent +
-    // 行高 = ascent + descent
+    // Row height equals ascent plus descent
+    // 行高等于 ascent 加 descent
     int   height;
     int   x_height;
     int   ch_width;

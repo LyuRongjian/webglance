@@ -28,12 +28,12 @@ extern int mini_ele_svg_rasterize_memory(const char *data, int len, int max_w, i
                                          unsigned char **out_rgba, int *out_w, int *out_h);
 
 /* ------------------------------------------------------------------------- */
-// Canvas and cropping
-// 画布与裁剪
+// Canvas and cropping helpers
+// 画布与裁剪辅助函数
 /* ------------------------------------------------------------------------- */
 
 typedef struct {
-    // Half-open space [x0, x 1] [y0, y1]
+    // Half-open rectangle interval bounds
     // 半开区间 [x0,x1) [y0,y1)
     int x0, y0, x1, y1;
 } recti;
@@ -259,8 +259,8 @@ static void blend_px(render_ctx_t *ctx, int x, int y, uint32_t color, float cov)
 }
 
 /* ------------------------------------------------------------------------- */
-// Solid rectangle
-// 实心矩形
+// Draw a solid rectangle fill
+// 填充实心矩形
 /* ------------------------------------------------------------------------- */
 
 void render_fill_rect(render_ctx_t *ctx, int x, int y, int w, int h, uint32_t color)
@@ -280,8 +280,8 @@ void render_fill_rect(render_ctx_t *ctx, int x, int y, int w, int h, uint32_t co
 }
 
 /* ------------------------------------------------------------------------- */
-// Antagonal rectangle/ circle
-// 抗锯齿圆角矩形 / 圆形
+// Antialiased rounded rectangle or circle
+// 抗锯齿圆角矩形或圆形
 /* ------------------------------------------------------------------------- */
 
 static int rr_inside(const rr_geom *g, float px, float py)
@@ -290,32 +290,32 @@ static int rr_inside(const rr_geom *g, float px, float py)
     {
         return 0;
     }
-    // Top Left
-    // 左上
+    // Radius of the top-left corner
+    // 左上角半径
     if(g->rx[0] > 0.0f && g->ry[0] > 0.0f && px < g->x0 + g->rx[0] && py < g->y0 + g->ry[0])
     {
         float dx = (g->x0 + g->rx[0] - px) / g->rx[0];
         float dy = (g->y0 + g->ry[0] - py) / g->ry[0];
         return (dx * dx + dy * dy) <= 1.0f;
     }
-    // Top Right
-    // 右上
+    // Radius of the top-right corner
+    // 右上角半径
     if(g->rx[1] > 0.0f && g->ry[1] > 0.0f && px > g->x1 - g->rx[1] && py < g->y0 + g->ry[1])
     {
         float dx = (px - (g->x1 - g->rx[1])) / g->rx[1];
         float dy = (g->y0 + g->ry[1] - py) / g->ry[1];
         return (dx * dx + dy * dy) <= 1.0f;
     }
-    // Bottom Right
-    // 右下
+    // Radius of the bottom-right corner
+    // 右下角半径
     if(g->rx[2] > 0.0f && g->ry[2] > 0.0f && px > g->x1 - g->rx[2] && py > g->y1 - g->ry[2])
     {
         float dx = (px - (g->x1 - g->rx[2])) / g->rx[2];
         float dy = (py - (g->y1 - g->ry[2])) / g->ry[2];
         return (dx * dx + dy * dy) <= 1.0f;
     }
-    // Bottom Left
-    // 左下
+    // Radius of the bottom-left corner
+    // 左下角半径
     if(g->rx[3] > 0.0f && g->ry[3] > 0.0f && px < g->x0 + g->rx[3] && py > g->y1 - g->ry[3])
     {
         float dx = (g->x0 + g->rx[3] - px) / g->rx[3];
@@ -352,8 +352,8 @@ static float rr_coverage(const rr_geom *g, int px, int py)
         }
     }
 
-    // Marginal pixels: 4x4 Supersampling
-    // 边缘像素：4x4 超采样
+    // Edge pixels use four-by-four supersampling
+    // 边缘像素使用 4x4 超采样
     int hit = 0;
     for(int sy = 0; sy < 4; ++sy)
     {
@@ -425,8 +425,8 @@ void render_fill_circle(render_ctx_t *ctx, int cx, int cy, int radius, uint32_t 
 }
 
 /* ------------------------------------------------------------------------- */
-// Border
-// 边框
+// Draw the element border
+// 绘制元素边框
 /* ------------------------------------------------------------------------- */
 
 void render_stroke_sides(render_ctx_t *ctx, int x, int y, int w, int h, int left_w, int top_w, int right_w,
@@ -697,8 +697,8 @@ void render_fill_conic_gradient(render_ctx_t *ctx, int x, int y, int w, int h, c
 }
 
 /* ------------------------------------------------------------------------- */
-// Fonts
-// 字体
+// Font cache and metrics
+// 字体缓存与度量
 /* ------------------------------------------------------------------------- */
 
 #define ATLAS_W 1024
@@ -994,11 +994,11 @@ static void font_attach_fallback(render_font_t *font, const char *skip)
 {
     if(!font || font->fallback) return;
     static const char *kFallbacks[] = {
-        // Arab/Hebron
-        // 阿拉伯/希伯来
+        // Arabic and Hebrew scripts
+        // 阿拉伯文与希伯来文
         "C:\\Windows\\Fonts\\tahoma.ttf",
-        // Latin Extension
-        // 拉丁扩展
+        // Latin Extended Unicode blocks
+        // 拉丁扩展 Unicode 区段
         "C:\\Windows\\Fonts\\segoeui.ttf",
         "C:\\Windows\\Fonts\\arial.ttf",
     };
@@ -1058,8 +1058,8 @@ static void glyph_cache_put(render_font_t *font, glyph_t *g)
             return;
         }
     }
-    // Cache fill, discard.
-    // 缓存满，丢弃（下次会重新烘焙）
+    // Cache is full; discard this entry
+    // 缓存已满，丢弃该条目，下次重新烘焙
     free(g);
 }
 
@@ -1340,8 +1340,8 @@ void render_draw_text_spaced(render_ctx_t *ctx, render_font_t *font, const char 
 }
 
 /* ------------------------------------------------------------------------- */
-// Picture
-// 图片
+// Draw the decoded picture
+// 绘制解码后的图片
 /* ------------------------------------------------------------------------- */
 
 struct render_image {
@@ -1749,8 +1749,8 @@ void render_blit_rgba(render_ctx_t *ctx, const unsigned char *rgba, int iw, int 
     }
 }
 /* ------------------------------------------------------------------------- */
-// Debug Export
-// 调试导出
+// Export debug bitmap data
+// 导出调试位图
 /* ------------------------------------------------------------------------- */
 
 int render_dump_png(const char *path, const uint32_t *pixels, int width, int height, int stride_px)

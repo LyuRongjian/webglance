@@ -369,11 +369,11 @@ static void fill_page_options(page_options *opts, const char *path, int parser)
         }
         else
         {
-            // Backslash
-            // 反斜杠
+            // Windows path separator: backslash
+            // Windows 路径分隔符：反斜杠
             const char *slash_win   = strrchr(path, 0x5C);
-            // Tilt
-            // 正斜杠
+            // Path separator: forward slash
+            // 路径分隔符：正斜杠
             const char *slash_posix = strrchr(path, 0x2F);
 
             const char *slash = slash_posix;
@@ -801,8 +801,8 @@ static const char *dom_key_name(SDL_Keycode k, int *code_out)
     {
         int n = (int) (k - SDLK_F1) + 1;
         snprintf(buf, sizeof buf, "F%d", n);
-        // F1 = 112
-        // F1 = 112
+        // F1 key code number is 112
+        // F1 键码为 112
         *code_out = 111 + n;
         return buf;
     }
@@ -1098,8 +1098,8 @@ int main(int argc, char **argv)
     // --ui-panel: which panel to expand
     // --ui-panel：展开哪个面板
     int         ui_panel       = -1;
-    // --ime-demo <组合串>：离屏演一遍 IME 组合态（画 preedit，取证用）
-    // --ime-demo <组合串>：离屏演一遍 IME 组合态（画 preedit，取证用）
+    // Offscreen IME composition demo for evidence
+    // 离屏演示一遍 IME 组合态，用于取证
     const char *ime_demo       = NULL;
     // --dump-text <id> : beat element text to stdout
     // --dump-text <id>：离屏前把元素文本打到 stdout
@@ -1129,8 +1129,8 @@ int main(int argc, char **argv)
         {
             fprintf(stderr, "[crash] 自检：主动制造访问违例（写 0x10），进程立即结束；报告目录 %s\n",
                     crash_dir());
-            // Do Not Return
-            // 不返回
+            // Do not return from this path
+            // 这条路径不返回
             crash_test_null();
         }
         /* ---- 阶段28：日志落盘的口子 ---- */
@@ -1388,8 +1388,8 @@ int main(int argc, char **argv)
         ui_take_dirty(&x0, &y0, &x1, &y1);
         UI_CHECK(y1 > 32, "面板打开后脏区越过顶栏下沿");
 
-        // Put it away.
-        // 再点同一条 → 收起
+        // Clicking the same item collapses it
+        // 再点同一条则收起
         ui_pointer_move(80, 16);
         ui_pointer_down(80, 16);
         ui_render(buf, width, height, width);
@@ -1674,8 +1674,8 @@ int main(int argc, char **argv)
         opts.font_family       = "Microsoft YaHei";
         opts.default_font_size = 16;
         opts.background        = MKE_RGB(0xF5, 0xF6, 0xF8);
-        // Script/incident only (R18)
-        // 脚本/事件只在 Lexbor 路径可用（R18）
+        // Scripts and events exist only on the Lexbor path
+        // 脚本与事件只在 Lexbor 路径可用（R18）
         opts.parser            = 1;
 
         page_t *jp = page_create(k_js_page, 400, 300, &opts);
@@ -1687,7 +1687,7 @@ int main(int argc, char **argv)
 
         char text[256];
 
-        // 1. Initial state
+        // One: initial state before any input
         // 1. 初始状态
         JS_CHECK(page_element_text(jp, "t", text, sizeof(text)) && strcmp(text, "初始") == 0,
                  "脚本执行后 #t 是初始文本");
@@ -1719,8 +1719,8 @@ int main(int argc, char **argv)
         JS_CHECK(page_element_text(jp, "t", text, sizeof(text)) && strcmp(text, "定时器到") == 0,
                  "clearTimeout 撤销的定时器没有执行");
 
-        // 6. ScrollTop, write.
-        // 6. scrollTop 写 → 页面真的滚了，读回来也是这个数
+        // Six: write scrollTop and read it back
+        // 6. 写入 scrollTop 后读回同一值
         ran = page_tick(jp, 900.0);
         JS_CHECK(page_scroll_y(jp) == 400, "JS 写 documentElement.scrollTop=400 → 页面滚动位置 400");
         JS_CHECK(page_element_text(jp, "s", text, sizeof(text)) && strcmp(text, "滚动400") == 0,
@@ -1967,13 +1967,13 @@ int main(int argc, char **argv)
                  "无修饰键时 shiftKey/ctrlKey/altKey 均为 false");
         JS_CHECK(kneed == 1, "键盘回调改了 DOM → page_key 报告需要重绘");
 
-        // Shift, press.
-        // Shift 按下
+        // Press the Shift key
+        // 按下 Shift 键
         page_key(kp, 1, "S", 83, 1, 0, NULL);
         JS_CHECK(page_element_text(kp, "m", text, sizeof(text)) && strcmp(text, "s1c0a0") == 0,
                  "Shift 按下时 shiftKey = true");
-        // Ctrl, press
-        // Ctrl 按下
+        // Press the Ctrl key
+        // 按下 Ctrl 键
         page_key(kp, 1, "S", 83, 2, 0, NULL);
         JS_CHECK(page_element_text(kp, "m", text, sizeof(text)) && strcmp(text, "s0c1a0") == 0,
                  "Ctrl 按下时 ctrlKey = true");
@@ -2416,7 +2416,7 @@ int main(int argc, char **argv)
         JS_CHECK(page_element_text(slp, "c", text, sizeof(text)) && strcmp(text, "c:4") == 0,
                  "有选区时按 ←：光标落到选区**左端**（4，不是往左再退一格）");
 
-        // 4 Ctrl+A All selected
+        // Four: Ctrl plus A selects all
         // ④ Ctrl+A 全选
         page_key(slp, 1, "a", 65, 2, 0, NULL);
         page_key(slp, 0, "a", 65, 2, 0, NULL);
@@ -2456,8 +2456,8 @@ int main(int argc, char **argv)
                      "选区原文是 bcd");
         }
 
-        // 5 Backspace has a constituency.
-        // ⑤ Backspace 有选区 → 删整段
+        // Five: Backspace deletes the selection
+        // ⑤ Backspace 有选区时删除整段
         page_key(slp, 1, "Backspace", 8, 0, 0, NULL);
         page_key(slp, 0, "Backspace", 8, 0, 0, NULL);
         JS_CHECK(page_element_text(slp, "v", text, sizeof(text)) && strcmp(text, "v:aef") == 0,
@@ -2472,7 +2472,7 @@ int main(int argc, char **argv)
         JS_CHECK(page_element_text(slp, "v", text, sizeof(text)) && strcmp(text, "v:f") == 0,
                  "Delete 有选区：删掉 ae，值变成 f");
 
-        // 7 select() Select All
+        // Seven: calling select selects all
         // ⑦ select() 全选
         page_key(slp, 1, "F3", 114, 0, 0, NULL);
         page_key(slp, 0, "F3", 114, 0, 0, NULL);
@@ -3212,8 +3212,8 @@ int main(int argc, char **argv)
             "ck('sel2', document.querySelectorAll('li.x.y').length, 1);"
             "ck('sel3', document.querySelectorAll('#z').length, 1);"
             "ck('sel4', document.querySelector('li.x.y').textContent, 'b');"
-            // Group Subchain
-            // 组合子链
+            // Match the selector sub-chain as one group
+            // 把选择器子链作为一个组合匹配
             "ck('sel5', document.querySelectorAll('div span').length, 0);"
             "ck('sel6', document.querySelector('li.q').matches('li.q'), true);"
             "var qs=document.querySelectorAll('li.q');"
@@ -3239,8 +3239,8 @@ int main(int argc, char **argv)
             "ck('sel20', document.querySelectorAll('li.x, #z').length, 3);"
             "ck('sel21', document.querySelector('#z').matches('ul li'), true);"
             "ck('sel22', document.querySelectorAll('li.q ul li').length, 1);"
-            // Lexbor parsing cache
-            // Lexbor 解析缓存
+            // Lexbor parser result cache
+            // Lexbor 解析结果缓存
             "ck('sel24', document.querySelectorAll('li:nth-child(2)').length, 2);"
             "ck('sel25', document.querySelectorAll('li:last-child').length, 3);"
             "ck('sel26', document.querySelectorAll('[class^=\"x\"]').length, 2);"
@@ -4164,8 +4164,8 @@ int main(int argc, char **argv)
 
     while(running)
     {
-        // 自检：OS 级拖拽必须真人手拖，但"事件 → 抄路径 → 新标签"这段可以自己塞一条事件跑通
-        // 自检：OS 级拖拽必须真人手拖，但"事件 → 抄路径 → 新标签"这段可以自己塞一条事件跑通
+        // Self-test: OS drag needs a human, but the event-to-new-tab path can be driven synthetically
+        // 自检：OS 级拖拽必须真人手拖，但“事件 → 抄路径 → 新标签”这段可以自己塞一条事件跑通
         if(test_drop && !drop_pushed)
         {
             SDL_Event dev;

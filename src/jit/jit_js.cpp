@@ -208,8 +208,8 @@ static int32_t js_double_to_int32(double x)
 {
     if(!isfinite(x) || x == 0.0) return 0;
     double t = trunc(x);
-    // 2^32
-    // 2^32 (韩语).
+    // Unsigned 32-bit wrap happens at two to the thirty-second
+    // 2^32 处按 32 位无符号回绕
     double m = fmod(t, 4294967296.0);
     if(m < 0) m += 4294967296.0;
     uint32_t u = static_cast<uint32_t>(m);
@@ -331,8 +331,8 @@ struct Instr {
     int off;
     int op;
     int size;
-    // -1 when not a branch
-    // -1 当不是分支时
+    // Return minus one for non-branch nodes
+    // 不是分支时返回 -1
     int target;
 };
 
@@ -1152,8 +1152,8 @@ static void emit_get_buf_fast(sljit_compiler *cc, int idx, sljit_sw buf_off, slj
 {
     std::vector<sljit_jump *> slow;
 
-    // count <= idx -> slow
-    // QQ idx - > 缓慢
+    // Slow path when count is not greater than index
+    // count <= idx 时走慢路径
     load_i32(cc, SLJIT_R1, count_off);
     cmp_to(cc, SLJIT_LESS_EQUAL, SLJIT_R1, 0, SLJIT_IMM, idx, slow, failed);
     if(failed) return;

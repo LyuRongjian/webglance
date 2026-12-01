@@ -2,8 +2,11 @@
 # 用 wpt.live（经本地缓存代理）跑一批 testharness 用例，收集每个用例的 pass/fail。
 #
 # Usage:
-#   pwsh -File tools/conformance/run_wpt.ps1 -Scope tools/conformance/wpt_scope_v1.txt `
-#     -Settle 900 -Out build/_suites/wpt_accept_v1.json
+# pwsh -File tools/conformance/run_wpt.ps1 -Scope tools/conformance/wpt_scope_v1.txt `
+# -Settle 900 -Out build/_suites/wpt_accept_v1.json
+# 用法：
+# pwsh -File tools/conformance/run_wpt.ps1 -Scope tools/conformance/wpt_scope_v1.txt `
+# -Settle 900 -Out build/_suites/wpt_accept_v1.json
 #
 # 用法：
 #   pwsh -File tools/conformance/run_wpt.ps1 -Scope tools/conformance/wpt_scope_v1.txt `

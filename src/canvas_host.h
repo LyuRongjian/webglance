@@ -50,8 +50,8 @@ struct canvas_entry
     // 缓存一份 RGBA，渲染侧每帧来拿；version 没变就不用重新拷
     unsigned char       *rgba = nullptr;
     size_t               rgba_cap = 0;
-    // Each drawing +1
-    // 每次绘制 +1
+    // Increment the counter on each drawing
+    // 每次绘制计数加 1
     int                  version  = 0;
     // What version is this rgba from?
     // rgba 里这份是多少 version 的

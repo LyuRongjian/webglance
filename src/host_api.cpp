@@ -1152,6 +1152,6 @@ WEBGLANCE_API void webglance_repaint(webglance_t *handle)
     if(h->hwnd) InvalidateRect(h->hwnd, nullptr, FALSE);
 }
 
-// extern "C"
-// 外观 C
+// End of the extern C linkage block
+// extern "C" 链接块结束
 }

@@ -46,8 +46,8 @@ static int icon_sample(float u, float v, unsigned char *rgb)
 
     if(!rrect_has(&bg, u, v)) return 0;
 
-    // #2E3742
-    // #2E3742 (英语).
+    // The tray background color #2E3742
+    // 托盘背景色 #2E3742
     rgb[0] = 46;
     rgb[1] = 55;
     rgb[2] = 66;
@@ -64,8 +64,8 @@ static int icon_sample(float u, float v, unsigned char *rgb)
         return 1;
     }
 
-    // #F2F4F7
-    // #F2F4F7 (英语).
+    // The tray foreground color #F2F4F7
+    // 托盘前景色 #F2F4F7
     rgb[0] = 242;
     rgb[1] = 244;
     rgb[2] = 247;
@@ -77,8 +77,8 @@ static int icon_sample(float u, float v, unsigned char *rgb)
         if(((v > 0.440f && v < 0.490f) || (v > 0.550f && v < 0.600f) || (v > 0.660f && v < 0.720f)) &&
            u > lx0 && u < lx1)
         {
-            // #8A94A6
-            // #8A94A6 (英语).
+            // The muted icon color #8A94A6
+            // 弱化图标颜色 #8A94A6
             rgb[0] = 138;
             rgb[1] = 148;
             rgb[2] = 166;
@@ -183,13 +183,13 @@ static int ico_write_image(int size, const unsigned char *rgba, unsigned char *o
     memset(hdr, 0, 40);
     put32(hdr + 0, 40);           /* biSize */
     put32(hdr + 4, (unsigned) size);      /* biWidth */
-    // BiHeight: Colour + Mask 2
-    // biHeight：颜色 + 掩码两张图
+    // biHeight covers color and mask, two images
+    // biHeight 覆盖颜色与掩码两张图
     put32(hdr + 8, (unsigned) (2 * size));
     put16(hdr + 12, 1);           /* biPlanes */
     put16(hdr + 14, 32);          /* biBitCount */
-    // biCompression = BI_RGB
-    // biCompression = BI RGB 互联网档案馆的存檔,存档日期2013-03-02.
+    // Compression mode is BI_RGB
+    // 压缩模式为 BI_RGB
     put32(hdr + 16, 0);
     put32(hdr + 20, (unsigned) (xor_bytes + mask_bytes));
 
@@ -238,11 +238,11 @@ static int ico_build(const int *sizes, int count, unsigned char *out, int cap)
     }
 
     memset(out, 0, 6 + (size_t) 16 * (size_t) count);
-    // 0 = icon (non cursor)
-    // 0 = 图标（非光标）
+    // Zero means icon, not cursor
+    // 0 表示图标，不是光标
     put16(out + 0, 0);
-    // type = 1
-    // 类型=1
+    // Resource type field equals one
+    // 资源类型字段为 1
     put16(out + 2, 1);
     put16(out + 4, (unsigned) count);
 
@@ -250,21 +250,21 @@ static int ico_build(const int *sizes, int count, unsigned char *out, int cap)
     {
         int  s   = sizes[i];
         unsigned char *e = out + 6 + 16 * i;
-        // 256 to write 0
-        // 256 要写 0
+        // Color count is 256, write zero
+        // 颜色数为 256，写 0
         put8(e + 0, (unsigned) (s == 256 ? 0 : s));
         put8(e + 1, (unsigned) (s == 256 ? 0 : s));
-        // Palettes, 32bpp, 0
-        // 调色板数，32bpp 用 0
+        // Palette count is zero for 32bpp
+        // 32bpp 的调色板数为 0
         put8(e + 2, 0);
-        // Reservations
-        // 保留
+        // Reserved header fields are zero
+        // 保留头字段为 0
         put8(e + 3, 0);
-        // Area
-        // 平面数
+        // Number of color planes
+        // 颜色平面数
         put16(e + 4, 1);
-        // Bit depth
-        // 位深
+        // Color depth in bits
+        // 颜色位深
         put16(e + 6, 32);
         put32(e + 8, (unsigned) ico_image_size(s));
         put32(e + 12, (unsigned) offsets[i]);

@@ -32,8 +32,8 @@ static volatile LONG g_want_show = 0;
 static volatile LONG g_want_hide = 0;
 static volatile LONG g_want_quit = 0;
 
-// 0 = Unfinished; 1 = Success; 1 = Failed
-// 0 = 还没结果；1 = 成功；-1 = 失败
+// Status: zero pending, one success, minus one failure
+// 状态：0 未完成、1 成功、-1 失败
 static volatile LONG g_add_ok = 0;
 
 static HANDLE g_thread   = NULL;

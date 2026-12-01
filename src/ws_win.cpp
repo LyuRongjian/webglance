@@ -31,8 +31,8 @@ namespace
 struct ws_message
 {
     std::string data;
-    // 1 Text, 2 Binary, 3 close
-    // 1 文本、2 二进制、3 close
+    // Opcode one is text, two binary, three close
+    // 操作码 1 文本、2 二进制、3 关闭
     int         type = 0;
     int         code = 1000;
     std::string reason;
@@ -109,8 +109,8 @@ void *mini_ele_ws_open(const char *url, const char *protocols, const char *origi
         {
             size_t comma = list.find(',', pos);
             std::string item = list.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
-            // Trim ASCII Space
-            // trim ASCII 空格
+            // Trim surrounding ASCII spaces
+            // 去掉首尾 ASCII 空格
             size_t a = 0, b = item.size();
             while(a < b && item[a] == ' ') ++a;
             while(b > a && item[b - 1] == ' ') --b;
@@ -276,6 +276,6 @@ void mini_ele_ws_close(void *handle, int code, const char *reason)
 
 void mini_ele_ws_free(char *p) { free(p); }
 
-// extern "C"
-// 外观 C
+// End of the extern C linkage block
+// extern "C" 链接块结束
 }

@@ -26,8 +26,8 @@ namespace
 {
 struct token
 {
-    // 256 / 384 / 512
-    // 256/384/512 (中文(简体) ).
+    // Supported digest lengths: 256, 384 and 512 bits
+    // 支持的摘要长度：256/384/512
     int         bits = 0;
     std::string b64;
 };

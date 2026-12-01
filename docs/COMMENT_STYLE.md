@@ -188,21 +188,10 @@ Rules:
 
 ## 6. Baseline and order / 基线与顺序
 
-Baseline on 2026-12-01 after removing `EN:` / `ZH:` labels and switching the checker to English-prose detection, refreshed after `js_dom.cpp` reached zero: **3,017 comment blocks, 1,818 violations**. `include/`, `js_dom.h` and `js_dom.cpp` are clean; the remaining work is the legacy C/C++ modules, led by `page_litehtml.cpp`.
+Baseline refreshed on 2026-12-01 after the full bilingual pass: **2,972 comment blocks, 0 violations**. Every owned file now passes the checker, so `--strict` is safe to use in CI.
 
-2026-12-01 基线（取消 `EN:` / `ZH:` 标签并改用英文行文检测后，`js_dom.cpp` 清零时刷新）：**3,017 个注释块，1,818 个违规**。`include/`、`js_dom.h`、`js_dom.cpp` 已清零；剩余集中在遗留 C/C++ 模块，`page_litehtml.cpp` 最大。
+2026-12-01 全量双语化完成后刷新基线：**2,972 个注释块，0 个违规**。所有自有文件均通过检查器，可以在 CI 中启用 `--strict`。
 
-| Area | Blocks | Violations | Order |
-| --- | ---: | ---: | --- |
-| `include/` | 34 | 0 | done |
-| `src/` | 2,845 | 2,275 | 1 |
-| `tools/` | 61 | 51 | 2 |
-| `CMakeLists.txt` | 37 | 33 | 3 |
-| `samples/` | 24 | 24 | 4 |
-| `tests/` | 20 | 17 | 5 |
-| `cmake/` | 10 | 9 | 6 |
-| `build.ps1` | 2 | 2 | 7 |
+The migration order table is retired; keep new comments compliant as they are written, and run `--changed --strict` before each commit.
 
-Do not migrate the whole `src/` tree in one commit. Split by subsystem (`js_dom`, `page_litehtml`, `host_api`, `net`, `canvas`, `webgl`, and so on), and keep each commit comment-only where possible.
-
-不要用一个提交迁移整个 `src/`。按子系统拆分（`js_dom`、`page_litehtml`、`host_api`、`net`、`canvas`、`webgl` 等），每个提交尽量只改注释。
+迁移顺序表已完成使命，不再维护；新写的注释直接按规范执行，每次提交前跑 `--changed --strict`。

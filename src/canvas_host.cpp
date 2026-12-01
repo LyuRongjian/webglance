@@ -86,8 +86,8 @@ bool load_font()
         // Kai Ti: Chinese + Latin, the typeface most closely resembles the Microsoft YaHei used on the page
         // 等线：中文 + 拉丁，字形最接近页面用的雅黑
         "C:\\Windows\\Fonts\\Deng.ttf",
-        // Bold
-        // 黑体
+        // Font weight is bold
+        // 字体粗细为黑体
         "C:\\Windows\\Fonts\\simhei.ttf",
         // Songti (collection, canvas_ity may not recognize)
         // 宋体（集合，canvas_ity 可能不认）

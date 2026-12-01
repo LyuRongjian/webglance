@@ -1012,8 +1012,8 @@ static std::string normalize_url_path(const std::string &path)
         {
             if(cur.empty() || cur == ".")
             {
-                // Skip
-                // 跳过
+                // Skip the current entry
+                // 跳过当前条目
             } else if(cur == "..")
             {
                 if(!segs.empty()) segs.pop_back();
