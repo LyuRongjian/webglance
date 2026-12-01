@@ -29,7 +29,7 @@ def classify_output(output, path, returncode):
             try:
                 test = json.loads(line.split("WPTT\t", 1)[1])
             except json.JSONDecodeError:
-                return {"status": "invalid_result"}
+                return {"status": "invalid_result", "malformed_record": line[-400:]}
             if test.get("f") == "/" + path and test.get("s") != 0:
                 failures.append(test)
         marker = "WPT_END\t"

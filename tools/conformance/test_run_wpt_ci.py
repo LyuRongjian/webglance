@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -43,6 +44,24 @@ class ResultTests(unittest.TestCase):
         self.assertEqual(classify_output(output, "a.html", 0)["failures"][0]["n"], "failure")
         self.assertEqual(classify_output(output.replace('"pass":1', '"pass":2'),
                                          "a.html", 0)["status"], "fail")
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for reporter validation")
+    def test_reporter_keeps_long_records_within_console_limit(self):
+        reporter = Path(__file__).with_name("wpt_report.js")
+        script = """
+global.location = {pathname: '/a.html'};
+global.setup = () => {};
+global.add_completion_callback = callback => callback(
+    [{name: '\\x00'.repeat(1000), status: 1, message: '\\x00'.repeat(1000)}],
+    {status: 0, message: ''});
+require(process.argv[1]);
+"""
+        output = subprocess.run(["node", "-e", script, str(reporter.resolve())],
+                                capture_output=True, text=True, check=True).stdout
+        self.assertTrue(all(len(line.encode("utf-8")) <= 2000 for line in output.splitlines()))
+        result = classify_output(output, "a.html", 0)
+        self.assertEqual(result["status"], "fail")
+        self.assertEqual(len(result["failures"][0]["n"]), 128)
 
 
 class RunnerTests(unittest.TestCase):
