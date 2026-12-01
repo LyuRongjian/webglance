@@ -3245,17 +3245,26 @@ JSValue element_select(JSContext* ctx, JSValueConst this_val, int argc, JSValueC
     return JS_UNDEFINED;
 }
 
-/* ---------------------------------------------------------------- 事件绑定 */
-/* 阶段7：removeEventListener 要认"同一个函数对象"。QuickJS 里函数是对象，
- * 直接比 tag + 指针就够（比 JS_StrictEq 便宜，也不受 NaN 那套规则影响） */
+// ---------------------------------------------------------------- event binding
+// ---------------------------------------------------------------- 事件绑定
+// Stage 7: removeEventListener must recognize the same function object.
+// QuickJS functions are objects, so comparing tag + pointer is enough; it is
+// cheaper than JS_StrictEq and unaffected by NaN rules.
+// 阶段7：removeEventListener 要认"同一个函数对象"。QuickJS 里函数是对象，
+// 直接比 tag + 指针就够（比 JS_StrictEq 便宜，也不受 NaN 那套规则影响）。
 bool same_callable(JSValueConst a, JSValueConst b)
 {
     if(JS_VALUE_GET_TAG(a) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(b) != JS_TAG_OBJECT) return false;
     return JS_VALUE_GET_PTR(a) == JS_VALUE_GET_PTR(b);
 }
 
-/* `addEventListener(type, fn, options)` 的第三参数：布尔等价于 `{capture}`，
- * 对象读 capture / once / passive（passive 只影响 preventDefault 的告警，本引擎暂不区分）。 */
+// Third argument of `addEventListener(type, fn, options)`: a boolean is
+// equivalent to `{capture}`; an object supplies capture / once / passive. Passive
+// only affects the preventDefault warning, which this engine does not distinguish
+// yet.
+// `addEventListener(type, fn, options)` 的第三参数：布尔等价于 `{capture}`，
+// 对象读 capture / once / passive（passive 只影响 preventDefault 的告警，本引擎
+// 暂不区分）。
 static void read_listener_options(JSContext* ctx, JSValueConst v, bool* capture, bool* once)
 {
     *capture = false;
@@ -3321,8 +3330,11 @@ JSValue element_add_event_listener(JSContext* ctx, JSValueConst this_val, int ar
     return JS_UNDEFINED;
 }
 
-/* 阶段7：removeEventListener(type, fn)。按"类型 + 同一个函数对象"移除；
- * 捕获阶段还不支持，第三参数（options/capture）忽略。 */
+// Stage 7: removeEventListener(type, fn). Removes by type plus the same function
+// object; the capture phase is not supported yet, so the third argument
+// (options/capture) is ignored.
+// 阶段7：removeEventListener(type, fn)。按"类型 + 同一个函数对象"移除；
+// 捕获阶段还不支持，第三参数（options/capture）忽略。
 JSValue element_remove_event_listener(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     lxb_dom_node_t* node = this_element(ctx, this_val);
@@ -3334,18 +3346,33 @@ JSValue element_remove_event_listener(JSContext* ctx, JSValueConst this_val, int
     return JS_UNDEFINED;
 }
 
-/* ---------------------------------------------------------------- 阶段17 第二片：节点
- *
- * 这一层不新造 DOM：所有节点都是 Lexbor 真正的文档节点（`lxb_dom_document_create_element` /
- * `create_text_node` / `create_comment`），改完只做一件事——把引擎的 dirty 立起来，
- * 让既有的"按 DOM 重建渲染树"链路接管（阶段8 起那条链路已经能只重画变了的盒子）。
- *
- * 两条刻意的取舍：
- *  ① **移除节点不销毁**（浏览器靠 GC，我们这里 `lxb_dom_node_remove` 只摘链）。
- *     节点仍归文档所有，JS 手里的包装指针就不会悬空；代价是"反复增删"会留内存，
- *     等真有页面证明这是问题时再做引用计数（现在没有证据，不做）。
- *  ② **`<template>` 的 `content` 用一张旁表记账**（`engine->fragments`），不把片段挂进 DOM：
- *     挂进去会让"模板内容"参与渲染，而不挂就得有个地方存指针。旁表按模板元素节点作键。 */
+// Stage 17, part 2: nodes.
+// This layer does not invent a new DOM: every node is a real Lexbor document
+// node (`lxb_dom_document_create_element` / `create_text_node` /
+// `create_comment`). After a mutation it only raises the engine dirty flag and
+// lets the existing "rebuild the render tree from the DOM" pipeline take over;
+// since stage 8 that pipeline can repaint only the boxes that changed.
+// Two deliberate trade-offs:
+// 1. Removing a node does not destroy it. Browsers rely on GC; here
+//    `lxb_dom_node_remove` only unlinks. The document still owns the node, so
+//    the wrapper pointer held by JS cannot dangle. The cost is that repeated
+//    add/remove cycles leak memory; reference counting waits until a real page
+//    proves it is a problem (there is no evidence yet, so do not add it).
+// 2. `<template>` content is tracked in a side table (`engine->fragments`)
+//    instead of attaching the fragment to the DOM. Attaching it would make
+//    template content participate in rendering; not attaching it still needs a
+//    place to store the pointer. The side table is keyed by the template
+//    element node.
+// 阶段17 第二片：节点。
+// 这一层不新造 DOM：所有节点都是 Lexbor 真正的文档节点（`lxb_dom_document_create_element` /
+// `create_text_node` / `create_comment`），改完只做一件事——把引擎的 dirty 立起来，
+// 让既有的"按 DOM 重建渲染树"链路接管（阶段8 起那条链路已经能只重画变了的盒子）。
+// 两条刻意的取舍：
+// ① **移除节点不销毁**（浏览器靠 GC，我们这里 `lxb_dom_node_remove` 只摘链）。
+// 节点仍归文档所有，JS 手里的包装指针就不会悬空；代价是"反复增删"会留内存，
+// 等真有页面证明这是问题时再做引用计数（现在没有证据，不做）。
+// ② **`<template>` 的 `content` 用一张旁表记账**（`engine->fragments`），不把片段挂进 DOM：
+// 挂进去会让"模板内容"参与渲染，而不挂就得有个地方存指针。旁表按模板元素节点作键。
 
 lxb_dom_document_t* engine_document()
 {
@@ -3359,11 +3386,21 @@ lxb_dom_node_t* template_content_of(lxb_dom_node_t* node)
     return it == g_engine->fragments.end() ? nullptr : it->second;
 }
 
-/* 阶段17 第七片：解析完文档后，把页面里**已经存在**的 `<template>` 的 content 片段登记进旁表。
- * Lexbor 解析 `<template>` 时按 HTML 规范把它的孩子放进 `lxb_html_template_element_t::content`
- * （不在元素下面），而本工程的旁表只给 JS `createElement('template')` 填过——不补这一步，
- * 页面里的模板 `outerHTML` 会序列化成空壳、`.content` 也是 undefined。
- * 只扫解析产物，不做惰性 cast：JS 创建的节点类型不同，直接 cast 会读到分配范围外的指针。 */
+// Stage 17, part 7: after the document is parsed, register the content fragments
+// of `<template>` elements that already exist in the page into the side table.
+// Lexbor follows the HTML spec and puts their children into
+// `lxb_html_template_element_t::content`, not under the element. This engine's
+// side table was only filled by JS `createElement('template')`, so without this
+// step a page template's `outerHTML` serializes as an empty shell and `.content`
+// stays undefined. Scan only parsed output and do not cast lazily: JS-created
+// nodes have different types, and a blind cast would read a pointer outside its
+// allocation.
+// 阶段17 第七片：解析完文档后，把页面里**已经存在**的 `<template>` 的 content 片段
+// 登记进旁表。Lexbor 解析 `<template>` 时按 HTML 规范把它的孩子放进
+// `lxb_html_template_element_t::content`（不在元素下面），而本工程的旁表只给 JS
+// `createElement('template')` 填过——不补这一步，页面里的模板 `outerHTML` 会
+// 序列化成空壳、`.content` 也是 undefined。
+// 只扫解析产物，不做惰性 cast：JS 创建的节点类型不同，直接 cast 会读到分配范围外的指针。
 static void collect_template_fragments(js_engine* engine, lxb_dom_node_t* node)
 {
     if(!engine || !node) return;
@@ -3401,8 +3438,11 @@ JSValue document_create_element(JSContext* ctx, JSValueConst, int argc, JSValueC
     lxb_dom_node_t* node = lxb_dom_interface_node(element);
     if(tag == "template")
     {
-        /* 浏览器的 <template>.content 是一个 DocumentFragment；这里同样建一个，
-         * 只是不挂进 DOM（见本段开头第 ② 条）。 */
+        // The browser's `<template>.content` is a DocumentFragment. Create one
+        // here too, but do not attach it to the DOM (see trade-off 2 at the start
+        // of this section).
+        // 浏览器的 <template>.content 是一个 DocumentFragment；这里同样建一个，
+        // 只是不挂进 DOM（见本段开头第 ② 条）。
         if(lxb_dom_document_fragment_t* frag = lxb_dom_document_create_document_fragment(doc))
         {
             g_engine->fragments[node] = lxb_dom_interface_node(frag);
@@ -3411,8 +3451,11 @@ JSValue document_create_element(JSContext* ctx, JSValueConst, int argc, JSValueC
     return wrap_element(ctx, node);
 }
 
-/* 阶段17 第四十一片：`new Image(w, h)`。之前缺这个构造函数，后台里用
- * `new Image()` 预加载/预览的代码第一行就 ReferenceError。返回的就是 <img> 元素。 */
+// Stage 17, part 41: `new Image(w, h)`. Without this constructor, background
+// code that uses `new Image()` for preloading or previews failed with a
+// ReferenceError on its first line. The result is an `<img>` element.
+// 阶段17 第四十一片：`new Image(w, h)`。之前缺这个构造函数，后台里用
+// `new Image()` 预加载/预览的代码第一行就 ReferenceError。返回的就是 <img> 元素。
 JSValue image_constructor(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     JSValue tag = JS_NewString(ctx, "img");
@@ -3433,15 +3476,25 @@ JSValue image_constructor(JSContext* ctx, JSValueConst, int argc, JSValueConst* 
 
 JSValue document_create_element_ns(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
-    /* 阶段17 第十六片：命名空间元素。litehtml 不画 SVG，但 Vue/Element Plus 的图标
-     * 会用 createElementNS 建 <svg>/<path>；没有它整个组件渲染直接抛"not a function"。
-     * 这里按普通元素建（标签名取第二个参数），保证 DOM 树、属性、class 都能用。 */
+    // Stage 17, part 16: namespaced elements. Litehtml does not paint SVG, but
+    // Vue / Element Plus icons call createElementNS to build `<svg>` / `<path>`;
+    // without it the whole component render throws "not a function". Build a
+    // normal element here (the tag name is the second argument) so the DOM tree,
+    // attributes, and classes all work.
+    // 阶段17 第十六片：命名空间元素。litehtml 不画 SVG，但 Vue/Element Plus 的图标
+    // 会用 createElementNS 建 <svg>/<path>；没有它整个组件渲染直接抛"not a function"。
+    // 这里按普通元素建（标签名取第二个参数），保证 DOM 树、属性、class 都能用。
     if(argc < 2) return JS_NULL;
     JSValue tag = argv[1];
     JSValue result = document_create_element(ctx, JS_UNDEFINED, 1, &tag);
-    /* createElementNS 造出来的元素必须带 namespaceURI / localName / prefix：
-     * WPT Document-getElementsByTagNameNS 用这三个字段区分 "test" / XHTML / 空前缀，
-     * 以前按普通 HTML 元素建，三者全是 undefined，整页 14 条都挂。 */
+    // Elements created by createElementNS must carry namespaceURI / localName /
+    // prefix: WPT Document-getElementsByTagNameNS uses these three fields to
+    // distinguish "test", XHTML, and an empty prefix. Previously they were built
+    // as ordinary HTML elements and all three were undefined, so all 14 tests on
+    // the page failed.
+    // createElementNS 造出来的元素必须带 namespaceURI / localName / prefix：
+    // WPT Document-getElementsByTagNameNS 用这三个字段区分 "test" / XHTML / 空前缀，
+    // 以前按普通 HTML 元素建，三者全是 undefined，整页 14 条都挂。
     if(JS_IsObject(result))
     {
         std::string full = js_to_string(ctx, tag);
