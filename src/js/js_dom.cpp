@@ -1828,6 +1828,17 @@ JSValue element_get_style(JSContext* ctx, JSValueConst this_val, int, JSValueCon
     return wrap_style(ctx, this_element(ctx, this_val));
 }
 
+// Assigning style forwards to cssText; it must not replace the declaration object.
+// 给 style 赋值应转发到 cssText，不能替换声明对象。
+JSValue element_set_style(JSContext* ctx, JSValueConst this_val, int, JSValueConst* argv, int)
+{
+    JSValue style = wrap_style(ctx, this_element(ctx, this_val));
+    if(JS_IsException(style)) return style;
+    int result = JS_SetPropertyStr(ctx, style, "cssText", JS_DupValue(ctx, argv[0]));
+    JS_FreeValue(ctx, style);
+    return result < 0 ? JS_EXCEPTION : JS_UNDEFINED;
+}
+
 // Stage 17, part 12: contentEditable / isContentEditable.
 // 阶段17 第十二片：contentEditable / isContentEditable。
 // Only the element's own attribute is recognized; it does not inherit from
@@ -2750,9 +2761,8 @@ JSValue element_toggle_attribute(JSContext* ctx, JSValueConst this_val, int argc
 
     std::string name  = js_to_string(ctx, argv[0]);
     if(element_is_html(element)) ascii_lower_attr_name(name);
-    bool        force = (argc >= 2) && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1]) &&
-                 JS_ToBool(ctx, argv[1]) > 0;
-    bool has_force = (argc >= 2) && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1]);
+    bool        force = (argc >= 2) && JS_ToBool(ctx, argv[1]) > 0;
+    bool has_force = (argc >= 2) && !JS_IsUndefined(argv[1]);
     bool present   = has_attr(element, name.c_str());
     bool want      = has_force ? force : !present;
 
@@ -10647,7 +10657,7 @@ void define_element_class(JSContext* ctx)
     define_accessor("contentEditable", element_get_content_editable, nullptr);
     define_accessor("isContentEditable", element_is_content_editable, nullptr);
     define_accessor("tabIndex", element_get_tab_index, element_set_tab_index);
-    define_accessor("style", element_get_style, nullptr);
+    define_accessor("style", element_get_style, element_set_style);
     // Stage 7: document scroll position (meaningful only on documentElement / body; other elements read 0).
     // 阶段7：文档滚动位置（只有 documentElement / body 上有意义，其他元素读到 0）
     define_accessor("scrollTop", element_get_scroll_top, element_set_scroll_top);
@@ -14379,9 +14389,9 @@ static void define_custom_elements(JSContext* ctx)
         "  Element.prototype.toggleAttribute=function(n,force){\n"
         "    var s=String(n); if(s==='') throw new g.DOMException('invalid character','InvalidCharacterError');\n"
         "    var html=(this.__wgHTMLNS!==false&&String(this.namespaceURI||'')!=='http://www.w3.org/2000/svg'); if(html) s=g.__wgAsciiLower(s);\n"
-        "    var has=this.hasAttribute(s); var want=(arguments.length>1&&force!==undefined&&force!==null)?!!force:!has;\n"
+        "    var has=this.hasAttribute(s); var want=(arguments.length>1&&force!==undefined)?!!force:!has;\n"
         "    if(want&&!has){ this.setAttribute(s,''); return true; }\n"
-        "    if(!want&&has){ if(s==='style'){ try{ this.style=''; }catch(e){} } this.removeAttribute(s); return false; }\n"
+        "    if(!want&&has){ this.removeAttribute(s); return false; }\n"
         "    return has;\n"
         "  };\n"
         "  Element.prototype.setAttributeNS=function(ns,qname,value){\n"

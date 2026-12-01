@@ -1,0 +1,99 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>toggleAttribute inline style and force regression</title>
+<pre id="results"></pre>
+<script>
+(function () {
+  var passed = 0, failed = 0, lines = [];
+  function assert(value, message) {
+    if (!value) throw new Error(message);
+  }
+  function test(name, fn) {
+    try {
+      fn();
+      passed++;
+      lines.push('PASS ' + name);
+    } catch (error) {
+      failed++;
+      lines.push('FAIL ' + name + ': ' + error.message);
+    }
+  }
+
+  test('style assignment creates the attribute before toggling', function () {
+    var el = document.createElement('div');
+    el.style = 'color: red; background-color: green';
+    assert(el.hasAttribute('style'), 'style assignment must write an attribute');
+    assert(el.style.color === 'red', 'style must remain a declaration object');
+    assert(el.toggleAttribute('style') === false, 'existing style must be removed');
+    assert(!el.hasAttribute('style'), 'style attribute must be absent');
+    assert(el.style.cssText === '', 'declarations must be empty after removal');
+  });
+
+  test('removal updates an existing style view without clearing it first', function () {
+    var el = document.createElement('div');
+    var style = el.style;
+    style.cssText = 'color: red';
+    var calls = 0;
+    Object.defineProperty(el, 'style', {
+      get: function () { return style; },
+      set: function () { calls++; }
+    });
+    assert(el.toggleAttribute('STYLE', false) === false, 'force false must remove');
+    assert(calls === 0, 'removal must not assign to the style property');
+    assert(style.cssText === '', 'retained view must reflect removal');
+  });
+
+  test('force true preserves the existing style value and attribute order', function () {
+    var el = document.createElement('div');
+    el.setAttribute('data-before', 'first');
+    el.style = 'color: red';
+    el.setAttribute('data-after', 'last');
+    var value = el.getAttribute('style');
+    var names = el.getAttributeNames().join(',');
+    assert(el.toggleAttribute('STYLE', true) === true, 'style must stay present');
+    assert(el.getAttribute('style') === value, 'existing value must be unchanged');
+    assert(el.getAttributeNames().join(',') === names,
+           'existing attribute order must be unchanged');
+  });
+
+  test('empty style assignment is still a present attribute', function () {
+    var el = document.createElement('div');
+    el.style = '';
+    assert(el.hasAttribute('style'), 'empty style must be present');
+    assert(el.toggleAttribute('style') === false, 'empty style must be removed');
+    assert(el.toggleAttribute('style') === true, 'absent style must be added');
+    assert(el.getAttribute('style') === '', 'added style must have an empty value');
+  });
+
+  [null, false, 0, ''].forEach(function (force) {
+    test('explicit falsy force ' + String(force), function () {
+      var el = document.createElement('div');
+      assert(el.toggleAttribute('hidden', force) === false, 'must not add an attribute');
+      assert(!el.hasAttribute('hidden'), 'attribute must remain absent');
+      el.setAttribute('hidden', 'keep');
+      assert(el.toggleAttribute('hidden', force) === false, 'must remove an attribute');
+      assert(!el.hasAttribute('hidden'), 'attribute must be absent after removal');
+    });
+  });
+
+  test('undefined force is treated as omitted by WebIDL', function () {
+    var el = document.createElement('div');
+    assert(el.toggleAttribute('hidden', undefined) === true, 'undefined force must add');
+    assert(el.toggleAttribute('hidden', undefined) === false, 'undefined force must remove');
+  });
+
+  test('omitted force still toggles presence and true preserves a value', function () {
+    var el = document.createElement('div');
+    assert(el.toggleAttribute('hidden') === true, 'omitted force must add');
+    el.setAttribute('hidden', 'keep');
+    assert(el.toggleAttribute('hidden', true) === true, 'force true must retain');
+    assert(el.getAttribute('hidden') === 'keep', 'existing value must be retained');
+    assert(el.toggleAttribute('hidden') === false, 'omitted force must remove');
+  });
+
+  var summary = passed + ' passed, ' + failed + ' failed';
+  document.getElementById('results').textContent = lines.join('\n') + '\n' + summary;
+  console.log('[toggle_attribute] ' + summary);
+  if (failed) throw new Error(summary);
+})();
+</script>
