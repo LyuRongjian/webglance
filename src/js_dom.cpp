@@ -937,14 +937,27 @@ static js_engine* engine_for_ctx(JSContext* ctx)
 //     struct）。
 JSClassID            g_element_class = 0;
 JSClassID            g_style_class   = 0;
-JSClassID            g_canvas_class  = 0; /* 阶段14：CanvasRenderingContext2D */
-JSClassID            g_webgl_class   = 0; /* 阶段62：WebGLRenderingContext */
-JSClassID            g_webgl2_class  = 0; /* 阶段67：WebGL2RenderingContext 门面 */
-JSClassID            g_observer_class = 0; /* 阶段17 第六片：MutationObserver */
-JSClassID            g_range_class    = 0; /* 阶段17 第十一片：Range */
-JSClassID            g_selection_class = 0; /* 阶段17 第十一片：Selection */
+// EN: Stage 14: CanvasRenderingContext2D.
+// ZH: 阶段14：CanvasRenderingContext2D。
+JSClassID            g_canvas_class  = 0;
+// EN: Stage 62: WebGLRenderingContext.
+// ZH: 阶段62：WebGLRenderingContext。
+JSClassID            g_webgl_class   = 0;
+// EN: Stage 67: WebGL2RenderingContext facade.
+// ZH: 阶段67：WebGL2RenderingContext 门面。
+JSClassID            g_webgl2_class  = 0;
+// EN: Stage 17, part 6: MutationObserver.
+// ZH: 阶段17 第六片：MutationObserver。
+JSClassID            g_observer_class = 0;
+// EN: Stage 17, part 11: Range.
+// ZH: 阶段17 第十一片：Range。
+JSClassID            g_range_class    = 0;
+// EN: Stage 17, part 11: Selection.
+// ZH: 阶段17 第十一片：Selection。
+JSClassID            g_selection_class = 0;
 
-/* ---------------------------------------------------------------- 字符串 */
+// EN: ---------------------------------------------------------------- strings
+// ZH: ---------------------------------------------------------------- 字符串
 std::string to_std(const lxb_char_t* s, size_t len)
 {
     if(!s) return std::string();
@@ -1025,7 +1038,8 @@ std::string js_exception_text(JSContext* ctx, JSValueConst exception)
     return msg;
 }
 
-/* ---------------------------------------------------------------- 元素/属性 */
+// EN: ------------------------------------------------------------ elements/attrs
+// ZH: ------------------------------------------------------------ 元素/属性
 lxb_dom_element_t* as_element(lxb_dom_node_t* node)
 {
     if(node && node->type == LXB_DOM_NODE_TYPE_ELEMENT) return lxb_dom_interface_element(node);
@@ -1041,10 +1055,19 @@ std::string get_attr_string(lxb_dom_element_t* element, const char* name)
     return to_std(value, len);
 }
 
-/* 阶段17 第五片：**"没有这个属性"与"属性值是空串"是两件事**。
- * 原来 getAttribute 用 `value.empty()` 判"没有"，于是 `<div data-k="">`、`<input disabled>`
- * 这类"有属性、值为空"的写法全被报成 null——组件库判 `hasAttribute` / 读 `data-*` 都会错。
- * Lexbor 的 `attr_by_name` 直接问"在不在"，值另取。 */
+// EN: Stage 17, part 5: **"no such attribute" and "attribute value is empty" are
+//     two different things**.
+// ZH: 阶段17 第五片：“没有这个属性”与“属性值是空串”是两件事。
+// EN: getAttribute used to test `value.empty()` for absence, so `<div data-k="">`
+//     and `<input disabled>` (attribute present, value empty) were reported as
+//     null; component libraries checking `hasAttribute` or reading `data-*`
+//     broke.
+// ZH: 原来 getAttribute 用 `value.empty()` 判“没有”，于是 `<div data-k="">`、
+//     `<input disabled>` 这类“有属性、值为空”的写法全被报成 null——组件库判
+//     `hasAttribute` / 读 `data-*` 都会错。
+// EN: Lexbor's `attr_by_name` asks whether it exists; the value is read
+//     separately.
+// ZH: Lexbor 的 `attr_by_name` 直接问“在不在”，值另取。
 bool has_attr(lxb_dom_element_t* element, const char* name)
 {
     if(!element) return false;
@@ -1052,8 +1075,14 @@ bool has_attr(lxb_dom_element_t* element, const char* name)
                                         std::strlen(name)) != nullptr;
 }
 
-/* 阶段8：返回"真的改了没有"。值一样就不写、也不置脏——DOM 没变就不该重建渲染树（R29）。
- * 这条最省的是"每秒把同一个值再写一遍"的页面（时钟、进度条、状态行）。 */
+// EN: Stage 8: return whether the value really changed. Equal values are not
+//     written and do not mark dirty -- if the DOM did not change, the render
+//     tree should not be rebuilt (R29).
+// ZH: 阶段8：返回“真的改了没有”。值一样就不写、也不置脏——DOM 没变就不该重建
+//     渲染树（R29）。
+// EN: This saves the most on pages that rewrite the same value every second
+//     (clocks, progress bars, status lines).
+// ZH: 这条最省的是“每秒把同一个值再写一遍”的页面（时钟、进度条、状态行）。
 std::string normalize_inline_style(lxb_dom_element_t* element, const std::string& value);
 
 bool set_attr_string(lxb_dom_element_t* element, const char* name, const std::string& value)
@@ -1061,8 +1090,13 @@ bool set_attr_string(lxb_dom_element_t* element, const char* name, const std::st
     diag_bump(DIAG_ATTR_SET);
     if(!element) return false;
     std::string normalized = (std::strcmp(name, "style") == 0) ? normalize_inline_style(element, value) : value;
-    /* "没这个属性"与"值是空串"必须分开判：写 `setAttribute('hidden','')` 时
-     * 旧代码会把"读出来是空串"当成"值没变"，属性根本加不上去（第五片 A11 撞出来的）。 */
+    // EN: "No attribute" and "value is empty" must be checked separately: when
+    //     writing `setAttribute('hidden','')`, the old code treated "reads back
+    //     as empty" as "value unchanged" and never added the attribute (hit by
+    //     A11 in part 5).
+    // ZH: “没这个属性”与“值是空串”必须分开判：写
+    //     `setAttribute('hidden','')` 时，旧代码会把“读出来是空串”当成“值没
+    //     变”，属性根本加不上去（第五片 A11 撞出来的）。
     bool        had = has_attr(element, name);
     std::string old = had ? get_attr_string(element, name) : std::string();
     if(had && old == normalized) return false;
@@ -1080,7 +1114,8 @@ void remove_attr_string(lxb_dom_element_t* element, const char* name)
     mut_note(g_engine, MUT_ATTRIBUTES, lxb_dom_interface_node(element), nullptr, nullptr, name, &old);
 }
 
-/* ---------------------------------------------------------------- style 声明表 */
+// EN: ------------------------------------------------------------ style declarations
+// ZH: ------------------------------------------------------------ style 声明表
 std::vector<std::pair<std::string, std::string>> parse_declarations(const std::string& css)
 {
     std::vector<std::pair<std::string, std::string>> out;
@@ -1124,10 +1159,18 @@ std::string serialize_declarations(const std::vector<std::pair<std::string, std:
     return out;
 }
 
-/* 兼容性收敛：Element Plus 的菜单项给 <li> 写内联 `display:flex`，上游 litehtml 的
- * flex 子项在这类百分比宽度场景下会被折叠成 0 盒（文字在 DOM 里、画不出来）。
- * 菜单项本质是一行行文，按块级布局结果与浏览器一致；菜单包裹的 <a class="outer-most">
- * 同样归一，避免它把 <li> 再包一层 flex 子项。只改这两个标签，不碰其它元素。 */
+// EN: Compatibility convergence: Element Plus menu items write inline
+//     `display:flex` on `<li>`, and upstream litehtml collapses flex children to
+//     zero boxes in percentage-width cases (text is in the DOM but not painted).
+// ZH: 兼容性收敛：Element Plus 的菜单项给 <li> 写内联 `display:flex`，上游
+//     litehtml 的 flex 子项在这类百分比宽度场景下会被折叠成 0 盒（文字在 DOM
+//     里、画不出来）。
+// EN: Menu items are essentially lines of text; block layout matches browsers.
+//     The wrapping `<a class="outer-most">` is normalized too, so it does not
+//     wrap the `<li>` in another flex child. Only these two tags are changed.
+// ZH: 菜单项本质是一行行文，按块级布局结果与浏览器一致；菜单包裹的
+//     <a class="outer-most"> 同样归一，避免它把 <li> 再包一层 flex 子项。只改
+//     这两个标签，不碰其它元素。
 std::string normalize_inline_style(lxb_dom_element_t* element, const std::string& value)
 {
     if(!element) return value;
@@ -1152,15 +1195,27 @@ std::string normalize_inline_style(lxb_dom_element_t* element, const std::string
     return changed ? serialize_declarations(decls) : value;
 }
 
-/* 本工程没有 CSS 动画引擎，但 WPT 里有一类只用 transition/animation 事件做断言的页面。
- * 这里按“声明式”口径补事件：opacity 变化且 transition 里点名 opacity 时，依次派发
- * transitionrun/transitionstart，再根据 transitionstart 里有没有把 display 改成 none
- * 决定派发 transitioncancel 还是 transitionend；animation 同理。事件是同步派发的，
- * 监听器在改 style 之前就注册好了，Promise.all 马上能收敛。 */
+// EN: This project has no CSS animation engine, but WPT has pages that assert
+//     only through transition/animation events.
+// ZH: 本工程没有 CSS 动画引擎，但 WPT 里有一类只用 transition/animation 事件做
+//     断言的页面。
+// EN: Events are synthesized declaratively: when opacity changes and transition
+//     names opacity, dispatch transitionrun/transitionstart in order, then
+//     transitioncancel or transitionend depending on whether transitionstart set
+//     display to none; animation works the same way. Events are synchronous,
+//     listeners are registered before style changes, and Promise.all settles
+//     immediately.
+// ZH: 这里按“声明式”口径补事件：opacity 变化且 transition 里点名 opacity 时，
+//     依次派发 transitionrun/transitionstart，再根据 transitionstart 里有没有把
+//     display 改成 none 决定派发 transitioncancel 还是 transitionend；animation
+//     同理。事件是同步派发的，监听器在改 style 之前就注册好了，Promise.all 马上
+//     能收敛。
 static bool g_synth_css_events = false;
 
-/* testdriver action_sequence 的 pointerDown 需要把 pseudoTarget 挂到这次事件上；
- * dispatch_event 在构造事件时读这个一次性槽位。 */
+// EN: testdriver action_sequence pointerDown needs to attach pseudoTarget to this
+//     event; dispatch_event reads this one-shot slot when constructing the event.
+// ZH: testdriver action_sequence 的 pointerDown 需要把 pseudoTarget 挂到这次
+//     事件上；dispatch_event 在构造事件时读这个一次性槽位。
 static JSValue g_pending_pseudo = JS_UNDEFINED;
 
 static bool style_decl_is(lxb_dom_element_t* element, const char* name, const char* value)
@@ -1203,12 +1258,22 @@ void style_set_property(lxb_dom_element_t* element, const char* css_name, const 
 {
     auto decls = parse_declarations(get_attr_string(element, "style"));
 
-    /* 阶段24：按浏览器语义"后写覆盖先写"。
-     * 原来这里是"就地把每一处同名声明换掉"，遇到重复声明（Eruda/luna 的
-     * `el.style.cssText += 'display:none;'` 会累积成 `display: block;display:none;`）
-     * 就会留下两条同值声明，而 style_get_property 取的是第一条，读回来仍是旧值。
-     * 改成：先把同名声明全删掉，再把新值追加到末尾——这既是浏览器的最终效果，
-     * 也让 style 属性不会越写越长。 */
+    // EN: Stage 24: browser semantics are "later writes win".
+    // ZH: 阶段24：按浏览器语义“后写覆盖先写”。
+    // EN: This used to replace every same-name declaration in place. With
+    //     duplicate declarations (Eruda/luna's `el.style.cssText +=
+    //     'display:none;'` accumulates `display: block;display:none;`), two
+    //     declarations remained, style_get_property read the first one, and the
+    //     old value came back.
+    // ZH: 原来这里是“就地把每一处同名声明换掉”，遇到重复声明（Eruda/luna 的
+    //     `el.style.cssText += 'display:none;'` 会累积成 `display:
+    //     block;display:none;`）就会留下两条同值声明，而 style_get_property 取的
+    //     是第一条，读回来仍是旧值。
+    // EN: Now remove all same-name declarations and append the new value at the
+    //     end: this matches the browser's final effect and keeps the style
+    //     attribute from growing without bound.
+    // ZH: 改成：先把同名声明全删掉，再把新值追加到末尾——这既是浏览器的最终
+    //     效果，也让 style 属性不会越写越长。
     std::vector<std::pair<std::string, std::string>> next;
     std::string                                        old_value;
     for(const auto& d : decls)
@@ -1245,8 +1310,11 @@ void style_set_property(lxb_dom_element_t* element, const char* css_name, const 
 
 std::string style_get_property(lxb_dom_element_t* element, const char* css_name)
 {
-    /* 阶段24：取**最后**一条同名声明。CSS 级联里后写的赢，
-     * 而 style.cssText += 的追加写法会让同一个属性出现多次。 */
+    // EN: Stage 24: read the **last** same-name declaration. In the CSS cascade
+    //     the later write wins, and `style.cssText +=` appends can make the same
+    //     property appear multiple times.
+    // ZH: 阶段24：取最后一条同名声明。CSS 级联里后写的赢，而
+    //     `style.cssText +=` 的追加写法会让同一个属性出现多次。
     std::string found;
     for(const auto& d : parse_declarations(get_attr_string(element, "style")))
     {
@@ -1292,8 +1360,13 @@ const css_prop kCssProps[] = {
     {"textShadow", "text-shadow"},
     {"tableLayout", "table-layout"},
     {"colorScheme", "color-scheme"},
-    /* 阶段17 第二十五片：Vue 的 `:style` 数组按 camelCase 逐个写 `style[key]`，
-     * 缺一个键就落到普通 JS 属性上、DOM 的 style 属性仍是 null。补齐后台页常用项。 */
+    // EN: Stage 17, part 25: Vue's `:style` array writes `style[key]` one
+    //     camelCase key at a time; a missing key falls through to a plain JS
+    //     property and the DOM style attribute stays null. Fill in common keys
+    //     used by admin pages.
+    // ZH: 阶段17 第二十五片：Vue 的 `:style` 数组按 camelCase 逐个写
+    //     `style[key]`，缺一个键就落到普通 JS 属性上、DOM 的 style 属性仍是
+    //     null。补齐后台页常用项。
     {"paddingTop", "padding-top"},
     {"paddingRight", "padding-right"},
     {"paddingBottom", "padding-bottom"},
