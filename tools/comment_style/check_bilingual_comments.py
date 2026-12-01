@@ -236,6 +236,18 @@ def is_directive(block: CommentBlock) -> bool:
             return True
     if re.fullmatch(r"[\w./:+-]+", text):
         return True
+    # Fragments of embedded JS string literals (URLs, concatenations) are code,
+    # not prose comments; the scanner can surface them when a raw string nests quotes.
+    # 内嵌 JS 字符串字面量的片段（URL、拼接）属于代码，不是说明注释；
+    # 扫描器在原始字符串里嵌套引号时可能把它们误报出来。
+    if text.rstrip().endswith(",") and "://" in text:
+        return True
+    if text.startswith('" +') or text.startswith("+ "):
+        return True
+    # Closing namespace markers (`// namespace foo`) carry no prose to translate.
+    # 命名空间结束标记（`// namespace foo`）只是定位符号，没有需要翻译的说明文字。
+    if re.fullmatch(r"namespace\s+\w+", text):
+        return True
     return False
 
 
