@@ -63,6 +63,7 @@ lines.push('  if (!oldHtml) { try { Object.defineProperty(g.HTMLElement, "protot
 lines.push('  tagProto(newHtml, "HTMLElement", g.HTMLElement);');
 lines.push('  for (var i2 = 0; i2 < I.length; i2++) {');
 lines.push('    var nm = I[i2][0], par = I[i2][1], ctor = g[nm];');
+lines.push('    if (par && typeof g[par] === "function" && ctor !== g[par]) Object.setPrototypeOf(ctor, g[par]);');
 lines.push('    if (nm === "HTMLElement") continue;');
 lines.push('    if (EM[nm]) {');
 lines.push('      var parp = par && g[par] && g[par].prototype; if (!parp) parp = newHtml;');

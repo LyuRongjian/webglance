@@ -17,6 +17,11 @@ vm.runInContext(`
 `, context);
 vm.runInContext(script.replace('})(globalThis);', '})(window);'), context);
 vm.runInContext(`
+  if (Object.getPrototypeOf(window.HTMLVideoElement) !== window.HTMLMediaElement ||
+      window.HTMLVideoElement.NETWORK_EMPTY !== window.HTMLMediaElement.NETWORK_EMPTY ||
+      Object.getPrototypeOf(window.HTMLElement) !== window.Element ||
+      Object.getPrototypeOf(window.Document) !== window.Node)
+    throw new Error("interface constructor inheritance");
   var desc = Object.getOwnPropertyDescriptor(window, "onload");
   if (!desc || typeof desc.get !== "function" || typeof desc.set !== "function" ||
       !desc.enumerable || !desc.configurable || window.onload.name !== "existing")

@@ -18,6 +18,11 @@
   var media = [document.createElement("audio"), document.createElement("video"), new Audio()];
   check(HTMLMediaElement, "NETWORK_EMPTY", 0, media);
   check(HTMLMediaElement, "HAVE_ENOUGH_DATA", 4, media);
+  if (Object.getPrototypeOf(HTMLVideoElement) !== HTMLMediaElement ||
+      HTMLVideoElement.NETWORK_EMPTY !== HTMLMediaElement.NETWORK_EMPTY ||
+      Object.getPrototypeOf(HTMLElement) !== Element ||
+      Object.getPrototypeOf(Document) !== Node)
+    errors.push("interface constructor inheritance");
   check(HTMLTrackElement, "LOADING", 1, [document.createElement("track")]);
   check(MediaError, "MEDIA_ERR_SRC_NOT_SUPPORTED", 4, []);
   [[HTMLHtmlElement, "HTMLHtmlElement"], [HTMLHeadElement, "HTMLHeadElement"],
