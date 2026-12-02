@@ -18031,10 +18031,10 @@ static void install_web_api_shim(JSContext* ctx)
       })(root);
       return out;
     }
-    function makeCollection(root, name, raw, predicate) {
+    function makeCollection(root, name, raw, predicate, collect) {
       var target = Object.create(C.prototype);
       function elements() {
-        var all = descendants(root), out = [];
+        var all = collect ? collect(root) : descendants(root), out = [];
         for (var i = 0; i < all.length; i++) {
           var el = all[i];
           if (typeMatch(el, name) && (!predicate || predicate(el))) out.push(el);
@@ -18113,8 +18113,8 @@ static void install_web_api_shim(JSContext* ctx)
         }
       });
     }
-    g.__wgMakeFilteredHTMLCollection = function (root, predicate) {
-      return makeCollection(root, '*', null, predicate);
+    g.__wgMakeFilteredHTMLCollection = function (root, predicate, collect) {
+      return makeCollection(root, '*', null, predicate, collect);
     };
     var docProto = Object.getPrototypeOf(g.document);
     var elProto = (typeof Element !== 'undefined') ? Element.prototype : null;

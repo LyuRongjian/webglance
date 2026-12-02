@@ -404,6 +404,53 @@ static const char kIdlLayerJS[] = R"IDLJS(
     Object.defineProperty(getter, 'name', { value: 'get ' + name, configurable: true });
     Object.defineProperty(proto, name, { get: getter, enumerable: true, configurable: true });
   });
+  function isTag(el, name) {
+    return el && el.nodeType === 1 && el.namespaceURI === htmlNS && el.localName === name;
+  }
+  function tableRows(table) {
+    var heads = [], bodies = [], feet = [], children = table.childNodes;
+    for (var i = 0; i < children.length; i++) {
+      var child = children[i], group;
+      if (isTag(child, 'thead')) group = heads;
+      else if (isTag(child, 'tfoot')) group = feet;
+      else if (isTag(child, 'tbody')) group = bodies;
+      else if (isTag(child, 'tr')) { bodies.push(child); continue; }
+      else continue;
+      var rows = child.childNodes;
+      for (var j = 0; j < rows.length; j++)
+        if (isTag(rows[j], 'tr')) group.push(rows[j]);
+    }
+    return heads.concat(bodies, feet);
+  }
+  function install(ctorName, name, predicate, collect) {
+    var ctor = g[ctorName];
+    if (!ctor || !ctor.prototype) return;
+    var collections = new WeakMap();
+    var getter = function () {
+      'use strict';
+      if (!(this instanceof ctor)) throw new g.TypeError('Illegal invocation');
+      var value = collections.get(this), root = this;
+      if (!value) {
+        value = make(root, function (el) { return predicate(el, root); }, collect);
+        collections.set(root, value);
+      }
+      return value;
+    };
+    Object.defineProperty(getter, 'name', { value: 'get ' + name, configurable: true });
+    Object.defineProperty(ctor.prototype, name, { get: getter, enumerable: true, configurable: true });
+  }
+  install('HTMLMapElement', 'areas', function (el) { return isTag(el, 'area'); });
+  install('HTMLDataListElement', 'options', function (el) { return isTag(el, 'option'); });
+  install('HTMLTableElement', 'tBodies', function (el, root) {
+    return el.parentNode === root && isTag(el, 'tbody');
+  });
+  install('HTMLTableElement', 'rows', function () { return true; }, tableRows);
+  install('HTMLTableSectionElement', 'rows', function (el, root) {
+    return el.parentNode === root && isTag(el, 'tr');
+  });
+  install('HTMLTableRowElement', 'cells', function (el, root) {
+    return el.parentNode === root && (isTag(el, 'td') || isTag(el, 'th'));
+  });
   delete g.__wgMakeFilteredHTMLCollection;
 }
 )(g);

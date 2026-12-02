@@ -52,6 +52,34 @@
   check(document.images instanceof HTMLCollection && document.images === document.images, "main document");
   var empty = new Document();
   check(empty.images instanceof HTMLCollection && empty.images.length === 0, "new Document");
+  var map = doc.createElement("map"), area1 = doc.createElement("area");
+  var datalist = doc.createElement("datalist"), option = doc.createElement("option");
+  var areas = map.areas, options = datalist.options;
+  map.appendChild(area1); datalist.appendChild(option);
+  check(areas instanceof HTMLCollection && areas === map.areas && areas[0] === area1, "map areas");
+  check(options instanceof HTMLCollection && options === datalist.options && options[0] === option, "datalist options");
+  map.removeChild(area1); datalist.removeChild(option);
+  check(areas.length === 0 && options.length === 0, "map and datalist removal");
+  var table = doc.createElement("table"), head = doc.createElement("thead");
+  var body = doc.createElement("tbody"), foot = doc.createElement("tfoot");
+  var hr = doc.createElement("tr"), br = doc.createElement("tr"), fr = doc.createElement("tr");
+  var td = doc.createElement("td"), th = doc.createElement("th");
+  var rows = table.rows, bodies = table.tBodies, bodyRows = body.rows, cells = br.cells;
+  table.appendChild(foot); table.appendChild(body); table.appendChild(head);
+  foot.appendChild(fr); body.appendChild(br); head.appendChild(hr);
+  br.appendChild(td); br.appendChild(th);
+  check(rows instanceof HTMLCollection && rows === table.rows && rows.length === 3 &&
+        rows[0] === hr && rows[1] === br && rows[2] === fr, "table row order");
+  check(bodies instanceof HTMLCollection && bodies[0] === body, "table bodies");
+  check(bodyRows instanceof HTMLCollection && bodyRows[0] === br, "section rows");
+  check(cells instanceof HTMLCollection && cells.length === 2 && cells[0] === td && cells[1] === th, "row cells");
+  var inner = doc.createElement("table"), innerBody = doc.createElement("tbody"), innerRow = doc.createElement("tr");
+  td.appendChild(inner); inner.appendChild(innerBody); innerBody.appendChild(innerRow);
+  check(rows.length === 3 && bodies.length === 1 && bodyRows.length === 1 && cells.length === 2, "nested table excluded");
+  body.removeChild(br); table.removeChild(head);
+  check(rows.length === 1 && rows[0] === fr && bodyRows.length === 0, "live table removal");
+  var rowGetter = Object.getOwnPropertyDescriptor(HTMLTableElement.prototype, "rows").get;
+  try { rowGetter.call({}); errors.push("invalid table receiver"); } catch (e) { check(e instanceof TypeError, "table receiver error"); }
   document.getElementById("result").textContent = errors.length ? errors.join("\n") : "DOCUMENT_COLLECTIONS_OK";
 })();
 </script>
