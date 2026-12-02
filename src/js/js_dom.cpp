@@ -22267,12 +22267,28 @@ static url_parts split_document_url(const std::string& input)
     return p;
 }
 
-static std::string location_origin(const url_parts& parts)
+static JSValue location_get_origin(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
 {
-    if(parts.protocol == "about:" || parts.protocol == "data:" ||
-       parts.protocol == "javascript:" || parts.protocol == "file:")
-        return "null";
-    return parts.origin;
+    js_engine* engine = engine_for_ctx(ctx);
+    if(!engine || JS_VALUE_GET_TAG(this_val) != JS_TAG_OBJECT ||
+       JS_VALUE_GET_PTR(this_val) != JS_VALUE_GET_PTR(engine->location_obj))
+        return JS_ThrowTypeError(ctx, "Illegal invocation");
+    const std::string& href = engine->page_href;
+    url_parts parts = split_document_url(href);
+    std::string protocol = local_lower(parts.protocol);
+    if(protocol == "http:" || protocol == "https:" || protocol == "blob:")
+    {
+        std::string origin;
+        reflected_url_status status = serialize_http_origin(
+            protocol == "blob:" ? href.substr(5) : href, origin);
+        if(status == reflected_url_status::out_of_memory) return JS_ThrowOutOfMemory(ctx);
+        if(status == reflected_url_status::error)
+            return JS_ThrowInternalError(ctx, "location origin serialization failed");
+        return JS_NewString(ctx, status == reflected_url_status::ok ? origin.c_str() : "null");
+    }
+    if(protocol == "ftp:" || protocol == "ws:" || protocol == "wss:")
+        return JS_NewString(ctx, parts.origin.c_str());
+    return JS_NewString(ctx, "null");
 }
 
 // Stage 33: address state for location / history.
@@ -22444,7 +22460,6 @@ static void sync_location_props(js_engine* e)
     url_parts p = split_document_url(e->page_href);
     JSContext* ctx = e->ctx;
     JS_SetPropertyStr(ctx, e->location_obj, "protocol", JS_NewString(ctx, p.protocol.c_str()));
-    JS_SetPropertyStr(ctx, e->location_obj, "origin", JS_NewString(ctx, location_origin(p).c_str()));
     JS_SetPropertyStr(ctx, e->location_obj, "pathname", JS_NewString(ctx, p.pathname.c_str()));
     JS_SetPropertyStr(ctx, e->location_obj, "host", JS_NewString(ctx, p.host.c_str()));
     JS_SetPropertyStr(ctx, e->location_obj, "hostname", JS_NewString(ctx, p.hostname.c_str()));
@@ -23323,7 +23338,13 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
 
         JSValue loc = JS_NewObject(ctx);
         JS_SetPropertyStr(ctx, loc, "protocol", JS_NewString(ctx, parts.protocol.c_str()));
-        JS_SetPropertyStr(ctx, loc, "origin", JS_NewString(ctx, location_origin(parts).c_str()));
+        {
+            JSAtom atom = JS_NewAtom(ctx, "origin");
+            JS_DefinePropertyGetSet(ctx, loc, atom,
+                                    JS_NewCFunction(ctx, location_get_origin, "get origin", 0),
+                                    JS_UNDEFINED, JS_PROP_ENUMERABLE);
+            JS_FreeAtom(ctx, atom);
+        }
         JS_SetPropertyStr(ctx, loc, "pathname", JS_NewString(ctx, parts.pathname.c_str()));
         {
             JSAtom atom = JS_NewAtom(ctx, "href");

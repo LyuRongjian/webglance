@@ -144,6 +144,34 @@ int main()
     if(engine) js_engine_destroy(engine);
     lxb_html_document_destroy(parent.child_doc);
     lxb_html_document_destroy(parent_doc);
+    const struct { const char* url; const char* expected; } cases[] = {
+        {"http://USER:PASS@EXAMPLE.test:80/path", "http://example.test"},
+        {"https://example.test:443/path", "https://example.test"},
+        {"http://[::1]:8001/path", "http://[::1]:8001"},
+        {"blob:https://example.test/id", "https://example.test"},
+        {"data:text/plain,hello", "null"},
+        {"file:///test.html", "null"}
+    };
+    for(const auto& item : cases)
+    {
+        TestHost host;
+        host.url = item.url;
+        host.hooks.user = &host;
+        host.hooks.document_url = document_url;
+        lxb_html_document_t* doc = make_document();
+        js_engine* current = doc ? js_engine_create(doc, 800, 600, &host.hooks) : nullptr;
+        std::string code = "if (location.origin !== '" + std::string(item.expected) +
+            "') throw new Error('location origin');"
+            "var originGetter = Object.getOwnPropertyDescriptor(location, 'origin').get;"
+            "try { originGetter.call({}); throw new Error('invalid location receiver'); }"
+            "catch (e) { if (!(e instanceof TypeError)) throw e; }"
+            "location.hash = 'fragment';"
+            "if (location.origin !== '" + std::string(item.expected) +
+            "') throw new Error('location origin after hash');";
+        ok = current && evaluate(current, code.c_str()) && ok;
+        if(current) js_engine_destroy(current);
+        if(doc) lxb_html_document_destroy(doc);
+    }
     if(!ok) std::fprintf(stderr, "storage context regression failed\n");
     return ok ? 0 : 1;
 }
