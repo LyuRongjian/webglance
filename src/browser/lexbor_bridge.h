@@ -58,7 +58,8 @@ litehtml::document::ptr lexbor_build_document(lxb_html_document_t*  document,
                                               const std::string&    master_styles = litehtml::master_css,
                                               const std::string&    user_styles   = {},
                                               element_node_map*     map           = nullptr,
-                                              const std::string&    base_url      = {});
+                                              const std::string&    base_url      = {},
+                                              const std::string&    internal_head_styles = {});
 
 // Look up the Lexbor node corresponding to the element in the lookup table; if it cannot be found (anonymous box, text fragment), search upwards along the parent.
 // 在对照表里查元素对应的 Lexbor 节点；查不到（匿名盒、文本片段）就顺着 parent 往上找。

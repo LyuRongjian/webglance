@@ -1,6 +1,12 @@
 <!doctype html>
+<html>
+<head>
 <meta charset="utf-8" content="initial">
 <title>document.all collection</title>
+<style>.el-scrollbar__view { display: flex }</style>
+</head>
+<body>
+<div id="compat" class="el-scrollbar__view"></div>
 <pre id="result">running</pre>
 <script>
 (function () {
@@ -50,6 +56,18 @@
   if (meta.getAttribute("content") !== "changed") { result.textContent = "meta content setter"; return; }
   meta.removeAttribute("content");
   if (meta.content !== "") { result.textContent = "missing meta content"; return; }
-  result.textContent = "DOCUMENT_ALL_OK";
+  if (document.getElementById("miniele-compat") || document.querySelectorAll("style").length !== 1) {
+    result.textContent = "internal stylesheet exposed in DOM"; return;
+  }
+  var compat = document.getElementById("compat");
+  if (getComputedStyle(compat).display !== "block") { result.textContent = "compatibility stylesheet"; return; }
+  result.textContent = "waiting";
+  setTimeout(function () {
+    if (getComputedStyle(compat).display !== "block") { result.textContent = "stylesheet after rebuild"; return; }
+    if (document.getElementById("miniele-compat")) { result.textContent = "stylesheet exposed after rebuild"; return; }
+    result.textContent = "DOCUMENT_ALL_OK";
+  }, 0);
 })();
 </script>
+</body>
+</html>

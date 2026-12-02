@@ -1717,6 +1717,7 @@ struct page_scroll_state
 
 struct page {
     document::ptr   doc;    olive_container *cont = nullptr;
+    std::string      internal_head_styles;
     int              width = 0;
     int              height = 0;
     // Stage 3: Variable DOM held by Lexbor. After it's finished, we'll rebuild the doc.
@@ -3599,7 +3600,6 @@ static page *page_create_internal(const char *html, int width, int height, const
     if(html && std::strstr(html, "</head>"))
     {
         static const char kCompatCss[] =
-            "<style id=\"miniele-compat\">"
             ".el-scrollbar__wrap,.el-scrollbar__view{display:block!important;height:100%!important}"
             ".outer-most{display:block!important}"
             // Stage 17: El-Card of Element Plus is display: flex + column.
@@ -3623,11 +3623,11 @@ static page *page_create_internal(const char *html, int width, int height, const
             // right/bottom 不撑宽，且把 containing block 原点算到静态父级（实测 244,551），
             // 弹窗被推到视口外。明确支持子集里改成 absolute 锚到页面原点 + 视口宽高。
             ".el-overlay,.el-overlay-dialog{position:absolute!important;left:0!important;top:0!important;"
-            "width:100%!important;height:100%!important}"
-            "</style>";
+            "width:100%!important;height:100%!important}";
+        p->internal_head_styles = kCompatCss;
         compat_html_storage = std::string(html);
         size_t at = compat_html_storage.find("</head>");
-        compat_html_storage.insert(at, kCompatCss);
+        compat_html_storage.insert(at, std::string("<style id=\"miniele-compat\">") + kCompatCss + "</style>");
         compat_html = compat_html_storage.c_str();
     }
 
@@ -3637,7 +3637,7 @@ static page *page_create_internal(const char *html, int width, int height, const
         {
             // Stage 2/3: DOM provided by Lexbor, litehtml only for layout and drawing
             // 阶段2/3：DOM 由 Lexbor 提供，litehtml 只做布局与绘制
-            p->lex = force_fallback() ? nullptr : mini_ele::lexbor_parse(compat_html);
+            p->lex = force_fallback() ? nullptr : mini_ele::lexbor_parse(html);
             if(p->lex)
             {
                 // Phase 47: <link integrity> Recheck
@@ -3649,7 +3649,7 @@ static page *page_create_internal(const char *html, int width, int height, const
                 // 这一步在建树之前做，第一次画出来就有值，不需要等焦点。
                 mini_ele::lexbor_init_input_values(mini_ele::lexbor_document_node(p->lex));
                 p->doc = mini_ele::lexbor_build_document(p->lex, p->cont, litehtml::master_css, {}, &p->map,
-                                                          p->cont->base_dir);
+                                                          p->cont->base_dir, p->internal_head_styles);
                 if(p->doc)
                 {
                     std::fprintf(stderr, "[page] 解析器 = Lexbor（阶段3/4），litehtml 只做布局与绘制\n");
@@ -3791,7 +3791,7 @@ static page *page_create_internal(const char *html, int width, int height, const
         {
             document::ptr rebuilt =
                 mini_ele::lexbor_build_document(p->lex, p->cont, litehtml::master_css, {}, &p->map,
-                                                p->cont->base_dir);
+                                                p->cont->base_dir, p->internal_head_styles);
             if(rebuilt)
             {
                 p->doc = rebuilt;
@@ -4332,7 +4332,7 @@ static int rebuild_if_dirty(page *p)
 
     document::ptr rebuilt =
         mini_ele::lexbor_build_document(p->lex, p->cont, litehtml::master_css, {}, &p->map,
-                                        p->cont->base_dir);
+                                        p->cont->base_dir, p->internal_head_styles);
     if(!rebuilt)
     {
         std::fprintf(stderr, "[page] 事件改了 DOM 但重建失败，保留旧渲染树\n");
@@ -6807,7 +6807,7 @@ int page_rebuild_bench(page_t *p, int n)
     {
         litehtml::document::ptr d =
             mini_ele::lexbor_build_document(p->lex, p->cont, litehtml::master_css, {}, &p->map,
-                                            p->cont->base_dir);
+                                            p->cont->base_dir, p->internal_head_styles);
         if(!d) return i;
         // The old one fell here.
         // 旧的在这里掉 refcount
@@ -6826,7 +6826,7 @@ int page_build_only_bench(page_t *p, int n)
     {
         litehtml::document::ptr d =
             mini_ele::lexbor_build_document(p->lex, p->cont, litehtml::master_css, {}, &p->map,
-                                            p->cont->base_dir);
+                                            p->cont->base_dir, p->internal_head_styles);
         if(!d) return i;
         p->doc = d;
     }

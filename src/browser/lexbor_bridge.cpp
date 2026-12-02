@@ -488,7 +488,7 @@ void append_text_node(lxb_dom_node_t* node, const document::ptr& doc, element::p
 // 递归构建：把 Lexbor 的 parent 节点的子节点翻成 litehtml 子元素，挂到 lite_parent 上
 void build_children(lxb_dom_node_t* lex_parent, const document::ptr& doc, element::ptr lite_parent,
                     document_container* container, bool split, pending_element_map* map,
-                    const std::string& base_url)
+                    const std::string& base_url, const std::string& internal_head_styles)
 {
     for(lxb_dom_node_t* child = lex_parent->first_child; child; child = child->next)
     {
@@ -539,7 +539,20 @@ void build_children(lxb_dom_node_t* lex_parent, const document::ptr& doc, elemen
                 // The text in<script>is not involved in word segmentation (explicitly set parse TextNode =false in create_node)
                 // <script> 里的文本不参与分词（create_node 里显式置 parseTextNode=false）
                 bool child_split = split && tag != "script";
-                build_children(child, doc, created, container, child_split, map, base_url);
+                build_children(child, doc, created, container, child_split, map, base_url, internal_head_styles);
+                // Keep compatibility CSS in the render tree, not the script-visible DOM.
+                // 兼容样式只放在渲染树中，不暴露给脚本可见的 DOM。
+                if(tag == "head" && !internal_head_styles.empty())
+                {
+                    string_map attrs;
+                    attrs["id"] = "miniele-compat";
+                    element::ptr style = doc->create_element("style", attrs);
+                    if(style)
+                    {
+                        style->appendChild(std::make_shared<el_text>(internal_head_styles.c_str(), doc));
+                        created->appendChild(style);
+                    }
+                }
 
                 if(lite_parent) lite_parent->appendChild(created);
             }
@@ -586,7 +599,8 @@ void build_children(lxb_dom_node_t* lex_parent, const document::ptr& doc, elemen
 
 litehtml::document::ptr lexbor_build_document(lxb_html_document_t* lex_doc, litehtml::document_container* container,
                                               const std::string& master_styles, const std::string& user_styles,
-                                              element_node_map* map, const std::string& base_url)
+                                              element_node_map* map, const std::string& base_url,
+                                              const std::string& internal_head_styles)
 {
     if(!lex_doc || !container) return nullptr;
     if(map) map->clear();
@@ -618,7 +632,8 @@ litehtml::document::ptr lexbor_build_document(lxb_html_document_t* lex_doc, lite
         if(created)
         {
             if(map) pending.emplace_back(created, child);
-            build_children(child, doc, created, container, true, map ? &pending : nullptr, base_url);
+            build_children(child, doc, created, container, true, map ? &pending : nullptr, base_url,
+                           internal_head_styles);
             // The later one overrides the earlier one, consistent with gumbo's back()
             // 后出现的覆盖先出现的，与 gumbo 取 back() 一致
             root = created;
