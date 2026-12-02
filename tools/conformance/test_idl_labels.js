@@ -10,6 +10,7 @@ const source = header.split('R"IDLJS(\n')[1].split(')IDLJS";')[0];
 const context = vm.createContext({});
 vm.runInContext(`
   var window = globalThis;
+  var localStorage = null, sessionStorage = null;
   function NodeList() {}
   function Element(name) {
     Object.defineProperties(this, {
