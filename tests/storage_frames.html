@@ -7,7 +7,7 @@
 var child = document.getElementById("child");
 var result = document.getElementById("result");
 var key = "__wg_storage_frame_" + Date.now() + "_" + Math.random();
-child.onload = function () {
+window.addEventListener("load", function () {
   try {
     var code = "Storage.prototype.setItem.call(sessionStorage," + JSON.stringify(key) + ",'child');" +
       "sessionStorage.getItem(" + JSON.stringify(key) + ")";
@@ -25,5 +25,5 @@ child.onload = function () {
   } catch (e) {
     result.textContent = "STORAGE_FRAMES_FAIL " + e;
   }
-};
+});
 </script>
