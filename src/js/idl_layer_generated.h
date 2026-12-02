@@ -58,6 +58,11 @@ static const char kIdlLayerJS[] = R"IDLJS(
       tagProto(cp, nm, ctor);
     }
   }
+  for (var i3 = 0; i3 < I.length; i3++) {
+    var c = g[I[i3][0]];
+    if (!Object.prototype.hasOwnProperty.call(c, Symbol.hasInstance) && c[Symbol.hasInstance] !== Function.prototype[Symbol.hasInstance])
+      Object.defineProperty(c, Symbol.hasInstance, { value: Function.prototype[Symbol.hasInstance], configurable: true });
+  }
   function findDesc(o, n) { while (o) { var d = Object.getOwnPropertyDescriptor(o, n); if (d) return d; o = Object.getPrototypeOf(o); } return null; }
   function brand(o, owner) { if (owner === "Document") return !!o && o.nodeType === 9; if (owner === "Element") return !!o && (o.nodeType === 1 || o.nodeType === 9 || o.nodeType === 11); return o instanceof g[owner]; }
   function rebase(name, obj) {

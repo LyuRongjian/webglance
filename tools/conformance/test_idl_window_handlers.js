@@ -14,6 +14,10 @@ vm.runInContext(`
     createElement: function (name) { return {nodeType: 1, localName: name}; },
     querySelectorAll: function () { return []; }
   };
+  window.DocumentFragment = function DocumentFragment() {};
+  Object.defineProperty(window.DocumentFragment, Symbol.hasInstance, { value: function () { return false; } });
+  window.ShadowRoot = function ShadowRoot() {};
+  var shadowRoot = new window.ShadowRoot();
 `, context);
 vm.runInContext(script.replace('})(globalThis);', '})(window);'), context);
 vm.runInContext(`
@@ -22,6 +26,8 @@ vm.runInContext(`
       Object.getPrototypeOf(window.HTMLElement) !== window.Element ||
       Object.getPrototypeOf(window.Document) !== window.Node)
     throw new Error("interface constructor inheritance");
+  if (!(shadowRoot instanceof window.ShadowRoot))
+    throw new Error("inherited custom hasInstance changed subclass branding");
   var desc = Object.getOwnPropertyDescriptor(window, "onload");
   if (!desc || typeof desc.get !== "function" || typeof desc.set !== "function" ||
       !desc.enumerable || !desc.configurable || window.onload.name !== "existing")
