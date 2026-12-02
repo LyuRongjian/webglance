@@ -24,12 +24,13 @@ jobs:
           submodules: recursive
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '26'
       - name: Test generated window handlers
         run: node tools/conformance/test_idl_window_handlers.js
       - name: Test generated Storage bridge
         run: node tools/conformance/test_idl_storage.js
       - name: Test label association logic
+        timeout-minutes: 2
         run: node tools/conformance/test_idl_labels.js
       - uses: msys2/setup-msys2@v2
         with:
