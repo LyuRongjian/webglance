@@ -43,6 +43,9 @@ class ResultTests(unittest.TestCase):
         self.assertEqual(classify_crashtest(stdout, stderr, path, 8124, 1)["status"], "crash")
         self.assertEqual(classify_crashtest(stdout, "", path, 8124, 0)["status"], "no_result")
         self.assertEqual(classify_crashtest("", stderr, path, 8124, 0)["status"], "no_result")
+        official = stderr.replace("http://127.0.0.1:8124", "http://web-platform.test:8000")
+        self.assertEqual(classify_crashtest(stdout, official, path, 8124, 0,
+                                            "http://web-platform.test:8000")["status"], "pass")
 
     def test_requires_successful_harness_and_nonempty_completion(self):
         template = '[console:0] WPT_END\t{{"f":"/a.html","total":2,"pass":{},"hs":{}}}'
@@ -113,9 +116,13 @@ class RunnerTests(unittest.TestCase):
             engine = root / "engine"
             engine.write_text(
                 "#!/usr/bin/env python3\n"
-                "import json, sys\n"
+                "import json, os, sys\n"
                 "from urllib.parse import urlparse\n"
-                "path = urlparse(sys.argv[sys.argv.index('--html') + 1]).path\n"
+                "url = urlparse(sys.argv[sys.argv.index('--html') + 1])\n"
+                "if os.environ.get('EXPECTED_ORIGIN') and "
+                "url.scheme + '://' + url.netloc != os.environ['EXPECTED_ORIGIN']:\n"
+                "    sys.exit(2)\n"
+                "path = url.path\n"
                 "if path == '/fail.html':\n"
                 "    print('WPTT\\t' + json.dumps({'f': path, 's': 1, 'n': 'failure'}))\n"
                 "print('WPT_END\\t' + json.dumps({'f': path, 'total': 1, "
@@ -144,6 +151,19 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual([result["path"] for result in
                               json.loads(output.read_text(encoding="utf-8"))["results"]],
                              ["pass.html"])
+            completed = subprocess.run(
+                [sys.executable, str(runner), "--scope", str(scope), "--exe", str(engine),
+                 "--out", str(output), "--shard", "0", "--shards", "1",
+                 "--case", "pass.html", "--base-url", "http://web-platform.test:8000"],
+                capture_output=True, text=True, timeout=10,
+                env={**os.environ, "EXPECTED_ORIGIN": "http://web-platform.test:8000"})
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            completed = subprocess.run(
+                [sys.executable, str(runner), "--scope", str(scope), "--exe", str(engine),
+                 "--out", str(output), "--shard", "0", "--shards", "1",
+                 "--base-url", "http://example.test/path"],
+                capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(completed.returncode, 0)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 CRASH_TESTS = frozenset({
@@ -83,17 +84,19 @@ def classify_output(output, path, returncode):
     }
 
 
-def classify_crashtest(output, stderr, path, port, returncode):
+def classify_crashtest(output, stderr, path, port, returncode, base_url=None):
     if returncode != 0:
         return {"status": "crash", "exit_code": returncode, "type": "crashtest"}
-    expected = f"[main] HTTP 文档最终 URL：http://127.0.0.1:{port}/{path}（"
+    origin = base_url or f"http://127.0.0.1:{port}"
+    expected = f"[main] HTTP 文档最终 URL：{origin}/{path}（"
     if expected not in stderr or "[main] 已导出 " not in output:
         return {"status": "no_result", "type": "crashtest"}
     return {"status": "pass", "type": "crashtest"}
 
 
-def run_case(exe, path, port, settle, timeout, screenshot):
-    command = [str(exe), "--html", f"http://127.0.0.1:{port}/{path}",
+def run_case(exe, path, port, settle, timeout, screenshot, base_url=None):
+    origin = base_url or f"http://127.0.0.1:{port}"
+    command = [str(exe), "--html", f"{origin}/{path}",
                "--dump", str(screenshot), "--dump-log", "--settle", str(settle),
                "--width", "800", "--height", "600"]
     with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
@@ -117,7 +120,7 @@ def run_case(exe, path, port, settle, timeout, screenshot):
         return {"status": "timeout", "stderr": stderr.decode("utf-8", errors="replace")[-4000:]}
     stdout = stdout.decode("utf-8", errors="replace")
     stderr = stderr.decode("utf-8", errors="replace")
-    result = (classify_crashtest(stdout, stderr, path, port, process.returncode)
+    result = (classify_crashtest(stdout, stderr, path, port, process.returncode, base_url)
               if path in CRASH_TESTS else classify_output(stdout, path, process.returncode))
     if result["status"] != "pass":
         result["stderr"] = stderr[-4000:]
@@ -135,11 +138,22 @@ def main():
     parser.add_argument("--shards", type=int, required=True)
     parser.add_argument("--case", help="run one test from the scope for diagnosis")
     parser.add_argument("--port", type=int, default=8124)
+    parser.add_argument("--base-url", help="HTTP(S) origin of the WPT server")
     parser.add_argument("--settle", type=int, default=20000)
     parser.add_argument("--timeout", type=int, default=60)
     args = parser.parse_args()
     if not args.exe.is_file() or args.timeout <= 0 or args.settle <= 0:
         parser.error("executable must exist and timeout and settle must be positive")
+    if args.base_url:
+        try:
+            url = urlsplit(args.base_url)
+            valid = (url.scheme in ("http", "https") and url.hostname and url.port != 0
+                     and not url.username and not url.password and not url.path
+                     and not url.query and not url.fragment)
+        except ValueError:
+            valid = False
+        if not valid:
+            parser.error("base URL must be an HTTP(S) origin without a path or credentials")
     try:
         cases = select_cases(args.scope, args.shard, args.shards, args.case)
     except (OSError, ValueError) as error:
@@ -149,7 +163,7 @@ def main():
         for path in cases:
             result = ({"status": "not_test", "type": "support"} if path in SUPPORT_FILES
                       else run_case(args.exe.resolve(), path, args.port, args.settle,
-                                    args.timeout, Path(directory) / "shot.png"))
+                                    args.timeout, Path(directory) / "shot.png", args.base_url))
             result["path"] = path
             results.append(result)
             print(f"[{len(results)}/{len(cases)}] {path}: {result['status']}", flush=True)

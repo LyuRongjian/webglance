@@ -198,4 +198,103 @@ jobs:
           path: |
             build/wpt-results/shard-${{ matrix.shard }}.json
             build/wpt-crashes/*.txt
+
+  official-substitution:
+    name: Official WPT server diagnostic (${{ matrix.name }})
+    needs: build
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: self-origin
+            case: html/dom/self-origin.sub.html
+          - name: incumbent-global
+            case: dom/events/EventListener-incumbent-global-1.sub.html
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: web-platform-tests/wpt
+          ref: a812f468cafd87815b43d3603fb75284763bb392
+          path: build/wpt-official
+          sparse-checkout: |
+            common
+            docs
+            dom
+            html
+            interfaces
+            resources
+            tools
+            websockets
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - uses: actions/download-artifact@v4
+        with:
+          name: wpt-windows-engine
+          path: build
+      - name: Configure official WPT server
+        shell: pwsh
+        run: |
+          $wpt = (Resolve-Path build/wpt-official).Path
+          $hostsFile = Join-Path $env:SystemRoot 'System32/drivers/etc/hosts'
+          & python "$wpt/wpt" make-hosts-file | Out-File $hostsFile -Encoding ascii -Append
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to generate WPT hosts' }
+          foreach ($name in @('web-platform.test', 'www1.web-platform.test', 'xn--lve-6lad.web-platform.test')) {
+            $addresses = [System.Net.Dns]::GetHostAddresses($name)
+            if (-not ($addresses.IPAddressToString -contains '127.0.0.1')) { throw "WPT domain does not resolve locally: $name" }
+          }
+          New-Item -ItemType Directory -Force build/wpt-overrides | Out-Null
+          Copy-Item tools/conformance/wpt_report.js build/wpt-overrides/testharnessreport.js
+          Copy-Item tools/conformance/testdriver_vendor.js build/wpt-overrides/testdriver-vendor.js
+          $overrides = (Resolve-Path build/wpt-overrides).Path
+          $config = @{
+            server_host = '127.0.0.1'
+            check_subdomains = $false
+            ports = @{ http = @(8000, 8001); https = @('auto', 'auto'); h2 = @('auto') }
+            aliases = @(
+              @{ 'url-path' = '/resources/testharnessreport.js'; 'local-dir' = $overrides },
+              @{ 'url-path' = '/resources/testdriver-vendor.js'; 'local-dir' = $overrides }
+            )
+          }
+          $config | ConvertTo-Json -Depth 10 | Set-Content build/wpt-official-config.json -Encoding utf8
+      - name: Run diagnostic
+        shell: pwsh
+        env:
+          WPT_CASE: ${{ matrix.case }}
+          NO_PROXY: localhost,127.0.0.1,web-platform.test,.web-platform.test,not-web-platform.test,.not-web-platform.test
+        run: |
+          $wpt = (Resolve-Path build/wpt-official).Path
+          $config = (Resolve-Path build/wpt-official-config.json).Path
+          $stdout = Join-Path $PWD 'build/wpt-official-stdout.log'
+          $stderr = Join-Path $PWD 'build/wpt-official-stderr.log'
+          $server = Start-Process python -ArgumentList @('wpt', 'serve', '--no-h2', '--config', "`"$config`"") -WorkingDirectory $wpt -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 180; $i++) {
+              if ($server.HasExited) { throw "WPT server exited: $(Get-Content $stderr -Raw)" }
+              try {
+                $page = (Invoke-WebRequest 'http://web-platform.test:8000/html/dom/self-origin.sub.html' -NoProxy -TimeoutSec 2).Content
+                if ($page.Contains('http://www1.web-platform.test:8001') -and $page.Contains('http://web-platform.test:8000')) {
+                  $ready = $true
+                  break
+                }
+              } catch {}
+              Start-Sleep -Seconds 1
+            }
+            if (-not $ready) { throw "WPT server was not ready: $(Get-Content $stderr -Raw)" }
+            python tools/conformance/run_wpt_ci.py --scope tools/conformance/wpt_scope_v1.txt --exe build/webglance_glanceasy.exe --out "build/wpt-results/official-${{ matrix.name }}.json" --shard 0 --shards 1 --case $env:WPT_CASE --base-url http://web-platform.test:8000
+            if ($LASTEXITCODE -ne 0) { throw "Official WPT diagnostic failed with exit code $LASTEXITCODE" }
+          } finally {
+            if (-not $server.HasExited) { & taskkill /PID $server.Id /T /F | Out-Null }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wpt-official-${{ matrix.name }}
+          path: |
+            build/wpt-results/official-${{ matrix.name }}.json
+            build/wpt-official-stdout.log
+            build/wpt-official-stderr.log
           if-no-files-found: warn

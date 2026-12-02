@@ -40,6 +40,8 @@ CI 和 WPT 自动测试仅在 `master` 推送时运行；手动触发也仅执�
 `reflection-original.html` 是 WPT 支持文件而不是自动化测试，报告为 `not_test`，不执行。
 该工作流使用 `wpt.live` 和现有代理，测试内容并未固定到 WPT 提交，且仅运行 testharness
 和上述崩溃测试子集，不能代表完整 WPT。Linux/macOS 引擎移植、官方 WPT 运行器及其他测试类型尚未接入。
+工作流另以固定的官方 WPT 源码启动 `wpt serve`，对两个跨域 `.sub.html` 用例执行诊断；
+诊断使用官方模板替换、域名和两个 HTTP 端口，结果单独上传，不代替上述代理分片，也不代表完整 WPT。
 
 iframe 空响应及重定向 URL 的离线回归：先运行 `python tests/http_fixture.py`，
 再运行 `build/webglance_glanceasy.exe --html http://127.0.0.1:18123/frame-document-url --dump build/frame-document-url.png --dump-text result --settle 1000`。
