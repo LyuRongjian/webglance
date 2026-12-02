@@ -94,6 +94,7 @@ if (global.reporterOptions.output !== false) throw new Error('HTML output was no
         self.assertEqual(len(result["failures"][0]["stack"]), 240)
         self.assertEqual(result["pass"], 1)
         self.assertEqual(len(result["failures"]), 1)
+        self.assertEqual(sum('WPTT\t' in line for line in output.splitlines()), 2)
 
 
 class RunnerTests(unittest.TestCase):
