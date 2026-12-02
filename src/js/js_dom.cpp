@@ -2190,6 +2190,13 @@ static JSValue js_resolve_reflected_url(JSContext* ctx, JSValueConst, int argc, 
     catch(const std::length_error&) { return JS_ThrowInternalError(ctx, "URL too large"); }
 }
 
+static JSValue js_mark_html_dda(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 1 || !JS_IsObject(argv[0])) return JS_ThrowTypeError(ctx, "object required");
+    JS_SetIsHTMLDDA(ctx, argv[0]);
+    return JS_DupValue(ctx, argv[0]);
+}
+
 // In browsers, on* attributes are "callable handler slots". React setup does
 //     `div.setAttribute('oninput','return;')` and then checks
 //     `typeof div.oninput === 'function'`; if it is not callable, React treats
@@ -17349,13 +17356,6 @@ static void install_web_api_shim(JSContext* ctx)
           get: function () { return []; }, enumerable: true, configurable: true
         });
       } catch (e) {}
-      try {
-        if (g.document.all === undefined) {
-          Object.defineProperty(g.document, 'all', {
-            value: {}, writable: true, enumerable: true, configurable: true
-          });
-        }
-      } catch (e) {}
     }
     var oldGCS = g.getComputedStyle;
     if (typeof oldGCS === 'function') {
@@ -23474,6 +23474,8 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
                                            JS_CFUNC_generic_magic, 0));
     JS_SetPropertyStr(ctx, global, "__wgResolveReflectedURL",
                       JS_NewCFunction(ctx, js_resolve_reflected_url, "__wgResolveReflectedURL", 2));
+    JS_SetPropertyStr(ctx, global, "__wgMarkHTMLDDA",
+                      JS_NewCFunction(ctx, js_mark_html_dda, "__wgMarkHTMLDDA", 1));
     JS_SetPropertyStr(ctx, global, "__wgStorageLength",
                       JS_NewCFunction(ctx, storage_length, "__wgStorageLength", 0));
     install_web_api_shim(ctx);

@@ -451,6 +451,130 @@ static const char kIdlLayerJS[] = R"IDLJS(
   install('HTMLTableRowElement', 'cells', function (el, root) {
     return el.parentNode === root && (isTag(el, 'td') || isTag(el, 'th'));
   });
+  var markHTMLDDA = g.__wgMarkHTMLDDA;
+  delete g.__wgMarkHTMLDDA;
+  if (typeof markHTMLDDA === 'function' && g.HTMLAllCollection) {
+    var allProto = g.HTMLAllCollection.prototype, allCache = new WeakMap(), allStates = new WeakMap();
+    var namedTags = ['a', 'button', 'form', 'iframe', 'img', 'input', 'map', 'meta',
+                     'object', 'select', 'textarea'];
+    function state(value) {
+      var result = allStates.get(value);
+      if (!result) throw new g.TypeError('Illegal invocation');
+      return result;
+    }
+    function indexName(name) {
+      return /^(0|[1-9][0-9]*)$/.test(name) && Number(name) < 4294967295;
+    }
+    function namedMatch(el, name) {
+      if (el.id && String(el.id) === name) return true;
+      return el.namespaceURI === htmlNS && namedTags.indexOf(el.localName) >= 0 &&
+             el.getAttribute('name') === name;
+    }
+    function namedResult(doc, name) {
+      if (!name) return null;
+      var values = make(doc, function (el) { return namedMatch(el, name); });
+      if (values.length === 0) return null;
+      return values.length === 1 ? values[0] : values;
+    }
+    function toName(value) {
+      if (typeof value === 'symbol') throw new g.TypeError('invalid name');
+      return String(value);
+    }
+    function item(doc, value) {
+      if (value === undefined) return null;
+      var name = toName(value);
+      if (indexName(name)) {
+        var result = make(doc, function () { return true; })[Number(name)];
+        return result === undefined ? null : result;
+      }
+      return namedResult(doc, name);
+    }
+    Object.defineProperty(allProto, 'length', {
+      get: function () { return state(this).elements.length; }, enumerable: true, configurable: true
+    });
+    Object.defineProperty(allProto, 'item', {
+      value: function () { return item(state(this).doc, arguments[0]); },
+      writable: true, enumerable: true, configurable: true
+    });
+    Object.defineProperty(allProto, 'namedItem', {
+      value: function (name) {
+        var doc = state(this).doc;
+        if (!arguments.length) throw new g.TypeError('name required');
+        return namedResult(doc, toName(name));
+      }, writable: true, enumerable: true, configurable: true
+    });
+    function createAll(doc) {
+      var elements = make(doc, function () { return true; });
+      var target = (...args) => item(doc, args[0]);
+      delete target.length;
+      delete target.name;
+      Object.setPrototypeOf(target, allProto);
+      var proxy = new Proxy(target, {
+        get: function (t, key, receiver) {
+          if (typeof key === 'string') {
+            if (indexName(key)) return elements[Number(key)];
+            if (!(key in t)) {
+              var value = namedResult(doc, key);
+              if (value !== null) return value;
+            }
+          }
+          return Reflect.get(t, key, receiver);
+        },
+        has: function (t, key) {
+          if (typeof key === 'string') {
+            if (indexName(key)) return Number(key) < elements.length;
+            if (!(key in t) && namedResult(doc, key) !== null) return true;
+          }
+          return key in t;
+        },
+        ownKeys: function (t) {
+          var keys = [], seen = Object.create(null);
+          for (var i = 0; i < elements.length; i++) keys.push(String(i));
+          Reflect.ownKeys(t).forEach(function (key) { if (keys.indexOf(key) < 0) keys.push(key); });
+          for (var j = 0; j < elements.length; j++) {
+            var el = elements[j], names = [el.id];
+            if (el.namespaceURI === htmlNS && namedTags.indexOf(el.localName) >= 0)
+              names.push(el.getAttribute('name'));
+            names.forEach(function (name) {
+              if (name && !indexName(String(name)) && !seen[name]) {
+                seen[name] = true;
+                if (keys.indexOf(String(name)) < 0) keys.push(String(name));
+              }
+            });
+          }
+          return keys;
+        },
+        getOwnPropertyDescriptor: function (t, key) {
+          if (typeof key === 'string') {
+            if (indexName(key) && Number(key) < elements.length)
+              return { value: elements[Number(key)], writable: true, enumerable: true, configurable: true };
+            if (!indexName(key) && !(key in t)) {
+              var value = namedResult(doc, key);
+              if (value !== null)
+                return { value: value, writable: true, enumerable: false, configurable: true };
+            }
+          }
+          return Object.getOwnPropertyDescriptor(t, key);
+        },
+        set: function (t, key, value, receiver) {
+          if (typeof key === 'string' && indexName(key)) return false;
+          return Reflect.set(t, key, value, receiver);
+        }
+      });
+      allStates.set(proxy, { doc: doc, elements: elements });
+      return markHTMLDDA(proxy);
+    }
+    delete g.document.all;
+    var allGetter = function () {
+        'use strict';
+        if (!this || this.nodeType !== 9 || !Object.prototype.isPrototypeOf.call(proto, this))
+          throw new g.TypeError('Illegal invocation');
+        if (!allCache.has(this)) allCache.set(this, createAll(this));
+        return allCache.get(this);
+    };
+    Object.defineProperty(allGetter, 'name', { value: 'get all', configurable: true });
+    Object.defineProperty(proto, 'all', { get: allGetter, enumerable: true, configurable: true });
+  }
   delete g.__wgMakeFilteredHTMLCollection;
 }
 )(g);

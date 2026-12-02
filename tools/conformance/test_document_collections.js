@@ -25,6 +25,7 @@ vm.runInContext(`
     value: function (o) { return !!(o && o.__wgHTMLCollection); }
   });
   function Document() { this.nodeType = 9; this._children = []; }
+  var __wgMarkHTMLDDA = function (value) { return value; };
   Object.defineProperty(Document.prototype, 'childNodes', {get: function () { return this._children; }});
   Object.setPrototypeOf(document, Document.prototype);
   document.implementation = {
@@ -41,4 +42,8 @@ vm.runInContext('(function(g){' + helper + '})(globalThis);', context);
 vm.runInContext(layer, context);
 vm.runInContext(test, context);
 assert.strictEqual(context.result.textContent, 'DOCUMENT_COLLECTIONS_OK');
+const allHtml = fs.readFileSync(path.join(root, 'tests/document_all.html'), 'utf8');
+const allTest = allHtml.match(/<script>([\s\S]*?)<\/script>/)[1];
+vm.runInContext(allTest, context);
+assert.strictEqual(context.result.textContent, 'DOCUMENT_ALL_COLLECTION_OK');
 console.log('Document collection regression passed with mock DOM');

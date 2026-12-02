@@ -127,6 +127,13 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'DOCUMENT_COLLECTIONS_OK') {
             throw "Document collection regression failed: $($output -join "`n")"
           }
+      - name: Test document.all
+        shell: pwsh
+        run: |
+          $output = & ./build/webglance_glanceasy.exe --html tests/document_all.html --dump build/document-all.png --dump-text result --settle 250
+          if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'DOCUMENT_ALL_OK') {
+            throw "document.all regression failed: $($output -join "`n")"
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: wpt-windows-engine

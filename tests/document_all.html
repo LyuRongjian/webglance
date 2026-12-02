@@ -1,0 +1,49 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>document.all collection</title>
+<pre id="result">running</pre>
+<script>
+(function () {
+  var errors = [];
+  function check(condition, message) { if (!condition) errors.push(message); }
+  var doc = document.implementation.createHTMLDocument("all");
+  var all = doc.all, first = doc.createElement("a"), second = doc.createElement("a");
+  var numeric = doc.createElement("div"), ignored = doc.createElement("div");
+  first.setAttribute("name", "shared");
+  second.setAttribute("name", "shared");
+  numeric.id = "4294967295";
+  ignored.setAttribute("name", "ignored");
+  doc.body.appendChild(first); doc.body.appendChild(second);
+  doc.body.appendChild(numeric); doc.body.appendChild(ignored);
+  check(all === doc.all && all instanceof HTMLAllCollection, "identity and brand");
+  check(all[all.length - 4] === first && all.item(all.length - 3) === second, "tree order");
+  check(all.namedItem("shared") instanceof HTMLCollection, "duplicate names");
+  var matches = all.namedItem("shared");
+  check(matches.length === 2 && matches[0] === first && matches[1] === second, "named order");
+  check(all("shared") !== matches && all.shared.length === 2, "callable and fresh collection");
+  check(all["4294967295"] === numeric && all.item("4294967295") === numeric, "non-index name");
+  check(all.ignored === undefined && all.namedItem("ignored") === null, "eligible names");
+  check(all() === null && all.item(undefined) === null && all.namedItem("missing") === null, "missing items");
+  first.setAttribute("name", "changed");
+  check(matches.length === 1 && matches[0] === second && all.shared === second, "live names");
+  doc.body.removeChild(second);
+  check(matches.length === 0 && all.shared === undefined, "live removal");
+  try { all.namedItem(); errors.push("missing required argument"); } catch (e) { check(e instanceof TypeError, "argument error"); }
+  try { new all(); errors.push("constructible"); } catch (e) { check(e instanceof TypeError, "constructor error"); }
+  try { Object.getOwnPropertyDescriptor(Document.prototype, "all").get.call({nodeType: 9}); errors.push("invalid receiver"); }
+  catch (e) { check(e instanceof TypeError, "receiver error"); }
+  document.getElementById("result").textContent = errors.length ? errors.join("\n") : "DOCUMENT_ALL_COLLECTION_OK";
+})();
+</script>
+<script>
+(function () {
+  var result = document.getElementById("result"), all = document.all;
+  if (result.textContent !== "DOCUMENT_ALL_COLLECTION_OK") return;
+  if (typeof all !== "undefined" || Boolean(all) || all != null ||
+      all === null || all === undefined || all !== document.all) {
+    result.textContent = "document.all HTMLDDA semantics failed";
+    return;
+  }
+  result.textContent = "DOCUMENT_ALL_OK";
+})();
+</script>
