@@ -1,0 +1,95 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Reflected element references</title>
+<pre id="result">running</pre>
+<script>
+(function () {
+  var errors = [];
+  function check(condition, message) { if (!condition) errors.push(message); }
+  function typeError(fn, message) {
+    try { fn(); errors.push(message); } catch (e) { check(e instanceof TypeError, message); }
+  }
+  var host = document.createElement("div");
+  var input = document.createElement("input"), button = document.createElement("button");
+  var target = document.createElement("div"), other = document.createElement("div");
+  target.id = "reference-target";
+  other.id = "reference-other";
+  host.appendChild(input);
+  host.appendChild(button);
+  host.appendChild(target);
+  host.appendChild(other);
+  document.body.appendChild(host);
+  var cases = [
+    [input, "popoverTargetElement", "popovertarget"],
+    [button, "popoverTargetElement", "popovertarget"],
+    [button, "commandForElement", "commandfor"]
+  ];
+  cases.forEach(function (item) {
+    var el = item[0], prop = item[1], attr = item[2];
+    check(el[prop] === null, prop + " default");
+    el.setAttribute(attr, "reference-target");
+    check(el[prop] === target, prop + " ID resolution");
+    target.id = "reference-renamed";
+    check(el[prop] === null, prop + " ID mutation");
+    target.id = "reference-target";
+    el[prop] = other;
+    check(el.getAttribute(attr) === "" && el[prop] === other, prop + " explicit reference");
+    other.id = "reference-changed";
+    check(el[prop] === other, prop + " explicit survives ID change");
+    typeError(function () { el[prop] = {}; }, prop + " invalid value");
+    check(el[prop] === other, prop + " invalid value preserves reference");
+    el.setAttribute(attr, "");
+    check(el[prop] === null, prop + " attribute invalidation");
+    el[prop] = other;
+    el.setAttributeNS("urn:test", "x:" + attr, "reference-target");
+    check(el[prop] === other, prop + " namespaced attribute ignored");
+    el.setAttributeNS(null, attr, "reference-target");
+    check(el[prop] === target, prop + " namespace update");
+    var node = el.getAttributeNode(attr);
+    node.value = "reference-changed";
+    check(el[prop] === other, prop + " Attr mutation");
+    el[prop] = other;
+    host.removeChild(other);
+    check(el[prop] === null, prop + " different tree");
+    host.appendChild(other);
+    check(el[prop] === other, prop + " reconnected");
+    el[prop] = null;
+    check(!el.hasAttribute(attr) && el[prop] === null, prop + " null removes attribute");
+    other.id = "reference-other";
+  });
+  var duplicate = document.createElement("span");
+  duplicate.id = "reference-target";
+  host.insertBefore(duplicate, target);
+  input.setAttribute("popovertarget", "reference-target");
+  check(input.popoverTargetElement === duplicate, "first duplicate ID");
+  host.removeChild(duplicate);
+  check(input.popoverTargetElement === target, "duplicate removal");
+  input.ariaActiveDescendantElement = target;
+  check(input.ariaActiveDescendantElement === target, "ARIA reference unchanged");
+  input.ariaActiveDescendantElement = null;
+  var shadowHost = document.createElement("div");
+  document.body.appendChild(shadowHost);
+  var shadow = shadowHost.attachShadow({mode: "open"});
+  var inner = document.createElement("span"), innerInput = document.createElement("input");
+  inner.id = "reference-shadow";
+  shadow.appendChild(inner);
+  shadow.appendChild(innerInput);
+  input.setAttribute("popovertarget", "reference-shadow");
+  check(input.popoverTargetElement === null, "content attribute cannot cross into shadow");
+  innerInput.setAttribute("popovertarget", "reference-shadow");
+  check(innerInput.popoverTargetElement === inner, "shadow-local ID resolution");
+  input.popoverTargetElement = inner;
+  check(input.popoverTargetElement === null, "explicit reference cannot cross inward");
+  innerInput.popoverTargetElement = target;
+  check(innerInput.popoverTargetElement === target, "explicit reference can cross outward");
+  shadowHost.remove();
+  input.setAttribute("popovertarget", "reference-target");
+  host.remove();
+  check(input.popoverTargetElement === target, "detached tree");
+  var getter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "popoverTargetElement").get;
+  var setter = Object.getOwnPropertyDescriptor(HTMLButtonElement.prototype, "commandForElement").set;
+  typeError(function () { getter.call(button); }, "getter receiver");
+  typeError(function () { setter.call(input, target); }, "setter receiver");
+  document.getElementById("result").textContent = errors.length ? errors.join("\n") : "ELEMENT_REFERENCE_OK";
+})();
+</script>

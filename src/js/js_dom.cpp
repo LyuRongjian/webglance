@@ -18453,10 +18453,13 @@ static void install_web_api_shim(JSContext* ctx)
       if (ns === null) invalidateAriaRef(this, name, true);
       return result;
     };
-    function ariaRef(idl, content, single) {
-      if (idl in Element.prototype) return;
-      Object.defineProperty(Element.prototype, idl, {
+    function ariaRef(idl, content, single, target, ctor) {
+      target = target || Element.prototype;
+      if (!ctor && idl in target) return;
+      var descriptor = {
         get: function () {
+          if (ctor && (!(this instanceof ctor) || this.namespaceURI !== 'http://www.w3.org/1999/xhtml'))
+            throw new g.TypeError('Illegal invocation');
           if (!this.hasAttribute(content)) return null;
           var refs = this.__wgAriaRefs || (this.__wgAriaRefs = {});
           var state = refs[content] || (refs[content] = {});
@@ -18483,6 +18486,8 @@ static void install_web_api_shim(JSContext* ctx)
           return state.cached;
         },
         set: function (v) {
+          if (ctor && (!(this instanceof ctor) || this.namespaceURI !== 'http://www.w3.org/1999/xhtml'))
+            throw new g.TypeError('Illegal invocation');
           if (single) {
             if (v === null || v === undefined) {
               this.removeAttribute(content);
@@ -18515,8 +18520,16 @@ static void install_web_api_shim(JSContext* ctx)
           state.explicit = Object.freeze(arr);
         },
         enumerable: true, configurable: true
-      });
+      };
+      if (ctor) {
+        Object.defineProperty(descriptor.get, 'name', { value: 'get ' + idl, configurable: true });
+        Object.defineProperty(descriptor.set, 'name', { value: 'set ' + idl, configurable: true });
+      }
+      Object.defineProperty(target, idl, descriptor);
     }
+    g.__wgInstallElementRef = function (ctor, idl, content) {
+      if (ctor && ctor.prototype) ariaRef(idl, content, true, ctor.prototype, ctor);
+    };
     ariaRef('ariaActiveDescendantElement', 'aria-activedescendant', true);
     ariaRef('ariaDescribedByElements', 'aria-describedby', false);
     ariaRef('ariaLabelledByElements', 'aria-labelledby', false);

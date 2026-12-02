@@ -211,6 +211,12 @@ static const char kIdlLayerJS[] = R"IDLJS(
     Object.setPrototypeOf(local, proto); Object.setPrototypeOf(session, proto);
     delete g.__wgStorageLength;
   })();
+  if (g.__wgInstallElementRef) {
+    g.__wgInstallElementRef(g.HTMLInputElement, "popoverTargetElement", "popovertarget");
+    g.__wgInstallElementRef(g.HTMLButtonElement, "popoverTargetElement", "popovertarget");
+    g.__wgInstallElementRef(g.HTMLButtonElement, "commandForElement", "commandfor");
+    delete g.__wgInstallElementRef;
+  }
   (function (g) {
   if (!g.NodeList || !g.Element || typeof Proxy !== 'function') return;
   var readers = new WeakMap(), lists = new WeakMap(), proto = g.NodeList.prototype;

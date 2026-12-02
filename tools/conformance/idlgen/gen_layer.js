@@ -241,6 +241,12 @@ lines.push('    Object.defineProperty(proto, "length", { get: getter, enumerable
 lines.push('    Object.setPrototypeOf(local, proto); Object.setPrototypeOf(session, proto);');
 lines.push('    delete g.__wgStorageLength;');
 lines.push('  })();');
+lines.push('  if (g.__wgInstallElementRef) {');
+lines.push('    g.__wgInstallElementRef(g.HTMLInputElement, "popoverTargetElement", "popovertarget");');
+lines.push('    g.__wgInstallElementRef(g.HTMLButtonElement, "popoverTargetElement", "popovertarget");');
+lines.push('    g.__wgInstallElementRef(g.HTMLButtonElement, "commandForElement", "commandfor");');
+lines.push('    delete g.__wgInstallElementRef;');
+lines.push('  }');
 lines.push('  (' + fs.readFileSync(path.join(__dirname, 'labels.js'), 'utf8') + ')(g);');
 lines.push('  function splitAbs(s) {');
 lines.push('    s = String(s == null ? "" : s);');

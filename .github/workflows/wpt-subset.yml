@@ -32,6 +32,8 @@ jobs:
       - name: Test label association logic
         timeout-minutes: 2
         run: node tools/conformance/test_idl_labels.js
+      - name: Test element reference reflection
+        run: node tools/conformance/test_element_reference_reflection.js
       - uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
@@ -107,6 +109,13 @@ jobs:
           $output = & ./build/webglance_glanceasy.exe --html tests/labels_live.html --dump build/labels-live.png --dump-text result --settle 250
           if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'LABELS_LIVE_OK') {
             throw "Label association regression failed: $($output -join "`n")"
+          }
+      - name: Test reflected element references
+        shell: pwsh
+        run: |
+          $output = & ./build/webglance_glanceasy.exe --html tests/element_reference_reflection.html --dump build/element-reference.png --dump-text result --settle 250
+          if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'ELEMENT_REFERENCE_OK') {
+            throw "Element reference regression failed: $($output -join "`n")"
           }
       - uses: actions/upload-artifact@v4
         with:
