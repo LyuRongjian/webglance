@@ -2400,7 +2400,7 @@ static void sync_iframes(page *p)
         lxb_dom_node_t *node = stack.back();
         stack.pop_back();
         if(node_is_iframe(node)) nodes.push_back(node);
-        for(lxb_dom_node_t *c = node->first_child; c; c = c->next)
+        for(lxb_dom_node_t *c = node->last_child; c; c = c->prev)
         {
             if(node_is_iframe(node)) continue;
             stack.push_back(c);
@@ -2442,6 +2442,12 @@ static void sync_iframes(page *p)
         if(create_or_reload_frame(p, node, nullptr) && p->js)
             mini_ele::js_queue_frame_load(p->js, node);
     }
+    std::sort(p->frames.begin(), p->frames.end(),
+              [&nodes](const std::unique_ptr<embedded_frame> &a,
+                       const std::unique_ptr<embedded_frame> &b) {
+                  return std::find(nodes.begin(), nodes.end(), a->node) <
+                         std::find(nodes.begin(), nodes.end(), b->node);
+              });
 }
 
 // Compatible with old calls:"Sync"at first page.

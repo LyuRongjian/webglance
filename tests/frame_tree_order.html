@@ -1,0 +1,42 @@
+<!doctype html>
+<meta charset="utf-8">
+<div id="result">running</div>
+<div id="group">
+  <iframe id="first" srcdoc="first"></iframe>
+  <iframe id="second" srcdoc="second"></iframe>
+  <iframe id="third" srcdoc="third"></iframe>
+</div>
+<script>
+window.addEventListener('load', function () {
+  var group = document.getElementById('group');
+  var first = document.getElementById('first');
+  var second = document.getElementById('second');
+  var third = document.getElementById('third');
+  var expected = [first, second, third];
+  var windows = expected.map(function (frame) { return frame.contentWindow; });
+  var errors = [];
+  function check(label, frames) {
+    if (window.length !== frames.length || window.frames.length !== frames.length) {
+      errors.push(label + ': count');
+      return;
+    }
+    frames.forEach(function (frame, i) {
+      if (!frame.contentWindow || window.frames[i] !== frame.contentWindow)
+        errors.push(label + ': order ' + i);
+    });
+  }
+  check('initial', expected);
+  group.insertBefore(third, first);
+  setTimeout(function () {
+    check('reordered', [third, first, second]);
+    if (first.contentWindow !== windows[0] || second.contentWindow !== windows[1] ||
+        third.contentWindow !== windows[2]) errors.push('window identity');
+    group.removeChild(first);
+    setTimeout(function () {
+      check('removed', [third, second]);
+      document.getElementById('result').textContent =
+        errors.length ? errors.join('\n') : 'FRAME_TREE_ORDER_OK';
+    }, 100);
+  }, 100);
+});
+</script>

@@ -48,6 +48,13 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'FRAME_LOAD_OK') {
             throw 'Iframe load event regression failed'
           }
+      - name: Test iframe tree order
+        shell: pwsh
+        run: |
+          $output = & ./build/webglance_glanceasy.exe --html tests/frame_tree_order.html --dump build/frame-tree-order.png --dump-text result --settle 1000
+          if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'FRAME_TREE_ORDER_OK') {
+            throw "Iframe tree order regression failed: $($output -join "`n")"
+          }
       - name: Test URL reflection
         shell: pwsh
         run: |
