@@ -22265,6 +22265,14 @@ static url_parts split_document_url(const std::string& input)
     return p;
 }
 
+static std::string location_origin(const url_parts& parts)
+{
+    if(parts.protocol == "about:" || parts.protocol == "data:" ||
+       parts.protocol == "javascript:" || parts.protocol == "file:")
+        return "null";
+    return parts.origin;
+}
+
 // Stage 33: address state for location / history.
 // Goal: SPA hash and web history no longer only write `history.state`; they maintain a real address stack -- `pushState/replaceState` change href, `back/forward/go` return to the corresponding entry and fire `popstate` / `hashchange`; `location.assign/replace` use the same stack.
 // Boundary: this is a **single-document** page. `assign` to another pathname (another HTML) does not load a new document and only logs 'cross-document navigation is not supported yet'. Same-document path/query/hash changes (pushState may also change path) are handled through the stack.
@@ -22434,7 +22442,7 @@ static void sync_location_props(js_engine* e)
     url_parts p = split_document_url(e->page_href);
     JSContext* ctx = e->ctx;
     JS_SetPropertyStr(ctx, e->location_obj, "protocol", JS_NewString(ctx, p.protocol.c_str()));
-    JS_SetPropertyStr(ctx, e->location_obj, "origin", JS_NewString(ctx, p.origin.c_str()));
+    JS_SetPropertyStr(ctx, e->location_obj, "origin", JS_NewString(ctx, location_origin(p).c_str()));
     JS_SetPropertyStr(ctx, e->location_obj, "pathname", JS_NewString(ctx, p.pathname.c_str()));
     JS_SetPropertyStr(ctx, e->location_obj, "host", JS_NewString(ctx, p.host.c_str()));
     JS_SetPropertyStr(ctx, e->location_obj, "hostname", JS_NewString(ctx, p.hostname.c_str()));
@@ -23313,7 +23321,7 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
 
         JSValue loc = JS_NewObject(ctx);
         JS_SetPropertyStr(ctx, loc, "protocol", JS_NewString(ctx, parts.protocol.c_str()));
-        JS_SetPropertyStr(ctx, loc, "origin", JS_NewString(ctx, parts.origin.c_str()));
+        JS_SetPropertyStr(ctx, loc, "origin", JS_NewString(ctx, location_origin(parts).c_str()));
         JS_SetPropertyStr(ctx, loc, "pathname", JS_NewString(ctx, parts.pathname.c_str()));
         {
             JSAtom atom = JS_NewAtom(ctx, "href");

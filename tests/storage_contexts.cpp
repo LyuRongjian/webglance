@@ -16,6 +16,7 @@ struct TestHost
     std::string persisted;
     const char* ident = "";
     const char* origin = "null";
+    const char* url = "";
     bool child_ok = true;
     int reentries = 0;
 };
@@ -23,6 +24,13 @@ struct TestHost
 static const char* document_origin(void* user)
 {
     return static_cast<TestHost*>(user)->origin;
+}
+
+static size_t document_url(void* user, char* out, int cap)
+{
+    TestHost* host = static_cast<TestHost*>(user);
+    int n = std::snprintf(out, static_cast<size_t>(cap), "%s", host->url);
+    return n > 0 ? static_cast<size_t>(n) : 0;
 }
 
 static size_t store_ident(void* user, char* out, int cap)
@@ -82,8 +90,10 @@ int main()
     child.hooks.storage_write = write_store;
     child.hooks.storage_ident = store_ident;
     child.hooks.document_origin = document_origin;
+    child.hooks.document_url = document_url;
     child.ident = "child-store";
     child.origin = "null";
+    child.url = "about:blank";
     lxb_html_document_t* parent_doc = make_document();
     parent.child_doc = make_document();
     parent.child_host = &child;
@@ -118,11 +128,13 @@ int main()
         check(localStorage.length === 0, 'local clear');
     )JS");
     ok = ok && parent.child_ok && parent.child && evaluate(parent.child, R"JS(
-        if (window.origin !== 'null' ||
+        if (window.origin !== 'null' || location.origin !== 'null' ||
             sessionStorage.getItem('child-session') !== 's' ||
             localStorage.getItem('child-local') !== 'l' ||
             sessionStorage.length !== 1 || localStorage.length !== 1)
             throw new Error('other context changed');
+        location.hash = 'fragment';
+        if (location.origin !== 'null') throw new Error('location origin changed after hash');
         window.origin = 'replacement';
         if (window.origin !== 'replacement') throw new Error('origin is not replaceable');
     )JS");
