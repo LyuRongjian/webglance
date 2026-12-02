@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Live document collections</title>
+<pre id="result">running</pre>
+<script>
+(function () {
+  var errors = [];
+  function check(condition, message) { if (!condition) errors.push(message); }
+  var doc = document.implementation.createHTMLDocument("collections");
+  var images = doc.images, embeds = doc.embeds, links = doc.links, forms = doc.forms;
+  var scripts = doc.scripts, anchors = doc.anchors, applets = doc.applets;
+  check(images instanceof HTMLCollection && images === doc.images, "images identity");
+  check(embeds === doc.plugins && embeds instanceof HTMLCollection, "plugins alias");
+  check([images, embeds, links, forms, scripts, anchors, applets].every(function (c) { return c.length === 0; }),
+        "initial collections");
+  var img = doc.createElement("img"), embed = doc.createElement("embed");
+  var a = doc.createElement("a"), area = doc.createElement("area");
+  var form = doc.createElement("form"), script = doc.createElement("script");
+  img.id = "item";
+  img.setAttribute("name", "__proto__");
+  a.setAttribute("name", "");
+  area.setAttribute("href", "");
+  doc.body.appendChild(img);
+  doc.body.appendChild(embed);
+  doc.body.appendChild(a);
+  doc.body.appendChild(area);
+  doc.body.appendChild(form);
+  doc.body.appendChild(script);
+  check(images.length === 1 && images[0] === img && images.item(0) === img, "live images");
+  check(typeof images.item === "function" && images.namedItem("item") === img, "reserved ID");
+  check(images.namedItem("__proto__") === img && images.namedItem("") === null, "named lookup");
+  check(!images.hasOwnProperty("item") && !images.hasOwnProperty("__proto__"), "reserved names are hidden");
+  var imageNames = Object.getOwnPropertyNames(images);
+  check(imageNames.indexOf("item") >= 0 && imageNames.indexOf("__proto__") >= 0 &&
+        imageNames.indexOf("hasOwnProperty") < 0, "supported property names");
+  Object.defineProperty(images, "expando", { value: 7 });
+  check(images.expando === 7 && Object.getOwnPropertyNames(images).indexOf("expando") >= 0, "collection expando");
+  check(embeds.length === 1 && embeds[0] === embed, "live embeds");
+  check(links.length === 1 && links[0] === area && anchors.length === 1 && anchors[0] === a, "link filters");
+  check(forms.length === 1 && forms[0] === form && scripts.length === 1 && scripts[0] === script, "forms and scripts");
+  a.setAttribute("href", "#target");
+  check(links.length === 2 && links[0] === a && links[1] === area, "href mutation and tree order");
+  a.removeAttribute("name");
+  check(anchors.length === 0, "name mutation");
+  doc.body.removeChild(img);
+  check(images.length === 0 && images.namedItem("item") === null, "removal");
+  var applet = doc.createElement("applet");
+  doc.body.appendChild(applet);
+  check(applets.length === 0, "obsolete applets collection");
+  var getter = Object.getOwnPropertyDescriptor(Document.prototype, "images").get;
+  try { getter.call({nodeType: 9}); errors.push("invalid receiver"); } catch (e) { check(e instanceof TypeError, "receiver error"); }
+  check(document.images instanceof HTMLCollection && document.images === document.images, "main document");
+  var empty = new Document();
+  check(empty.images instanceof HTMLCollection && empty.images.length === 0, "new Document");
+  document.getElementById("result").textContent = errors.length ? errors.join("\n") : "DOCUMENT_COLLECTIONS_OK";
+})();
+</script>

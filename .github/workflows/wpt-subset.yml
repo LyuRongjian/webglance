@@ -34,6 +34,8 @@ jobs:
         run: node tools/conformance/test_idl_labels.js
       - name: Test element reference reflection
         run: node tools/conformance/test_element_reference_reflection.js
+      - name: Test document collection logic
+        run: node tools/conformance/test_document_collections.js
       - uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
@@ -116,6 +118,13 @@ jobs:
           $output = & ./build/webglance_glanceasy.exe --html tests/element_reference_reflection.html --dump build/element-reference.png --dump-text result --settle 250
           if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'ELEMENT_REFERENCE_OK') {
             throw "Element reference regression failed: $($output -join "`n")"
+          }
+      - name: Test live document collections
+        shell: pwsh
+        run: |
+          $output = & ./build/webglance_glanceasy.exe --html tests/document_collections.html --dump build/document-collections.png --dump-text result --settle 250
+          if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'DOCUMENT_COLLECTIONS_OK') {
+            throw "Document collection regression failed: $($output -join "`n")"
           }
       - uses: actions/upload-artifact@v4
         with:

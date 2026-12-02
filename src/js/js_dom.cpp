@@ -17056,6 +17056,7 @@ static void install_web_api_shim(JSContext* ctx)
       dt.parentNode = null;
       return dt;
     });
+    try { if (g.Document && g.Document.prototype) Object.setPrototypeOf(doc, g.Document.prototype); } catch (e) {}
     return doc;
   }
 
@@ -17969,8 +17970,14 @@ static void install_web_api_shim(JSContext* ctx)
     if (!C.prototype.namedItem) {
       Object.defineProperty(C.prototype, 'namedItem', {
         value: function (n) {
+          if (!arguments.length || typeof n === 'symbol') throw new g.TypeError('invalid name');
           n = String(n);
-          return (n in this) ? this[n] : null;
+          if (!n) return null;
+          for (var i = 0; i < this.length; i++) {
+            var el = this[i];
+            if (el && namedMatch(el, n)) return el;
+          }
+          return null;
         }, writable: true, configurable: true
       });
     }
@@ -18024,18 +18031,18 @@ static void install_web_api_shim(JSContext* ctx)
       })(root);
       return out;
     }
-    function makeCollection(root, name, raw) {
+    function makeCollection(root, name, raw, predicate) {
       var target = Object.create(C.prototype);
       function elements() {
         var all = descendants(root), out = [];
         for (var i = 0; i < all.length; i++) {
           var el = all[i];
-          if (typeMatch(el, name)) out.push(el);
+          if (typeMatch(el, name) && (!predicate || predicate(el))) out.push(el);
         }
         return out;
       }
       function named() {
-        var a = elements(), out = [], seen = {};
+        var a = elements(), out = [], seen = Object.create(null);
         for (var i = 0; i < a.length; i++) {
           var el = a[i], id = String(el.id || '');
           if (id && !seen[id] && namedMatch(el, id)) { seen[id] = 1; out.push(id); }
@@ -18050,25 +18057,22 @@ static void install_web_api_shim(JSContext* ctx)
       /* testharness 的 assert_array_equals 逐个查 actual.hasOwnProperty(i)；
        * Proxy 自身的 hasOwnProperty 在 QuickJS 上不会走 getOwnPropertyDescriptor，
        * 这里显式给出数字/命名键的判定。 */
-      try {
-        Object.defineProperty(target, 'hasOwnProperty', {
-          value: function (p) {
-            p = String(p);
-            if (/^(0|[1-9][0-9]*)$/.test(p)) return Number(p) < elements().length;
-            if (named().indexOf(p) >= 0) return true;
-            return Object.prototype.hasOwnProperty.call(this, p);
-          }, enumerable: false, configurable: true, writable: true
-        });
-      } catch (e) {}
+      var hasOwn = function (p) {
+        p = String(p);
+        if (/^(0|[1-9][0-9]*)$/.test(p)) return Number(p) < elements().length;
+        if (!(p in target) && named().indexOf(p) >= 0) return true;
+        return Object.prototype.hasOwnProperty.call(this, p);
+      };
       return new Proxy(target, {
         get: function (t, prop) {
           if (prop === 'length') return elements().length;
           if (prop === '__wgHTMLCollection') return true;
+          if (prop === 'hasOwnProperty' && !Object.prototype.hasOwnProperty.call(t, prop)) return hasOwn;
           if (prop === Symbol.iterator)
             return function () { return elements()[Symbol.iterator](); };
           if (typeof prop === 'string' && /^(0|[1-9][0-9]*)$/.test(prop))
             return elements()[Number(prop)];
-          if (typeof prop === 'string' && named().indexOf(prop) >= 0) {
+          if (typeof prop === 'string' && !(prop in t) && named().indexOf(prop) >= 0) {
             var a = elements();
             for (var i = 0; i < a.length; i++) if (namedMatch(a[i], prop)) return a[i];
           }
@@ -18089,6 +18093,7 @@ static void install_web_api_shim(JSContext* ctx)
         ownKeys: function (t) {
           var a = elements(), keys = [], names = named();
           for (var i = 0; i < a.length; i++) keys.push(String(i));
+          Reflect.ownKeys(t).forEach(function (key) { if (keys.indexOf(key) < 0) keys.push(key); });
           for (var j = 0; j < names.length; j++) if (keys.indexOf(names[j]) < 0) keys.push(names[j]);
           return keys;
         },
@@ -18098,7 +18103,7 @@ static void install_web_api_shim(JSContext* ctx)
             if (i < a.length)
               return { value: a[i], writable: true, enumerable: true, configurable: true };
           }
-          if (typeof prop === 'string' && named().indexOf(prop) >= 0) {
+          if (typeof prop === 'string' && !(prop in t) && named().indexOf(prop) >= 0) {
             var b = elements();
             for (var j = 0; j < b.length; j++)
               if (namedMatch(b[j], prop))
@@ -18108,6 +18113,9 @@ static void install_web_api_shim(JSContext* ctx)
         }
       });
     }
+    g.__wgMakeFilteredHTMLCollection = function (root, predicate) {
+      return makeCollection(root, '*', null, predicate);
+    };
     var docProto = Object.getPrototypeOf(g.document);
     var elProto = (typeof Element !== 'undefined') ? Element.prototype : null;
     function wrap(raw) {

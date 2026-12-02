@@ -30,6 +30,7 @@ node gen_layer.js
 - `Storage` 原型上的方法、接收者检查与原生存储长度桥接；
 - 可关联表单控件的活 `labels` NodeList（实现位于 `labels.js`）；
 - `popovertarget`、`commandfor` 的元素引用反射，复用 DOM 引用作用域逻辑；
+- Document 的实时 HTML 集合（实现位于 `document_collections.js`）；
 - `Window` 全局原型、`Document/Location/History/Navigator/CustomElementRegistry` 的原生实例桥接；
 - iframe `contentDocument`、canvas 2D/WebGL 上下文的原型接线。
 
