@@ -26,6 +26,23 @@
       f: f, total: tests.length, pass: pass,
       hs: harness_status.status, hm: (harness_status.message || '').slice(0, 120)
     }));
+    if ((pass !== tests.length || harness_status.status !== 0) &&
+        typeof document !== 'undefined') {
+      try {
+        var nodes = document.querySelectorAll('*'), all = document.all;
+        var dom = { f: f, queryCount: nodes.length, query: [], allCount: null, all: [] };
+        for (var j = 0; j < nodes.length && j < 40; j++)
+          dom.query.push(String(nodes[j].localName).slice(0, 20));
+        if (all !== null && all !== undefined) {
+          dom.allCount = all.length;
+          for (var k = 0; k < all.length && k < 40; k++)
+            dom.all.push(String(all[k].localName).slice(0, 20));
+        }
+        console.log('WPT_DOM\t' + JSON.stringify(dom));
+      } catch (e) {
+        console.log('WPT_DOM_ERROR\t' + String(e).slice(0, 120));
+      }
+    }
   });
   if (typeof setup === 'function') {
     // Testharness defaults 10s file level timeout; 132 uses the single-action page for approximately 13.2s.

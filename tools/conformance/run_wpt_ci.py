@@ -35,10 +35,18 @@ def classify_output(output, path, returncode):
     if returncode != 0:
         return {"status": "crash", "exit_code": returncode}
     completions = []
+    dom_snapshot = None
     failures = []
     failures_by_index = {}
     for line in output.split("\n"):
         line = line.rstrip("\r")
+        if "WPT_DOM\t" in line:
+            try:
+                snapshot = json.loads(line.split("WPT_DOM\t", 1)[1])
+            except json.JSONDecodeError:
+                snapshot = None
+            if isinstance(snapshot, dict) and snapshot.get("f") == "/" + path:
+                dom_snapshot = snapshot
         if "WPTT\t" in line:
             try:
                 test = json.loads(line.split("WPTT\t", 1)[1])
@@ -74,7 +82,7 @@ def classify_output(output, path, returncode):
     if len(failures) != total - passed:
         return {"status": "invalid_result", "completion": record,
                 "failures": failures, "error": "failure record count does not match completion"}
-    return {
+    result = {
         "status": "pass" if harness == 0 and total == passed and not failures else "fail",
         "total": total,
         "pass": passed,
@@ -82,6 +90,9 @@ def classify_output(output, path, returncode):
         "harness_message": record.get("hm", ""),
         "failures": failures,
     }
+    if dom_snapshot is not None:
+        result["dom_snapshot"] = dom_snapshot
+    return result
 
 
 def classify_crashtest(output, stderr, path, port, returncode, base_url=None):

@@ -83,11 +83,26 @@ class ResultTests(unittest.TestCase):
         self.assertEqual(classify_output(output.replace('"stack":"at test.js:42"', '"stack":'),
                                          "a.html", 0)["status"], "invalid_result")
 
+    def test_dom_snapshot_is_diagnostic_only(self):
+        output = ('WPTT\t{"f":"/a.html","n":"failure","s":1}\n'
+                  'WPT_END\t{"f":"/a.html","total":1,"pass":0,"hs":0}\n'
+                  'WPT_DOM\t{"f":"/a.html","queryCount":1,"query":["html"],'
+                  '"allCount":2,"all":["html","body"]}\n')
+        result = classify_output(output, "a.html", 0)
+        self.assertEqual(result["status"], "fail")
+        self.assertEqual(result["dom_snapshot"]["all"], ["html", "body"])
+        self.assertNotIn("dom_snapshot",
+                         classify_output(output.replace('WPT_DOM\t{', 'WPT_DOM\t{bad'), "a.html", 0))
+
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for reporter validation")
     def test_reporter_keeps_long_records_within_console_limit(self):
         reporter = Path(__file__).with_name("wpt_report.js")
         script = """
 global.location = {pathname: '/a.html'};
+global.document = {
+    querySelectorAll: () => [{localName: 'html'}],
+    all: [{localName: 'html'}, {localName: 'body'}]
+};
 global.setup = options => { global.reporterOptions = options; };
 global.add_completion_callback = callback => callback(
     [{name: '\\x00'.repeat(1000), status: 1, message: '\\x00'.repeat(1000),
@@ -105,6 +120,8 @@ if (global.reporterOptions.output !== false) throw new Error('HTML output was no
         self.assertEqual(len(result["failures"][0]["stack"]), 240)
         self.assertEqual(result["pass"], 1)
         self.assertEqual(len(result["failures"]), 1)
+        self.assertEqual(result["dom_snapshot"]["query"], ["html"])
+        self.assertEqual(result["dom_snapshot"]["all"], ["html", "body"])
         self.assertEqual(sum('WPTT\t' in line for line in output.splitlines()), 2)
 
 
