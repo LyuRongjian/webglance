@@ -35,6 +35,22 @@ int main()
     }
     std::string result;
     if(resolve_reflected_url(base, "http://[invalid", result) != reflected_url_status::invalid) return 1;
+    const Case origins[] = {
+        {"http://USER:PASS@EXAMPLE.test:80/path?query", "http://example.test"},
+        {"https://example.test:443/path", "https://example.test"},
+        {"http://élève.web-platform.test:8001/path", "http://xn--lve-6lad.web-platform.test:8001"},
+        {"http://[::1]:8001/path", "http://[::1]:8001"}
+    };
+    for(const auto& item : origins)
+    {
+        if(serialize_http_origin(item.input, result) != reflected_url_status::ok || result != item.expected)
+        {
+            std::cerr << "Origin serialization failed: " << result << " expected " << item.expected << '\n';
+            return 1;
+        }
+    }
+    if(serialize_http_origin("http://[invalid", result) != reflected_url_status::invalid ||
+       serialize_http_origin("data:text/plain,abc", result) != reflected_url_status::invalid) return 1;
     struct AllocationCase { std::string base, input; };
     const AllocationCase allocation_cases[] = {
         {base, "a\tb/../c"},

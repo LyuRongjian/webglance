@@ -65,3 +65,21 @@ inline reflected_url_status resolve_reflected_url(const std::string& base, const
     lexbor_mraw_destroy(memory, true);
     return result;
 }
+
+inline reflected_url_status serialize_http_origin(const std::string& url, std::string& output)
+{
+    std::string normalized;
+    reflected_url_status status = resolve_reflected_url(url, url, normalized);
+    if(status != reflected_url_status::ok) return status;
+    size_t scheme = normalized.find("://");
+    if(scheme == std::string::npos ||
+       (normalized.compare(0, scheme, "http") != 0 && normalized.compare(0, scheme, "https") != 0))
+        return reflected_url_status::invalid;
+    size_t authority = scheme + 3;
+    size_t end = normalized.find_first_of("/?#", authority);
+    if(end == std::string::npos) end = normalized.size();
+    size_t at = normalized.rfind('@', end);
+    if(at != std::string::npos && at >= authority) authority = at + 1;
+    output = normalized.substr(0, scheme + 3) + normalized.substr(authority, end - authority);
+    return reflected_url_status::ok;
+}

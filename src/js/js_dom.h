@@ -253,6 +253,9 @@ struct js_host
     //     GET location.href 取源码，给目录只会得到 "unable to fetch source
     //     code"。钩子为空 → 退回 page_url。
     size_t (*document_url)(void *user, char *out, int cap);
+    // Serialized origin of the document, including inherited or opaque origins.
+    // 文档的序列化 origin，包括继承的或不透明的 origin。
+    const char *(*document_origin)(void *user);
 
     // Stage 13, part 2: fetch. It fetches bytes *synchronously*: the calling
     //     script blocks until the response arrives.

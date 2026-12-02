@@ -592,6 +592,8 @@ target_link_libraries(webglance PRIVATE litehtml lexbor_static quickjs wamr SDL3
 target_link_libraries(webglance_embed PRIVATE litehtml lexbor_static quickjs wamr SDL3::SDL3 woff2dec psl bearssl_hash libdeflate_static ixwebsocket zlibstatic libiconv sljit sljit_regex sqlite3 miniaudio)
 
 if(WIN32)
+    add_executable(reflected_url_test EXCLUDE_FROM_ALL tests/reflected_url.cpp)
+    target_link_libraries(reflected_url_test PRIVATE lexbor_static)
     add_executable(storage_contexts_test EXCLUDE_FROM_ALL
         tests/storage_contexts.cpp ${ERUDA_OBJ} $<TARGET_OBJECTS:webglance_engine>)
     target_include_directories(storage_contexts_test PRIVATE ${WEBGLANCE_SOURCE_INCLUDE_DIRS})

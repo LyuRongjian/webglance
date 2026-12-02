@@ -15,9 +15,15 @@ struct TestHost
     js_engine* child = nullptr;
     std::string persisted;
     const char* ident = "";
+    const char* origin = "null";
     bool child_ok = true;
     int reentries = 0;
 };
+
+static const char* document_origin(void* user)
+{
+    return static_cast<TestHost*>(user)->origin;
+}
 
 static size_t store_ident(void* user, char* out, int cap)
 {
@@ -69,11 +75,15 @@ int main()
     parent.hooks.user = &parent;
     parent.hooks.storage_write = write_store;
     parent.hooks.storage_ident = store_ident;
+    parent.hooks.document_origin = document_origin;
     parent.ident = "parent-store";
+    parent.origin = "https://parent.test";
     child.hooks.user = &child;
     child.hooks.storage_write = write_store;
     child.hooks.storage_ident = store_ident;
+    child.hooks.document_origin = document_origin;
     child.ident = "child-store";
+    child.origin = "null";
     lxb_html_document_t* parent_doc = make_document();
     parent.child_doc = make_document();
     parent.child_host = &child;
@@ -81,6 +91,7 @@ int main()
     js_engine* engine = js_engine_create(parent_doc, 800, 600, &parent.hooks);
     bool ok = engine && evaluate(engine, R"JS(
         function check(x, message) { if (!x) throw new Error(message); }
+        check(window.origin === 'https://parent.test', 'parent origin');
         var owned = document.getElementById('owned');
         for (var i = 0; i < 3; i++) {
             localStorage.setItem('reentry', String(i));
@@ -107,10 +118,13 @@ int main()
         check(localStorage.length === 0, 'local clear');
     )JS");
     ok = ok && parent.child_ok && parent.child && evaluate(parent.child, R"JS(
-        if (sessionStorage.getItem('child-session') !== 's' ||
+        if (window.origin !== 'null' ||
+            sessionStorage.getItem('child-session') !== 's' ||
             localStorage.getItem('child-local') !== 'l' ||
             sessionStorage.length !== 1 || localStorage.length !== 1)
             throw new Error('other context changed');
+        window.origin = 'replacement';
+        if (window.origin !== 'replacement') throw new Error('origin is not replaceable');
     )JS");
     ok = ok && parent.persisted.find("parent-local") == std::string::npos &&
          child.persisted.find("child-local") != std::string::npos;

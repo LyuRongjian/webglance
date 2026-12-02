@@ -47,8 +47,9 @@ jobs:
         shell: msys2 {0}
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWEBGLANCE_WAMR_SIMD=ON -DWEBGLANCE_WAMR_GC=ON
-          cmake --build build --target webglance_glanceasy storage_contexts_test
+          cmake --build build --target webglance_glanceasy storage_contexts_test reflected_url_test
           ./build/storage_contexts_test.exe
+          ./build/reflected_url_test.exe
       - name: Test dynamic table rebuild
         shell: pwsh
         run: |

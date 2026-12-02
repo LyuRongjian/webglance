@@ -12164,6 +12164,29 @@ static std::string origin_of_url(const std::string& url)
     return local_lower(url.substr(0, end == std::string::npos ? url.size() : end));
 }
 
+static JSValue window_get_origin(JSContext* ctx, JSValueConst, int, JSValueConst*)
+{
+    js_engine* engine = engine_for_ctx(ctx);
+    if(!engine || !engine->host || !engine->host->document_origin)
+        return JS_ThrowInternalError(ctx, "document origin unavailable");
+    const char* origin = engine->host->document_origin(engine->host->user);
+    if(!origin) return JS_ThrowInternalError(ctx, "document origin unavailable");
+    return JS_NewString(ctx, origin);
+}
+
+static JSValue window_replace_origin(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    JSValue global = JS_GetGlobalObject(ctx);
+    bool valid = JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT &&
+                 JS_VALUE_GET_PTR(this_val) == JS_VALUE_GET_PTR(global);
+    JS_FreeValue(ctx, global);
+    if(!valid) return JS_ThrowTypeError(ctx, "Illegal invocation");
+    JSValue value = argc ? JS_DupValue(ctx, argv[0]) : JS_UNDEFINED;
+    if(JS_DefinePropertyValueStr(ctx, this_val, "origin", value, JS_PROP_C_W_E) < 0)
+        return JS_EXCEPTION;
+    return JS_UNDEFINED;
+}
+
 static std::string local_header_value(const std::string& raw, const std::string& name)
 {
     std::string want = local_lower(name);
@@ -23360,6 +23383,15 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
     JS_SetPropertyStr(ctx, global, "self", JS_DupValue(ctx, global));
     JS_SetPropertyStr(ctx, global, "top", JS_DupValue(ctx, global));
     JS_SetPropertyStr(ctx, global, "parent", JS_DupValue(ctx, global));
+    if(engine->host && engine->host->document_origin)
+    {
+        JSAtom atom = JS_NewAtom(ctx, "origin");
+        JS_DefinePropertyGetSet(ctx, global, atom,
+                                JS_NewCFunction(ctx, window_get_origin, "get origin", 0),
+                                JS_NewCFunction(ctx, window_replace_origin, "set origin", 1),
+                                JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+        JS_FreeAtom(ctx, atom);
+    }
     JS_SetPropertyStr(ctx, global, "Image",
                       JS_NewCFunction2(ctx, image_constructor, "Image", 2, JS_CFUNC_constructor, 0));
     JS_SetPropertyStr(ctx, global, "__miniClipboard",

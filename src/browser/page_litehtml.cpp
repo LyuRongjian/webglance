@@ -9,6 +9,7 @@
 #include "storage_win.h"
 #include "net_win.h"
 #include "js_dom.h"
+#include "reflected_url.h"
 // Phase 14: <canvas> bitmap registration form (page layer not include canvas_ity.hpp)
 // 阶段14：<canvas> 位图注册表（page 层不 include canvas_ity.hpp）
 #include "canvas_host.h"
@@ -2013,9 +2014,13 @@ static std::string url_origin(const std::string &url)
 {
     if(url.compare(0, 7, "http://") == 0 || url.compare(0, 8, "https://") == 0)
     {
-        size_t scheme = url.find("://");
-        size_t slash  = url.find('/', scheme + 3);
-        return slash == std::string::npos ? url : url.substr(0, slash);
+        std::string origin;
+        if(serialize_http_origin(url, origin) != reflected_url_status::ok)
+        {
+            std::fprintf(stderr, "[origin] URL 解析失败：%s\n", url.c_str());
+            return "null";
+        }
+        return origin;
     }
     if(url.compare(0, 7, "file://") == 0) return "file://";
     return std::string();
@@ -3291,6 +3296,12 @@ static int host_frame_same_origin(void *user, const char *frame_id)
     return f->child->origin == p->origin ? 1 : 0;
 }
 
+static const char *host_document_origin(void *user)
+{
+    page *p = static_cast<page *>(user);
+    return p && !p->origin.empty() ? p->origin.c_str() : "null";
+}
+
 static int host_frame_eval(void *user, const char *frame_id, const char *code, char *out, int out_cap,
                            char *err, int err_cap)
 {
@@ -3725,6 +3736,7 @@ static page *page_create_internal(const char *html, int width, int height, const
     // Phase 29: location.href Use of documents URL
     // 阶段29：location.href 用文档 URL
     p->js_host.document_url    = host_document_url;
+    p->js_host.document_origin = host_document_origin;
     // Stage thirteen part two: fetch requests
     // 阶段13 第二片：fetch 请求
     p->js_host.net_fetch       = host_net_fetch;
