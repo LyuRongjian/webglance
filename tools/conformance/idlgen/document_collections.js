@@ -116,19 +116,24 @@ function (g) {
       }
       return namedResult(doc, name);
     }
+    var allLength = function () { return state(this).elements.length; };
+    var allItem = function () { return item(state(this).doc, arguments[0]); };
+    var allNamedItem = function (name) {
+      var doc = state(this).doc;
+      if (!arguments.length) throw new g.TypeError('name required');
+      return namedResult(doc, toName(name));
+    };
+    Object.defineProperty(allLength, 'name', { value: 'get length', configurable: true });
+    Object.defineProperty(allItem, 'name', { value: 'item', configurable: true });
+    Object.defineProperty(allNamedItem, 'name', { value: 'namedItem', configurable: true });
     Object.defineProperty(allProto, 'length', {
-      get: function () { return state(this).elements.length; }, enumerable: true, configurable: true
+      get: allLength, enumerable: true, configurable: true
     });
     Object.defineProperty(allProto, 'item', {
-      value: function () { return item(state(this).doc, arguments[0]); },
-      writable: true, enumerable: true, configurable: true
+      value: allItem, writable: true, enumerable: true, configurable: true
     });
     Object.defineProperty(allProto, 'namedItem', {
-      value: function (name) {
-        var doc = state(this).doc;
-        if (!arguments.length) throw new g.TypeError('name required');
-        return namedResult(doc, toName(name));
-      }, writable: true, enumerable: true, configurable: true
+      value: allNamedItem, writable: true, enumerable: true, configurable: true
     });
     function createAll(doc) {
       var elements = make(doc, function () { return true; });
