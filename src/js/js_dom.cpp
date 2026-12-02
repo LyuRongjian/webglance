@@ -18835,8 +18835,8 @@ static void install_web_api_shim(JSContext* ctx)
 
     /* ErrorEvent 需要保留 init.error（WPT 的 onerror 用例要读 error.name）。 */
     if (typeof g.ErrorEvent !== 'function') {
-      function ErrorEvent(type, init) {
-        init = init || {};
+      function ErrorEvent(type) {
+        var init = arguments[1] || {};
         var e = new g.Event(type, init);
         e.message = init.message === undefined ? '' : String(init.message);
         e.filename = init.filename === undefined ? '' : String(init.filename);
@@ -19255,8 +19255,8 @@ static void install_web_api_shim(JSContext* ctx)
   }
   /* createEvent 的别名表只补了空壳，StorageEvent 的 url 仍是 undefined。
    * USVString 用例需要真实构造器：按 init 写入 key/oldValue/newValue/url。 */
-  function StorageEvent(type, init) {
-    init = init || {};
+  function StorageEvent(type) {
+    var init = arguments[1] || {};
     var ev = new g.Event(String(type), init);
     /* 只有 init 真给了成员才写入自有属性。idlharness 会用
      * `new StorageEvent("storage")` 断言实例上不得有这些属性；无参形态
