@@ -960,6 +960,12 @@ void    drain_microtasks(js_engine* engine);
 // 单进程只有一个页面（阶段4），C 回调靠文件级指针拿到引擎，免得把上下文
 //     塞进每个 JS 对象。
 js_engine*           g_engine    = nullptr;
+struct engine_scope
+{
+    js_engine* previous;
+    explicit engine_scope(js_engine* current) : previous(g_engine) { g_engine = current; }
+    ~engine_scope() { g_engine = previous; }
+};
 // Stage 13, part 3: one process may host multiple engines at once (the
 //     self-check runs two page instances).
 // 阶段13 第三片：同一进程里可能同时有多个引擎（自检就是两个页面实例）。
@@ -22780,7 +22786,7 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
     engine->wasm = mini_ele::wasm_host_create(engine->ctx);
     mini_ele::wasm_install_webassembly(engine->ctx, engine->wasm);
 
-    g_engine = engine;
+    engine_scope active_engine(engine);
 
     // Stage 17, part 7: `<template>` content in the page lives in Lexbor's content fragment; register it in the side table first.
     // 阶段17 第七片：页面里的 <template> 内容在 Lexbor 的 content 片段里，先登记进旁表
@@ -23661,7 +23667,7 @@ bool js_run_document_scripts(js_engine* engine)
 {
     if(!engine || !engine->ctx) return false;
 
-    g_engine = engine;
+    engine_scope active_engine(engine);
     engine->dirty = false;
 
     install_named_element_globals(engine);
@@ -24510,7 +24516,7 @@ int js_tick(js_engine* engine, double now_ms)
     // This frame's number: a timer whose born_tick equals it does not run this frame.
     // 本帧的编号：定时器登记的 born_tick 和它相同就不在本帧跑
     engine->tick_id++;
-    g_engine        = engine;
+    engine_scope active_engine(engine);
 
     // The first tick means scripts have run and the page is about to want animation frames: fire the document load events then. Do it once; afterwards the normal addEventListener / onload path applies.
     // 第一次跑 tick 说明脚本已经执行、页面开始要动画帧了：这时补派发文档加载事件。

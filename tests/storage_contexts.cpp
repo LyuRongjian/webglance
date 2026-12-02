@@ -16,6 +16,7 @@ struct TestHost
     std::string persisted;
     const char* ident = "";
     bool child_ok = true;
+    int reentries = 0;
 };
 
 static size_t store_ident(void* user, char* out, int cap)
@@ -41,13 +42,18 @@ static int write_store(void* user, const char* text, int len)
             "sessionStorage.setItem('child-session', 's');"
             "localStorage.setItem('child-local', 'l');");
     }
+    else if(host->child && host->reentries == 1)
+        js_run_document_scripts(host->child);
+    else if(host->child && host->reentries == 2)
+        js_tick(host->child, 0);
+    if(host->child_doc) host->reentries++;
     return 1;
 }
 
 static lxb_html_document_t* make_document()
 {
     lxb_html_document_t* doc = lxb_html_document_create();
-    const char* html = "<!doctype html><html><body></body></html>";
+    const char* html = "<!doctype html><html><body><div id='owned'></div></body></html>";
     if(!doc || lxb_html_document_parse(doc, reinterpret_cast<const lxb_char_t*>(html),
                                         std::strlen(html)) != LXB_STATUS_OK)
     {
@@ -75,6 +81,12 @@ int main()
     js_engine* engine = js_engine_create(parent_doc, 800, 600, &parent.hooks);
     bool ok = engine && evaluate(engine, R"JS(
         function check(x, message) { if (!x) throw new Error(message); }
+        var owned = document.getElementById('owned');
+        for (var i = 0; i < 3; i++) {
+            localStorage.setItem('reentry', String(i));
+            check(document.getElementById('owned') === owned, 'nested engine changed document: ' + i);
+        }
+        localStorage.removeItem('reentry');
         var p = Storage.prototype;
         localStorage.setItem('parent-local', 'l');
         p.setItem.call(sessionStorage, 'parent-session', 's');
