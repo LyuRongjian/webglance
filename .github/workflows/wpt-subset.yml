@@ -220,8 +220,16 @@ jobs:
         include:
           - name: self-origin
             case: html/dom/self-origin.sub.html
+            scope: tools/conformance/wpt_scope_v1.txt
           - name: incumbent-global
             case: dom/events/EventListener-incumbent-global-1.sub.html
+            scope: tools/conformance/wpt_scope_v1.txt
+          - name: htmlallcollection
+            case: html/infrastructure/common-dom-interfaces/collections/htmlallcollection.html
+            scope: tools/conformance/wpt_scope_document_all.txt
+          - name: document-all
+            case: html/obsolete/requirements-for-implementations/other-elements-attributes-and-apis/document-all.html
+            scope: tools/conformance/wpt_scope_document_all.txt
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -234,6 +242,7 @@ jobs:
             docs
             dom
             html
+            images
             interfaces
             resources
             tools
@@ -274,6 +283,7 @@ jobs:
         shell: pwsh
         env:
           WPT_CASE: ${{ matrix.case }}
+          WPT_SCOPE: ${{ matrix.scope }}
           NO_PROXY: localhost,127.0.0.1,web-platform.test,.web-platform.test,not-web-platform.test,.not-web-platform.test
         run: |
           $wpt = (Resolve-Path build/wpt-official).Path
@@ -295,7 +305,7 @@ jobs:
               Start-Sleep -Seconds 1
             }
             if (-not $ready) { throw "WPT server was not ready: $(Get-Content $stderr -Raw)" }
-            python tools/conformance/run_wpt_ci.py --scope tools/conformance/wpt_scope_v1.txt --exe build/webglance_glanceasy.exe --out "build/wpt-results/official-${{ matrix.name }}.json" --shard 0 --shards 1 --case $env:WPT_CASE --base-url http://web-platform.test:8000
+            python tools/conformance/run_wpt_ci.py --scope $env:WPT_SCOPE --exe build/webglance_glanceasy.exe --out "build/wpt-results/official-${{ matrix.name }}.json" --shard 0 --shards 1 --case $env:WPT_CASE --base-url http://web-platform.test:8000
             if ($LASTEXITCODE -ne 0) { throw "Official WPT diagnostic failed with exit code $LASTEXITCODE" }
           } finally {
             if (-not $server.HasExited) { & taskkill /PID $server.Id /T /F | Out-Null }
