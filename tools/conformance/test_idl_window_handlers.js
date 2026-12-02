@@ -40,4 +40,25 @@ vm.runInContext(`
   });
 `, context);
 assert.strictEqual(context.window.onload, null);
+
+const source = fs.readFileSync(path.join(root, 'src/js/js_dom.cpp'), 'utf8').replace(/\r\n/g, '\n');
+const eventContext = vm.createContext({});
+vm.runInContext(`
+  var g = {Event: function (type, options) { this.type = type; this.options = options; }};
+  function wgWebUsv(value) { return String(value); }
+`, eventContext);
+for (const name of ['ErrorEvent', 'StorageEvent']) {
+  const start = source.indexOf('function ' + name + '(type)');
+  const end = source.indexOf(name + '.prototype =', start);
+  assert(start >= 0 && end > start);
+  vm.runInContext(source.slice(start, end), eventContext);
+}
+vm.runInContext(`
+  var options = {message: 'detail', key: 'key'};
+  var error = new ErrorEvent('error', options), storage = new StorageEvent('storage', options);
+  if (ErrorEvent.length !== 1 || StorageEvent.length !== 1 ||
+      error.message !== 'detail' || error.options !== options ||
+      storage.key !== 'key' || storage.options !== options)
+    throw new Error('event constructor options were not forwarded');
+`, eventContext);
 console.log('Window IDL handler regression passed');

@@ -42,9 +42,6 @@
         !descriptor.configurable)
       errors.push("event constructor length descriptor: " + ctor.name);
   });
-  if (new ErrorEvent("error", {message: "detail"}).message !== "detail" ||
-      new StorageEvent("storage", {key: "key"}).key !== "key")
-    errors.push("event constructor options");
   document.getElementById("result").textContent = errors.length ? errors.join("\n") : "IDL_CONSTANTS_OK";
 })();
 </script>
