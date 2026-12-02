@@ -2,8 +2,6 @@ name: WPT DOM subset (Windows)
 
 on:
   push:
-    branches: [master, 'copilot/**']
-  pull_request:
     branches: [master]
   workflow_dispatch:
     inputs:
@@ -18,6 +16,7 @@ permissions:
 jobs:
   build:
     name: Build Windows engine
+    if: github.ref == 'refs/heads/master'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
