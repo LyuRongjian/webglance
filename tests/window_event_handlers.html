@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Window event handler attributes</title>
+<pre id="result">running</pre>
+<script>
+(function () {
+  var errors = [];
+  function check(condition, message) { if (!condition) errors.push(message); }
+  var desc = Object.getOwnPropertyDescriptor(window, "onresize");
+  check(desc && typeof desc.get === "function" && typeof desc.set === "function" &&
+        desc.enumerable && desc.configurable, "onresize descriptor");
+  check(window.onresize === null, "initial handler");
+  var calls = [];
+  function first(event) { calls.push(this === window && event.type === "resize" ? "first" : "bad"); }
+  function second() { calls.push("second"); }
+  window.onresize = first;
+  check(window.onresize === first, "getter returns handler");
+  window.dispatchEvent(new Event("resize"));
+  window.onresize = second;
+  window.dispatchEvent(new Event("resize"));
+  window.onresize = "not a function";
+  check(window.onresize === null, "non-callable becomes null");
+  window.dispatchEvent(new Event("resize"));
+  check(calls.join(",") === "first,second", "dispatch and replacement: " + calls.join(","));
+  var get = desc.get;
+  check(get() === null, "unbound getter");
+  try { get.call({}); errors.push("invalid receiver accepted"); } catch (e) { check(e instanceof TypeError, "invalid receiver error"); }
+  var body = document.createElement("body");
+  body.onresize = first;
+  check(window.onresize === first, "body handler forwarding");
+  var after = Object.getOwnPropertyDescriptor(window, "onresize");
+  check(after && after.get === desc.get && after.set === desc.set, "body preserves accessor");
+  window.onresize = null;
+  document.getElementById("result").textContent = errors.length ? errors.join("\n") : "WINDOW_HANDLERS_OK";
+})();
+</script>

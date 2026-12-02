@@ -105,7 +105,15 @@ static const char kIdlLayerJS[] = R"IDLJS(
   }
   function defineAttr(target, name, type, readonly, owner) {
     if (!name) return;
-    if (owner === "Window" && /EventHandler$/.test(type)) { if (!Object.prototype.hasOwnProperty.call(target, name)) { try { Object.defineProperty(target, name, { value: null, writable: true, enumerable: true, configurable: true }); } catch (e) {} } return; }
+    if (owner === "Window" && /EventHandler$/.test(type)) {
+      var wd = Object.getOwnPropertyDescriptor(target, name);
+      if (wd && (!wd.configurable || wd.get || wd.set)) return;
+      var handler = wd && typeof wd.value === "function" ? wd.value : null;
+      var wget = function () { "use strict"; if (this != null && this !== g) throw new g.TypeError("Illegal invocation: "+name); return handler; };
+      var wset = function (v) { "use strict"; if (this != null && this !== g) throw new g.TypeError("Illegal invocation: "+name); handler = typeof v === "function" ? v : null; };
+      try { Object.defineProperty(wget, "name", { value: "get " + name, configurable: true }); Object.defineProperty(wset, "name", { value: "set " + name, configurable: true }); Object.defineProperty(target, name, { get: wget, set: wset, enumerable: true, configurable: true }); } catch (e) {}
+      return;
+    }
     var own = Object.getOwnPropertyDescriptor(target, name);
     if (own && own.get && own.get.__wgIdlAttr) return;
     if (own && /EventHandler$/.test(type)) {
