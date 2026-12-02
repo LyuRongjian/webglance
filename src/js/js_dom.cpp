@@ -18415,9 +18415,9 @@ static void install_web_api_shim(JSContext* ctx)
       ['ariaSort','aria-sort',['ascending','descending','other','none'],{},'none']
     ].forEach(function (p) { reflectEnum(p[0], p[1], p[2], p[3], p[4]); });
 
-    /* Shadow roots are represented by boxes; compare their nearest boxes as
-     * well as their tree roots, including roots of detached subtrees.
-     * Shadow root 由盒子表示；除树根外还要比较最近的盒子，包括已脱离子树的根。 */
+    /* Shadow roots are represented by boxes; their parent elements belong to
+     * the enclosing scope, including in detached trees.
+     * Shadow root 由盒子表示；盒子的父元素属于外层作用域，脱离的树也一样。 */
     function refShadowHost(e) {
       var p = e && e.parentElement;
       while (p) {
@@ -18428,10 +18428,15 @@ static void install_web_api_shim(JSContext* ctx)
     }
     function ariaRefInScope(host, e) {
       if (!host || !e) return false;
-      if (refShadowHost(host) !== refShadowHost(e)) return false;
       try {
         if (host.getRootNode() !== e.getRootNode()) return false;
       } catch (err) {}
+      var targetScope = refShadowHost(e);
+      var scope = refShadowHost(host);
+      while (scope !== targetScope) {
+        if (!scope) return false;
+        scope = refShadowHost(scope);
+      }
       return true;
     }
     function findById(host, id) {
@@ -18443,7 +18448,8 @@ static void install_web_api_shim(JSContext* ctx)
         return root;
       var all = root.querySelectorAll('[id]');
       for (var i = 0; i < all.length; i++)
-        if (all[i].getAttribute('id') === id && ariaRefInScope(host, all[i]))
+        if (all[i].getAttribute('id') === id && refShadowHost(all[i]) === shadow &&
+            ariaRefInScope(host, all[i]))
           return all[i];
       return null;
     }
@@ -18547,9 +18553,16 @@ static void install_web_api_shim(JSContext* ctx)
             this.removeAttribute(content);
             return;
           }
-          var arr = Array.from(v);
-          for (var ai = 0; ai < arr.length; ai++)
-            if (!(arr[ai] instanceof g.Element)) throw new g.TypeError('value is not an Element');
+          if (typeof v !== 'object' && typeof v !== 'function')
+            throw new g.TypeError('value is not a sequence');
+          var iterator = v[Symbol.iterator];
+          if (typeof iterator !== 'function') throw new g.TypeError('value is not a sequence');
+          var iterable = {};
+          iterable[Symbol.iterator] = function () { return iterator.call(v); };
+          var arr = Array.from(iterable, function (item) {
+            if (!(item instanceof g.Element)) throw new g.TypeError('value is not an Element');
+            return item;
+          });
           this.setAttribute(content, '');
           var refs = this.__wgAriaRefs || (this.__wgAriaRefs = {});
           var state = refs[content] || (refs[content] = {});

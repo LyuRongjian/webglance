@@ -146,6 +146,71 @@
       check(shadowRef.ariaActiveDescendantElement === null, 'shadow tree cannot resolve light target');
       lightMatch.remove();
 
+      var outerTarget = document.createElement('span');
+      outerTarget.id = 'aria-scope-outer';
+      var innerHost = document.createElement('div');
+      var siblingHost = document.createElement('div');
+      var innerTarget = document.createElement('span');
+      var siblingTarget = document.createElement('span');
+      var deepRef = document.createElement('input');
+      document.body.appendChild(outerTarget);
+      document.body.appendChild(siblingHost);
+      shadow.appendChild(innerHost);
+      var innerShadow = innerHost.attachShadow({mode: 'open'});
+      var siblingShadow = siblingHost.attachShadow({mode: 'closed'});
+      innerShadow.appendChild(innerTarget);
+      innerShadow.appendChild(deepRef);
+      siblingShadow.appendChild(siblingTarget);
+      deepRef.ariaActiveDescendantElement = outerTarget;
+      check(deepRef.ariaActiveDescendantElement === outerTarget, 'nested shadow to light');
+      deepRef.ariaControlsElements = [outerTarget, shadowRef, innerTarget, siblingTarget];
+      var scoped = deepRef.ariaControlsElements;
+      check(scoped.length === 3 && scoped[0] === outerTarget &&
+            scoped[1] === shadowRef && scoped[2] === innerTarget, 'nested shadow inclusive list');
+      check(scoped === deepRef.ariaControlsElements, 'inclusive list identity');
+      owner.ariaActiveDescendantElement = innerTarget;
+      check(owner.ariaActiveDescendantElement === null, 'light cannot reference nested shadow');
+      shadowRef.ariaActiveDescendantElement = siblingTarget;
+      check(shadowRef.ariaActiveDescendantElement === null, 'sibling shadow excluded');
+      shadowRef.ariaActiveDescendantElement = innerTarget;
+      check(shadowRef.ariaActiveDescendantElement === null, 'descendant shadow excluded');
+      innerShadow.appendChild(shadowRef);
+      check(shadowRef.ariaActiveDescendantElement === innerTarget, 'explicit reference restored after move');
+      shadow.appendChild(shadowRef);
+      deepRef.setAttribute('aria-activedescendant', 'aria-scope-outer');
+      check(deepRef.ariaActiveDescendantElement === null, 'content IDREF cannot cross outward');
+      deepRef.ariaActiveDescendantElement = outerTarget;
+      host.remove();
+      check(deepRef.ariaActiveDescendantElement === null, 'different detached tree excluded');
+      document.body.appendChild(host);
+      check(deepRef.ariaActiveDescendantElement === outerTarget, 'reference restored on reconnection');
+      var detachedScopes = document.createElement('div');
+      detachedScopes.appendChild(host);
+      detachedScopes.appendChild(outerTarget);
+      check(deepRef.ariaActiveDescendantElement === outerTarget, 'detached inclusive ancestor');
+      deepRef.setAttribute('aria-activedescendant', 'aria-scope-outer');
+      check(deepRef.ariaActiveDescendantElement === null, 'detached IDREF cannot cross outward');
+      document.body.appendChild(host);
+      document.body.appendChild(outerTarget);
+      deepRef.ariaControlsElements = [innerTarget];
+      typeError(function () { deepRef.ariaControlsElements = 1; }, 'number is not a sequence');
+      typeError(function () { deepRef.ariaControlsElements = {}; }, 'array-like is not a sequence');
+      typeError(function () { deepRef.ariaControlsElements = 'x'; }, 'string is not a sequence');
+      check(deepRef.ariaControlsElements.length === 1 &&
+            deepRef.ariaControlsElements[0] === innerTarget, 'invalid sequence preserves reference');
+      var closed = false, reads = 0, invalidIterable = {};
+      Object.defineProperty(invalidIterable, Symbol.iterator, {get: function () {
+        reads++;
+        return function () {
+          return {next: function () { return {value: 1, done: false}; },
+                  return: function () { closed = true; return {}; }};
+        };
+      }});
+      typeError(function () { deepRef.ariaControlsElements = invalidIterable; }, 'invalid sequence item');
+      check(reads === 1 && closed, 'sequence iterator read once and closed');
+      outerTarget.remove();
+      siblingHost.remove();
+
       var detached = document.createElement('div');
       var ref = document.createElement('input');
       var target = document.createElement('span');
