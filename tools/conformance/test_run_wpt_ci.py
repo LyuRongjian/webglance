@@ -76,12 +76,13 @@ class ResultTests(unittest.TestCase):
         reporter = Path(__file__).with_name("wpt_report.js")
         script = """
 global.location = {pathname: '/a.html'};
-global.setup = () => {};
+global.setup = options => { global.reporterOptions = options; };
 global.add_completion_callback = callback => callback(
     [{name: '\\x00'.repeat(1000), status: 1, message: '\\x00'.repeat(1000),
       stack: '\\x00'.repeat(1000)}],
     {status: 0, message: ''});
 require(process.argv[1]);
+if (global.reporterOptions.output !== false) throw new Error('HTML output was not disabled');
 """
         output = subprocess.run(["node", "-e", script, str(reporter.resolve())],
                                 capture_output=True, text=True, check=True).stdout

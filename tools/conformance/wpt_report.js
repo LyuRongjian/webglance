@@ -32,6 +32,6 @@
     // Lifting to 15s will still contain it before settle 20000 and will normally end by overtime.
     // testharness 默认 10s 文件级超时；132 用例的 single-activation 页需要约 13.2s。
     // 抬到 15s 仍能在 settle 20000 前收敛，挂死用例照常按超时结束。
-    try { setup({ single_test: false, timeout: 4000, timeout_multiplier: 1.5 }); } catch (e) {}
+    try { setup({ output: false, single_test: false, timeout: 4000, timeout_multiplier: 1.5 }); } catch (e) {}
   }
 })();
