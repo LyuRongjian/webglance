@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset="utf-8">
+<div id="result">running</div>
+<script>
+var frame = document.createElement('iframe');
+var loads = 0;
+frame.addEventListener('load', function () {
+  try {
+    loads++;
+    var text = frame.contentWindow.document.body.textContent;
+    if (loads === 1 && text === '') {
+      frame.setAttribute('srcdoc', '<p>second document</p>');
+    } else if (loads === 2 && text === 'second document') {
+      frame.setAttribute('srcdoc', '');
+    } else if (loads === 3 && text === '') {
+      frame.removeAttribute('srcdoc');
+    } else if (loads === 4 && text !== '') {
+      document.getElementById('result').textContent = 'FRAME_SRCDOC_EMPTY_OK';
+    } else {
+      throw new Error('unexpected load ' + loads + ': ' + text);
+    }
+  } catch (error) {
+    document.getElementById('result').textContent = 'FRAME_SRCDOC_EMPTY_FAIL: ' + error;
+  }
+});
+frame.setAttribute('src', 'missing-frame-srcdoc-test.html');
+frame.setAttribute('srcdoc', '');
+document.body.appendChild(frame);
+</script>

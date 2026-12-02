@@ -64,6 +64,13 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'FRAME_LOAD_OK') {
             throw 'Iframe load event regression failed'
           }
+      - name: Test empty iframe srcdoc
+        shell: pwsh
+        run: |
+          $output = & ./build/webglance_glanceasy.exe --html tests/frame_srcdoc_empty.html --dump build/frame-srcdoc-empty.png --dump-text result --settle 1000
+          if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'FRAME_SRCDOC_EMPTY_OK') {
+            throw "Empty iframe srcdoc regression failed: $($output -join "`n")"
+          }
       - name: Test iframe tree order
         shell: pwsh
         run: |

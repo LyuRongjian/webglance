@@ -1672,6 +1672,7 @@ struct embedded_frame
     // Original value of srcdoc; dynamically modified it also reload
     // srcdoc 原值；动态改它也要重载
     std::string     srcdoc;
+    bool            srcdoc_present = false;
     std::string     origin;
     // Phase 50: allow-* bits; 0 and present=1 for total ban
     // 阶段50：allow-* 位；0 且 present=1 表示全禁
@@ -2127,10 +2128,10 @@ static std::string resolve_frame_url(page *p, const std::string &src)
     return p->cont->resolve_url(src.c_str(), base.c_str());
 }
 
-static bool load_frame_document(page *parent, const std::string &src, const std::string &srcdoc,
+static bool load_frame_document(page *parent, const std::string &src, const std::string &srcdoc, bool srcdoc_present,
                                 std::string &body_out, std::string &final_url_out)
 {
-    if(!srcdoc.empty())
+    if(srcdoc_present)
     {
         body_out      = srcdoc;
         final_url_out = parent && !parent->document_url.empty() ? parent->document_url : "about:srcdoc";
@@ -2253,6 +2254,8 @@ static bool create_or_reload_frame(page *p, lxb_dom_node_t *node, embedded_frame
     if(!p || !node) return false;
     std::string src    = frame_attr(node, "src");
     std::string srcdoc = frame_attr(node, "srcdoc");
+    bool        srcdoc_present = lxb_dom_element_has_attribute(lxb_dom_interface_element(node),
+                                                              reinterpret_cast<const lxb_char_t *>("srcdoc"), 6);
     std::string sattr  = frame_attr(node, "sandbox");
     bool        s_present = !frame_attr(node, "sandbox").empty() ||
                             lxb_dom_element_has_attribute(lxb_dom_interface_element(node),
@@ -2271,7 +2274,7 @@ static bool create_or_reload_frame(page *p, lxb_dom_node_t *node, embedded_frame
     }
 
     std::string body, final_url;
-    bool        loaded = load_frame_document(p, resolved, srcdoc, body, final_url);
+    bool        loaded = load_frame_document(p, resolved, srcdoc, srcdoc_present, body, final_url);
 
     std::string base_dir, request_base, document_url;
     if(final_url.compare(0, 7, "http://") == 0 || final_url.compare(0, 8, "https://") == 0)
@@ -2287,7 +2290,7 @@ static bool create_or_reload_frame(page *p, lxb_dom_node_t *node, embedded_frame
         base_dir         = file_url_to_path(base_dir);
         document_url     = local_path_to_file_url(path);
     }
-    else if(!srcdoc.empty() && p->cont)
+    else if(srcdoc_present && p->cont)
     {
         base_dir     = p->cont->base_dir;
         document_url = !p->document_url.empty() ? p->document_url : p->page_url;
@@ -2342,6 +2345,7 @@ static bool create_or_reload_frame(page *p, lxb_dom_node_t *node, embedded_frame
         existing->child          = child;
         existing->src            = resolved;
         existing->srcdoc         = srcdoc;
+        existing->srcdoc_present = srcdoc_present;
         existing->origin         = child->origin;
         existing->sandbox_present = s_present ? 1 : 0;
         existing->sandbox_flags   = sflags;
@@ -2358,6 +2362,7 @@ static bool create_or_reload_frame(page *p, lxb_dom_node_t *node, embedded_frame
         f->id              = id;
         f->src             = resolved;
         f->srcdoc          = srcdoc;
+        f->srcdoc_present  = srcdoc_present;
         f->origin          = child->origin;
         f->sandbox_present = s_present ? 1 : 0;
         f->sandbox_flags   = sflags;
@@ -2375,12 +2380,15 @@ static bool frame_descriptor_changed(page *p, lxb_dom_node_t *node, embedded_fra
     if(!p || !node || !f) return false;
     std::string src    = frame_attr(node, "src");
     std::string srcdoc = frame_attr(node, "srcdoc");
+    bool        srcdoc_present = lxb_dom_element_has_attribute(lxb_dom_interface_element(node),
+                                                              reinterpret_cast<const lxb_char_t *>("srcdoc"), 6);
     std::string sattr  = frame_attr(node, "sandbox");
     bool        s_present = lxb_dom_element_has_attribute(lxb_dom_interface_element(node),
                                                          reinterpret_cast<const lxb_char_t *>("sandbox"), 7);
     unsigned    sflags = s_present ? parse_sandbox_flags(sattr) : 0;
     std::string resolved = resolve_frame_url(p, src);
-    return f->src != resolved || f->srcdoc != srcdoc || f->sandbox_present != (s_present ? 1 : 0) ||
+    return f->src != resolved || f->srcdoc != srcdoc || f->srcdoc_present != srcdoc_present ||
+           f->sandbox_present != (s_present ? 1 : 0) ||
            f->sandbox_flags != sflags;
 }
 
