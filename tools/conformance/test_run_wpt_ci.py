@@ -62,6 +62,15 @@ class ResultTests(unittest.TestCase):
         self.assertEqual(result["status"], "fail")
         self.assertEqual(result["failures"][0]["n"], test["n"])
 
+    def test_failure_stack_is_preserved(self):
+        output = ('WPTT\t{"f":"/a.html","i":0,"n":"failure","s":1,"m":"detail"}\n'
+                  'WPTS\t{"f":"/a.html","i":0,"stack":"at test.js:42"}\n'
+                  'WPT_END\t{"f":"/a.html","total":1,"pass":0,"hs":0}\n')
+        result = classify_output(output, "a.html", 0)
+        self.assertEqual(result["failures"][0]["stack"], "at test.js:42")
+        self.assertEqual(classify_output(output.replace('"stack":"at test.js:42"', '"stack":'),
+                                         "a.html", 0)["status"], "invalid_result")
+
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for reporter validation")
     def test_reporter_keeps_long_records_within_console_limit(self):
         reporter = Path(__file__).with_name("wpt_report.js")
@@ -69,7 +78,8 @@ class ResultTests(unittest.TestCase):
 global.location = {pathname: '/a.html'};
 global.setup = () => {};
 global.add_completion_callback = callback => callback(
-    [{name: '\\x00'.repeat(1000), status: 1, message: '\\x00'.repeat(1000)}],
+    [{name: '\\x00'.repeat(1000), status: 1, message: '\\x00'.repeat(1000),
+      stack: '\\x00'.repeat(1000)}],
     {status: 0, message: ''});
 require(process.argv[1]);
 """
@@ -79,6 +89,7 @@ require(process.argv[1]);
         result = classify_output(output, "a.html", 0)
         self.assertEqual(result["status"], "fail")
         self.assertEqual(len(result["failures"][0]["n"]), 128)
+        self.assertEqual(len(result["failures"][0]["stack"]), 240)
 
 
 class RunnerTests(unittest.TestCase):

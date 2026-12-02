@@ -31,6 +31,7 @@ def classify_output(output, path, returncode):
         return {"status": "crash", "exit_code": returncode}
     completions = []
     failures = []
+    failures_by_index = {}
     for line in output.split("\n"):
         line = line.rstrip("\r")
         if "WPTT\t" in line:
@@ -40,6 +41,15 @@ def classify_output(output, path, returncode):
                 return {"status": "invalid_result", "malformed_record": line[-400:]}
             if test.get("f") == "/" + path and test.get("s") != 0:
                 failures.append(test)
+                if type(test.get("i")) is int:
+                    failures_by_index[test["i"]] = test
+        if "WPTS\t" in line:
+            try:
+                stack = json.loads(line.split("WPTS\t", 1)[1])
+            except json.JSONDecodeError:
+                return {"status": "invalid_result", "malformed_record": line[-400:]}
+            if stack.get("f") == "/" + path and stack.get("i") in failures_by_index:
+                failures_by_index[stack["i"]]["stack"] = stack.get("stack", "")
         marker = "WPT_END\t"
         if marker not in line:
             continue

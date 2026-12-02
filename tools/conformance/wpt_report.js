@@ -16,8 +16,11 @@
       var t = tests[i];
       if (t.status === 0) pass++;
       console.log('WPTT\t' + JSON.stringify({
-        f: f, n: t.name.slice(0, 128), s: t.status, m: (t.message || '').slice(0, 120)
+        f: f, i: i, n: t.name.slice(0, 128), s: t.status, m: (t.message || '').slice(0, 120)
       }));
+      if (t.status !== 0 && t.stack) {
+        console.log('WPTS\t' + JSON.stringify({ f: f, i: i, stack: String(t.stack).slice(0, 240) }));
+      }
     }
     console.log('WPT_END\t' + JSON.stringify({
       f: f, total: tests.length, pass: pass,
