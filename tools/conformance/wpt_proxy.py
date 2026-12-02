@@ -10,11 +10,13 @@
 这样引擎只要访问 127.0.0.1 就能跑官方 wpt.live 上的任何 testharness 用例。
 """
 import argparse
+import http.client
 import http.server
 import json
 import os
 import socketserver
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -39,6 +41,25 @@ CONTENT_TYPES = {
     ".woff2": "font/woff2",
     ".txt": "text/plain; charset=utf-8",
 }
+
+
+def fetch_upstream(url, fallback_type, retry):
+    request = urllib.request.Request(url, headers={"User-Agent": "webglance-wpt-proxy/1.0"})
+    deadline = time.monotonic() + 12
+    for attempt in range(3 if retry else 1):
+        try:
+            with urllib.request.urlopen(request, timeout=max(0.1, deadline - time.monotonic())) as response:
+                return response.read(), response.headers.get("Content-Type") or fallback_type
+        except urllib.error.HTTPError as error:
+            if error.code not in (502, 503, 504) or not retry or attempt == 2:
+                raise
+        except (urllib.error.URLError, OSError, http.client.HTTPException):
+            if not retry or attempt == 2:
+                raise
+        if time.monotonic() + 0.25 >= deadline:
+            raise TimeoutError("WPT upstream retry deadline exceeded")
+        sys.stderr.write(f"[proxy] retry {attempt + 1} {url}\n")
+        time.sleep(0.25)
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -113,15 +134,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if parsed.query:
             url += "?" + parsed.query
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "webglance-wpt-proxy/1.0"})
-            with urllib.request.urlopen(req, timeout=45) as r:
-                body = r.read()
-                ctype = r.headers.get("Content-Type") or CONTENT_TYPES.get(
-                    os.path.splitext(rel)[1].lower(), "application/octet-stream")
+            body, ctype = fetch_upstream(
+                url, CONTENT_TYPES.get(os.path.splitext(rel)[1].lower(), "application/octet-stream"),
+                not parsed.query and os.path.splitext(rel)[1].lower() in CONTENT_TYPES)
         except urllib.error.HTTPError as e:
-            sys.stderr.write(f"[proxy] 404 {rel}\n")
-            return self._send(b"not found", "text/plain", e.code)
-        except Exception as e:  # noqa: BLE001
+            sys.stderr.write(f"[proxy] HTTP {e.code} {rel}\n")
+            return self._send(b"upstream error" if e.code >= 500 else b"not found", "text/plain", e.code)
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
             sys.stderr.write(f"[proxy] ERR {rel}: {e}\n")
             return self._send(b"upstream error", "text/plain", 502)
 

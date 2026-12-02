@@ -153,7 +153,10 @@ jobs:
           name: wpt-windows-engine
           path: build
       - name: Test runner
-        run: python -m unittest discover -s tools/conformance -p test_run_wpt_ci.py
+        run: |
+          python -m unittest discover -s tools/conformance -p test_run_wpt_ci.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s tools/conformance -p test_wpt_proxy.py
       - name: Run shard
         shell: pwsh
         env:

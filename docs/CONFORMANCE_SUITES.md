@@ -59,6 +59,8 @@ iframe 回归可用 `build/webglance_glanceasy.exe --html tests/storage_frames.h
    表格和 console：`PROBE\t<类别>\tPASS|FAIL\t<名称>`，最后一行 `PROBE_SUMMARY\t{...}`。
 2. `tools/conformance/wpt_proxy.py` —— 本地缓存代理。`/<path>` 命中缓存直接回，未命中从
    `https://wpt.live/<path>` 拉；`/resources/testharnessreport.js` 恒定返回我们自己的上报脚本；
+   无查询参数的非动态文件请求对临时网络错误和 502/503/504 有限重试，
+   失败仍按错误报告；上游内容仍未固定；
    `/dom/nodes/encoding.py?label=...` 不再回源，按 label 直接合成
    `<!doctype html><meta charset="label">`（37 字节），避免 CharacterSet 页的约 105 个 iframe
    逐个等上游。
