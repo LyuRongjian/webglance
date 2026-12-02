@@ -1,5 +1,5 @@
 <!doctype html>
-<meta charset="utf-8">
+<meta charset="utf-8" content="initial">
 <title>document.all collection</title>
 <pre id="result">running</pre>
 <script>
@@ -44,6 +44,12 @@
     result.textContent = "document.all HTMLDDA semantics failed";
     return;
   }
+  var meta = document.querySelector("meta");
+  if (meta.content !== "initial") { result.textContent = "parsed meta content"; return; }
+  meta.content = "changed";
+  if (meta.getAttribute("content") !== "changed") { result.textContent = "meta content setter"; return; }
+  meta.removeAttribute("content");
+  if (meta.content !== "") { result.textContent = "missing meta content"; return; }
   result.textContent = "DOCUMENT_ALL_OK";
 })();
 </script>

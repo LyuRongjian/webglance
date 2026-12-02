@@ -299,6 +299,13 @@ lines.push('        Object.defineProperty(cp, idlName, { get: urg, set: urs, enu
 lines.push('      } catch (e) {}');
 lines.push('    })(urlReflect[ur][0], urlReflect[ur][1], urlReflect[ur][2]);');
 lines.push('  }');
+lines.push('  if (g.HTMLMetaElement && g.HTMLMetaElement.prototype) {');
+lines.push('    var metaContentGet = function () { if (!(this instanceof g.HTMLMetaElement)) throw new g.TypeError("Illegal invocation: content"); var value = this.getAttribute("content"); return value === null ? "" : value; };');
+lines.push('    var metaContentSet = function (value) { if (!(this instanceof g.HTMLMetaElement)) throw new g.TypeError("Illegal invocation: content"); if (typeof value === "symbol") throw new g.TypeError("invalid content"); this.setAttribute("content", String(value)); };');
+lines.push('    Object.defineProperty(metaContentGet, "name", { value: "get content", configurable: true });');
+lines.push('    Object.defineProperty(metaContentSet, "name", { value: "set content", configurable: true });');
+lines.push('    Object.defineProperty(g.HTMLMetaElement.prototype, "content", { get: metaContentGet, set: metaContentSet, enumerable: true, configurable: true });');
+lines.push('  }');
 lines.push('  try {');
 lines.push('    if (!g.Option && g.HTMLOptionElement && g.HTMLOptionElement.prototype) {');
 lines.push('      g.Option = function Option(text, value, defaultSelected, selected) { var el = g.document.createElement("option"); if (arguments.length > 0) el.text = String(text); if (arguments.length > 1) el.value = String(value); if (arguments.length > 2) el.defaultSelected = !!defaultSelected; if (arguments.length > 3) el.selected = !!selected; return el; };');

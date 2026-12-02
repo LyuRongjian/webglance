@@ -46,4 +46,17 @@ const allHtml = fs.readFileSync(path.join(root, 'tests/document_all.html'), 'utf
 const allTest = allHtml.match(/<script>([\s\S]*?)<\/script>/)[1];
 vm.runInContext(allTest, context);
 assert.strictEqual(context.result.textContent, 'DOCUMENT_ALL_COLLECTION_OK');
+vm.runInContext(`
+  var meta = new Element('meta');
+  meta.setAttribute('content', 'initial');
+  __wgWireHTMLInterface(meta, 'meta');
+  if (meta.content !== 'initial') throw new Error('parsed meta content');
+  meta.content = 'changed';
+  if (meta.getAttribute('content') !== 'changed') throw new Error('meta content setter');
+  meta.removeAttribute('content');
+  if (meta.content !== '') throw new Error('missing meta content');
+  var getter = Object.getOwnPropertyDescriptor(HTMLMetaElement.prototype, 'content').get;
+  try { getter.call({}); throw new Error('invalid receiver accepted'); }
+  catch (e) { if (!(e instanceof TypeError)) throw e; }
+`, context);
 console.log('Document collection regression passed with mock DOM');
