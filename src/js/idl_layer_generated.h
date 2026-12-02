@@ -192,6 +192,25 @@ static const char kIdlLayerJS[] = R"IDLJS(
       }
     }
   }
+  (function () {
+    var local = g.localStorage, session = g.sessionStorage, ctor = g.Storage, length = g.__wgStorageLength;
+    if (!local || !session || !ctor || typeof length !== "function") return;
+    var proto = ctor.prototype, names = ["key", "getItem", "setItem", "removeItem", "clear"], required = [1, 1, 2, 1, 0];
+    var localMethods = {}, sessionMethods = {};
+    for (var i = 0; i < names.length; i++) { localMethods[names[i]] = local[names[i]]; sessionMethods[names[i]] = session[names[i]]; }
+    names.forEach(function (name, i) {
+      var fn = function () { "use strict"; var method = this === local ? localMethods[name] : this === session ? sessionMethods[name] : null; if (!method) throw new g.TypeError("Illegal invocation"); if (arguments.length < required[i]) throw new g.TypeError("not enough arguments"); return method.apply(this, arguments); };
+      Object.defineProperty(fn, "name", { value: name, configurable: true });
+      Object.defineProperty(fn, "length", { value: required[i], configurable: true });
+      Object.defineProperty(proto, name, { value: fn, writable: true, enumerable: true, configurable: true });
+      delete local[name]; delete session[name];
+    });
+    var getter = function () { "use strict"; return length.call(this); };
+    Object.defineProperty(getter, "name", { value: "get length", configurable: true });
+    Object.defineProperty(proto, "length", { get: getter, enumerable: true, configurable: true });
+    Object.setPrototypeOf(local, proto); Object.setPrototypeOf(session, proto);
+    delete g.__wgStorageLength;
+  })();
   function splitAbs(s) {
     s = String(s == null ? "" : s);
     var m = /^([a-zA-Z][a-zA-Z0-9+.\-]*:)/.exec(s);

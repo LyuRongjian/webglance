@@ -27,6 +27,8 @@ jobs:
           node-version: '22'
       - name: Test generated window handlers
         run: node tools/conformance/test_idl_window_handlers.js
+      - name: Test generated Storage bridge
+        run: node tools/conformance/test_idl_storage.js
       - uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
@@ -80,6 +82,13 @@ jobs:
           $output = & ./build/webglance_glanceasy.exe --html tests/window_event_handlers.html --dump build/window-handlers.png --dump-text result --settle 250
           if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'WINDOW_HANDLERS_OK') {
             throw "Window event handler regression failed: $($output -join "`n")"
+          }
+      - name: Test Storage IDL
+        shell: pwsh
+        run: |
+          $output = & ./build/webglance_glanceasy.exe --html tests/storage_idl.html --dump build/storage-idl.png --dump-text result --settle 250
+          if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'STORAGE_IDL_OK') {
+            throw "Storage IDL regression failed: $($output -join "`n")"
           }
       - uses: actions/upload-artifact@v4
         with:

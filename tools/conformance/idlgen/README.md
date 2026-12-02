@@ -27,6 +27,7 @@ node gen_layer.js
 - 构造器、`prototype`、`constructor`、`Symbol.toStringTag` 与全局接口属性；
 - 元素标签到接口原型的映射；
 - html.idl 来源接口的成员占位、参数个数检查和品牌检查；
+- `Storage` 原型上的方法、接收者检查与原生存储长度桥接；
 - `Window` 全局原型、`Document/Location/History/Navigator/CustomElementRegistry` 的原生实例桥接；
 - iframe `contentDocument`、canvas 2D/WebGL 上下文的原型接线。
 

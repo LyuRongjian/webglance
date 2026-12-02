@@ -11706,21 +11706,9 @@ static void storage_persist(js_engine* e)
     if(e->host->storage_stamp) e->store_stamp = e->host->storage_stamp(e->host->user);
 }
 
-// Both store objects' length follows their own in-memory table.
-// 两个库对象的 length 都跟着各自的内存表走
-static void storage_refresh_length(js_engine* e)
-{
-    if(!e || !e->ctx) return;
-    if(!JS_IsUndefined(e->storage_obj))
-        JS_SetPropertyStr(e->ctx, e->storage_obj, "length", JS_NewInt64(e->ctx, (int64_t) e->storage.size()));
-    if(!JS_IsUndefined(e->session_obj))
-        JS_SetPropertyStr(e->ctx, e->session_obj, "length", JS_NewInt64(e->ctx, (int64_t) e->session.size()));
-}
-
 static void storage_touch(js_engine* e)
 {
     storage_persist(e);
-    storage_refresh_length(e);
 }
 
 // Stage 13, part 3: storage events (cross-page / cross-process).
@@ -11819,7 +11807,6 @@ static void storage_broadcast(js_engine* src, const char* key, const std::string
         {
             if(o->storage.empty()) continue;
             o->storage.clear();
-            storage_refresh_length(o);
             storage_dispatch(o, nullptr, nullptr, nullptr, false);
             continue;
         }
@@ -11840,7 +11827,6 @@ static void storage_broadcast(js_engine* src, const char* key, const std::string
             if(!had) continue;
             o->storage.erase(it);
         }
-        storage_refresh_length(o);
         storage_dispatch(o, key, had ? oldv.c_str() : nullptr, newv ? newv->c_str() : nullptr, false);
     }
 }
@@ -11911,7 +11897,6 @@ static void storage_poll_external(js_engine* e)
     {
         if(c.has_new) e->storage[c.key] = c.newv;
         else e->storage.erase(c.key);
-        storage_refresh_length(e);
         storage_dispatch(e, c.key.c_str(), c.has_old ? c.oldv.c_str() : nullptr,
                          c.has_new ? c.newv.c_str() : nullptr, false);
     }
@@ -12026,15 +12011,13 @@ static JSValue session_set_item(JSContext* ctx, JSValueConst, int argc, JSValueC
         return JS_UNDEFINED;
     }
     g_engine->session[key] = value;
-    storage_refresh_length(g_engine);
     return JS_UNDEFINED;
 }
 
 static JSValue session_remove_item(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
 {
     if(!g_engine) return JS_UNDEFINED;
-    if(g_engine->session.erase(js_to_string(ctx, argc > 0 ? argv[0] : JS_UNDEFINED)) > 0)
-        storage_refresh_length(g_engine);
+    g_engine->session.erase(js_to_string(ctx, argc > 0 ? argv[0] : JS_UNDEFINED));
     return JS_UNDEFINED;
 }
 
@@ -12045,7 +12028,6 @@ static JSValue session_clear(JSContext* ctx, JSValueConst, int, JSValueConst*)
     if(!g_engine->session.empty())
     {
         g_engine->session.clear();
-        storage_refresh_length(g_engine);
     }
     return JS_UNDEFINED;
 }
@@ -12059,6 +12041,18 @@ static JSValue session_key(JSContext* ctx, JSValueConst, int argc, JSValueConst*
     auto it = g_engine->session.begin();
     std::advance(it, n);
     return JS_NewString(ctx, it->first.c_str());
+}
+
+static JSValue storage_length(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
+{
+    js_engine* engine = engine_for_ctx(ctx);
+    if(!engine || engine->ctx != ctx || !JS_IsObject(this_val))
+        return JS_ThrowTypeError(ctx, "Illegal invocation");
+    if(JS_VALUE_GET_PTR(this_val) == JS_VALUE_GET_PTR(engine->storage_obj))
+        return JS_NewInt64(ctx, (int64_t) engine->storage.size());
+    if(JS_VALUE_GET_PTR(this_val) == JS_VALUE_GET_PTR(engine->session_obj))
+        return JS_NewInt64(ctx, (int64_t) engine->session.size());
+    return JS_ThrowTypeError(ctx, "Illegal invocation");
 }
 
 // Both store objects look identical; only the method implementations point at different tables.
@@ -12075,8 +12069,6 @@ static JSValue make_storage_object(JSContext* ctx, bool session)
     JS_SetPropertyStr(ctx, obj, "clear",
                       JS_NewCFunction(ctx, session ? session_clear : storage_clear, "clear", 0));
     JS_SetPropertyStr(ctx, obj, "key", JS_NewCFunction(ctx, session ? session_key : storage_key, "key", 1));
-    JS_SetPropertyStr(ctx, obj, "length", JS_NewInt64(ctx, (int64_t) (session ? g_engine->session.size()
-                                                                             : g_engine->storage.size())));
     return obj;
 }
 
@@ -23409,6 +23401,8 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
                                            JS_CFUNC_generic_magic, 0));
     JS_SetPropertyStr(ctx, global, "__wgResolveReflectedURL",
                       JS_NewCFunction(ctx, js_resolve_reflected_url, "__wgResolveReflectedURL", 2));
+    JS_SetPropertyStr(ctx, global, "__wgStorageLength",
+                      JS_NewCFunction(ctx, storage_length, "__wgStorageLength", 0));
     install_web_api_shim(ctx);
     install_idl_layer(ctx);
     install_url_shim(ctx);

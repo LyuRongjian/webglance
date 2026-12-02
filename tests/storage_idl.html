@@ -1,0 +1,44 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Storage prototype and live length</title>
+<pre id="result">running</pre>
+<script>
+(function () {
+  var errors = [];
+  function check(value, message) { if (!value) errors.push(message); }
+  function throwsTypeError(fn, message) {
+    try { fn(); errors.push(message); } catch (e) { check(e instanceof TypeError, message); }
+  }
+  var proto = Storage.prototype;
+  var names = ["key", "getItem", "setItem", "removeItem", "clear", "length"];
+  [localStorage, sessionStorage].forEach(function (store) {
+    check(Object.getPrototypeOf(store) === proto, "prototype");
+    check(store instanceof Storage, "instanceof");
+    names.forEach(function (name) { check(!Object.prototype.hasOwnProperty.call(store, name), "own " + name); });
+    throwsTypeError(function () { store.key(); }, "key arguments");
+    throwsTypeError(function () { store.getItem(); }, "getItem arguments");
+    throwsTypeError(function () { store.setItem("key"); }, "setItem arguments");
+    throwsTypeError(function () { store.removeItem(); }, "removeItem arguments");
+  });
+  var getter = Object.getOwnPropertyDescriptor(proto, "length").get;
+  throwsTypeError(function () { getter.call({}); }, "length receiver");
+  throwsTypeError(function () { proto.getItem.call({}, "key"); }, "method receiver");
+  var key = "__wg_storage_idl_" + Date.now() + "_" + Math.random();
+  var localLength = localStorage.length, sessionLength = sessionStorage.length;
+  try {
+    localStorage.setItem(key, "local");
+    proto.setItem.call(sessionStorage, key, "session");
+    check(localStorage.length === localLength + 1, "local length");
+    check(sessionStorage.length === sessionLength + 1, "session length");
+    check(proto.getItem.call(sessionStorage, key) === "session", "borrowed method");
+    check(localStorage.getItem(key) === "local", "separate stores");
+    localStorage.length = 99;
+    check(localStorage.length === localLength + 1, "readonly length");
+  } finally {
+    localStorage.removeItem(key);
+    sessionStorage.removeItem(key);
+  }
+  check(localStorage.length === localLength && sessionStorage.length === sessionLength, "length after removal");
+  document.getElementById("result").textContent = errors.length ? errors.join("\n") : "STORAGE_IDL_OK";
+})();
+</script>
