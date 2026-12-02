@@ -28,6 +28,14 @@
         !descriptor.configurable)
       errors.push("interface name descriptor: " + ctor.name);
   });
+  [HTMLElement, HTMLHtmlElement, HTMLBodyElement, HTMLParagraphElement, HTMLImageElement,
+   HTMLIFrameElement, HTMLInputElement, HTMLButtonElement, HTMLSelectElement, HTMLTextAreaElement]
+    .forEach(function (ctor) {
+      var descriptor = Object.getOwnPropertyDescriptor(ctor, "length");
+      if (!descriptor || descriptor.value !== 0 || descriptor.writable || descriptor.enumerable ||
+          !descriptor.configurable)
+        errors.push("interface length descriptor: " + ctor.name);
+    });
   document.getElementById("result").textContent = errors.length ? errors.join("\n") : "IDL_CONSTANTS_OK";
 })();
 </script>

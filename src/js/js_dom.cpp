@@ -5999,7 +5999,7 @@ void define_dom_ctors(JSContext* ctx)
         /* 必须用 constructor_magic 变体：Vue 会写 `class MyEl extends HTMLElement {}`，
          * 普通 generic 函数在 QuickJS 里不是 constructor，`extends` 立刻抛
          * "parent class must be constructor"。 */
-        JSValue fn = JS_NewCFunctionMagic(ctx, dom_ctor_stub, name, 1, JS_CFUNC_constructor_magic, magic);
+        JSValue fn = JS_NewCFunctionMagic(ctx, dom_ctor_stub, name, 0, JS_CFUNC_constructor_magic, magic);
         JSValue hi = JS_NewCFunctionMagic(ctx, dom_ctor_has_instance, "[Symbol.hasInstance]", 1,
                                           JS_CFUNC_generic_magic, magic);
         if(has_instance_atom != JS_ATOM_NULL)
