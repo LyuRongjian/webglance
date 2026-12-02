@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Web IDL constants</title>
+<pre id="result">running</pre>
+<script>
+(function () {
+  var errors = [];
+  function check(ctor, name, value, instances) {
+    [ctor, ctor.prototype].forEach(function (obj) {
+      var d = Object.getOwnPropertyDescriptor(obj, name);
+      if (!d || d.value !== value || d.writable || !d.enumerable || d.configurable)
+        errors.push(ctor.name + "." + name + " descriptor");
+    });
+    instances.forEach(function (obj) {
+      if (obj[name] !== value) errors.push(ctor.name + "." + name + " inherited value");
+    });
+  }
+  var media = [document.createElement("audio"), document.createElement("video"), new Audio()];
+  check(HTMLMediaElement, "NETWORK_EMPTY", 0, media);
+  check(HTMLMediaElement, "HAVE_ENOUGH_DATA", 4, media);
+  check(HTMLTrackElement, "LOADING", 1, [document.createElement("track")]);
+  check(MediaError, "MEDIA_ERR_SRC_NOT_SUPPORTED", 4, []);
+  document.getElementById("result").textContent = errors.length ? errors.join("\n") : "IDL_CONSTANTS_OK";
+})();
+</script>

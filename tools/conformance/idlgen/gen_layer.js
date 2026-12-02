@@ -7,10 +7,22 @@ const elementSet = new Set(Object.values(data.tags));
 elementSet.add('HTMLUnknownElement');
 function js(v) { return JSON.stringify(v); }
 
+function constValue(value) {
+  if (!value || value.type !== 'number' || typeof value.value !== 'string')
+    throw new Error('Unsupported IDL constant: ' + JSON.stringify(value));
+  const literal = value.value;
+  const match = /^(-?)(0[xX][0-9a-fA-F]+|0[0-7]+|(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)$/.exec(literal);
+  if (!match) throw new Error('Invalid IDL numeric constant: ' + literal);
+  const magnitude = /^0[0-7]+$/.test(match[2]) ? parseInt(match[2], 8) : Number(match[2]);
+  const result = match[1] ? -magnitude : magnitude;
+  if (!Number.isFinite(result)) throw new Error('Non-finite IDL constant: ' + literal);
+  return result;
+}
+
 function packMember(m) {
   if (m.kind === 'attribute') return ['a', m.name, m.type || 'any', m.readonly ? 1 : 0, m.static ? 1 : 0];
   if (m.kind === 'operation') return ['o', m.name, m.special || '', m.required || 0, m.static ? 1 : 0];
-  if (m.kind === 'const') return ['c', m.name, m.value];
+  if (m.kind === 'const') return ['c', m.name, constValue(m.value)];
   return null;
 }
 const interfaces = names.map(n => {

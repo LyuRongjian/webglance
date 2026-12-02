@@ -6,6 +6,8 @@
 
 - `build/_suites/wptcache/interfaces/html.idl`
 - `build/_suites/wptcache/interfaces/dom.idl`
+- `build/_suites/wptcache/interfaces/mathml-core.idl`
+- `build/_suites/wptcache/interfaces/SVG.idl`
 
 先确保 `npm install` 安装了 `webidl2@24.5.0`，再在仓库根目录执行：
 
@@ -16,8 +18,9 @@ node gen.js
 node gen_layer.js
 ```
 
-`gen.js` 解析 html.idl / dom.idl，合并 `interface mixin` 与 `includes`，写出 `idl.json`；
-`gen_layer.js` 把 `idl.json` 压成 `src/js/idl_layer_generated.h` 的 `kIdlLayerJS`。
+`gen.js` 解析上述 IDL 文件，合并 `interface mixin` 与 `includes`，写出 `idl.json`；
+`gen_layer.js` 把 `idl.json` 压成 `src/js/idl_layer_generated.h` 的 `kIdlLayerJS`，
+将 WebIDL2 的数值常量节点转换为 JavaScript 数字，并拒绝不支持的常量格式。
 
 生成的 JS 层负责：
 

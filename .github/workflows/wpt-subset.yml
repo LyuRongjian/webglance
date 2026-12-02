@@ -62,6 +62,13 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'FORM_ACTION_URL_OK') {
             throw "URL reflection regression failed: $($output -join "`n")"
           }
+      - name: Test Web IDL constants
+        shell: pwsh
+        run: |
+          $output = & ./build/webglance_glanceasy.exe --html tests/idl_constants.html --dump build/idl-constants.png --dump-text result --settle 250
+          if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'IDL_CONSTANTS_OK') {
+            throw "Web IDL constants regression failed: $($output -join "`n")"
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: wpt-windows-engine
