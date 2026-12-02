@@ -12146,9 +12146,9 @@ static std::string js_to_bytes(JSContext* ctx, JSValueConst value)
     return out;
 }
 
-// Stage 46: CORS. Add Origin / preflight only when the page origin differs from the request origin; file:// pages (empty or null origin) keep the old lenient behavior so local demo pages do not all break. Same-origin requests add no headers and check no response headers, so normal admin-panel fetches are unaffected.
-// 阶段46：CORS。只对“页面 origin 与请求 origin 不同”的请求加 Origin / 预检；
-// file:// 页面（origin 为空或 null）保持旧的宽松口径，避免本地演示页全挂。
+// Stage 46: CORS. Opaque origins are cross-origin; file:// pages retain the old lenient behavior so local demos do not all break. Same-origin requests add no headers and check no response headers.
+// 阶段46：CORS。不透明来源按跨域处理；file:// 页面保留原来的宽松口径，
+// 避免本地演示页全挂。
 // 同源请求不加头、不检查响应头，管理后台的常规 fetch 不受影响。
 static std::string local_lower(std::string s)
 {
@@ -12305,7 +12305,7 @@ static std::string cors_requested_headers(const std::string& headers)
 // 统一的 fetch 执行器：跨域时先 OPTIONS 预检，再发真实请求，并校验
 // Access-Control-Allow-Origin / -Methods / -Headers。返回口径与 net_fetch 一致。
 static int fetch_with_cors(const std::string& url, const std::string& method, std::string headers,
-                           const std::string& body, int body_len, int timeout_ms, const std::string& page_origin,
+                           const std::string& body, int body_len, int timeout_ms,
                            char** out_body, int* out_len, int* out_status, char** out_headers,
                            char* err, int errcap)
 {
@@ -12313,10 +12313,40 @@ static int fetch_with_cors(const std::string& url, const std::string& method, st
     // 阶段47：fetch 的 SameSite 上下文是当前顶层文档，不是请求 URL。
     if(g_engine)
         mini_ele_cookie_set_context(g_engine->page_href.c_str(), method.c_str(), 0);
-    std::string origin = local_lower(page_origin);
-    std::string req_origin = origin_of_url(url);
-    bool cross = !origin.empty() && origin != "null" && origin != "file://" &&
-                 !req_origin.empty() && origin != req_origin;
+    std::string origin;
+    if(g_engine && g_engine->host && g_engine->host->document_origin)
+    {
+        const char* value = g_engine->host->document_origin(g_engine->host->user);
+        if(!value)
+        {
+            snprintf(err, (size_t) errcap, "CORS: document origin unavailable");
+            return -1;
+        }
+        origin = local_lower(value);
+    }
+    else if(g_engine)
+    {
+        reflected_url_status status = serialize_http_origin(g_engine->page_href, origin);
+        if(status == reflected_url_status::invalid)
+            origin = origin_of_url(g_engine->page_href);
+        else if(status != reflected_url_status::ok)
+        {
+            snprintf(err, (size_t) errcap, "CORS: document origin unavailable");
+            return -1;
+        }
+    }
+    std::string req_origin;
+    reflected_url_status origin_status = serialize_http_origin(url, req_origin);
+    if(origin_status == reflected_url_status::invalid)
+        req_origin = origin_of_url(url);
+    else if(origin_status != reflected_url_status::ok)
+    {
+        snprintf(err, (size_t) errcap, "CORS: request origin unavailable");
+        return -1;
+    }
+    bool local_file = g_engine && local_lower(g_engine->page_href).compare(0, 5, "file:") == 0;
+    bool cross = !origin.empty() && origin != "file://" && !local_file &&
+                 !req_origin.empty() && (origin == "null" || origin != req_origin);
     bool needs_preflight = cross && cors_needs_preflight(method, headers);
     if(cross && !local_header_has(headers, "Origin")) headers += "Origin: " + origin + "\r\n";
 
@@ -12430,7 +12460,6 @@ JSValue js_mini_request(JSContext* ctx, JSValueConst, int argc, JSValueConst* ar
     int   rlen = 0, rstatus = 0;
     char  err[600] = {0};
     int rc = fetch_with_cors(url, method, headers, body, (int) body.size(), timeout_ms,
-                             g_engine ? origin_of_url(g_engine->page_href) : std::string(),
                              &rbody, &rlen, &rstatus, &rheaders, err, (int) sizeof err);
     if(rc != 0)
     {
@@ -13017,7 +13046,6 @@ JSValue js_fetch(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
     }
 
     int rc = fetch_with_cors(url, method, headers, body, (int) body.size(), timeout_ms,
-                             g_engine ? origin_of_url(g_engine->page_href) : std::string(),
                              &rbody, &rlen, &rstatus, &rheaders, err, (int) sizeof err);
 
     if(rc != 0)

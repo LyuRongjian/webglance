@@ -2,8 +2,10 @@
 #include "lexbor/html/interfaces/document.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 using namespace mini_ele;
 
@@ -19,7 +21,31 @@ struct TestHost
     const char* url = "";
     bool child_ok = true;
     int reentries = 0;
+    bool allow_cors = true;
+    std::vector<std::string> request_headers;
 };
+
+static int net_fetch(void* user, const char*, const char*, const char* headers, const char*,
+                     int, int, char** out_body, int* out_len, int* out_status,
+                     char** out_headers, char*, int)
+{
+    TestHost* host = static_cast<TestHost*>(user);
+    host->request_headers.emplace_back(headers ? headers : "");
+    const char* response = host->allow_cors ? "Access-Control-Allow-Origin: https://parent.test\r\n" : "";
+    size_t size = std::strlen(response) + 1;
+    *out_headers = static_cast<char*>(std::malloc(size));
+    if(!*out_headers) return -1;
+    std::memcpy(*out_headers, response, size);
+    *out_body = nullptr;
+    *out_len = 0;
+    *out_status = 200;
+    return 0;
+}
+
+static void net_free(void*, char* data)
+{
+    std::free(data);
+}
 
 static const char* document_origin(void* user)
 {
@@ -169,6 +195,44 @@ int main()
             "if (location.origin !== '" + std::string(item.expected) +
             "') throw new Error('location origin after hash');";
         ok = current && evaluate(current, code.c_str()) && ok;
+        if(current) js_engine_destroy(current);
+        if(doc) lxb_html_document_destroy(doc);
+    }
+    {
+        TestHost host;
+        host.url = "about:blank";
+        host.origin = "https://parent.test";
+        host.hooks.user = &host;
+        host.hooks.document_url = document_url;
+        host.hooks.document_origin = document_origin;
+        host.hooks.net_fetch = net_fetch;
+        host.hooks.net_free = net_free;
+        lxb_html_document_t* doc = make_document();
+        js_engine* current = doc ? js_engine_create(doc, 800, 600, &host.hooks) : nullptr;
+        ok = current && evaluate(current, R"JS(
+            window.origin = 'replacement';
+            var response = __miniRequest('GET', 'https://other.test/path', '', '', 1000);
+            if (response.status !== 200 || response.error) throw new Error('inherited origin request');
+            fetch('https://other.test/path');
+            var sameOrigin = __miniRequest('GET', 'https://parent.test:443/path', '', '', 1000);
+            if (sameOrigin.status !== 200 || sameOrigin.error) throw new Error('same origin request');
+        )JS") && ok;
+        ok = host.request_headers.size() == 3 &&
+             host.request_headers[0] == "Origin: https://parent.test\r\n" &&
+             host.request_headers[1] == "Origin: https://parent.test\r\n" &&
+             host.request_headers[2].empty() && ok;
+        host.allow_cors = false;
+        ok = current && evaluate(current, R"JS(
+            var blocked = __miniRequest('GET', 'https://other.test/path', '', '', 1000);
+            if (blocked.status !== 0 || !blocked.error) throw new Error('CORS mismatch accepted');
+        )JS") && ok;
+        host.origin = "null";
+        ok = current && evaluate(current, R"JS(
+            var opaque = __miniRequest('GET', 'https://parent.test/path', '', '', 1000);
+            if (opaque.status !== 0 || !opaque.error) throw new Error('opaque CORS mismatch accepted');
+        )JS") && ok;
+        ok = host.request_headers.size() == 5 &&
+             host.request_headers[4] == "Origin: null\r\n" && ok;
         if(current) js_engine_destroy(current);
         if(doc) lxb_html_document_destroy(doc);
     }
