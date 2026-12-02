@@ -1,5 +1,5 @@
 /* WPT 结果上报（替换官方 testharnessreport.js）。
- * 逐条打一行，避免 console 环形缓冲对超长行截断：
+ * 逐条输出失败记录，避免 console 环形缓冲对超长行截断：
  *   WPTT\t{"f":<url path>,"n":<name>,"s":<status>,"m":<message>}
  *   WPT_END\t{"f":...,"total":N,"pass":M}
  * status: 0 PASS / 1 FAIL / 2 TIMEOUT / 3 NOTRUN / 4 PRECONDITION
@@ -14,7 +14,10 @@
     var pass = 0;
     for (var i = 0; i < tests.length; i++) {
       var t = tests[i];
-      if (t.status === 0) pass++;
+      if (t.status === 0) {
+        pass++;
+        continue;
+      }
       console.log('WPTT\t' + JSON.stringify({
         f: f, i: i, n: t.name.slice(0, 128), s: t.status, m: (t.message || '').slice(0, 120)
       }));

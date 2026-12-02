@@ -39,7 +39,8 @@ class ResultTests(unittest.TestCase):
     def test_requires_successful_harness_and_nonempty_completion(self):
         template = '[console:0] WPT_END\t{{"f":"/a.html","total":2,"pass":{},"hs":{}}}'
         self.assertEqual(classify_output(template.format(2, 0), "a.html", 0)["status"], "pass")
-        self.assertEqual(classify_output(template.format(1, 0), "a.html", 0)["status"], "fail")
+        self.assertEqual(classify_output(template.format(1, 0), "a.html", 0)["status"],
+                         "invalid_result")
         self.assertEqual(classify_output(template.format(2, 1), "a.html", 0)["status"], "fail")
         self.assertEqual(classify_output(template.format(2, 0), "a.html", 1)["status"], "crash")
         self.assertEqual(classify_output(template.format(2, 0), "b.html", 0)["status"], "no_result")
@@ -52,7 +53,7 @@ class ResultTests(unittest.TestCase):
                   + template.format(1, 0))
         self.assertEqual(classify_output(output, "a.html", 0)["failures"][0]["n"], "failure")
         self.assertEqual(classify_output(output.replace('"pass":1', '"pass":2'),
-                                         "a.html", 0)["status"], "fail")
+                                         "a.html", 0)["status"], "invalid_result")
 
     def test_unicode_line_separators_in_test_name(self):
         test = {"f": "/a.html", "n": "one\u0085two\u2028three", "s": 1, "m": ""}
@@ -79,7 +80,7 @@ global.location = {pathname: '/a.html'};
 global.setup = options => { global.reporterOptions = options; };
 global.add_completion_callback = callback => callback(
     [{name: '\\x00'.repeat(1000), status: 1, message: '\\x00'.repeat(1000),
-      stack: '\\x00'.repeat(1000)}],
+      stack: '\\x00'.repeat(1000)}, {name: 'pass', status: 0}],
     {status: 0, message: ''});
 require(process.argv[1]);
 if (global.reporterOptions.output !== false) throw new Error('HTML output was not disabled');
@@ -91,6 +92,8 @@ if (global.reporterOptions.output !== false) throw new Error('HTML output was no
         self.assertEqual(result["status"], "fail")
         self.assertEqual(len(result["failures"][0]["n"]), 128)
         self.assertEqual(len(result["failures"][0]["stack"]), 240)
+        self.assertEqual(result["pass"], 1)
+        self.assertEqual(len(result["failures"]), 1)
 
 
 class RunnerTests(unittest.TestCase):
@@ -104,6 +107,8 @@ class RunnerTests(unittest.TestCase):
                 "import json, sys\n"
                 "from urllib.parse import urlparse\n"
                 "path = urlparse(sys.argv[sys.argv.index('--html') + 1]).path\n"
+                "if path == '/fail.html':\n"
+                "    print('WPTT\\t' + json.dumps({'f': path, 's': 1, 'n': 'failure'}))\n"
                 "print('WPT_END\\t' + json.dumps({'f': path, 'total': 1, "
                 "'pass': int(path != '/fail.html'), 'hs': 0}))\n",
                 encoding="utf-8")

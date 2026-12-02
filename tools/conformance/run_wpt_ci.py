@@ -66,6 +66,9 @@ def classify_output(output, path, returncode):
     if (type(total) is not int or type(passed) is not int or type(harness) is not int
             or total <= 0 or not 0 <= passed <= total):
         return {"status": "invalid_result", "completion": record}
+    if len(failures) != total - passed:
+        return {"status": "invalid_result", "completion": record,
+                "failures": failures, "error": "failure record count does not match completion"}
     return {
         "status": "pass" if harness == 0 and total == passed and not failures else "fail",
         "total": total,
