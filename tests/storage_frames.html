@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Storage in parent and child contexts</title>
+<pre id="result">running</pre>
+<iframe id="child" srcdoc="<!doctype html><title>child</title>"></iframe>
+<script>
+var child = document.getElementById("child");
+var result = document.getElementById("result");
+var key = "__wg_storage_frame_" + Date.now() + "_" + Math.random();
+child.onload = function () {
+  try {
+    var code = "Storage.prototype.setItem.call(sessionStorage," + JSON.stringify(key) + ",'child');" +
+      "sessionStorage.getItem(" + JSON.stringify(key) + ")";
+    if (child.contentWindow.eval(code) !== "child") throw Error("child write");
+    Storage.prototype.setItem.call(sessionStorage, key, "parent");
+    if (Storage.prototype.getItem.call(sessionStorage, key) !== "parent") throw Error("parent write");
+    var childValue = child.contentWindow.eval("sessionStorage.getItem(" + JSON.stringify(key) + ")");
+    if (childValue !== "child") throw Error("child changed");
+    Storage.prototype.removeItem.call(sessionStorage, key);
+    if (sessionStorage.getItem(key) !== null) throw Error("parent remove");
+    if (child.contentWindow.eval("sessionStorage.getItem(" + JSON.stringify(key) + ")") !== "child")
+      throw Error("child removed");
+    child.contentWindow.eval("sessionStorage.removeItem(" + JSON.stringify(key) + ")");
+    result.textContent = "STORAGE_FRAMES_OK";
+  } catch (e) {
+    result.textContent = "STORAGE_FRAMES_FAIL " + e;
+  }
+};
+</script>

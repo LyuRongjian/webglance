@@ -963,9 +963,8 @@ js_engine*           g_engine    = nullptr;
 // Stage 13, part 3: one process may host multiple engines at once (the
 //     self-check runs two page instances).
 // 阶段13 第三片：同一进程里可能同时有多个引擎（自检就是两个页面实例）。
-// This table serves only the `storage` event: the writer must find "other
-//     pages of the same store".
-// 这张表只为 `storage` 事件服务：写库的一方要能找到“同一个库的别的页面”。
+// This table identifies context owners and other pages sharing a store.
+// 这张表用于识别上下文所属引擎及共享存储的其他页面。
 std::vector<js_engine*> g_engines;
 
 // Stage 49: one process now hosts both a parent page and child-frame
@@ -11902,77 +11901,110 @@ static void storage_poll_external(js_engine* e)
     }
 }
 
+static js_engine* storage_receiver(JSContext* ctx, JSValueConst this_val, bool* session)
+{
+    js_engine* engine = engine_for_ctx(ctx);
+    if(!engine || engine->ctx != ctx || !JS_IsObject(this_val)) return nullptr;
+    if(JS_VALUE_GET_PTR(this_val) == JS_VALUE_GET_PTR(engine->storage_obj))
+    {
+        *session = false;
+        return engine;
+    }
+    if(JS_VALUE_GET_PTR(this_val) == JS_VALUE_GET_PTR(engine->session_obj))
+    {
+        *session = true;
+        return engine;
+    }
+    return nullptr;
+}
+
 static JSValue storage_get_item(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
-    (void) this_val;
-    if(!g_engine) return JS_NULL;
+    bool session;
+    js_engine* engine = storage_receiver(ctx, this_val, &session);
+    if(!engine) return JS_ThrowTypeError(ctx, "Illegal invocation");
+    auto& store = session ? engine->session : engine->storage;
     std::string key = js_to_string(ctx, argc > 0 ? argv[0] : JS_UNDEFINED);
-    auto        it  = g_engine->storage.find(key);
-    if(it == g_engine->storage.end()) return JS_NULL;
+    auto        it  = store.find(key);
+    if(it == store.end()) return JS_NULL;
     return JS_NewString(ctx, it->second.c_str());
 }
 
 static JSValue storage_set_item(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
-    (void) this_val;
-    if(!g_engine) return JS_UNDEFINED;
+    bool session;
+    js_engine* engine = storage_receiver(ctx, this_val, &session);
+    if(!engine) return JS_ThrowTypeError(ctx, "Illegal invocation");
+    auto& store = session ? engine->session : engine->storage;
     std::string key   = js_to_string(ctx, argc > 0 ? argv[0] : JS_UNDEFINED);
     std::string value = js_to_string(ctx, argc > 1 ? argv[1] : JS_UNDEFINED);
 
     // The cap is measured in serialized bytes: try the whole entry first; if it exceeds the cap the entire entry fails (browsers fail the whole item too, not half of it).
     // 上限按"序列化之后的字节数"算：先试放一份，超了就整条失败（浏览器也是整体失败，不是截一半）
-    std::map<std::string, std::string> trial = g_engine->storage;
+    std::map<std::string, std::string> trial = store;
     trial[key] = value;
     if((int) storage_serialize(trial).size() > kStorageCap)
     {
         std::fprintf(stderr, "[storage] 超过 %d 字节上限，setItem 被拒（值未写入）\n", kStorageCap);
         return JS_UNDEFINED;
     }
-    auto old = g_engine->storage.find(key);
-    bool changed = (old == g_engine->storage.end()) || old->second != value;
+    auto old = store.find(key);
+    bool changed = (old == store.end()) || old->second != value;
 
-    g_engine->storage[key] = value;
-    storage_touch(g_engine);
-    if(changed) storage_broadcast(g_engine, key.c_str(), &value, false);
+    store[key] = value;
+    if(!session)
+    {
+        storage_touch(engine);
+        if(changed) storage_broadcast(engine, key.c_str(), &value, false);
+    }
     return JS_UNDEFINED;
 }
 
 static JSValue storage_remove_item(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
-    (void) this_val;
-    if(!g_engine) return JS_UNDEFINED;
+    bool session;
+    js_engine* engine = storage_receiver(ctx, this_val, &session);
+    if(!engine) return JS_ThrowTypeError(ctx, "Illegal invocation");
+    auto& store = session ? engine->session : engine->storage;
     std::string key = js_to_string(ctx, argc > 0 ? argv[0] : JS_UNDEFINED);
-    if(g_engine->storage.erase(key) > 0)
+    if(store.erase(key) > 0 && !session)
     {
-        storage_touch(g_engine);
-        storage_broadcast(g_engine, key.c_str(), nullptr, false);
+        storage_touch(engine);
+        storage_broadcast(engine, key.c_str(), nullptr, false);
     }
     return JS_UNDEFINED;
 }
 
 static JSValue storage_clear(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
-    (void) this_val;
     (void) argc;
     (void) argv;
-    if(!g_engine) return JS_UNDEFINED;
-    if(!g_engine->storage.empty())
+    bool session;
+    js_engine* engine = storage_receiver(ctx, this_val, &session);
+    if(!engine) return JS_ThrowTypeError(ctx, "Illegal invocation");
+    auto& store = session ? engine->session : engine->storage;
+    if(!store.empty())
     {
-        g_engine->storage.clear();
-        storage_touch(g_engine);
-        storage_broadcast(g_engine, nullptr, nullptr, true);
+        store.clear();
+        if(!session)
+        {
+            storage_touch(engine);
+            storage_broadcast(engine, nullptr, nullptr, true);
+        }
     }
     return JS_UNDEFINED;
 }
 
 static JSValue storage_key(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
-    (void) this_val;
-    if(!g_engine) return JS_NULL;
+    bool session;
+    js_engine* engine = storage_receiver(ctx, this_val, &session);
+    if(!engine) return JS_ThrowTypeError(ctx, "Illegal invocation");
+    auto& store = session ? engine->session : engine->storage;
     int n = 0;
     if(argc > 0 && JS_ToInt32(ctx, &n, argv[0]) < 0) return JS_EXCEPTION;
-    if(n < 0 || (size_t) n >= g_engine->storage.size()) return JS_NULL;
-    auto it = g_engine->storage.begin();
+    if(n < 0 || (size_t) n >= store.size()) return JS_NULL;
+    auto it = store.begin();
     std::advance(it, n);
     return JS_NewString(ctx, it->first.c_str());
 }
@@ -11988,87 +12020,22 @@ static JSValue storage_key(JSContext* ctx, JSValueConst this_val, int argc, JSVa
 // ② 不跨页面共享——浏览器里是"每个标签页一份"，本工程一个窗口就是一个标签页，
 // 所以"每个 page 实例一份"就是对的语义（自检里第二个实例读不到第一个的值，这是**正确**行为）。
 // `storage` 事件也不属于它：规范里 sessionStorage 的改动只影响自己，不跨页面通知。
-static JSValue session_get_item(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
-{
-    if(!g_engine) return JS_NULL;
-    std::string key = js_to_string(ctx, argc > 0 ? argv[0] : JS_UNDEFINED);
-    auto        it  = g_engine->session.find(key);
-    if(it == g_engine->session.end()) return JS_NULL;
-    return JS_NewString(ctx, it->second.c_str());
-}
-
-static JSValue session_set_item(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
-{
-    if(!g_engine) return JS_UNDEFINED;
-    std::string key   = js_to_string(ctx, argc > 0 ? argv[0] : JS_UNDEFINED);
-    std::string value = js_to_string(ctx, argc > 1 ? argv[1] : JS_UNDEFINED);
-
-    std::map<std::string, std::string> trial = g_engine->session;
-    trial[key] = value;
-    if((int) storage_serialize(trial).size() > kStorageCap)
-    {
-        std::fprintf(stderr, "[storage] sessionStorage 超过 %d 字节上限，setItem 被拒\n", kStorageCap);
-        return JS_UNDEFINED;
-    }
-    g_engine->session[key] = value;
-    return JS_UNDEFINED;
-}
-
-static JSValue session_remove_item(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
-{
-    if(!g_engine) return JS_UNDEFINED;
-    g_engine->session.erase(js_to_string(ctx, argc > 0 ? argv[0] : JS_UNDEFINED));
-    return JS_UNDEFINED;
-}
-
-static JSValue session_clear(JSContext* ctx, JSValueConst, int, JSValueConst*)
-{
-    (void) ctx;
-    if(!g_engine) return JS_UNDEFINED;
-    if(!g_engine->session.empty())
-    {
-        g_engine->session.clear();
-    }
-    return JS_UNDEFINED;
-}
-
-static JSValue session_key(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
-{
-    if(!g_engine) return JS_NULL;
-    int n = 0;
-    if(argc > 0 && JS_ToInt32(ctx, &n, argv[0]) < 0) return JS_EXCEPTION;
-    if(n < 0 || (size_t) n >= g_engine->session.size()) return JS_NULL;
-    auto it = g_engine->session.begin();
-    std::advance(it, n);
-    return JS_NewString(ctx, it->first.c_str());
-}
-
 static JSValue storage_length(JSContext* ctx, JSValueConst this_val, int, JSValueConst*)
 {
-    js_engine* engine = engine_for_ctx(ctx);
-    if(!engine || engine->ctx != ctx || !JS_IsObject(this_val))
-        return JS_ThrowTypeError(ctx, "Illegal invocation");
-    if(JS_VALUE_GET_PTR(this_val) == JS_VALUE_GET_PTR(engine->storage_obj))
-        return JS_NewInt64(ctx, (int64_t) engine->storage.size());
-    if(JS_VALUE_GET_PTR(this_val) == JS_VALUE_GET_PTR(engine->session_obj))
-        return JS_NewInt64(ctx, (int64_t) engine->session.size());
-    return JS_ThrowTypeError(ctx, "Illegal invocation");
+    bool session;
+    js_engine* engine = storage_receiver(ctx, this_val, &session);
+    if(!engine) return JS_ThrowTypeError(ctx, "Illegal invocation");
+    return JS_NewInt64(ctx, (int64_t) (session ? engine->session.size() : engine->storage.size()));
 }
 
-// Both store objects look identical; only the method implementations point at different tables.
-// 两个库对象长得一模一样，只有方法实现指向不同的表
-static JSValue make_storage_object(JSContext* ctx, bool session)
+static JSValue make_storage_object(JSContext* ctx)
 {
     JSValue obj = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, obj, "getItem",
-                      JS_NewCFunction(ctx, session ? session_get_item : storage_get_item, "getItem", 1));
-    JS_SetPropertyStr(ctx, obj, "setItem",
-                      JS_NewCFunction(ctx, session ? session_set_item : storage_set_item, "setItem", 2));
-    JS_SetPropertyStr(ctx, obj, "removeItem",
-                      JS_NewCFunction(ctx, session ? session_remove_item : storage_remove_item, "removeItem", 1));
-    JS_SetPropertyStr(ctx, obj, "clear",
-                      JS_NewCFunction(ctx, session ? session_clear : storage_clear, "clear", 0));
-    JS_SetPropertyStr(ctx, obj, "key", JS_NewCFunction(ctx, session ? session_key : storage_key, "key", 1));
+    JS_SetPropertyStr(ctx, obj, "getItem", JS_NewCFunction(ctx, storage_get_item, "getItem", 1));
+    JS_SetPropertyStr(ctx, obj, "setItem", JS_NewCFunction(ctx, storage_set_item, "setItem", 2));
+    JS_SetPropertyStr(ctx, obj, "removeItem", JS_NewCFunction(ctx, storage_remove_item, "removeItem", 1));
+    JS_SetPropertyStr(ctx, obj, "clear", JS_NewCFunction(ctx, storage_clear, "clear", 0));
+    JS_SetPropertyStr(ctx, obj, "key", JS_NewCFunction(ctx, storage_key, "key", 1));
     return obj;
 }
 
@@ -23107,8 +23074,8 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
     // 阶段13 第一片：localStorage。两个库对象形态一致（五个方法 + length），
     // window 是 global 的别名，这样 `window.localStorage` 也能用。
     // 阶段13 第三片起同时挂 sessionStorage（同一套 API，不落盘、不跨页面）。
-    engine->storage_obj = make_storage_object(ctx, false);
-    engine->session_obj = make_storage_object(ctx, true);
+    engine->storage_obj = make_storage_object(ctx);
+    engine->session_obj = make_storage_object(ctx);
     JS_SetPropertyStr(ctx, global, "localStorage", JS_DupValue(ctx, engine->storage_obj));
     JS_SetPropertyStr(ctx, global, "sessionStorage", JS_DupValue(ctx, engine->session_obj));
 

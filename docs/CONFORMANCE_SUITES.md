@@ -46,6 +46,12 @@ iframe 空响应及重定向 URL 的离线回归：先运行 `python tests/http_
 结果应包含 `FRAME_DOCUMENT_URL_OK`；覆盖重定向至零字节 HTML、直接加载零字节 HTML，
 以及重定向至非空 HTML，检查真实子文档的 URL、location 和正文，而非改写 WPT 输出。
 
+Storage 上下文回归（Windows 构建后）：`cmake --build build --target storage_contexts_test`，
+然后运行 `build/storage_contexts_test.exe`。该测试在父页面存储回调中创建并运行第二个真实
+QuickJS 引擎，随后检查两页的 localStorage、sessionStorage 和落盘隔离。
+iframe 回归可用 `build/webglance_glanceasy.exe --html tests/storage_frames.html --dump build/storage-frames.png --dump-text result --settle 1000`
+运行，结果应包含 `STORAGE_FRAMES_OK`。iframe 目前使用独立运行时与代理，不支持直接跨运行时传递 Storage 对象。
+
 1. `tests/_suite/feature_probe.html` —— 能力探针。每个检查独立 `try/catch`、独立 canvas（一个
    canvas 只能绑一个上下文）、读 computed style 前先摸 `offsetWidth` 触发布局。结果同时打到页面
    表格和 console：`PROBE\t<类别>\tPASS|FAIL\t<名称>`，最后一行 `PROBE_SUMMARY\t{...}`。

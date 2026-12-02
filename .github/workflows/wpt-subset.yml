@@ -29,6 +29,8 @@ jobs:
         run: node tools/conformance/test_idl_window_handlers.js
       - name: Test generated Storage bridge
         run: node tools/conformance/test_idl_storage.js
+      - name: Test label association logic
+        run: node tools/conformance/test_idl_labels.js
       - uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
@@ -40,7 +42,8 @@ jobs:
         shell: msys2 {0}
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWEBGLANCE_WAMR_SIMD=ON -DWEBGLANCE_WAMR_GC=ON
-          cmake --build build --target webglance_glanceasy
+          cmake --build build --target webglance_glanceasy storage_contexts_test
+          ./build/storage_contexts_test.exe
       - name: Test dynamic table rebuild
         shell: pwsh
         run: |
@@ -89,6 +92,20 @@ jobs:
           $output = & ./build/webglance_glanceasy.exe --html tests/storage_idl.html --dump build/storage-idl.png --dump-text result --settle 250
           if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'STORAGE_IDL_OK') {
             throw "Storage IDL regression failed: $($output -join "`n")"
+          }
+      - name: Test iframe Storage isolation
+        shell: pwsh
+        run: |
+          $output = & ./build/webglance_glanceasy.exe --html tests/storage_frames.html --dump build/storage-frames.png --dump-text result --settle 1000
+          if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'STORAGE_FRAMES_OK') {
+            throw "Iframe Storage regression failed: $($output -join "`n")"
+          }
+      - name: Test live labels
+        shell: pwsh
+        run: |
+          $output = & ./build/webglance_glanceasy.exe --html tests/labels_live.html --dump build/labels-live.png --dump-text result --settle 250
+          if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'LABELS_LIVE_OK') {
+            throw "Label association regression failed: $($output -join "`n")"
           }
       - uses: actions/upload-artifact@v4
         with:

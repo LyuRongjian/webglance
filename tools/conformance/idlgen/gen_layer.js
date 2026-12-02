@@ -241,6 +241,7 @@ lines.push('    Object.defineProperty(proto, "length", { get: getter, enumerable
 lines.push('    Object.setPrototypeOf(local, proto); Object.setPrototypeOf(session, proto);');
 lines.push('    delete g.__wgStorageLength;');
 lines.push('  })();');
+lines.push('  (' + fs.readFileSync(path.join(__dirname, 'labels.js'), 'utf8') + ')(g);');
 lines.push('  function splitAbs(s) {');
 lines.push('    s = String(s == null ? "" : s);');
 lines.push('    var m = /^([a-zA-Z][a-zA-Z0-9+.\\-]*:)/.exec(s);');

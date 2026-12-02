@@ -1,0 +1,65 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Live label association</title>
+<pre id="result">running</pre>
+<script>
+(function () {
+  var errors = [];
+  function check(condition, message) { if (!condition) errors.push(message); }
+  var box = document.createElement("div");
+  var input = document.createElement("input");
+  var first = document.createElement("label");
+  var wrap = document.createElement("label");
+  var duplicate = document.createElement("div");
+  input.id = "label-target";
+  first.setAttribute("for", "label-target");
+  box.appendChild(first);
+  box.appendChild(wrap);
+  wrap.appendChild(input);
+  document.body.appendChild(box);
+  var labels = input.labels;
+  check(labels instanceof NodeList && input.labels === labels, "NodeList and identity");
+  check(labels.length === 2 && labels[0] === first && labels.item(1) === wrap, "explicit and implicit order");
+  check(labels.item(2) === null && Array.from(labels).length === 2, "item and iteration");
+  try { labels.item(); errors.push("item argument required"); } catch (e) { check(e instanceof TypeError, "item argument error"); }
+  check(Object.keys(labels).join(",") === "0,1", "indexed properties");
+  check(Array.from(labels.keys()).join(",") === "0,1" && Array.from(labels.entries())[1][1] === wrap, "iterators");
+  var seen = [];
+  labels.forEach(function (item) { seen.push(item); });
+  check(seen.length === 2 && seen[0] === first && seen[1] === wrap, "forEach");
+  first.setAttribute("for", "missing");
+  check(labels.length === 1 && labels[0] === wrap, "changed for");
+  first.setAttribute("for", "label-target");
+  duplicate.id = "label-target";
+  box.insertBefore(duplicate, wrap);
+  check(labels.length === 1 && labels[0] === wrap, "first matching ID is not labelable");
+  box.removeChild(duplicate);
+  check(labels.length === 2, "ID lookup updates");
+  input.type = "hidden";
+  check(input.labels === null && labels.length === 0, "hidden input");
+  input.type = "text";
+  check(input.labels === labels && labels.length === 2, "restored input");
+  box.removeChild(first);
+  check(labels.length === 1 && labels[0] === wrap, "removed label");
+  document.body.removeChild(box);
+  check(labels.length === 1 && labels[0] === wrap, "detached tree");
+  ["button", "select", "textarea", "output", "progress", "meter"].forEach(function (tag) {
+    var control = document.createElement(tag), label = document.createElement("label");
+    label.appendChild(control);
+    check(control.labels instanceof NodeList && control.labels.length === 1 && control.labels[0] === label,
+          tag + " association");
+  });
+  var outer = document.createElement("label"), hidden = document.createElement("input"), second = document.createElement("input");
+  hidden.setAttribute("type", "HIDDEN");
+  outer.appendChild(hidden);
+  outer.appendChild(second);
+  check(hidden.labels === null && second.labels[0] === outer, "implicit skips hidden input");
+  hidden.type = "text";
+  check(hidden.labels[0] === outer && second.labels.length === 0, "first labelable descendant");
+  outer.setAttribute("for", "");
+  check(hidden.labels.length === 0 && second.labels.length === 0, "empty explicit for");
+  var getter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "labels").get;
+  try { getter.call({}); errors.push("invalid receiver"); } catch (e) { check(e instanceof TypeError, "receiver error"); }
+  document.getElementById("result").textContent = errors.length ? errors.join("\n") : "LABELS_LIVE_OK";
+})();
+</script>
