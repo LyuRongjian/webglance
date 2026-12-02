@@ -21,6 +21,14 @@ class ShardingTests(unittest.TestCase):
             self.assertEqual(sum(map(len, shards)), 11)
             with self.assertRaises(ValueError):
                 select_cases(scope, 4, 4)
+            self.assertEqual(select_cases(scope, 0, 1, "a/2.html"), ["a/2.html"])
+            with self.assertRaises(ValueError):
+                select_cases(scope, 0, 2, "a/2.html")
+            with self.assertRaises(ValueError):
+                select_cases(scope, 0, 1, "outside.html")
+            scope.write_text("html/dom/reflection-original.html\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                select_cases(scope, 0, 1, "html/dom/reflection-original.html")
             scope.write_text("a.html\na.html\n", encoding="utf-8")
             with self.assertRaises(ValueError):
                 select_cases(scope, 0, 1)
@@ -127,6 +135,15 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual([result["status"] for result in
                               json.loads(output.read_text(encoding="utf-8"))["results"]],
                              ["pass", "fail", "not_test"])
+            completed = subprocess.run(
+                [sys.executable, str(runner), "--scope", str(scope), "--exe", str(engine),
+                 "--out", str(output), "--shard", "0", "--shards", "1",
+                 "--case", "pass.html"],
+                capture_output=True, text=True, timeout=10)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual([result["path"] for result in
+                              json.loads(output.read_text(encoding="utf-8"))["results"]],
+                             ["pass.html"])
 
 
 if __name__ == "__main__":

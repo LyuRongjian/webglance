@@ -16,13 +16,17 @@ CRASH_TESTS = frozenset({
 SUPPORT_FILES = frozenset({"html/dom/reflection-original.html"})
 
 
-def select_cases(scope, shard, shards):
+def select_cases(scope, shard, shards, case=None):
     cases = [line.strip() for line in scope.read_text(encoding="utf-8").splitlines()
              if line.strip() and not line.lstrip().startswith("#")]
     if not cases or len(set(cases)) != len(cases):
         raise ValueError("scope must contain distinct test paths")
     if shards < 1 or not 0 <= shard < shards or shards > len(cases):
         raise ValueError("invalid shard index or count")
+    if case is not None:
+        if shards != 1 or shard != 0 or case not in cases or case in SUPPORT_FILES:
+            raise ValueError("single case must be a test in the scope and use one shard")
+        return [case]
     return cases[shard::shards]
 
 
@@ -129,6 +133,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--shard", type=int, required=True)
     parser.add_argument("--shards", type=int, required=True)
+    parser.add_argument("--case", help="run one test from the scope for diagnosis")
     parser.add_argument("--port", type=int, default=8124)
     parser.add_argument("--settle", type=int, default=20000)
     parser.add_argument("--timeout", type=int, default=60)
@@ -136,7 +141,7 @@ def main():
     if not args.exe.is_file() or args.timeout <= 0 or args.settle <= 0:
         parser.error("executable must exist and timeout and settle must be positive")
     try:
-        cases = select_cases(args.scope, args.shard, args.shards)
+        cases = select_cases(args.scope, args.shard, args.shards, args.case)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     results = []

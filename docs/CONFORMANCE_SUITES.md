@@ -34,6 +34,7 @@
 
 `.github/workflows/wpt-subset.yml` 在 Windows 上构建一次 glanceasy 引擎，并将上述冻结
 DOM 清单分为八个并行任务；每个分片上传 JSON，任何失败、缺失结果、超时或崩溃都会使任务失败。
+手动触发时可通过 `case` 指定清单内的单个测试用于排查；不填写时仍运行全部八个分片。
 清单中的两个 `*-crash.html` 按 WPT 崩溃测试执行，要求成功加载、渲染及正常退出；
 `reflection-original.html` 是 WPT 支持文件而不是自动化测试，报告为 `not_test`，不执行。
 该工作流使用 `wpt.live` 和现有代理，测试内容并未固定到 WPT 提交，且仅运行 testharness

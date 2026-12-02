@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      case:
+        description: 'Optional single test path from the frozen scope (diagnosis only)'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -66,7 +71,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        shard: ${{ fromJSON(inputs.case && '[0]' || '[0, 1, 2, 3, 4, 5, 6, 7]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -80,6 +85,8 @@ jobs:
         run: python -m unittest discover -s tools/conformance -p test_run_wpt_ci.py
       - name: Run shard
         shell: pwsh
+        env:
+          WPT_CASE: ${{ inputs.case }}
         run: |
           $proxy = Start-Process python -ArgumentList @('tools/conformance/wpt_proxy.py', '--port', '8124') -PassThru
           try {
@@ -94,7 +101,13 @@ jobs:
               } catch { Start-Sleep -Seconds 1 }
             }
             if (-not $ready) { throw 'WPT proxy did not become ready' }
-            python tools/conformance/run_wpt_ci.py --scope tools/conformance/wpt_scope_v1.txt --exe build/webglance_glanceasy.exe --out build/wpt-results/shard-${{ matrix.shard }}.json --shard ${{ matrix.shard }} --shards 8
+            $runnerArgs = @('--scope', 'tools/conformance/wpt_scope_v1.txt', '--exe', 'build/webglance_glanceasy.exe', '--out', 'build/wpt-results/shard-${{ matrix.shard }}.json', '--shard', '${{ matrix.shard }}')
+            if ($env:WPT_CASE) {
+              $runnerArgs += @('--shards', '1', '--case', $env:WPT_CASE)
+            } else {
+              $runnerArgs += @('--shards', '8')
+            }
+            python tools/conformance/run_wpt_ci.py @runnerArgs
             if ($LASTEXITCODE -ne 0) { throw "WPT shard failed with exit code $LASTEXITCODE" }
           } finally {
             if (-not $proxy.HasExited) { Stop-Process -Id $proxy.Id -Force }
