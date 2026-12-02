@@ -45,6 +45,9 @@ const source = fs.readFileSync(path.join(root, 'src/js/js_dom.cpp'), 'utf8').rep
 const eventContext = vm.createContext({});
 vm.runInContext(`
   var g = {TypeError: TypeError, Event: function (type, options) { this.type = type; this.options = options; }};
+  g.window = g;
+  g.document = {createElement: function (name) { return {nodeType: 1, localName: name}; },
+                querySelectorAll: function () { return []; }};
   function wgWebUsv(value) { return String(value); }
 `, eventContext);
 const errorStart = source.indexOf("    if (typeof g.ErrorEvent !== 'function') {");
@@ -55,6 +58,8 @@ const storageStart = source.indexOf('function StorageEvent(type)');
 const storageEnd = source.indexOf('StorageEvent.prototype =', storageStart);
 assert(storageStart >= 0 && storageEnd > storageStart);
 vm.runInContext(source.slice(storageStart, storageEnd), eventContext);
+vm.runInContext('g.StorageEvent = StorageEvent;', eventContext);
+vm.runInContext(script.replace('})(globalThis);', '})(g);'), eventContext);
 vm.runInContext(`
   var options = {message: 'detail', key: 'key'};
   var error = new ErrorEvent('error', options), storage = new StorageEvent('storage', options);
