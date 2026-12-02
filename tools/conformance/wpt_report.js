@@ -5,7 +5,6 @@
  * status: 0 PASS / 1 FAIL / 2 TIMEOUT / 3 NOTRUN / 4 PRECONDITION
  */
 (function () {
-  var initialElements = null;
   if (typeof add_completion_callback !== 'function') {
     console.log('WPT_END\t{"error":"no testharness"}');
     return;
@@ -31,13 +30,13 @@
         typeof document !== 'undefined') {
       try {
         var nodes = document.querySelectorAll('*'), all = document.all;
-        var dom = { f: f, initial: initialElements, queryCount: nodes.length, query: [], allCount: null, all: [] };
+        var dom = { f: f, queryCount: nodes.length, query: [], allCount: null, all: [] };
         for (var j = 0; j < nodes.length && j < 40; j++)
-          dom.query.push(String(nodes[j].localName).slice(0, 12));
+          dom.query.push(String(nodes[j].localName).slice(0, 20));
         if (all !== null && all !== undefined) {
           dom.allCount = all.length;
           for (var k = 0; k < dom.allCount && k < 40; k++)
-            dom.all.push(String(all[k].localName).slice(0, 12));
+            dom.all.push(String(all[k].localName).slice(0, 20));
         }
         console.log('WPT_DOM\t' + JSON.stringify(dom));
       } catch (e) {
@@ -51,15 +50,5 @@
     // testharness 默认 10s 文件级超时；132 用例的 single-activation 页需要约 13.2s。
     // 抬到 15s 仍能在 settle 20000 前收敛，挂死用例照常按超时结束。
     try { setup({ output: false, single_test: false, timeout: 4000, timeout_multiplier: 1.5 }); } catch (e) {}
-  }
-  if (typeof document !== 'undefined') {
-    try {
-      var initialNodes = document.querySelectorAll('*');
-      initialElements = [];
-      for (var i = 0; i < initialNodes.length && i < 40; i++)
-        initialElements.push(String(initialNodes[i].localName).slice(0, 12));
-    } catch (e) {
-      console.log('WPT_DOM_ERROR\t' + String(e).slice(0, 120));
-    }
   }
 })();
