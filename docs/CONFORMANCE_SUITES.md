@@ -67,7 +67,8 @@ iframe 回归可用 `build/webglance_glanceasy.exe --html tests/storage_frames.h
    逐个等上游。
 3. `tools/conformance/wpt_report.js` —— 替换官方 reporter，关闭 HTML 输出，逐条打
    `WPTT\t{"f","i","n","s","m"}`，失败时以 `WPTS` 输出有限长度的堆栈，
-   收尾打 `WPT_END\t{"total","pass"}`。CI 运行器核对失败记录数，记录缺失时报告无效结果。
+   收尾打 `WPT_END\t{"total","pass"}`；失败时另记录有限的 DOM 元素顺序快照供诊断。
+   CI 运行器核对失败记录数，记录缺失时报告无效结果。
 4. `tools/conformance/run_wpt.ps1` —— 批量跑器。支持 `-Scope` 读**冻结清单**
    `tools/conformance/wpt_scope_v1.txt`（143 行，SHA256 固定），逐个用例单起离屏引擎
    （`--dump --dump-log --settle 20000`，默认 60s 超时），每个用例唯一 out 文件、读完前递归杀子进程树；

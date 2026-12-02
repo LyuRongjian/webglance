@@ -35,7 +35,7 @@
           dom.query.push(String(nodes[j].localName).slice(0, 20));
         if (all !== null && all !== undefined) {
           dom.allCount = all.length;
-          for (var k = 0; k < all.length && k < 40; k++)
+          for (var k = 0; k < dom.allCount && k < 40; k++)
             dom.all.push(String(all[k].localName).slice(0, 20));
         }
         console.log('WPT_DOM\t' + JSON.stringify(dom));
