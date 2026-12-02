@@ -222,8 +222,10 @@ static const char kIdlLayerJS[] = R"IDLJS(
       try {
         var urg = function () {
           if (!(this instanceof g[ctorName])) throw new g.TypeError("Illegal invocation: "+idlName);
-          var raw = this.getAttribute(attrName); if (raw == null) { if (idlName === "src") return ""; raw = ""; }
-          var a = g.document.createElement("a"); a.setAttribute("href", String(raw)); return a.href;
+          var raw = this.getAttribute(attrName), doc = this.ownerDocument || g.document;
+          if (raw == null || raw === "") { if (idlName !== "src") return doc.URL; if (raw == null) return ""; }
+          var base = doc.baseURI || doc.URL || (doc.defaultView && doc.defaultView.location && doc.defaultView.location.href) || "";
+          return g.__wgResolveReflectedURL(String(raw), String(base));
         };
         var urs = function (v) { if (!(this instanceof g[ctorName])) throw new g.TypeError("Illegal invocation: "+idlName); this.setAttribute(attrName, v); };
         try { Object.defineProperty(urg, "name", { value: "get " + idlName, configurable: true }); } catch (e) {}
@@ -303,8 +305,8 @@ static const char kIdlLayerJS[] = R"IDLJS(
     for (var ai = 0; ai < all.length; ai++) wire(all[ai], all[ai].localName || all[ai].tagName);
   } catch (e) {}
   try { if (g.document && g.Document) Object.setPrototypeOf(g.document, g.Document.prototype); } catch (e) {}
-  try { Object.defineProperty(g.Document.prototype, "URL", { get: function () { try { return this.location.href; } catch (e) { return ""; } }, configurable: true }); } catch (e) {}
-  try { Object.defineProperty(g.Document.prototype, "baseURI", { get: function () { try { return this.location.href; } catch (e) { return ""; } }, configurable: true }); } catch (e) {}
+  try { Object.defineProperty(g.Document.prototype, "URL", { get: function () { var view = this.defaultView; return view && view.location ? String(view.location.href) : String(this.documentURI || "about:blank"); }, configurable: true }); } catch (e) {}
+  try { Object.defineProperty(g.Document.prototype, "baseURI", { get: function () { var url = this.URL, nodes = this.querySelectorAll ? this.querySelectorAll("base[href]") : [], el = null; for (var i = 0; i < nodes.length; i++) { if (nodes[i].namespaceURI === "http://www.w3.org/1999/xhtml") { el = nodes[i]; break; } } if (!el) return url; var resolved = g.__wgResolveReflectedURL(el.getAttribute("href"), url, true); return resolved === null || /^(data|javascript):/i.test(resolved) ? url : resolved; }, configurable: true }); } catch (e) {}
   function clearDocUrlOwn(d) { if (!d) return; try { delete d.URL; } catch (e) {} try { delete d.baseURI; } catch (e) {} }
   clearDocUrlOwn(g.document);
   try { for (var ci = 0; ci < ifr.length; ci++) clearDocUrlOwn(ifr[ci].contentDocument); } catch (e) {}

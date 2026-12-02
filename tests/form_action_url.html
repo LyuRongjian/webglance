@@ -1,0 +1,68 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>URL reflection and NUL attributes</title>
+<pre id="result">running</pre>
+<script>
+(function () {
+  var errors = [];
+  function eq(label, actual, expected) {
+    if (actual !== expected) errors.push(label + ": " + JSON.stringify(actual) + " != " + JSON.stringify(expected));
+  }
+  var doc = document.URL;
+  var dir = doc.slice(0, doc.lastIndexOf('/') + 1);
+  ["input", "button"].forEach(function (tag) {
+    var el = document.createElement(tag);
+    eq(tag + " missing", el.formAction, doc);
+    ["\0", "\0\u0001 \t\n\r\u001f ", "a\0b", "a\tb\nc\rd"].forEach(function (s, i) {
+      var expected = [doc, doc, dir + "a%00b", dir + "abcd"][i];
+      el.setAttribute("FORMACTION", s);
+      eq(tag + " attribute", el.getAttribute("formaction"), s);
+      eq(tag + " attribute URL", el.formAction, expected);
+      el.formAction = s;
+      eq(tag + " IDL attribute", el.getAttribute("formaction"), s);
+      eq(tag + " IDL URL", el.formAction, expected);
+      var a = document.createElement("a");
+      a.href = s;
+      eq(tag + " anchor URL", a.href, expected);
+    });
+    el.formAction = "a\0b";
+    el.setAttributeNS(null, "formaction", "new\0value");
+    eq(tag + " namespace update", el.getAttribute("FORMACTION"), "new\0value");
+    el.removeAttribute("FORMACTION");
+    eq(tag + " removed", el.getAttribute("formaction"), null);
+    eq(tag + " missing again", el.formAction, doc);
+  });
+  var form = document.createElement("form");
+  form.action = "a\0b";
+  eq("form action attribute", form.getAttribute("action"), "a\0b");
+  eq("form action URL", form.action, dir + "a%00b");
+  eq("base URI without base element", document.baseURI, doc);
+  var base = document.createElement("base");
+  base.setAttribute("href", "../base/");
+  document.head.appendChild(base);
+  var expectedBase = dir.slice(0, dir.slice(0, -1).lastIndexOf("/") + 1) + "base/";
+  eq("base URI", document.baseURI, expectedBase);
+  var button = document.createElement("button");
+  button.formAction = "a\0b";
+  eq("button URL with base", button.formAction, expectedBase + "a%00b");
+  var anchor = document.createElement("a");
+  anchor.href = "relative";
+  eq("anchor URL with base", anchor.href, expectedBase + "relative");
+  button.formAction = "";
+  eq("empty action ignores base", button.formAction, doc);
+  base.setAttribute("href", "http://[invalid");
+  var second = document.createElement("base");
+  second.setAttribute("href", "../second/");
+  document.head.appendChild(second);
+  eq("invalid base falls back to document", document.baseURI, doc);
+  button.formAction = "relative";
+  eq("URL after invalid base", button.formAction, dir + "relative");
+  base.parentNode.removeChild(base);
+  eq("second base after removal", document.baseURI, dir.slice(0, dir.slice(0, -1).lastIndexOf("/") + 1) + "second/");
+  second.setAttribute("href", "javascript:alert(1)");
+  eq("disallowed base scheme", document.baseURI, doc);
+  second.parentNode.removeChild(second);
+  eq("base URI after removal", document.baseURI, doc);
+  document.getElementById("result").textContent = errors.length ? errors.join("\n") : "FORM_ACTION_URL_OK";
+})();
+</script>

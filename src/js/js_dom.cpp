@@ -42,6 +42,7 @@
 // - R14：DOM 变更用脏标记汇报，事件处理完由主循环决定何时重绘。
 #include "js_dom.h"
 #include "idl_layer_generated.h"
+#include "reflected_url.h"
 #include "logsink.h"
 #include "lexbor/html/tag.h"
 #include "lexbor/ns/ns.h"
@@ -2148,7 +2149,40 @@ JSValue element_get_attribute(JSContext* ctx, JSValueConst this_val, int argc, J
     // 真没有 → null；有但空串 → ""。
     if(!has_attr(element, name.c_str())) return JS_NULL;
     std::string value = get_attr_string(element, name.c_str());
-    return JS_NewString(ctx, value.c_str());
+    return JS_NewStringLen(ctx, value.data(), value.size());
+}
+
+static JSValue js_resolve_reflected_url(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
+{
+    if(argc < 2) return JS_ThrowTypeError(ctx, "URL and base are required");
+    try
+    {
+        auto read_string = [ctx](JSValueConst value, std::string& out) {
+            size_t len = 0;
+            const char* text = JS_ToCStringLen(ctx, &len, value);
+            if(!text) return false;
+            try { out.assign(text, len); }
+            catch(...) { JS_FreeCString(ctx, text); throw; }
+            JS_FreeCString(ctx, text);
+            return true;
+        };
+        std::string input, base;
+        if(!read_string(argv[0], input) || !read_string(argv[1], base)) return JS_EXCEPTION;
+        input = usv_replace_unpaired_surrogates(input);
+        base = usv_replace_unpaired_surrogates(base);
+        std::string output;
+        reflected_url_status status = resolve_reflected_url(base, input, output);
+        if(status == reflected_url_status::out_of_memory) return JS_ThrowOutOfMemory(ctx);
+        if(status == reflected_url_status::error) return JS_ThrowInternalError(ctx, "URL serialization failed");
+        if(status == reflected_url_status::invalid)
+        {
+            if(argc >= 3 && JS_ToBool(ctx, argv[2])) return JS_NULL;
+            output = input;
+        }
+        return JS_NewStringLen(ctx, output.data(), output.size());
+    }
+    catch(const std::bad_alloc&) { return JS_ThrowOutOfMemory(ctx); }
+    catch(const std::length_error&) { return JS_ThrowInternalError(ctx, "URL too large"); }
 }
 
 // In browsers, on* attributes are "callable handler slots". React setup does
@@ -17529,52 +17563,6 @@ static void install_web_api_shim(JSContext* ctx)
     return attr;
   }
   if (g.Element && g.Element.prototype) {
-    // Keep a NUL-aware getAttribute view while also storing the full native value
-    // for getAttributeNS and Attr.value.
-    // getAttribute 使用保留 NUL 的视图，同时把完整值存入原生属性供 getAttributeNS 和 Attr.value 使用。
-    (function () {
-      var p = g.Element.prototype;
-      if (!p || p.__wgNulAttrsWrapped || !p.setAttribute || !p.getAttribute) return;
-      var rawSet = p.setAttribute, rawGet = p.getAttribute;
-      var rawHas = p.hasAttribute, rawRemove = p.removeAttribute;
-      p.setAttribute = function (name, value) {
-        name = String(name);
-        var m = this.__wgNulAttrs;
-        if (value !== null && value !== undefined) {
-          var s = String(value);
-          if (s.indexOf('\0') >= 0) {
-            var result = rawSet.call(this, name, s);
-            if (!m) m = this.__wgNulAttrs = {};
-            m[name] = s;
-            return result;
-          }
-        }
-        /* 新值不再含 NUL（包括 null/undefined）时必须清掉旧缓存，
-         * 否则 getAttribute 会继续返回上一次的 NUL 原值。 */
-        var result = rawSet.call(this, name, value);
-        if (m && Object.prototype.hasOwnProperty.call(m, name)) delete m[name];
-        return result;
-      };
-      p.getAttribute = function (name) {
-        name = String(name);
-        var m = this.__wgNulAttrs;
-        if (m && Object.prototype.hasOwnProperty.call(m, name)) return m[name];
-        return rawGet.call(this, name);
-      };
-      p.hasAttribute = function (name) {
-        name = String(name);
-        var m = this.__wgNulAttrs;
-        if (m && Object.prototype.hasOwnProperty.call(m, name)) return true;
-        return rawHas.call(this, name);
-      };
-      p.removeAttribute = function (name) {
-        name = String(name);
-        var m = this.__wgNulAttrs;
-        if (m && Object.prototype.hasOwnProperty.call(m, name)) delete m[name];
-        return rawRemove.call(this, name);
-      };
-      try { p.__wgNulAttrsWrapped = true; } catch (e) {}
-    })();
     if (!('disabled' in g.Element.prototype)) {
       try {
         Object.defineProperty(g.Element.prototype, 'disabled', {
@@ -19896,12 +19884,9 @@ static void install_web_api_shim(JSContext* ctx)
         get: function () {
           var rv = wgReflectGetAttr.call(this, 'href');
           if (rv === null) return '';
-          var rs = wgUrlFix(String(rv).trim());
-          if (rs === '') return g.location.href;
-          if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rs)) return rs;
-          var rbase = String(g.location.href).split('#')[0].split('?')[0];
-          if (rs.indexOf('//') === 0) return rbase.split(':')[0] + ':' + rs;
-          return rbase.substring(0, rbase.lastIndexOf('/') + 1) + rs;
+          var doc = this.ownerDocument || g.document;
+          var base = doc.baseURI || doc.URL || (doc.defaultView && doc.defaultView.location && doc.defaultView.location.href) || '';
+          return g.__wgResolveReflectedURL(String(rv), String(base));
         },
         set: function (v) { wgReflectSetAttr.call(this, 'href', String(v)); }
       });
@@ -23441,6 +23426,8 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
     JS_SetPropertyStr(ctx, global, "__wgHasParent",
                       JS_NewCFunctionMagic(ctx, js_has_parent_fn, "__wgHasParent", 0,
                                            JS_CFUNC_generic_magic, 0));
+    JS_SetPropertyStr(ctx, global, "__wgResolveReflectedURL",
+                      JS_NewCFunction(ctx, js_resolve_reflected_url, "__wgResolveReflectedURL", 2));
     install_web_api_shim(ctx);
     install_idl_layer(ctx);
     install_url_shim(ctx);
