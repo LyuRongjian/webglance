@@ -36,6 +36,17 @@
   form.action = "a\0b";
   eq("form action attribute", form.getAttribute("action"), "a\0b");
   eq("form action URL", form.action, dir + "a%00b");
+  [["script", "src"], ["img", "src"], ["object", "data"], ["link", "href"],
+   ["blockquote", "cite"], ["ins", "cite"], ["frame", "longDesc"]].forEach(function (item) {
+    var el = document.createElement(item[0]);
+    ["\0", "[object Object]", "a\0b"].forEach(function (value, i) {
+      var expected = [doc, dir + "[object%20Object]", dir + "a%00b"][i];
+      el.setAttribute(item[1], value);
+      eq(item[0] + " attribute URL", el[item[1]], expected);
+      el[item[1]] = value;
+      eq(item[0] + " IDL URL", el[item[1]], expected);
+    });
+  });
   eq("base URI without base element", document.baseURI, doc);
   var base = document.createElement("base");
   base.setAttribute("href", "../base/");

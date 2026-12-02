@@ -19570,8 +19570,10 @@ static void install_web_api_shim(JSContext* ctx)
   var wgReflectSetAttr = g.Element.prototype.setAttribute;
   var wgReflectRemoveAttr = g.Element.prototype.removeAttribute;
   var wgReflectHasAttr = g.Element.prototype.hasAttribute;
-  function wgUrlFix(s) {
-    return String(s).replace(/\uFFFD/g, '%EF%BF%BD');
+  function wgResolveElementUrl(el, value) {
+    var doc = el.ownerDocument || g.document;
+    var base = doc.baseURI || doc.URL || (doc.defaultView && doc.defaultView.location && doc.defaultView.location.href) || '';
+    return g.__wgResolveReflectedURL(String(value), String(base));
   }
   function wgUsv(s) {
     s = String(s == null ? '' : s);
@@ -19668,11 +19670,8 @@ static void install_web_api_shim(JSContext* ctx)
               var rbase = String((g.location && g.location.href) || g.document.URL).split('#')[0].split('?')[0];
               var emptyOnNull = /^(href|cite|longdesc|lowsrc|poster|data|codebase|formaction|action)$/i.test(prop);
               if (rv === null) return emptyOnNull ? '' : rbase;
-              var rs = wgUrlFix(String(rv).trim());
-              if (rs === '') return /^(formaction|action)$/i.test(prop) ? '' : rbase;
-              if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rs)) return rs;
-              if (rs.indexOf('//') === 0) return rbase.split(':')[0] + ':' + rs;
-              return rbase.substring(0, rbase.lastIndexOf('/') + 1) + rs;
+              if (rv === '' && /^(formaction|action)$/i.test(prop)) return '';
+              return wgResolveElementUrl(this, rv);
             }
             if (kind === 'd') {
               var dv = wgReflectGetAttr.call(this, attr);
@@ -19884,9 +19883,7 @@ static void install_web_api_shim(JSContext* ctx)
         get: function () {
           var rv = wgReflectGetAttr.call(this, 'href');
           if (rv === null) return '';
-          var doc = this.ownerDocument || g.document;
-          var base = doc.baseURI || doc.URL || (doc.defaultView && doc.defaultView.location && doc.defaultView.location.href) || '';
-          return g.__wgResolveReflectedURL(String(rv), String(base));
+          return wgResolveElementUrl(this, rv);
         },
         set: function (v) { wgReflectSetAttr.call(this, 'href', String(v)); }
       });
@@ -19901,12 +19898,7 @@ static void install_web_api_shim(JSContext* ctx)
         get: function () {
           var rv = wgReflectGetAttr.call(this, 'data');
           if (rv === null) return '';
-          var rs = wgUrlFix(String(rv).trim());
-          if (rs === '') return g.location.href;
-          if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rs)) return rs;
-          var rbase = String(g.location.href).split('#')[0].split('?')[0];
-          if (rs.indexOf('//') === 0) return rbase.split(':')[0] + ':' + rs;
-          return rbase.substring(0, rbase.lastIndexOf('/') + 1) + rs;
+          return wgResolveElementUrl(this, rv);
         },
         set: function (v) { wgReflectSetAttr.call(this, 'data', String(v)); }
       });
@@ -19923,12 +19915,7 @@ static void install_web_api_shim(JSContext* ctx)
         get: function () {
           var rv = (this.__wgSrcRaw !== undefined) ? this.__wgSrcRaw : wgReflectGetAttr.call(this, 'src');
           if (rv === null) return '';
-          var rs = wgUrlFix(String(rv).trim());
-          if (rs === '') return g.location.href;
-          if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rs)) return rs;
-          var rbase = String(g.location.href).split('#')[0].split('?')[0];
-          if (rs.indexOf('//') === 0) return rbase.split(':')[0] + ':' + rs;
-          return rbase.substring(0, rbase.lastIndexOf('/') + 1) + rs;
+          return wgResolveElementUrl(this, rv);
         },
         set: function (v) {
           var sv = wgUsv(String(v));
@@ -20032,12 +20019,7 @@ static void install_web_api_shim(JSContext* ctx)
         get: function () {
           var rv = wgReflectGetAttr.call(this, prop);
           if (rv === null) return '';
-          var rs = wgUrlFix(String(rv).trim());
-          if (rs === '') return g.location.href;
-          if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rs)) return rs;
-          var rbase = String(g.location.href).split('#')[0].split('?')[0];
-          if (rs.indexOf('//') === 0) return rbase.split(':')[0] + ':' + rs;
-          return rbase.substring(0, rbase.lastIndexOf('/') + 1) + rs;
+          return wgResolveElementUrl(this, rv);
         },
         set: function (v) { wgReflectSetAttr.call(this, prop, String(v)); }
       });

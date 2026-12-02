@@ -44,6 +44,13 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'FRAME_LOAD_OK') {
             throw 'Iframe load event regression failed'
           }
+      - name: Test URL reflection
+        shell: pwsh
+        run: |
+          $output = & ./build/webglance_glanceasy.exe --html tests/form_action_url.html --dump build/form-action-url.png --dump-text result --settle 250
+          if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'FORM_ACTION_URL_OK') {
+            throw "URL reflection regression failed: $($output -join "`n")"
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: wpt-windows-engine
