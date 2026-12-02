@@ -31,6 +31,21 @@
   var after = Object.getOwnPropertyDescriptor(window, "onresize");
   check(after && after.get === desc.get && after.set === desc.set, "body preserves accessor");
   window.onresize = null;
+  var cause = new Error("cause");
+  var errorEvent = new ErrorEvent("error", {
+    message: "detail", filename: "script.js", lineno: 12, colno: 34, error: cause
+  });
+  check(errorEvent instanceof ErrorEvent && errorEvent instanceof Event &&
+        errorEvent.message === "detail" && errorEvent.filename === "script.js" &&
+        errorEvent.lineno === 12 && errorEvent.colno === 34 && errorEvent.error === cause,
+        "ErrorEvent initialization");
+  var empty = new ErrorEvent("error");
+  check(empty.message === "" && empty.filename === "" && empty.lineno === 0 &&
+        empty.colno === 0 && empty.error === null, "ErrorEvent defaults");
+  try { new ErrorEvent(); errors.push("missing ErrorEvent type accepted"); }
+  catch (e) { check(e instanceof TypeError, "missing ErrorEvent type error"); }
+  try { Object.getOwnPropertyDescriptor(ErrorEvent.prototype, "message").get.call({}); errors.push("invalid ErrorEvent receiver accepted"); }
+  catch (e) { check(e instanceof TypeError, "invalid ErrorEvent receiver error"); }
   document.getElementById("result").textContent = errors.length ? errors.join("\n") : "WINDOW_HANDLERS_OK";
 })();
 </script>

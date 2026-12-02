@@ -18835,17 +18835,33 @@ static void install_web_api_shim(JSContext* ctx)
 
     /* ErrorEvent 需要保留 init.error（WPT 的 onerror 用例要读 error.name）。 */
     if (typeof g.ErrorEvent !== 'function') {
+      var errorEventData = new WeakMap();
+      function getErrorEventData(event) {
+        var data = errorEventData.get(event);
+        if (!data) throw new g.TypeError('Illegal invocation');
+        return data;
+      }
       function ErrorEvent(type) {
         var init = arguments[1] || {};
+        if (arguments.length < 1) throw new g.TypeError('ErrorEvent requires a type');
         var e = new g.Event(type, init);
-        e.message = init.message === undefined ? '' : String(init.message);
-        e.filename = init.filename === undefined ? '' : String(init.filename);
-        e.lineno = init.lineno === undefined ? 0 : Number(init.lineno);
-        e.colno = init.colno === undefined ? 0 : Number(init.colno);
-        e.error = init.error === undefined ? null : init.error;
+        Object.setPrototypeOf(e, ErrorEvent.prototype);
+        errorEventData.set(e, {
+          message: init.message === undefined ? '' : String(init.message),
+          filename: init.filename === undefined ? '' : String(init.filename),
+          lineno: init.lineno === undefined ? 0 : Number(init.lineno) >>> 0,
+          colno: init.colno === undefined ? 0 : Number(init.colno) >>> 0,
+          error: init.error === undefined ? null : init.error
+        });
         return e;
       }
-      ErrorEvent.prototype = g.Event.prototype;
+      ErrorEvent.prototype = Object.create(g.Event.prototype);
+      ['message', 'filename', 'lineno', 'colno', 'error'].forEach(function (name) {
+        Object.defineProperty(ErrorEvent.prototype, name, {
+          get: function () { return getErrorEventData(this)[name]; },
+          enumerable: true, configurable: true
+        });
+      });
       g.ErrorEvent = ErrorEvent;
     }
   }

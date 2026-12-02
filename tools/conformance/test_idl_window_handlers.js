@@ -44,15 +44,17 @@ assert.strictEqual(context.window.onload, null);
 const source = fs.readFileSync(path.join(root, 'src/js/js_dom.cpp'), 'utf8').replace(/\r\n/g, '\n');
 const eventContext = vm.createContext({});
 vm.runInContext(`
-  var g = {Event: function (type, options) { this.type = type; this.options = options; }};
+  var g = {TypeError: TypeError, Event: function (type, options) { this.type = type; this.options = options; }};
   function wgWebUsv(value) { return String(value); }
 `, eventContext);
-for (const name of ['ErrorEvent', 'StorageEvent']) {
-  const start = source.indexOf('function ' + name + '(type)');
-  const end = source.indexOf(name + '.prototype =', start);
-  assert(start >= 0 && end > start);
-  vm.runInContext(source.slice(start, end), eventContext);
-}
+const errorStart = source.indexOf("    if (typeof g.ErrorEvent !== 'function') {");
+const errorEnd = source.indexOf('\n  }\n\n    if (typeof g.CustomEvent', errorStart);
+assert(errorStart >= 0 && errorEnd > errorStart);
+vm.runInContext(source.slice(errorStart, errorEnd) + '\nvar ErrorEvent = g.ErrorEvent;', eventContext);
+const storageStart = source.indexOf('function StorageEvent(type)');
+const storageEnd = source.indexOf('StorageEvent.prototype =', storageStart);
+assert(storageStart >= 0 && storageEnd > storageStart);
+vm.runInContext(source.slice(storageStart, storageEnd), eventContext);
 vm.runInContext(`
   var options = {message: 'detail', key: 'key'};
   var error = new ErrorEvent('error', options), storage = new StorageEvent('storage', options);
