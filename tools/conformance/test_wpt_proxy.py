@@ -42,6 +42,13 @@ class ProxyFetchTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 503)
         self.assertEqual(open_url.call_count, 3)
 
+    def test_deadline_prevents_another_attempt(self):
+        with patch("wpt_proxy.urllib.request.urlopen", side_effect=self.http_error(502)) as open_url, \
+             patch("wpt_proxy.time.monotonic", side_effect=[0, 0, 12]):
+            with self.assertRaises(TimeoutError):
+                fetch_upstream("https://wpt.live/test.js", "text/plain", True)
+        self.assertEqual(open_url.call_count, 1)
+
     def test_proxy_caches_success_after_upstream_error(self):
         class Upstream(http.server.BaseHTTPRequestHandler):
             requests = 0
