@@ -20,6 +20,14 @@
   check(HTMLMediaElement, "HAVE_ENOUGH_DATA", 4, media);
   check(HTMLTrackElement, "LOADING", 1, [document.createElement("track")]);
   check(MediaError, "MEDIA_ERR_SRC_NOT_SUPPORTED", 4, []);
+  [[HTMLHtmlElement, "HTMLHtmlElement"], [HTMLHeadElement, "HTMLHeadElement"],
+   [HTMLBodyElement, "HTMLBodyElement"], [HTMLTitleElement, "HTMLTitleElement"]].forEach(function (entry) {
+    var ctor = entry[0];
+    var descriptor = Object.getOwnPropertyDescriptor(ctor, "name");
+    if (!descriptor || descriptor.value !== entry[1] || descriptor.writable || descriptor.enumerable ||
+        !descriptor.configurable)
+      errors.push("interface name descriptor: " + ctor.name);
+  });
   document.getElementById("result").textContent = errors.length ? errors.join("\n") : "IDL_CONSTANTS_OK";
 })();
 </script>

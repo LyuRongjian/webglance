@@ -17295,6 +17295,7 @@ static void install_web_api_shim(JSContext* ctx)
   function makeHTMLElementInterface(name, tag) {
     if (typeof g[name] === 'function') return;
     function Interface() {}
+    Object.defineProperty(Interface, 'name', { value: name, configurable: true });
     try {
       Object.defineProperty(Interface, Symbol.hasInstance, {
         value: function (o) {
@@ -17378,6 +17379,7 @@ static void install_web_api_shim(JSContext* ctx)
   function makeNodeInterface(name, test) {
     if (typeof g[name] === 'function') return;
     function Interface() {}
+    Object.defineProperty(Interface, 'name', { value: name, configurable: true });
     try {
       Object.defineProperty(Interface, Symbol.hasInstance, { value: test });
     } catch (e) {}
