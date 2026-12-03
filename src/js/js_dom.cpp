@@ -21499,6 +21499,20 @@ static void install_web_api_shim(JSContext* ctx)
         }
         return __wgFrameEvents[fid + ':typeerror'];
       },
+      get Proxy() { return g.Proxy; },
+      get Function() {
+        if (!__wgFrameEvents[fid + ':function']) {
+          var FrameFunction = function () {
+            var args = Array.prototype.slice.call(arguments);
+            var fn = args.length ? g.Function.apply(null, args) : g.Function();
+            try { Object.defineProperty(fn, '__wgFrameFid', { value: fid, configurable: true }); } catch (e) {}
+            return fn;
+          };
+          FrameFunction.prototype = g.Function.prototype;
+          __wgFrameEvents[fid + ':function'] = FrameFunction;
+        }
+        return __wgFrameEvents[fid + ':function'];
+      },
       get Comment() {
         if (!__wgFrameComments[fid]) {
           var fd = __wgMakeFrameDocument(fid);
