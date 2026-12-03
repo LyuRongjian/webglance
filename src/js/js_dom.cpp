@@ -15900,6 +15900,13 @@ bool dispatch_js_event(js_engine* engine, lxb_dom_node_t* target, JSValueConst e
         engine->incumbent_window_event = JS_DupValue(ctx, old_window_event);
     }
     bool    set_window_event = JS_IsUndefined(old_window_event) || JS_IsObject(old_window_event);
+    auto set_window_dispatch_event = [&]() {
+        if(!set_window_event) return;
+        if(engine->event_stack.size() > 1)
+            JS_SetPropertyStr(ctx, win, "event", JS_DupValue(ctx, old_window_event));
+        else
+            set_window_dispatch_event();
+    };
 
     // One round of listeners per node: the capture phase calls only capture=true, the bubble phase only capture=false, and the target calls all in registration order. Listeners may add or remove listeners during the callback (WPT handlers-changed tests this), so snapshot first and confirm each is still in the table before calling; once listeners are removed immediately after the call.
     // 每个节点上的一轮监听器：capture 阶段只调 capture=true，bubble 阶段只调 capture=false，
@@ -15943,7 +15950,7 @@ bool dispatch_js_event(js_engine* engine, lxb_dom_node_t* target, JSValueConst e
                 if(node_in_shadow_tree(node))
                     JS_SetPropertyStr(ctx, win, "event", JS_UNDEFINED);
                 else
-                    JS_SetPropertyStr(ctx, win, "event", JS_DupValue(ctx, ev));
+                    set_window_dispatch_event();
             }
             call_event_listener(engine, snap.fn, current, ev, type);
             if(snap.once)
@@ -16001,7 +16008,7 @@ bool dispatch_js_event(js_engine* engine, lxb_dom_node_t* target, JSValueConst e
             }
             if(idx == SIZE_MAX) continue;
             JS_SetPropertyStr(ctx, ev, "defaultPrevented", JS_NewBool(ctx, engine->prevented));
-            if(set_window_event) JS_SetPropertyStr(ctx, win, "event", JS_DupValue(ctx, ev));
+            set_window_dispatch_event();
             call_event_listener(engine, snap.fn, current, ev, type);
             if(snap.once)
             {
@@ -16111,7 +16118,7 @@ bool dispatch_js_event(js_engine* engine, lxb_dom_node_t* target, JSValueConst e
         if(!engine->stop) {
             if(set_window_event) {
                 if(node_in_shadow_tree(target)) JS_SetPropertyStr(ctx, win, "event", JS_UNDEFINED);
-                else JS_SetPropertyStr(ctx, win, "event", JS_DupValue(ctx, ev));
+                else set_window_dispatch_event();
             }
             call_inline_handler(engine, target, current, type, ev);
         }
@@ -16121,7 +16128,7 @@ bool dispatch_js_event(js_engine* engine, lxb_dom_node_t* target, JSValueConst e
         // onerror 属性，window.onerror 整个不触发。
         if(!engine->stop && target_is_doc)
         {
-            if(set_window_event) JS_SetPropertyStr(ctx, win, "event", JS_DupValue(ctx, ev));
+            set_window_dispatch_event();
             call_inline_handler(engine, target, win, type, ev);
         }
     }
@@ -16150,14 +16157,14 @@ bool dispatch_js_event(js_engine* engine, lxb_dom_node_t* target, JSValueConst e
                 // 也要触发；target 是 document 的情况已在 at-target 轮处理。
                 if(!target_is_doc && !engine->stop)
                 {
-                    if(set_window_event) JS_SetPropertyStr(ctx, win, "event", JS_DupValue(ctx, ev));
+                    set_window_dispatch_event();
                     call_inline_handler(engine, node, win, type, ev);
                 }
             }
             if(!engine->stop) {
                 if(set_window_event) {
                     if(node_in_shadow_tree(node)) JS_SetPropertyStr(ctx, win, "event", JS_UNDEFINED);
-                    else JS_SetPropertyStr(ctx, win, "event", JS_DupValue(ctx, ev));
+                    else set_window_dispatch_event();
                 }
                 call_inline_handler(engine, node, current, type, ev);
             }
