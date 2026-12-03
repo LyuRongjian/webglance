@@ -15905,7 +15905,7 @@ bool dispatch_js_event(js_engine* engine, lxb_dom_node_t* target, JSValueConst e
         if(engine->event_stack.size() > 1)
             JS_SetPropertyStr(ctx, win, "event", JS_DupValue(ctx, old_window_event));
         else
-            set_window_dispatch_event();
+            JS_SetPropertyStr(ctx, win, "event", JS_DupValue(ctx, ev));
     };
 
     // One round of listeners per node: the capture phase calls only capture=true, the bubble phase only capture=false, and the target calls all in registration order. Listeners may add or remove listeners during the callback (WPT handlers-changed tests this), so snapshot first and confirm each is still in the table before calling; once listeners are removed immediately after the call.
