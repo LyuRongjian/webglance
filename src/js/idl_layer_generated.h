@@ -684,6 +684,15 @@ static const char kIdlLayerJS[] = R"IDLJS(
   }
   g.__wgWireHTMLInterface = wire;
   try {
+    if (!g.DOMStringMap) {
+      g.DOMStringMap = function DOMStringMap() { throw new g.TypeError("Illegal constructor"); };
+      Object.defineProperty(g.DOMStringMap, "prototype", { value: Object.create(g.Object.prototype), writable: false, enumerable: false, configurable: false });
+      Object.defineProperty(g.DOMStringMap.prototype, "constructor", { value: g.DOMStringMap, writable: true, enumerable: false, configurable: true });
+      Object.defineProperty(g.DOMStringMap, "length", { value: 0, writable: false, enumerable: false, configurable: true });
+    }
+    T.listing = "HTMLPreElement"; T.xmp = "HTMLPreElement";
+  } catch (e) {}
+  try {
     var nativeCreate = g.document.createElement;
     g.document.createElement = function (name) {
       var el = nativeCreate.call(this, name);
