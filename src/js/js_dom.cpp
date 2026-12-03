@@ -15053,6 +15053,7 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
         if(JS_IsException(handler))
         {
             JSValue exception = JS_GetException(ctx);
+            report_js_error(engine, exception);
             JS_FreeValue(ctx, handler);
             JS_FreeValue(ctx, callable);
             JS_FreeValue(ctx, this_arg);
