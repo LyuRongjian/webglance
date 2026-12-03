@@ -20984,7 +20984,7 @@ static void install_web_api_shim(JSContext* ctx)
       } else if (uc >= 0xDC00 && uc <= 0xDFFF) fixed += '\uFFFD';
       else fixed += usv.charAt(ui);
     }
-    self.url = fixed;
+      self.url = fixed.replace(/\uFFFD/g, '%EF%BF%BD');
     self.protocol = '';
     self.extensions = '';
     self.bufferedAmount = 0;
@@ -21993,6 +21993,7 @@ static void install_web_api_shim(JSContext* ctx)
       } else if (c >= 0xDC00 && c <= 0xDFFF) out += '\uFFFD';
       else out += value.charAt(i);
     }
+    out = out.replace(/\uFFFD/g, '%EF%BF%BD');
     try { return new URL(out, g.location ? g.location.href : '').href; }
     catch (e) { return out; }
   }
