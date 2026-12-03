@@ -4232,6 +4232,16 @@ JSValue js_remove_node(JSContext* ctx, JSValueConst this_val, int argc, JSValueC
     }
     if(node)
     {
+        if(node->type == LXB_DOM_NODE_TYPE_DOCUMENT_TYPE)
+        {
+            lxb_dom_document_t* owner = lxb_dom_node_document(node);
+            if(owner)
+            {
+                lxb_dom_document_type_t* dt = reinterpret_cast<lxb_dom_document_type_t*>(node);
+                if(owner->doctype == dt)
+                    owner->doctype = nullptr;
+            }
+        }
         lxb_dom_node_remove(node);
         node->parent = nullptr;
         mark_dirty(g_engine);
