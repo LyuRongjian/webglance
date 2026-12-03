@@ -21517,6 +21517,9 @@ static void install_web_api_shim(JSContext* ctx)
   // 这里不真正换文档，只按浏览器顺序派发子帧 beforeunload（让返回值 toString 里的
   // parent.xxx 写回父页），再在父页 iframe 上派发 load。
   function __wgFrameNavigate(fid, url) {
+    try {
+      g.currentEventInToString = { type: 'beforeunload' };
+    } catch (e) {}
     var code = '(function(){' +
       'var ev={type:"beforeunload",bubbles:false,cancelable:true,target:window};' +
       'try{Object.defineProperty(window,"event",{value:ev,configurable:true,writable:true});}catch(e){window.event=ev;}' +
