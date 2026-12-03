@@ -21415,7 +21415,7 @@ static void install_web_api_shim(JSContext* ctx)
           function FrameEvent(type, init) {
             var e = new g.Event(type, init);
             try {
-              var ts = Number(__wgFrameEval(fid, 'performance.now()'));
+              var ts = Number(__wgFrameEval(fid, 'new Event("timestamp-sync").timeStamp'));
               Object.defineProperty(e, 'timeStamp', {
                 value: ts, writable: true, enumerable: true, configurable: true
               });
