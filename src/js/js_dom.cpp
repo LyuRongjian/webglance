@@ -21677,11 +21677,15 @@ static void install_web_api_shim(JSContext* ctx)
       get TypeError() {
         if (!__wgFrameEvents[fid + ':typeerror']) {
           var FrameTypeError = function (message) {
-            var error = new g.TypeError(message);
+            var error = Object.create(FrameTypeError.prototype);
+            try { Object.defineProperty(error, 'message', { value: String(message == null ? '' : message),
+                                                            writable: true, enumerable: true, configurable: true }); } catch (e) {}
             try { Object.defineProperty(error, '__wgFrameFid', { value: fid, configurable: true }); } catch (e) {}
             return error;
           };
-          FrameTypeError.prototype = g.TypeError.prototype;
+          FrameTypeError.prototype = Object.create(g.TypeError.prototype);
+          try { Object.defineProperty(FrameTypeError.prototype, 'constructor',
+                                      { value: FrameTypeError, writable: true, enumerable: false, configurable: true }); } catch (e) {}
           __wgFrameEvents[fid + ':typeerror'] = FrameTypeError;
         }
         return __wgFrameEvents[fid + ':typeerror'];
