@@ -396,6 +396,10 @@ struct js_engine
     // Prevent infinite recursion when an error handler throws again.
     // 防止 error 处理器自己再抛异常时无限递归。
     bool reporting_error = false;
+    // Stack of events that are currently dispatching. Nested error dispatch
+    // uses the previous event for window.event (incumbent global behavior).
+    // 当前正在派发的事件栈。嵌套 error 派发时 window.event 应回到前一个事件。
+    std::vector<JSValue> event_stack;
     // Document load events fire once: DOMContentLoaded / load are common
     //     entry points for starting animation loops (pages such as aquarium set
     //     canvas size and start rAF in load); missing them leaves the page
@@ -2529,7 +2533,7 @@ static int frame_node_id(JSContext* ctx, JSValueConst this_val, char* out, int c
 JSValue element_get_content_window(JSContext* ctx, JSValueConst this_val, int, JSValueConst*, int)
 {
     char id[96];
-    if(!frame_node_id(ctx, this_val, id, (int) sizeof(id))) return JS_NULL;
+    if(!frame_node_id(ctx, this_val, id, (int) sizeof(id))) std::snprintf(id, sizeof(id), "__blank");
 
     JSValue global = JS_GetGlobalObject(ctx);
     JSValue fn     = JS_GetPropertyStr(ctx, global, "__wgMakeFrameWindow");
@@ -14847,6 +14851,11 @@ static void report_js_error(js_engine* engine, JSValueConst exception)
                              JS_NewStringLen(ctx, message.c_str(), message.size()), JS_PROP_C_W_E);
     JS_DefinePropertyValueStr(ctx, ev, "error", JS_DupValue(ctx, exception), JS_PROP_C_W_E);
     engine->reporting_error = true;
+    JSValue win = JS_GetGlobalObject(ctx);
+    if(engine->event_stack.size() > 1)
+        JS_SetPropertyStr(ctx, win, "event",
+                          JS_DupValue(ctx, engine->event_stack[engine->event_stack.size() - 2]));
+    JS_FreeValue(ctx, win);
     dispatch_js_event(engine, doc_root_node(), ev);
     engine->reporting_error = false;
     JS_FreeValue(ctx, ev);
@@ -15659,8 +15668,8 @@ static void finish_click_activation(js_engine* engine, const click_activation_st
 bool dispatch_js_event(js_engine* engine, lxb_dom_node_t* target, JSValueConst ev)
 {
     if(!engine || !engine->ctx || !target || !JS_IsObject(ev)) return false;
-
     JSContext*  ctx     = engine->ctx;
+    engine->event_stack.push_back(JS_DupValue(ctx, ev));
     js_engine*  saved   = g_engine;
     g_engine            = engine;
     std::string type    = get_string_prop(ctx, ev, "type");
@@ -15997,6 +16006,11 @@ bool dispatch_js_event(js_engine* engine, lxb_dom_node_t* target, JSValueConst e
     // Dispatch finished = one task finished.
     // 派发结束 = 一个 task 结束
     drain_microtasks(engine);
+    if(!engine->event_stack.empty())
+    {
+        JS_FreeValue(ctx, engine->event_stack.back());
+        engine->event_stack.pop_back();
+    }
     engine->immediate = false;
     g_engine = saved;
     return prevented;
@@ -21291,7 +21305,7 @@ static void install_web_api_shim(JSContext* ctx)
   }
 
   function __wgMakeFrameWindow(fid) {
-    if (!fid) return null;
+    if (!fid) fid = '__blank';
     if (__wgFrameWindows[fid]) return __wgFrameWindows[fid];
     var w = {
       __frameId: fid,
@@ -21414,6 +21428,13 @@ static void install_web_api_shim(JSContext* ctx)
         return __wgFrameEvents[fid];
       },
       get Function() { return g.Function; },
+      get EventTarget() { return g.EventTarget; },
+      get Event() { return __wgFrameEvents[fid] || g.Event; },
+      get AbortController() { return g.AbortController; },
+      get AbortSignal() { return g.AbortSignal; },
+      get Promise() { return g.Promise; },
+      get Object() { return g.Object; },
+      get Array() { return g.Array; },
       get event() {
         return __wgFrameSameOrigin(fid) ? __wgFrameEval(fid, 'window.event') : undefined;
       },
@@ -21963,9 +21984,18 @@ static void install_web_api_shim(JSContext* ctx)
     g.EventSource.CONNECTING = 0; g.EventSource.OPEN = 1; g.EventSource.CLOSED = 2;
   }
   if (!g.RTCPeerConnection) {
+    var wgRtcPeers = [];
     g.RTCPeerConnection = function RTCPeerConnection() {
       this.localDescription = null; this.remoteDescription = null;
       this.connectionState = 'new'; this.signalingState = 'stable';
+      this.ondatachannel = null; this.onicecandidate = null;
+      wgRtcPeers.push(this);
+      this.createOffer = function () { return Promise.resolve({ type: 'offer', sdp: '' }); };
+      this.createAnswer = function () { return Promise.resolve({ type: 'answer', sdp: '' }); };
+      this.setLocalDescription = function (description) { this.localDescription = description || null; return Promise.resolve(); };
+      this.setRemoteDescription = function (description) { this.remoteDescription = description || null; return Promise.resolve(); };
+      this.addIceCandidate = function () { return Promise.resolve(); };
+      this.close = function () { this.connectionState = 'closed'; };
     };
     g.RTCPeerConnection.prototype.createDataChannel = function (label) {
       var channel = {
@@ -21986,10 +22016,30 @@ static void install_web_api_shim(JSContext* ctx)
             else out += text.charAt(i);
           }
           this.lastSent = out;
+          if (this.__wgPeerChannel) {
+            var ev = { type: 'message', data: out, target: this.__wgPeerChannel, currentTarget: this.__wgPeerChannel };
+            if (typeof this.__wgPeerChannel.onmessage === 'function')
+              this.__wgPeerChannel.onmessage.call(this.__wgPeerChannel, ev);
+          }
         },
         close: function () { this.readyState = 'closed'; },
         addEventListener: function () {}, removeEventListener: function () {}
       };
+      var peer = wgRtcPeers.length > 1 ? wgRtcPeers[wgRtcPeers.length - 2] : null;
+      if (peer) {
+        var remote = {
+          label: String(label == null ? '' : label),
+          readyState: 'open', bufferedAmount: 0,
+          onmessage: null,
+          send: function (data) {},
+          close: function () { this.readyState = 'closed'; },
+          addEventListener: function () {}, removeEventListener: function () {}
+        };
+        channel.__wgPeerChannel = remote;
+        remote.__wgPeerChannel = channel;
+        if (typeof peer.ondatachannel === 'function')
+          peer.ondatachannel.call(peer, { channel: remote });
+      }
       return channel;
     };
   }
