@@ -396,6 +396,7 @@ struct js_engine
     // Prevent infinite recursion when an error handler throws again.
     // 防止 error 处理器自己再抛异常时无限递归。
     bool reporting_error = false;
+    JSValue incumbent_window_event = JS_UNDEFINED;
     // Stack of events that are currently dispatching. Nested error dispatch
     // uses the previous event for window.event (incumbent global behavior).
     // 当前正在派发的事件栈。嵌套 error 派发时 window.event 应回到前一个事件。
@@ -14868,9 +14869,8 @@ static void report_js_error(js_engine* engine, JSValueConst exception)
     JS_DefinePropertyValueStr(ctx, ev, "error", JS_DupValue(ctx, exception), JS_PROP_C_W_E);
     engine->reporting_error = true;
     JSValue win = JS_GetGlobalObject(ctx);
-    if(engine->event_stack.size() > 1)
-        JS_SetPropertyStr(ctx, win, "event",
-                          JS_DupValue(ctx, engine->event_stack[engine->event_stack.size() - 2]));
+    if(!JS_IsUndefined(engine->incumbent_window_event))
+        JS_SetPropertyStr(ctx, win, "event", JS_DupValue(ctx, engine->incumbent_window_event));
     JS_FreeValue(ctx, win);
     dispatch_js_event(engine, doc_root_node(), ev);
     engine->reporting_error = false;
@@ -14926,6 +14926,16 @@ static void* js_object_key(JSValueConst v)
     return JS_VALUE_GET_PTR(v);
 }
 
+static void report_frame_listener_error(js_engine* engine, const std::string& frame_id)
+{
+    if(!engine || !engine->host || !engine->host->frame_eval || frame_id.empty()) return;
+    const char* code = "(function(){var e=new ErrorEvent('error',{error:new TypeError('Event listener is not callable')});window.dispatchEvent(e);})()";
+    char out[32] = {0};
+    char err[128] = {0};
+    engine->host->frame_eval(engine->host->user, frame_id.c_str(), code, out, (int) sizeof out,
+                             err, (int) sizeof err);
+}
+
 // DOM EventListener can be a function or an object with handleEvent. An object handleEvent must be callable; when a getter returns a non-callable value the spec throws TypeError (EventListener-handleEvent-not-callable-after-caught-exception). `this`: function listeners get currentTarget, object listeners get the listener object itself.
 // DOM 的 EventListener 既可以是函数，也可以是带 handleEvent 的对象。
 // 对象形式的 handleEvent 必须是可调用的；getter 正常返回非可调用值时按规范
@@ -14939,6 +14949,27 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
     JSValue    callable = JS_DupValue(ctx, fn);
     JSValue    this_arg = JS_DupValue(ctx, current);
     bool       own_callable = JS_IsFunction(ctx, callable);
+    std::string listener_frame;
+    JSValue fid_value = JS_GetPropertyStr(ctx, callable, "__wgFrameFid");
+    if(JS_IsString(fid_value))
+        listener_frame = js_to_string(ctx, fid_value);
+    JS_FreeValue(ctx, fid_value);
+    if(listener_frame.empty())
+    {
+        JSValue target_fid = JS_GetPropertyStr(ctx, current, "__wgFrameFid");
+        if(JS_IsString(target_fid))
+            listener_frame = js_to_string(ctx, target_fid);
+        JS_FreeValue(ctx, target_fid);
+    }
+    if(!listener_frame.empty() && engine->host && engine->host->frame_same_origin)
+    {
+        if(!engine->host->frame_same_origin(engine->host->user, listener_frame.c_str()))
+        {
+            JS_FreeValue(ctx, callable);
+            JS_FreeValue(ctx, this_arg);
+            return;
+        }
+    }
 
     if(!own_callable && JS_IsObject(callable))
     {
@@ -14946,9 +14977,14 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
         if(JS_IsException(handler))
         {
             JSValue exception = JS_GetException(ctx);
+            if(!listener_frame.empty())
+                report_frame_listener_error(engine, listener_frame);
+            else
+            {
             std::string detail = js_exception_text(ctx, exception);
             std::fprintf(stderr, "[js] %s 监听器 handleEvent 读取失败：%s\n", type.c_str(), detail.c_str());
             report_js_error(engine, exception);
+            }
             JS_FreeValue(ctx, exception);
             JS_FreeValue(ctx, handler);
             JS_FreeValue(ctx, callable);
@@ -14967,6 +15003,12 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
         else
         {
             JS_FreeValue(ctx, handler);
+            if(!listener_frame.empty())
+            {
+                report_frame_listener_error(engine, listener_frame);
+            }
+            else
+            {
             JSValue exception = JS_ThrowTypeError(ctx, "Event listener handleEvent is not callable");
             if(JS_IsException(exception))
             {
@@ -14975,6 +15017,7 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
                 std::fprintf(stderr, "[js] %s 监听器 handleEvent 不可调用：%s\n", type.c_str(), detail.c_str());
                 report_js_error(engine, exception);
                 JS_FreeValue(ctx, exception);
+            }
             }
             JS_FreeValue(ctx, callable);
             JS_FreeValue(ctx, this_arg);
@@ -15730,6 +15773,12 @@ bool dispatch_js_event(js_engine* engine, lxb_dom_node_t* target, JSValueConst e
     // Legacy window.event：WPT 与老页面依赖这个隐式当前事件。[Replaceable] 意味着
     // 脚本赋一个非对象值（WPT 会设 "foo"）时，派发期间必须原样保留。
     JSValue old_window_event = JS_GetPropertyStr(ctx, win, "event");
+    if(!engine->reporting_error)
+    {
+        if(!JS_IsUndefined(engine->incumbent_window_event))
+            JS_FreeValue(ctx, engine->incumbent_window_event);
+        engine->incumbent_window_event = JS_DupValue(ctx, old_window_event);
+    }
     bool    set_window_event = JS_IsUndefined(old_window_event) || JS_IsObject(old_window_event);
 
     // One round of listeners per node: the capture phase calls only capture=true, the bubble phase only capture=false, and the target calls all in registration order. Listeners may add or remove listeners during the callback (WPT handlers-changed tests this), so snapshot first and confirm each is still in the table before calling; once listeners are removed immediately after the call.
@@ -16026,6 +16075,11 @@ bool dispatch_js_event(js_engine* engine, lxb_dom_node_t* target, JSValueConst e
     {
         JS_FreeValue(ctx, engine->event_stack.back());
         engine->event_stack.pop_back();
+    }
+    if(!engine->reporting_error)
+    {
+        JS_FreeValue(ctx, engine->incumbent_window_event);
+        engine->incumbent_window_event = JS_UNDEFINED;
     }
     engine->immediate = false;
     g_engine = saved;
@@ -21414,6 +21468,42 @@ static void install_web_api_shim(JSContext* ctx)
       get Document() { return g.Document; },
       get DOMException() { return g.DOMException; },
       get ShadowRoot() { return g.ShadowRoot; },
+      get EventTarget() {
+        if (!__wgFrameEvents[fid + ':target']) {
+          var FrameEventTarget = function () {
+            var target = new g.EventTarget();
+            try { Object.defineProperty(target, '__wgFrameFid', { value: fid, configurable: true }); } catch (e) {}
+            return target;
+          };
+          FrameEventTarget.prototype = g.EventTarget.prototype;
+          __wgFrameEvents[fid + ':target'] = FrameEventTarget;
+        }
+        return __wgFrameEvents[fid + ':target'];
+      },
+      get Object() {
+        if (!__wgFrameEvents[fid + ':object']) {
+          var FrameObject = function () {
+            var value = {};
+            try { Object.defineProperty(value, '__wgFrameFid', { value: fid, configurable: true }); } catch (e) {}
+            return value;
+          };
+          FrameObject.prototype = g.Object.prototype;
+          __wgFrameEvents[fid + ':object'] = FrameObject;
+        }
+        return __wgFrameEvents[fid + ':object'];
+      },
+      get TypeError() {
+        if (!__wgFrameEvents[fid + ':typeerror']) {
+          var FrameTypeError = function (message) {
+            var error = new g.TypeError(message);
+            try { Object.defineProperty(error, '__wgFrameFid', { value: fid, configurable: true }); } catch (e) {}
+            return error;
+          };
+          FrameTypeError.prototype = g.TypeError.prototype;
+          __wgFrameEvents[fid + ':typeerror'] = FrameTypeError;
+        }
+        return __wgFrameEvents[fid + ':typeerror'];
+      },
       get Comment() {
         if (!__wgFrameComments[fid]) {
           var fd = __wgMakeFrameDocument(fid);
@@ -21484,11 +21574,20 @@ static void install_web_api_shim(JSContext* ctx)
     get parent() { return this; },
     get top() { return this; }
   };
+  var __wgParentCallbacks = {};
+  var __wgParentCallbackSeq = 0;
+  try { Object.defineProperty(g, '__wgParentCallbacks', { value: __wgParentCallbacks, configurable: true }); } catch (e) {}
   var __wgParentWindow = (typeof Proxy === 'function')
     ? new Proxy(__wgParentTarget, {
         set: function (target, prop, value) {
           if (typeof prop === 'string' && prop !== 'location') {
-            try { __wgParentSet(prop, __wgFrameJSON(value)); } catch (e) {}
+            if (typeof value === 'function' || (value && typeof value === 'object')) {
+              var callbackId = 'callback-' + (++__wgParentCallbackSeq);
+              __wgParentCallbacks[callbackId] = value;
+              try { __wgParentSet(prop, JSON.stringify({ __wgCallback: callbackId })); } catch (e) {}
+            } else {
+              try { __wgParentSet(prop, __wgFrameJSON(value)); } catch (e) {}
+            }
             try { target[prop] = value; } catch (e) {}
             return true;
           }

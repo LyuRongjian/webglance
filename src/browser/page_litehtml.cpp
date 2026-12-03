@@ -3383,6 +3383,59 @@ static int host_parent_post(void *user, const char *json, const char *target_ori
     return 1;
 }
 
+static int host_parent_set(void *user, const char *name, const char *json)
+{
+    page *p = static_cast<page *>(user);
+    if(!p || !p->parent_page || !p->js || !name || !json) return 0;
+
+    std::string callback_id;
+    if(json[0] == '{')
+    {
+        const char* marker = std::strstr(json, "\"__wgCallback\":\"");
+        if(marker)
+        {
+            marker += std::strlen("\"__wgCallback\":\"");
+            const char* end = std::strchr(marker, '"');
+            if(end) callback_id.assign(marker, (size_t) (end - marker));
+        }
+    }
+
+    auto js_quote = [](const std::string& value) {
+        std::string out;
+        out.reserve(value.size() + 8);
+        for(char c : value)
+        {
+            if(c == '\\' || c == '"') out.push_back('\\');
+            out.push_back(c);
+        }
+        return out;
+    };
+    std::string escaped_name = js_quote(name);
+    std::string escaped_id = js_quote(callback_id);
+
+    std::string code;
+    if(!callback_id.empty())
+    {
+        code = "(function(){var n=" + std::string("\"") + escaped_name + "\";"
+               "globalThis[n]=function(){return __wgFrameEval(" +
+               std::string("\"") + p->frame_id + "\""
+               ",'(function(){var v=window.__wgParentCallbacks[" +
+               std::string("\"") + escaped_id + "\"];"
+               "if(typeof v===\\\"function\\\")return v.apply(null,arguments);"
+               "if(v&&typeof v.handleEvent===\\\"function\\\")return v.handleEvent.apply(v,arguments);})()');};})()";
+    }
+    else
+    {
+        code = "(function(){globalThis[" + std::string("\"") + escaped_name + "\"]=" +
+               std::string("null") + ";})()";
+    }
+    char out[64] = {0};
+    char err[256] = {0};
+    return mini_ele::js_eval_global_capture(p->parent_page->js, code.c_str(), code.size(),
+                                            "parent-set", out, (int) sizeof out,
+                                            err, (int) sizeof err) ? 1 : 0;
+}
+
 static int host_self_id(void *user, char *out, int cap)
 {
     page *p = static_cast<page *>(user);
@@ -3801,6 +3854,7 @@ static page *page_create_internal(const char *html, int width, int height, const
         p->js_host.frame_eval        = host_frame_eval;
         p->js_host.frame_post        = host_frame_post;
         p->js_host.parent_post       = host_parent_post;
+        p->js_host.parent_set        = host_parent_set;
         p->js_host.self_id           = host_self_id;
         p->js_host.has_parent        = host_has_parent;
         p->js_host.allow_popups      = host_allow_popups;
