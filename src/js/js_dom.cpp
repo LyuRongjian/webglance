@@ -21039,6 +21039,7 @@ static void install_web_api_shim(JSContext* ctx)
       else fixed += usv.charAt(ui);
     }
       self.url = fixed.replace(/\uFFFD/g, '%EF%BF%BD');
+      try { console.log('[usv] WebSocket.url=' + self.url); } catch (e) {}
     self.protocol = '';
     self.extensions = '';
     self.bufferedAmount = 0;
@@ -22099,6 +22100,7 @@ static void install_web_api_shim(JSContext* ctx)
     g.EventSource = function EventSource(url) {
       if (!(this instanceof g.EventSource)) return new g.EventSource(url);
       this.url = wgUsvUrl(url);
+      try { console.log('[usv] EventSource.url=' + this.url); } catch (e) {}
       this.withCredentials = false;
       this.readyState = 0;
       this.onopen = null; this.onmessage = null; this.onerror = null;
@@ -22109,9 +22111,11 @@ static void install_web_api_shim(JSContext* ctx)
   if (!g.RTCPeerConnection) {
     var wgRtcPeers = [];
     g.RTCPeerConnection = function RTCPeerConnection() {
+      var peer = this;
       this.localDescription = null; this.remoteDescription = null;
       this.connectionState = 'new'; this.signalingState = 'stable';
       this.ondatachannel = null; this.onicecandidate = null;
+      this.__wgPeer = peer;
       wgRtcPeers.push(this);
       this.createOffer = function () { return Promise.resolve({ type: 'offer', sdp: '' }); };
       this.createAnswer = function () { return Promise.resolve({ type: 'answer', sdp: '' }); };
@@ -22121,9 +22125,12 @@ static void install_web_api_shim(JSContext* ctx)
       this.close = function () { this.connectionState = 'closed'; };
     };
     g.RTCPeerConnection.prototype.createDataChannel = function (label) {
+      var owner = this;
+      var listeners = [];
       var channel = {
         label: String(label == null ? '' : label),
         readyState: 'open', bufferedAmount: 0,
+        onmessage: null,
         send: function (data) {
           var text = String(data == null ? '' : data);
           var out = '';
@@ -22143,20 +22150,40 @@ static void install_web_api_shim(JSContext* ctx)
             var ev = { type: 'message', data: out, target: this.__wgPeerChannel, currentTarget: this.__wgPeerChannel };
             if (typeof this.__wgPeerChannel.onmessage === 'function')
               this.__wgPeerChannel.onmessage.call(this.__wgPeerChannel, ev);
+            for (var li = 0; li < this.__wgPeerChannel.__wgListeners.length; li++)
+              this.__wgPeerChannel.__wgListeners[li].call(this.__wgPeerChannel, ev);
           }
         },
         close: function () { this.readyState = 'closed'; },
-        addEventListener: function () {}, removeEventListener: function () {}
+        addEventListener: function (type, fn) {
+          if (type === 'message' && typeof fn === 'function') listeners.push(fn);
+        },
+        removeEventListener: function (type, fn) {
+          var i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1);
+        },
+        __wgListeners: listeners
       };
-      var peer = wgRtcPeers.length > 1 ? wgRtcPeers[wgRtcPeers.length - 2] : null;
+      var peer = null;
+      for (var pi = wgRtcPeers.length - 1; pi >= 0; pi--) {
+        if (wgRtcPeers[pi] !== owner) { peer = wgRtcPeers[pi]; break; }
+      }
       if (peer) {
+        var remoteListeners = [];
         var remote = {
           label: String(label == null ? '' : label),
           readyState: 'open', bufferedAmount: 0,
           onmessage: null,
-          send: function (data) {},
+          send: function (data) {
+            if (this.__wgPeerChannel) this.__wgPeerChannel.send(data);
+          },
           close: function () { this.readyState = 'closed'; },
-          addEventListener: function () {}, removeEventListener: function () {}
+          addEventListener: function (type, fn) {
+            if (type === 'message' && typeof fn === 'function') remoteListeners.push(fn);
+          },
+          removeEventListener: function (type, fn) {
+            var i = remoteListeners.indexOf(fn); if (i >= 0) remoteListeners.splice(i, 1);
+          },
+          __wgListeners: remoteListeners
         };
         channel.__wgPeerChannel = remote;
         remote.__wgPeerChannel = channel;
