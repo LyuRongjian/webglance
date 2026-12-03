@@ -6053,6 +6053,19 @@ void define_dom_ctors(JSContext* ctx)
     def("HTMLTextAreaElement", 8, true);
     def("HTMLSelectElement", 9, true);
     def("HTMLButtonElement", 10, true);
+    for(const char* node_name : {"Text", "Comment", "DocumentFragment", "DocumentType"})
+    {
+        JSValue ctor = JS_GetPropertyStr(ctx, global, node_name);
+        if(JS_IsFunction(ctx, ctor))
+        {
+            JSValue proto = JS_GetPropertyStr(ctx, ctor, "prototype");
+            if(JS_IsObject(proto))
+                JS_SetPropertyStr(ctx, proto, "remove",
+                                  JS_NewCFunction(ctx, element_remove_self, "remove", 0));
+            JS_FreeValue(ctx, proto);
+        }
+        JS_FreeValue(ctx, ctor);
+    }
     // Stage 24: Node's static constants. luna-dom-viewer (Eruda's elements panel) uses
     // `node.nodeType === Node.ELEMENT_NODE` throughout; when the constants are missing the right
     // side is undefined, every check is false, and the panel opens with html/body breadcrumbs
