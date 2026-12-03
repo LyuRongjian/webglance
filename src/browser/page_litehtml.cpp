@@ -2120,6 +2120,9 @@ static std::string decode_frame_body(const char *body, int len, const char *head
 static std::string resolve_frame_url(page *p, const std::string &src)
 {
     if(src.empty() || src == "about:blank") return "about:blank";
+    if(src.compare(0, 5, "blob:") == 0 || src.compare(0, 11, "javascript:") == 0 ||
+       src.compare(0, 8, "srcdoc:") == 0)
+        return src;
     if(src.compare(0, 8, "file:///") == 0 || src.compare(0, 7, "http://") == 0 ||
        src.compare(0, 8, "https://") == 0 || src.compare(0, 5, "data:") == 0)
         return src;
@@ -2134,13 +2137,25 @@ static bool load_frame_document(page *parent, const std::string &src, const std:
     if(srcdoc_present)
     {
         body_out      = srcdoc;
-        final_url_out = parent && !parent->document_url.empty() ? parent->document_url : "about:srcdoc";
+        final_url_out = "about:srcdoc";
         return true;
     }
     if(src.empty() || src == "about:blank")
     {
         body_out      = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body></body></html>";
         final_url_out = "about:blank";
+        return true;
+    }
+    if(src.compare(0, 5, "blob:") == 0)
+    {
+        body_out = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body></body></html>";
+        final_url_out = src;
+        return true;
+    }
+    if(src.compare(0, 11, "javascript:") == 0)
+    {
+        body_out = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body></body></html>";
+        final_url_out = "javascript:";
         return true;
     }
 
@@ -2290,10 +2305,20 @@ static bool create_or_reload_frame(page *p, lxb_dom_node_t *node, embedded_frame
         base_dir         = file_url_to_path(base_dir);
         document_url     = local_path_to_file_url(path);
     }
+    else if(final_url.compare(0, 5, "blob:") == 0)
+    {
+        base_dir     = p->cont ? p->cont->base_dir : "";
+        document_url = final_url;
+    }
+    else if(final_url.compare(0, 11, "javascript:") == 0)
+    {
+        base_dir     = p->cont ? p->cont->base_dir : "";
+        document_url = final_url;
+    }
     else if(srcdoc_present && p->cont)
     {
         base_dir     = p->cont->base_dir;
-        document_url = !p->document_url.empty() ? p->document_url : p->page_url;
+        document_url = "about:srcdoc";
     }
     else if(p->cont)
     {
@@ -3560,7 +3585,8 @@ static page *page_create_internal(const char *html, int width, int height, const
         {
             std::string u = opts->document_url;
             if(u.compare(0, 8, "file:///") == 0 || u.compare(0, 7, "http://") == 0 ||
-               u.compare(0, 8, "https://") == 0)
+           u.compare(0, 8, "https://") == 0 || u.compare(0, 6, "about:") == 0 ||
+           u.compare(0, 5, "blob:") == 0 || u.compare(0, 11, "javascript:") == 0)
                 p->document_url = u;
         }
     }

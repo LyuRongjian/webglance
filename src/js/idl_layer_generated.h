@@ -140,7 +140,7 @@ static const char kIdlLayerJS[] = R"IDLJS(
     var d = own || findDesc(Object.getPrototypeOf(target), name);
     if (d && d.get && d.get.__wgIdlAttr) return;
     if (d && (d.get || d.set)) {
-      var gfn = function () {
+      var gfn = function () { "use strict";
         if ((target === g && owner === "Window" && this !== g) || (target !== g && (this === target || !brand(this, owner)))) throw new g.TypeError("Illegal invocation: "+name+" owner="+owner);
         var r = d.get ? d.get.call(this) : undefined;
         if (r === undefined) return makeDefault(type);
@@ -149,14 +149,14 @@ static const char kIdlLayerJS[] = R"IDLJS(
       };
       try { Object.defineProperty(gfn, "name", { value: "get " + name, configurable: true }); } catch (e) {}
       gfn.__wgIdlAttr = true;
-      var sfn = (!readonly && d.set) ? function (v) { if ((target === g && owner === "Window" && this !== g) || (target !== g && (this === target || !brand(this, owner)))) throw new g.TypeError("Illegal invocation: "+name+" owner="+owner); if ((owner === "HTMLInputElement" || owner === "HTMLTextAreaElement") && (name === "maxLength" || name === "minLength") && Number(v) < 0) throw new g.DOMException("The value provided is negative.", "IndexSizeError"); if (owner === "HTMLInputElement" && name === "size" && Number(v) <= 0) throw new g.DOMException("The value provided is 0 or negative.", "IndexSizeError"); return d.set.call(this, v); } : undefined;
+      var sfn = (!readonly && d.set) ? function (v) { "use strict"; if ((target === g && owner === "Window" && this !== g) || (target !== g && (this === target || !brand(this, owner)))) throw new g.TypeError("Illegal invocation: "+name+" owner="+owner); if ((owner === "HTMLInputElement" || owner === "HTMLTextAreaElement") && (name === "maxLength" || name === "minLength") && Number(v) < 0) throw new g.DOMException("The value provided is negative.", "IndexSizeError"); if (owner === "HTMLInputElement" && name === "size" && Number(v) <= 0) throw new g.DOMException("The value provided is 0 or negative.", "IndexSizeError"); return d.set.call(this, v); } : undefined;
       if (sfn) { try { Object.defineProperty(sfn, "name", { value: "set " + name, configurable: true }); } catch (e) {} }
       try { Object.defineProperty(target, name, { get: gfn, set: sfn, enumerable: true, configurable: true }); } catch (e) {}
       return;
     }
-    var gv = function () { if ((target === g && owner === "Window" && this !== g) || (target !== g && (this === target || !brand(this, owner)))) throw new g.TypeError("Illegal invocation: "+name+" owner="+owner); return makeDefault(type); };
+    var gv = function () { "use strict"; if ((target === g && owner === "Window" && this !== g) || (target !== g && (this === target || !brand(this, owner)))) throw new g.TypeError("Illegal invocation: "+name+" owner="+owner); return makeDefault(type); };
     try { Object.defineProperty(gv, "name", { value: "get " + name, configurable: true }); } catch (e) {}
-    var sv = readonly ? undefined : function (v) { if ((target === g && owner === "Window" && this !== g) || (target !== g && (this === target || !brand(this, owner)))) throw new g.TypeError("Illegal invocation: "+name+" owner="+owner); };
+    var sv = readonly ? undefined : function (v) { "use strict"; if ((target === g && owner === "Window" && this !== g) || (target !== g && (this === target || !brand(this, owner)))) throw new g.TypeError("Illegal invocation: "+name+" owner="+owner); };
     if (sv) { try { Object.defineProperty(sv, "name", { value: "set " + name, configurable: true }); } catch (e) {} }
     try { Object.defineProperty(target, name, { get: gv, set: sv, enumerable: true, configurable: true }); } catch (e) {}
   }
@@ -164,7 +164,7 @@ static const char kIdlLayerJS[] = R"IDLJS(
     if (!name || Object.prototype.hasOwnProperty.call(target, name)) return;
     var d = findDesc(Object.getPrototypeOf(target), name);
     var callParent = (d && typeof d.value === "function") ? d.value : null;
-    var fn = function () {
+    var fn = function () { "use strict";
       if ((target === g && owner === "Window" && this !== g) || (target !== g && !brand(this, owner))) throw new g.TypeError("Illegal invocation: "+name+" owner="+owner);
       if (arguments.length < required) throw new g.TypeError("not enough arguments");
       if (callParent) return callParent.apply(this, arguments);
@@ -679,6 +679,7 @@ static const char kIdlLayerJS[] = R"IDLJS(
     var iface = T[lname] || "HTMLUnknownElement";
     var p = g[iface] && g[iface].prototype;
     if (p) { try { Object.setPrototypeOf(el, p); } catch (e) {} }
+    try { if (el.dataset && g.DOMStringMap && g.DOMStringMap.prototype) Object.setPrototypeOf(el.dataset, g.DOMStringMap.prototype); } catch (e) {}
     return el;
   }
   g.__wgWireHTMLInterface = wire;

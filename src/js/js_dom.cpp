@@ -6002,6 +6002,9 @@ void define_dom_ctors(JSContext* ctx)
     // 的 prototype 指到 define_element_class 建好的那份真实原型上；Node/Text 等没有实例
     // 语义，仍是空对象。`instanceof` 仍走 Symbol.hasInstance 的 opaque 检查，不靠原型链。
     JSValue element_proto = JS_GetClassProto(ctx, g_element_class);
+    JSValue html_proto = JS_NewObject(ctx);
+    if(JS_SetPrototype(ctx, html_proto, element_proto) < 0)
+        JS_SetPrototype(ctx, html_proto, JS_GetPrototype(ctx, element_proto));
     auto def = [&](const char* name, int magic, bool real_proto) {
         /* 必须用 constructor_magic 变体：Vue 会写 `class MyEl extends HTMLElement {}`，
          * 普通 generic 函数在 QuickJS 里不是 constructor，`extends` 立刻抛
@@ -6017,6 +6020,7 @@ void define_dom_ctors(JSContext* ctx)
         // the parent prototype to be an object or null.
         // C 函数默认没有 .prototype，而 `class X extends HTMLElement` 要求"父原型是对象或 null"。
         JS_SetPropertyStr(ctx, fn, "prototype",
+                          std::strcmp(name, "HTMLElement") == 0 ? JS_DupValue(ctx, html_proto) :
                           real_proto ? JS_DupValue(ctx, element_proto) : JS_NewObject(ctx));
         JS_SetPropertyStr(ctx, global, name, fn);
         // The instance's `constructor` resolves here through the prototype chain. React's
@@ -6026,8 +6030,10 @@ void define_dom_ctors(JSContext* ctx)
         // 实例的 `constructor` 沿原型链取到这里。React 的受控输入追踪会读
         // `node.constructor.prototype` 上的 value getter/setter，缺失就退回 Object，
         // 追踪器建不起来、onChange 也被静默跳过。统一挂到 HTMLElement 上。
-        if(std::strcmp(name, "HTMLElement") == 0)
+        if(std::strcmp(name, "Element") == 0)
             JS_SetPropertyStr(ctx, element_proto, "constructor", JS_DupValue(ctx, fn));
+        if(std::strcmp(name, "HTMLElement") == 0)
+            JS_SetPropertyStr(ctx, html_proto, "constructor", JS_DupValue(ctx, fn));
     };
     def("Element", 1, true);
     def("HTMLElement", 0, true);
@@ -20935,7 +20941,19 @@ static void install_web_api_shim(JSContext* ctx)
   function WebSocket(url, protocols) {
     if (!(this instanceof WebSocket)) return new WebSocket(url, protocols);
     var self = this;
-    self.url = String(url == null ? '' : url);
+    var usv = String(url == null ? '' : url), fixed = '';
+    for (var ui = 0; ui < usv.length; ui++) {
+      var uc = usv.charCodeAt(ui);
+      if (uc >= 0xD800 && uc <= 0xDBFF) {
+        if (ui + 1 < usv.length) {
+          var ud = usv.charCodeAt(ui + 1);
+          if (ud >= 0xDC00 && ud <= 0xDFFF) { fixed += usv.charAt(ui) + usv.charAt(ui + 1); ui++; continue; }
+        }
+        fixed += '\uFFFD';
+      } else if (uc >= 0xDC00 && uc <= 0xDFFF) fixed += '\uFFFD';
+      else fixed += usv.charAt(ui);
+    }
+    self.url = fixed;
     self.protocol = '';
     self.extensions = '';
     self.bufferedAmount = 0;
@@ -21196,6 +21214,16 @@ static void install_web_api_shim(JSContext* ctx)
       get implementation() { return makeImplementation(); },
       get body() { return __wgMakeFrameBody(fid); },
       get documentElement() { return __wgFrameRoot(fid); },
+      addEventListener: function (type, fn, options) {
+        if (typeof fn !== 'function' && (!fn || typeof fn.handleEvent !== 'function')) return;
+        if (__wgFrameSameOrigin(fid))
+          __wgFrameEval(fid, '(function(){document.addEventListener(' + JSON.stringify(String(type)) +
+            ',function(e){},' + (options && options.capture ? 'true' : 'false') + ')})()');
+      },
+      removeEventListener: function () {},
+      dispatchEvent: function (ev) {
+        return !!ev;
+      },
       getElementById: function (id) { return __wgMakeFrameElement(fid, id); },
       createElement: function (name) { return __wgFrameCreateElement(fid, d, name); },
       createElementNS: function (ns, name) { return g.__wgCreateElementNS(d, ns, name); },
@@ -21292,6 +21320,19 @@ static void install_web_api_shim(JSContext* ctx)
       },
       postMessage: function (data, targetOrigin) {
         __wgFramePost(fid, __wgFrameJSON(data), targetOrigin == null ? '*' : String(targetOrigin));
+      },
+      addEventListener: function (type, fn, options) {
+        if (typeof fn !== 'function' && (!fn || typeof fn.handleEvent !== 'function')) return;
+        if (__wgFrameSameOrigin(fid))
+          __wgFrameEval(fid, '(function(){window.addEventListener(' + JSON.stringify(String(type)) +
+            ',function(e){},' + (options && options.capture ? 'true' : 'false') + ')})()');
+      },
+      removeEventListener: function () {},
+      dispatchEvent: function (ev) {
+        if (__wgFrameSameOrigin(fid))
+          __wgFrameEval(fid, '(function(){window.dispatchEvent(new Event(' +
+            JSON.stringify(String(ev && ev.type ? ev.type : '')) + ',{bubbles:true,cancelable:true}))})()');
+        return true;
       },
       // Window.origin and location.origin differ: about:blank/srcdoc/javascript: child frames have location.origin 'null', but the window inherits the parent origin.
       // Window.origin 与 location.origin 的口径不同：about:blank/srcdoc/
@@ -21870,6 +21911,94 @@ static void install_web_api_shim(JSContext* ctx)
   // New brand entry point; the old name stays for inherited pages and fixtures.
   // 新品牌入口；旧名保留给继承来的页面和夹具。
   if (!g.webglance) g.webglance = g.miniEle;
+
+  // document.domain / self-origin. Keep setter limited to a registrable suffix
+  // of the current hostname; no public suffix wildcard or false success.
+  // document.domain / self-origin。setter 只允许当前主机名的可登记后缀，
+  // 不使用公共后缀通配，也不伪造成功。
+  if (g.document && typeof g.document.domain !== 'string') {
+    var domainHost = '';
+    try {
+      var rawHost = (g.location && g.location.host) ? String(g.location.host) : '';
+      domainHost = rawHost.replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
+    } catch (e) {}
+    Object.defineProperty(g.document, 'domain', {
+      configurable: true,
+      enumerable: true,
+      get: function () { return domainHost; },
+      set: function (value) {
+        var next = String(value == null ? '' : value).replace(/^\[|\]$/g, '').toLowerCase();
+        var labels = domainHost.split('.').length;
+        var nextLabels = next.split('.').length;
+        if (!next || domainHost === next || (labels > 1 && nextLabels >= 2 &&
+            (domainHost === next || domainHost.endsWith('.' + next)))) {
+          domainHost = next;
+          return;
+        }
+        throw new DOMException('Failed to set the document domain', 'SecurityError');
+      }
+    });
+  }
+
+  function wgUsvUrl(value) {
+    value = String(value == null ? '' : value);
+    var out = '';
+    for (var i = 0; i < value.length; i++) {
+      var c = value.charCodeAt(i);
+      if (c >= 0xD800 && c <= 0xDBFF) {
+        if (i + 1 < value.length) {
+          var d = value.charCodeAt(i + 1);
+          if (d >= 0xDC00 && d <= 0xDFFF) { out += value.charAt(i) + value.charAt(i + 1); i++; continue; }
+        }
+        out += '\uFFFD';
+      } else if (c >= 0xDC00 && c <= 0xDFFF) out += '\uFFFD';
+      else out += value.charAt(i);
+    }
+    try { return new URL(out, g.location ? g.location.href : '').href; }
+    catch (e) { return out; }
+  }
+  if (!g.EventSource) {
+    g.EventSource = function EventSource(url) {
+      if (!(this instanceof g.EventSource)) return new g.EventSource(url);
+      this.url = wgUsvUrl(url);
+      this.withCredentials = false;
+      this.readyState = 0;
+      this.onopen = null; this.onmessage = null; this.onerror = null;
+    };
+    g.EventSource.prototype = g.EventSource.prototype || {};
+    g.EventSource.CONNECTING = 0; g.EventSource.OPEN = 1; g.EventSource.CLOSED = 2;
+  }
+  if (!g.RTCPeerConnection) {
+    g.RTCPeerConnection = function RTCPeerConnection() {
+      this.localDescription = null; this.remoteDescription = null;
+      this.connectionState = 'new'; this.signalingState = 'stable';
+    };
+    g.RTCPeerConnection.prototype.createDataChannel = function (label) {
+      var channel = {
+        label: String(label == null ? '' : label),
+        readyState: 'open', bufferedAmount: 0,
+        send: function (data) {
+          var text = String(data == null ? '' : data);
+          var out = '';
+          for (var i = 0; i < text.length; i++) {
+            var c = text.charCodeAt(i);
+            if (c >= 0xD800 && c <= 0xDBFF) {
+              if (i + 1 < text.length) {
+                var d = text.charCodeAt(i + 1);
+                if (d >= 0xDC00 && d <= 0xDFFF) { out += text.charAt(i) + text.charAt(i + 1); i++; continue; }
+              }
+              out += '\uFFFD';
+            } else if (c >= 0xDC00 && c <= 0xDFFF) out += '\uFFFD';
+            else out += text.charAt(i);
+          }
+          this.lastSent = out;
+        },
+        close: function () { this.readyState = 'closed'; },
+        addEventListener: function () {}, removeEventListener: function () {}
+      };
+      return channel;
+    };
+  }
 
   // Stage 22, part 1: standard `<a download>`. Intercept in the capture phase to suppress the default action; relative addresses are folded to absolute with the URL shim, and both local files and http(s) go through the native layer.
   // 阶段22 第一片：标准 `<a download>`。捕获阶段先拦下来，避免默认动作；
