@@ -1788,7 +1788,10 @@ JSValue wrap_element(JSContext* ctx, lxb_dom_node_t* node)
        node->type == LXB_DOM_NODE_TYPE_COMMENT ||
        node->type == LXB_DOM_NODE_TYPE_PROCESSING_INSTRUCTION ||
        node->type == LXB_DOM_NODE_TYPE_DOCUMENT_TYPE)
+    {
         JS_SetPropertyStr(ctx, obj, "remove", JS_NewCFunction(ctx, js_remove_node, "remove", 0));
+        JS_DefinePropertyValueStr(ctx, obj, "parentNode", JS_NULL, JS_PROP_C_W_E);
+    }
 
     // DocumentType is not an element: name/publicId/systemId live on the
     //     Lexbor struct.
@@ -4014,6 +4017,15 @@ JSValue element_insert_before(JSContext* ctx, JSValueConst this_val, int argc, J
     for(lxb_dom_node_t* moved_node : moved)
     {
         moved_node->parent = parent;
+        if(moved_node->type == LXB_DOM_NODE_TYPE_TEXT ||
+           moved_node->type == LXB_DOM_NODE_TYPE_COMMENT ||
+           moved_node->type == LXB_DOM_NODE_TYPE_PROCESSING_INSTRUCTION ||
+           moved_node->type == LXB_DOM_NODE_TYPE_DOCUMENT_TYPE)
+        {
+            JSValue wrapper = wrap_element(ctx, moved_node);
+            JS_SetPropertyStr(ctx, wrapper, "parentNode", wrap_element(ctx, parent));
+            JS_FreeValue(ctx, wrapper);
+        }
     }
     mark_dirty(g_engine);
     if(old_parent && old_parent != parent)
