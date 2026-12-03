@@ -4011,6 +4011,10 @@ JSValue element_insert_before(JSContext* ctx, JSValueConst this_val, int argc, J
     {
         dom_insert(parent, node, ref);
     }
+    for(lxb_dom_node_t* moved_node : moved)
+    {
+        moved_node->parent = parent;
+    }
     mark_dirty(g_engine);
     if(old_parent && old_parent != parent)
         mut_note_nodes(g_engine, old_parent, std::vector<lxb_dom_node_t*>(), moved, nullptr, nullptr);
