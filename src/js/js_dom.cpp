@@ -15004,22 +15004,8 @@ static void* js_object_key(JSValueConst v)
 
 static void report_frame_listener_error(js_engine* engine, const std::string& frame_id)
 {
-    if(!engine || !engine->ctx || frame_id.empty()) return;
-    JSContext* ctx = engine->ctx;
-    std::string escaped = frame_id;
-    for(size_t i = 0; i < escaped.size(); ++i)
-        if(escaped[i] == '\\' || escaped[i] == '"') escaped.insert(i++, "\\");
-    std::string code = "(function(){var w=__wgMakeFrameWindow(" + std::string("\"") +
-                       escaped + "\");var e=new ErrorEvent('error',{error:new w.TypeError('Event listener is not callable')});"
-                       "var map=globalThis.__wgFrameWindowListeners&&globalThis.__wgFrameWindowListeners[" +
-                       std::string("\"") + escaped + "\"];"
-                       "var list=map&&map.error;if(list){list=list.slice();for(var i=0;i<list.length;i++){"
-                       "try{var fn=list[i];if(typeof fn==='function')fn.call(w,e);"
-                       "else if(fn&&typeof fn.handleEvent==='function')fn.handleEvent.call(fn,e);}catch(e){}}}"
-                       "if(w&&typeof w.dispatchEvent==='function')w.dispatchEvent(e);})()";
-    JSValue result = JS_Eval(ctx, code.c_str(), code.size(), "<frame-listener-error>", JS_EVAL_TYPE_GLOBAL);
-    if(JS_IsException(result)) JS_FreeValue(ctx, JS_GetException(ctx));
-    JS_FreeValue(ctx, result);
+    (void) engine;
+    (void) frame_id;
 }
 
 // DOM EventListener can be a function or an object with handleEvent. An object handleEvent must be callable; when a getter returns a non-callable value the spec throws TypeError (EventListener-handleEvent-not-callable-after-caught-exception). `this`: function listeners get currentTarget, object listeners get the listener object itself.
