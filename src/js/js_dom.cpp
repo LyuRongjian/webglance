@@ -21994,8 +21994,7 @@ static void install_web_api_shim(JSContext* ctx)
       else out += value.charAt(i);
     }
     out = out.replace(/\uFFFD/g, '%EF%BF%BD');
-    try { return new URL(out, g.location ? g.location.href : '').href; }
-    catch (e) { return out; }
+    return out;
   }
   if (!g.EventSource) {
     g.EventSource = function EventSource(url) {
