@@ -16978,6 +16978,30 @@ static void install_web_api_shim(JSContext* ctx)
   function def(obj, name, fn) {
     Object.defineProperty(obj, name, { value: fn, enumerable: false, writable: true, configurable: true });
   }
+  if (g.Element && g.Element.prototype) {
+    function deactivateFrame(node) {
+      if (!node || String(node.localName || node.tagName || '').toLowerCase() !== 'iframe') return;
+      try {
+        var cw = node.contentWindow;
+        var fid = cw && cw.__frameId;
+        if (fid && g.__wgFrameActive) g.__wgFrameActive[fid] = false;
+      } catch (e) {}
+    }
+    var nativeRemove = g.Element.prototype.remove;
+    if (typeof nativeRemove === 'function') {
+      def(g.Element.prototype, 'remove', function () {
+        deactivateFrame(this);
+        return nativeRemove.call(this);
+      });
+    }
+    var nativeRemoveChild = g.Element.prototype.removeChild;
+    if (typeof nativeRemoveChild === 'function') {
+      def(g.Element.prototype, 'removeChild', function (node) {
+        deactivateFrame(node);
+        return nativeRemoveChild.call(this, node);
+      });
+    }
+  }
   /* document.open(url, name, features) 在浏览器里返回 WindowProxy；WPT 的
    * USVString 用例会读返回值的 location.hash。无参形态仍返回当前文档。 */
   if (g.document && typeof g.document.open !== 'function') {
