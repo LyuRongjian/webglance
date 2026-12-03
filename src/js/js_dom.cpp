@@ -4214,6 +4214,26 @@ JSValue element_remove_self(JSContext* ctx, JSValueConst this_val, int argc, JSV
     return JS_UNDEFINED;
 }
 
+JSValue js_remove_node(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
+{
+    lxb_dom_node_t* node = this_element(ctx, this_val);
+    if(!node)
+    {
+        // CharacterData wrappers can outlive their element prototype brand
+        // during IDL rebasing; fall back to the opaque node pointer.
+        // CharacterData 包装在 IDL 重基时可能脱离 Element brand，
+        // 退回 opaque 节点指针。
+        node = static_cast<lxb_dom_node_t*>(JS_GetOpaque(this_val, g_element_class));
+    }
+    if(node)
+    {
+        lxb_dom_node_remove(node);
+        node->parent = nullptr;
+        mark_dirty(g_engine);
+    }
+    return JS_UNDEFINED;
+}
+
 JSValue element_append_many(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     lxb_dom_node_t* self = this_element(ctx, this_val);
@@ -23896,6 +23916,8 @@ js_engine* js_engine_create(lxb_html_document_t* document, int viewport_width, i
                                            JS_CFUNC_generic_magic, 0));
     JS_SetPropertyStr(ctx, global, "__wgResolveReflectedURL",
                       JS_NewCFunction(ctx, js_resolve_reflected_url, "__wgResolveReflectedURL", 2));
+    JS_SetPropertyStr(ctx, global, "__wgRemoveNode",
+                      JS_NewCFunction(ctx, js_remove_node, "__wgRemoveNode", 0));
     JS_SetPropertyStr(ctx, global, "__wgMarkHTMLDDA",
                       JS_NewCFunction(ctx, js_mark_html_dda, "__wgMarkHTMLDDA", 1));
     JS_SetPropertyStr(ctx, global, "__wgStorageLength",
