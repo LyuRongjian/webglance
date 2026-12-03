@@ -21523,6 +21523,10 @@ static void install_web_api_shim(JSContext* ctx)
           function FrameEvent(type, init) {
             var e = new g.Event(type, init);
             try { Object.defineProperty(e, '__wgFrameFid', { value: fid, configurable: true }); } catch (err) {}
+            try {
+              var ts = Number(__wgFrameEval(fid, 'new Event("timestamp-sync").timeStamp'));
+              if (isFinite(ts)) Object.defineProperty(e, 'timeStamp', { value: ts, writable: true, enumerable: true, configurable: true });
+            } catch (err) {}
             return e;
           }
           FrameEvent.prototype = g.Event.prototype;
