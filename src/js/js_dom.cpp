@@ -1786,7 +1786,8 @@ JSValue wrap_element(JSContext* ctx, lxb_dom_node_t* node)
     JS_SetOpaque(obj, node);
     if(node->type == LXB_DOM_NODE_TYPE_TEXT ||
        node->type == LXB_DOM_NODE_TYPE_COMMENT ||
-       node->type == LXB_DOM_NODE_TYPE_PROCESSING_INSTRUCTION)
+       node->type == LXB_DOM_NODE_TYPE_PROCESSING_INSTRUCTION ||
+       node->type == LXB_DOM_NODE_TYPE_DOCUMENT_TYPE)
         JS_SetPropertyStr(ctx, obj, "remove", JS_NewCFunction(ctx, js_remove_node, "remove", 0));
 
     // DocumentType is not an element: name/publicId/systemId live on the
