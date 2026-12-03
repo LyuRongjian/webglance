@@ -16179,7 +16179,15 @@ bool dispatch_js_event(js_engine* engine, lxb_dom_node_t* target, JSValueConst e
             invoke_obj(fake_et, fake_doc, false);
         }
     }
-    if(set_window_event) JS_SetPropertyStr(ctx, win, "event", old_window_event);
+    if(set_window_event)
+    {
+        if(engine->reporting_error &&
+           !JS_IsUndefined(engine->incumbent_window_event))
+            JS_SetPropertyStr(ctx, win, "event",
+                              JS_DupValue(ctx, engine->incumbent_window_event));
+        else
+            JS_SetPropertyStr(ctx, win, "event", old_window_event);
+    }
     else JS_FreeValue(ctx, old_window_event);
     JS_FreeValue(ctx, win);
     JS_FreeValue(ctx, fake_et);
