@@ -21588,7 +21588,6 @@ static void install_web_api_shim(JSContext* ctx)
         var i = entries.indexOf(fn); if (i >= 0) entries.splice(i, 1);
       },
       dispatchEvent: function (ev) {
-        if (g.__wgFrameActive && g.__wgFrameActive[fid] === false) return true;
         var list = __wgFrameWindowListeners[fid];
         var entries = list && list[String(ev && ev.type ? ev.type : '')];
         if (entries) {
