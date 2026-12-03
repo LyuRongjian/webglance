@@ -14760,20 +14760,12 @@ static double event_performance_origin(JSContext* ctx)
 {
     auto it = g_perf_origin_ms.find(ctx);
     if(it != g_perf_origin_ms.end()) return it->second;
+    // All engines share the process monotonic clock as their Event.timeStamp
+    // origin; separate realm-local origins make cross-realm Event timestamps
+    // differ by the iframe engine start offset.
+    // 所有引擎共享进程单调时钟作为 Event.timeStamp 原点；各 realm 自己保存
+    // origin 会让跨 realm Event 时间戳混入 iframe 引擎启动偏移。
     double origin = 0.0;
-    if(ctx)
-    {
-        JSValue global = JS_GetGlobalObject(ctx);
-        JSValue perf   = JS_GetPropertyStr(ctx, global, "performance");
-        if(JS_IsObject(perf))
-        {
-            JSValue time_origin = JS_GetPropertyStr(ctx, perf, "timeOrigin");
-            JS_ToFloat64(ctx, &origin, time_origin);
-            JS_FreeValue(ctx, time_origin);
-        }
-        JS_FreeValue(ctx, perf);
-        JS_FreeValue(ctx, global);
-    }
     g_perf_origin_ms[ctx] = origin;
     return origin;
 }
