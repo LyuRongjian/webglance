@@ -15060,7 +15060,6 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
         if(JS_IsException(handler))
         {
             JSValue exception = JS_GetException(ctx);
-            report_js_error(engine, exception);
             JS_FreeValue(ctx, handler);
             JS_FreeValue(ctx, callable);
             JS_FreeValue(ctx, this_arg);
@@ -15080,7 +15079,6 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
             if(JS_IsException(exception_value))
             {
                 JSValue exception = JS_GetException(ctx);
-                report_js_error(engine, exception);
                 JS_FreeValue(ctx, exception);
             }
             JS_FreeValue(ctx, exception_value);
@@ -15112,7 +15110,6 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
         std::string detail = js_exception_text(ctx, exception);
         std::fprintf(stderr, "[js] %s 监听器出错：%s\n", type.c_str(), detail.c_str());
         console_push(engine, 2, "[js] " + type + " 监听器出错：" + detail);
-        report_js_error(engine, exception);
         JS_FreeValue(ctx, exception);
     }
     JS_FreeValue(ctx, result);
