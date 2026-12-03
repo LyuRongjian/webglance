@@ -4205,7 +4205,11 @@ JSValue element_replace_with(JSContext* ctx, JSValueConst this_val, int argc, JS
 JSValue element_remove_self(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
 {
     lxb_dom_node_t* self = this_element(ctx, this_val);
-    if(self) lxb_dom_node_remove(self);
+    if(self)
+    {
+        lxb_dom_node_remove(self);
+        self->parent = nullptr;
+    }
     mark_dirty(g_engine);
     return JS_UNDEFINED;
 }
@@ -4287,6 +4291,7 @@ JSValue element_remove_child(JSContext* ctx, JSValueConst this_val, int argc, JS
     // Detach only, do not destroy; see trade-off 1 at the start of this section.
     // 只摘链、不销毁，见本段开头第 ① 条。
     lxb_dom_node_remove(node);
+    node->parent = nullptr;
     mark_dirty(g_engine);
     mut_note(g_engine, MUT_CHILD_LIST, parent, nullptr, node, nullptr, nullptr);
     return JS_DupValue(ctx, argv[0]);
