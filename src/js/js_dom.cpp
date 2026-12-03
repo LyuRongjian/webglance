@@ -21034,12 +21034,12 @@ static void install_web_api_shim(JSContext* ctx)
           var ud = usv.charCodeAt(ui + 1);
           if (ud >= 0xDC00 && ud <= 0xDFFF) { fixed += usv.charAt(ui) + usv.charAt(ui + 1); ui++; continue; }
         }
-        fixed += '\uFFFD';
-      } else if (uc >= 0xDC00 && uc <= 0xDFFF) fixed += '\uFFFD';
+        fixed += '%EF%BF%BD';
+      } else if (uc >= 0xDC00 && uc <= 0xDFFF) fixed += '%EF%BF%BD';
+      else if (uc === 0xFFFD) fixed += '%EF%BF%BD';
       else fixed += usv.charAt(ui);
     }
-      try { self.url = new URL(fixed, g.location ? g.location.href : '').href; }
-      catch (e) { self.url = fixed.replace(/\uFFFD/g, '%EF%BF%BD'); }
+      self.url = fixed;
       try { console.warn('[usv] WebSocket.url=' + self.url); } catch (e) {}
     self.protocol = '';
     self.extensions = '';
@@ -22090,12 +22090,12 @@ static void install_web_api_shim(JSContext* ctx)
           var d = value.charCodeAt(i + 1);
           if (d >= 0xDC00 && d <= 0xDFFF) { out += value.charAt(i) + value.charAt(i + 1); i++; continue; }
         }
-        out += '\uFFFD';
-      } else if (c >= 0xDC00 && c <= 0xDFFF) out += '\uFFFD';
+        out += '%EF%BF%BD';
+      } else if (c >= 0xDC00 && c <= 0xDFFF) out += '%EF%BF%BD';
+      else if (c === 0xFFFD) out += '%EF%BF%BD';
       else out += value.charAt(i);
     }
-    try { return new URL(out, g.location ? g.location.href : '').href; }
-    catch (e) { return out.replace(/\uFFFD/g, '%EF%BF%BD'); }
+    return out;
   }
   if (!g.EventSource) {
     g.EventSource = function EventSource(url) {
