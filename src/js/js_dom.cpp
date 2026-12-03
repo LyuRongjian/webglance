@@ -15902,7 +15902,11 @@ bool dispatch_js_event(js_engine* engine, lxb_dom_node_t* target, JSValueConst e
     bool    set_window_event = JS_IsUndefined(old_window_event) || JS_IsObject(old_window_event);
     auto set_window_dispatch_event = [&]() {
         if(!set_window_event) return;
-        if(engine->event_stack.size() > 1)
+        if(engine->reporting_error &&
+           !JS_IsUndefined(engine->incumbent_window_event))
+            JS_SetPropertyStr(ctx, win, "event",
+                              JS_DupValue(ctx, engine->incumbent_window_event));
+        else if(engine->event_stack.size() > 1)
             JS_SetPropertyStr(ctx, win, "event", JS_DupValue(ctx, old_window_event));
         else
             JS_SetPropertyStr(ctx, win, "event", JS_DupValue(ctx, ev));
