@@ -24277,7 +24277,6 @@ static void install_named_element_globals(js_engine* engine)
                 if(el)
                 {
                     std::string name = get_attr_string(el, "id");
-                    bool name_from_attribute = false;
                     if(name.empty())
                     {
                         size_t                 tlen = 0;
@@ -24287,7 +24286,6 @@ static void install_named_element_globals(js_engine* engine)
                            tag_name == "embed" || tag_name == "object" || tag_name == "canvas")
                         {
                             name = get_attr_string(el, "name");
-                            name_from_attribute = !name.empty();
                         }
                     }
                     if(!name.empty())
@@ -24310,7 +24308,7 @@ static void install_named_element_globals(js_engine* engine)
                             JSValue named = wrap_element(ctx, c);
                             size_t tag_len = 0;
                             const lxb_char_t* tag = lxb_dom_element_local_name(el, &tag_len);
-                            if(name_from_attribute && tag && tag_len == 6 &&
+                            if(false && tag && tag_len == 6 &&
                                std::memcmp(tag, "iframe", 6) == 0)
                             {
                                 JSValue window_proxy = JS_GetPropertyStr(ctx, named, "contentWindow");
