@@ -17091,11 +17091,24 @@ static void install_web_api_shim(JSContext* ctx)
   var makeImplementation = function () {
     var impl = { __wgDOMImplementation: true };
     def(impl, 'createDocumentType', function (name, pub, sys) {
-      return { name: String(name), nodeName: String(name),
-               publicId: String(pub == null ? '' : pub),
-               systemId: String(sys == null ? '' : sys), nodeType: 10,
-               nodeValue: null, ownerDocument: null, parentNode: null,
-               childNodes: [], firstChild: null, lastChild: null };
+      var dt = { name: String(name), nodeName: String(name),
+                 publicId: String(pub == null ? '' : pub),
+                 systemId: String(sys == null ? '' : sys), nodeType: 10,
+                 nodeValue: null, ownerDocument: null, parentNode: null,
+                 childNodes: [], firstChild: null, lastChild: null };
+      Object.defineProperty(dt, 'remove', {
+        value: function () {
+          var parent = dt.parentNode;
+          if (parent && Array.isArray(parent.childNodes)) {
+            var i = parent.childNodes.indexOf(dt);
+            if (i >= 0) parent.childNodes.splice(i, 1);
+            if (parent.doctype === dt) parent.doctype = null;
+          }
+          dt.parentNode = null;
+        },
+        writable: true, enumerable: true, configurable: true
+      });
+      return dt;
     });
     def(impl, 'createHTMLDocument', function (title) {
       return makeHTMLDocument(title, makeImplementation());
@@ -19120,6 +19133,18 @@ static void install_web_api_shim(JSContext* ctx)
           nodeValue: null, ownerDocument: null, parentNode: null, childNodes: [],
           firstChild: null, lastChild: null
         };
+        Object.defineProperty(dt, 'remove', {
+          value: function () {
+            var parent = dt.parentNode;
+            if (parent && Array.isArray(parent.childNodes)) {
+              var i = parent.childNodes.indexOf(dt);
+              if (i >= 0) parent.childNodes.splice(i, 1);
+              if (parent.doctype === dt) parent.doctype = null;
+            }
+            dt.parentNode = null;
+          },
+          writable: true, enumerable: true, configurable: true
+        });
         if (typeof g.DocumentType === 'function') {
           try { Object.setPrototypeOf(dt, g.DocumentType.prototype); } catch (e) {}
         }
