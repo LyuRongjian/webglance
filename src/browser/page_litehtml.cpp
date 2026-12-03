@@ -2250,6 +2250,16 @@ static embedded_frame *find_frame_node(page *p, lxb_dom_node_t *node)
 static void destroy_frame_child(page *p, embedded_frame *f)
 {
     if(!f) return;
+    if(p && p->js)
+    {
+        std::string code = "(function(){if(!globalThis.__wgFrameActive)globalThis.__wgFrameActive={};"
+                           "globalThis.__wgFrameActive[" +
+                           std::string("\"") + f->id + "\"]=false})()";
+        char out[32] = {0};
+        char err[128] = {0};
+        mini_ele::js_eval_global_capture(p->js, code.c_str(), code.size(), "frame-active",
+                                         out, (int) sizeof out, err, (int) sizeof err);
+    }
     if(f->child)
     {
         page_destroy_internal(f->child);
@@ -2286,6 +2296,15 @@ static bool create_or_reload_frame(page *p, lxb_dom_node_t *node, embedded_frame
         char buf[64];
         std::snprintf(buf, sizeof buf, "frame-%p", (void *) node);
         id = buf;
+    }
+    if(p->js)
+    {
+        std::string code = "(function(){if(!globalThis.__wgFrameActive)globalThis.__wgFrameActive={};"
+                           "globalThis.__wgFrameActive[" + std::string("\"") + id + "\"]=true})()";
+        char out[32] = {0};
+        char err[128] = {0};
+        mini_ele::js_eval_global_capture(p->js, code.c_str(), code.size(), "frame-active",
+                                         out, (int) sizeof out, err, (int) sizeof err);
     }
 
     std::string body, final_url;
@@ -3417,8 +3436,9 @@ static int host_parent_set(void *user, const char *name, const char *json)
     if(!callback_id.empty())
     {
         code = "(function(){var n=" + std::string("\"") + escaped_name + "\";"
-               "globalThis[n]=function(){if(!__wgFrameSameOrigin(" +
-               std::string("\"") + p->frame_id + "\"))return;return __wgFrameEval(" +
+               "globalThis[n]=function(){if(!globalThis.__wgFrameActive||"
+               "globalThis.__wgFrameActive[" + std::string("\"") + p->frame_id +
+               "\"]!==true)return;return __wgFrameEval(" +
                std::string("\"") + p->frame_id + "\""
                ",'(function(){var v=window.__wgParentCallbacks[" +
                std::string("\"") + escaped_id + "\"];"
