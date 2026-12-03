@@ -15004,12 +15004,17 @@ static void* js_object_key(JSValueConst v)
 
 static void report_frame_listener_error(js_engine* engine, const std::string& frame_id)
 {
-    if(!engine || !engine->host || !engine->host->frame_eval || frame_id.empty()) return;
-    const char* code = "(function(){var e=new ErrorEvent('error',{error:new TypeError('Event listener is not callable')});window.dispatchEvent(e);})()";
-    char out[32] = {0};
-    char err[128] = {0};
-    engine->host->frame_eval(engine->host->user, frame_id.c_str(), code, out, (int) sizeof out,
-                             err, (int) sizeof err);
+    if(!engine || !engine->ctx || frame_id.empty()) return;
+    JSContext* ctx = engine->ctx;
+    std::string escaped = frame_id;
+    for(size_t i = 0; i < escaped.size(); ++i)
+        if(escaped[i] == '\\' || escaped[i] == '"') escaped.insert(i++, "\\");
+    std::string code = "(function(){var w=__wgMakeFrameWindow(" + std::string("\"") +
+                       escaped + "\");var e=new ErrorEvent('error',{error:new w.TypeError('Event listener is not callable')});"
+                       "if(w&&typeof w.dispatchEvent==='function')w.dispatchEvent(e);})()";
+    JSValue result = JS_Eval(ctx, code.c_str(), code.size(), "<frame-listener-error>", JS_EVAL_TYPE_GLOBAL);
+    if(JS_IsException(result)) JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, result);
 }
 
 // DOM EventListener can be a function or an object with handleEvent. An object handleEvent must be callable; when a getter returns a non-callable value the spec throws TypeError (EventListener-handleEvent-not-callable-after-caught-exception). `this`: function listeners get currentTarget, object listeners get the listener object itself.
@@ -15026,6 +15031,17 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
     JSValue    this_arg = JS_DupValue(ctx, current);
     bool       own_callable = JS_IsFunction(ctx, callable);
     std::string listener_frame;
+    JSValue global_map = JS_GetGlobalObject(ctx);
+    JSValue frame_map = JS_GetPropertyStr(ctx, global_map, "__wgListenerFrame");
+    if(JS_IsFunction(ctx, frame_map))
+    {
+        JSValue mapped = JS_Call(ctx, frame_map, global_map, 1, &callable);
+        if(JS_IsString(mapped))
+            listener_frame = js_to_string(ctx, mapped);
+        JS_FreeValue(ctx, mapped);
+    }
+    JS_FreeValue(ctx, frame_map);
+    JS_FreeValue(ctx, global_map);
     JSValue fid_value = JS_GetPropertyStr(ctx, callable, "__wgFrameFid");
     if(JS_IsString(fid_value))
         listener_frame = js_to_string(ctx, fid_value);
@@ -15183,6 +15199,29 @@ JSValue event_target_dispatch_event(JSContext* ctx, JSValueConst this_val, int a
 {
     js_engine* engine = engine_for_ctx(ctx);
     if(!engine || argc < 1 || !JS_IsObject(argv[0])) return JS_TRUE;
+    JSValue frame_fid_value = JS_GetPropertyStr(ctx, this_val, "__wgFrameFid");
+    if(JS_IsString(frame_fid_value))
+    {
+        std::string frame_fid = js_to_string(ctx, frame_fid_value);
+        JSValue global = JS_GetGlobalObject(ctx);
+        JSValue active = JS_GetPropertyStr(ctx, global, "__wgFrameActive");
+        if(JS_IsObject(active) && !frame_fid.empty())
+        {
+            JSValue state = JS_GetPropertyStr(ctx, active, frame_fid.c_str());
+            if(JS_IsBool(state) && JS_ToBool(ctx, state) == 0)
+            {
+                JS_FreeValue(ctx, state);
+                JS_FreeValue(ctx, active);
+                JS_FreeValue(ctx, global);
+                JS_FreeValue(ctx, frame_fid_value);
+                return JS_TRUE;
+            }
+            JS_FreeValue(ctx, state);
+        }
+        JS_FreeValue(ctx, active);
+        JS_FreeValue(ctx, global);
+    }
+    JS_FreeValue(ctx, frame_fid_value);
 
     JSValue ev   = argv[0];
     std::string type = get_string_prop(ctx, ev, "type");
@@ -21455,6 +21494,11 @@ static void install_web_api_shim(JSContext* ctx)
     return d;
   }
   var __wgFrameWindows = {};
+  var __wgFrameWindowListeners = {};
+  var __wgListenerFrameMap = new WeakMap();
+  g.__wgListenerFrame = function (listener) {
+    try { return __wgListenerFrameMap.get(listener) || ''; } catch (e) { return ''; }
+  };
   var __wgFrameCE = {};
   var __wgFrameEvents = {};
   var __wgFrameComments = {};
@@ -21528,15 +21572,30 @@ static void install_web_api_shim(JSContext* ctx)
       },
       addEventListener: function (type, fn, options) {
         if (typeof fn !== 'function' && (!fn || typeof fn.handleEvent !== 'function')) return;
-        if (__wgFrameSameOrigin(fid))
-          __wgFrameEval(fid, '(function(){window.addEventListener(' + JSON.stringify(String(type)) +
-            ',function(e){},' + (options && options.capture ? 'true' : 'false') + ')})()');
+        var key = String(type);
+        var list = __wgFrameWindowListeners[fid] || (__wgFrameWindowListeners[fid] = {});
+        var entries = list[key] || (list[key] = []);
+        if (entries.indexOf(fn) < 0) entries.push(fn);
       },
-      removeEventListener: function () {},
+      removeEventListener: function (type, fn) {
+        var list = __wgFrameWindowListeners[fid];
+        var entries = list && list[String(type)];
+        if (!entries) return;
+        var i = entries.indexOf(fn); if (i >= 0) entries.splice(i, 1);
+      },
       dispatchEvent: function (ev) {
-        if (__wgFrameSameOrigin(fid))
-          __wgFrameEval(fid, '(function(){window.dispatchEvent(new Event(' +
-            JSON.stringify(String(ev && ev.type ? ev.type : '')) + ',{bubbles:true,cancelable:true}))})()');
+        var list = __wgFrameWindowListeners[fid];
+        var entries = list && list[String(ev && ev.type ? ev.type : '')];
+        if (entries) {
+          entries = entries.slice();
+          for (var i = 0; i < entries.length; i++) {
+            try {
+              var fn = entries[i];
+              if (typeof fn === 'function') fn.call(w, ev);
+              else if (fn && typeof fn.handleEvent === 'function') fn.handleEvent.call(fn, ev);
+            } catch (e) {}
+          }
+        }
         return true;
       },
       // Window.origin and location.origin differ: about:blank/srcdoc/javascript: child frames have location.origin 'null', but the window inherits the parent origin.
@@ -21604,7 +21663,10 @@ static void install_web_api_shim(JSContext* ctx)
         if (!__wgFrameEvents[fid + ':object']) {
           var FrameObject = function () {
             var value = {};
-            try { Object.defineProperty(value, '__wgFrameFid', { value: fid, configurable: true }); } catch (e) {}
+            try {
+              Object.defineProperty(value, '__wgFrameFid', { value: fid, configurable: true });
+              __wgListenerFrameMap.set(value, fid);
+            } catch (e) {}
             return value;
           };
           FrameObject.prototype = g.Object.prototype;
@@ -21624,13 +21686,32 @@ static void install_web_api_shim(JSContext* ctx)
         }
         return __wgFrameEvents[fid + ':typeerror'];
       },
-      get Proxy() { return g.Proxy; },
+      get Proxy() {
+        if (!g.Proxy) return g.Proxy;
+        if (!__wgFrameEvents[fid + ':proxy']) {
+          var FrameProxy = function () {
+            throw new g.TypeError('Proxy is not constructible');
+          };
+          FrameProxy.revocable = function (target, handler) {
+            var result = g.Proxy.revocable(target, handler);
+            try {
+              Object.defineProperty(result.proxy, '__wgFrameFid',
+                                    { value: fid, configurable: true });
+              __wgListenerFrameMap.set(result.proxy, fid);
+            } catch (e) {}
+            return result;
+          };
+          __wgFrameEvents[fid + ':proxy'] = FrameProxy;
+        }
+        return __wgFrameEvents[fid + ':proxy'];
+      },
       get Function() {
         if (!__wgFrameEvents[fid + ':function']) {
           var FrameFunction = function () {
             var args = Array.prototype.slice.call(arguments);
             var fn = args.length ? g.Function.apply(null, args) : g.Function();
             try { Object.defineProperty(fn, '__wgFrameFid', { value: fid, configurable: true }); } catch (e) {}
+            try { __wgListenerFrameMap.set(fn, fid); } catch (e) {}
             return fn;
           };
           FrameFunction.prototype = g.Function.prototype;
