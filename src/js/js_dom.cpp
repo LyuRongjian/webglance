@@ -14777,7 +14777,31 @@ static double event_now_timestamp(JSContext* ctx)
     // 这样事件构造前、后两次 performance.now() 一定包住事件时间戳；
     // 若只把 Event 时间戳向上取整而 performance.now 保留原精度，
     // 构造时刻接近栅格边界时会偶发超出后一次采样。
-    uint64_t us = (uint64_t) ((diag_monotonic_ms() - origin) * 1000.0);
+    double now_ms = diag_monotonic_ms() - origin;
+    if(ctx)
+    {
+        JSValue global = JS_GetGlobalObject(ctx);
+        JSValue perf = JS_GetPropertyStr(ctx, global, "performance");
+        if(JS_IsObject(perf))
+        {
+            JSValue now_fn = JS_GetPropertyStr(ctx, perf, "now");
+            if(JS_IsFunction(ctx, now_fn))
+            {
+                JSValue now_value = JS_Call(ctx, now_fn, perf, 0, nullptr);
+                double sampled = 0.0;
+                if(!JS_IsException(now_value) && JS_IsNumber(now_value))
+                {
+                    JS_ToFloat64(ctx, &sampled, now_value);
+                    now_ms = sampled;
+                }
+                JS_FreeValue(ctx, now_value);
+            }
+            JS_FreeValue(ctx, now_fn);
+        }
+        JS_FreeValue(ctx, perf);
+        JS_FreeValue(ctx, global);
+    }
+    uint64_t us = (uint64_t) (now_ms * 1000.0);
     us = ((us + 4) / 5) * 5;
     return (double) us / 1000.0;
 }
