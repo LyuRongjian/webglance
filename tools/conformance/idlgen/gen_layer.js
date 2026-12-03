@@ -350,7 +350,7 @@ lines.push('    return el;');
 lines.push('  }');
 lines.push('  g.__wgWireHTMLInterface = wire;');
 lines.push('  try {');
-lines.push('    ["Text","Comment","DocumentFragment","DocumentType"].forEach(function (name) {');
+lines.push('    ["Text","Comment","CharacterData","CDATASection","ProcessingInstruction","DocumentFragment","DocumentType"].forEach(function (name) {');
 lines.push('      var ctor = g[name]; if (!ctor || !ctor.prototype) return;');
 lines.push('      Object.defineProperty(ctor.prototype, "remove", {');
 lines.push('        value: function () { if (g.__wgRemoveNode) return g.__wgRemoveNode.call(this); },');

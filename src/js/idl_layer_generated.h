@@ -684,7 +684,7 @@ static const char kIdlLayerJS[] = R"IDLJS(
   }
   g.__wgWireHTMLInterface = wire;
   try {
-    ["Text","Comment","DocumentFragment","DocumentType"].forEach(function (name) {
+    ["Text","Comment","CharacterData","CDATASection","ProcessingInstruction","DocumentFragment","DocumentType"].forEach(function (name) {
       var ctor = g[name]; if (!ctor || !ctor.prototype) return;
       Object.defineProperty(ctor.prototype, "remove", {
         value: function () { if (g.__wgRemoveNode) return g.__wgRemoveNode.call(this); },
