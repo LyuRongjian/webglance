@@ -21679,21 +21679,7 @@ static void install_web_api_shim(JSContext* ctx)
         }
         return __wgFrameEvents[fid + ':target'];
       },
-      get Object() {
-        if (!__wgFrameEvents[fid + ':object']) {
-          var FrameObject = function () {
-            var value = {};
-            try {
-              Object.defineProperty(value, '__wgFrameFid', { value: fid, configurable: true });
-              __wgListenerFrameMap.set(value, fid);
-            } catch (e) {}
-            return value;
-          };
-          FrameObject.prototype = g.Object.prototype;
-          __wgFrameEvents[fid + ':object'] = FrameObject;
-        }
-        return __wgFrameEvents[fid + ':object'];
-      },
+      get Object() { return g.Object; },
       get TypeError() {
         if (!__wgFrameEvents[fid + ':typeerror']) {
           var FrameTypeError = function (message) {
@@ -21709,25 +21695,6 @@ static void install_web_api_shim(JSContext* ctx)
           __wgFrameEvents[fid + ':typeerror'] = FrameTypeError;
         }
         return __wgFrameEvents[fid + ':typeerror'];
-      },
-      get Proxy() {
-        if (!g.Proxy) return g.Proxy;
-        if (!__wgFrameEvents[fid + ':proxy']) {
-          var FrameProxy = function () {
-            throw new g.TypeError('Proxy is not constructible');
-          };
-          FrameProxy.revocable = function (target, handler) {
-            var result = g.Proxy.revocable(target, handler);
-            try {
-              Object.defineProperty(result.proxy, '__wgFrameFid',
-                                    { value: fid, configurable: true });
-              __wgListenerFrameMap.set(result.proxy, fid);
-            } catch (e) {}
-            return result;
-          };
-          __wgFrameEvents[fid + ':proxy'] = FrameProxy;
-        }
-        return __wgFrameEvents[fid + ':proxy'];
       },
       get Function() {
         if (!__wgFrameEvents[fid + ':function']) {
