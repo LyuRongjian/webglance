@@ -21040,7 +21040,7 @@ static void install_web_api_shim(JSContext* ctx)
     }
       try { self.url = new URL(fixed, g.location ? g.location.href : '').href; }
       catch (e) { self.url = fixed.replace(/\uFFFD/g, '%EF%BF%BD'); }
-      try { console.log('[usv] WebSocket.url=' + self.url); } catch (e) {}
+      try { console.warn('[usv] WebSocket.url=' + self.url); } catch (e) {}
     self.protocol = '';
     self.extensions = '';
     self.bufferedAmount = 0;
@@ -22101,7 +22101,7 @@ static void install_web_api_shim(JSContext* ctx)
     g.EventSource = function EventSource(url) {
       if (!(this instanceof g.EventSource)) return new g.EventSource(url);
       this.url = wgUsvUrl(url);
-      try { console.log('[usv] EventSource.url=' + this.url); } catch (e) {}
+      try { console.warn('[usv] EventSource.url=' + this.url); } catch (e) {}
       this.withCredentials = false;
       this.readyState = 0;
       this.onopen = null; this.onmessage = null; this.onerror = null;
