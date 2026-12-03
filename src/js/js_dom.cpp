@@ -6002,9 +6002,6 @@ void define_dom_ctors(JSContext* ctx)
     // 的 prototype 指到 define_element_class 建好的那份真实原型上；Node/Text 等没有实例
     // 语义，仍是空对象。`instanceof` 仍走 Symbol.hasInstance 的 opaque 检查，不靠原型链。
     JSValue element_proto = JS_GetClassProto(ctx, g_element_class);
-    JSValue html_proto = JS_NewObject(ctx);
-    if(JS_SetPrototype(ctx, html_proto, element_proto) < 0)
-        JS_SetPrototype(ctx, html_proto, JS_GetPrototype(ctx, element_proto));
     auto def = [&](const char* name, int magic, bool real_proto) {
         /* 必须用 constructor_magic 变体：Vue 会写 `class MyEl extends HTMLElement {}`，
          * 普通 generic 函数在 QuickJS 里不是 constructor，`extends` 立刻抛
@@ -6020,7 +6017,6 @@ void define_dom_ctors(JSContext* ctx)
         // the parent prototype to be an object or null.
         // C 函数默认没有 .prototype，而 `class X extends HTMLElement` 要求"父原型是对象或 null"。
         JS_SetPropertyStr(ctx, fn, "prototype",
-                          std::strcmp(name, "HTMLElement") == 0 ? JS_DupValue(ctx, html_proto) :
                           real_proto ? JS_DupValue(ctx, element_proto) : JS_NewObject(ctx));
         JS_SetPropertyStr(ctx, global, name, fn);
         // The instance's `constructor` resolves here through the prototype chain. React's
@@ -6030,10 +6026,8 @@ void define_dom_ctors(JSContext* ctx)
         // 实例的 `constructor` 沿原型链取到这里。React 的受控输入追踪会读
         // `node.constructor.prototype` 上的 value getter/setter，缺失就退回 Object，
         // 追踪器建不起来、onChange 也被静默跳过。统一挂到 HTMLElement 上。
-        if(std::strcmp(name, "Element") == 0)
-            JS_SetPropertyStr(ctx, element_proto, "constructor", JS_DupValue(ctx, fn));
         if(std::strcmp(name, "HTMLElement") == 0)
-            JS_SetPropertyStr(ctx, html_proto, "constructor", JS_DupValue(ctx, fn));
+            JS_SetPropertyStr(ctx, element_proto, "constructor", JS_DupValue(ctx, fn));
     };
     def("Element", 1, true);
     def("HTMLElement", 0, true);
