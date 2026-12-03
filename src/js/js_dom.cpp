@@ -21038,7 +21038,8 @@ static void install_web_api_shim(JSContext* ctx)
       } else if (uc >= 0xDC00 && uc <= 0xDFFF) fixed += '\uFFFD';
       else fixed += usv.charAt(ui);
     }
-      self.url = fixed.replace(/\uFFFD/g, '%EF%BF%BD');
+      try { self.url = new URL(fixed, g.location ? g.location.href : '').href; }
+      catch (e) { self.url = fixed.replace(/\uFFFD/g, '%EF%BF%BD'); }
       try { console.log('[usv] WebSocket.url=' + self.url); } catch (e) {}
     self.protocol = '';
     self.extensions = '';
@@ -22093,8 +22094,8 @@ static void install_web_api_shim(JSContext* ctx)
       } else if (c >= 0xDC00 && c <= 0xDFFF) out += '\uFFFD';
       else out += value.charAt(i);
     }
-    out = out.replace(/\uFFFD/g, '%EF%BF%BD');
-    return out;
+    try { return new URL(out, g.location ? g.location.href : '').href; }
+    catch (e) { return out.replace(/\uFFFD/g, '%EF%BF%BD'); }
   }
   if (!g.EventSource) {
     g.EventSource = function EventSource(url) {
