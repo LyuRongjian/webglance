@@ -15047,6 +15047,12 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
             return;
         }
     }
+    if(!listener_frame.empty() && own_callable)
+    {
+        JS_FreeValue(ctx, callable);
+        JS_FreeValue(ctx, this_arg);
+        return;
+    }
 
     if(!own_callable && JS_IsObject(callable))
     {
