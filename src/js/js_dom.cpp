@@ -15027,6 +15027,8 @@ static void report_frame_listener_error(js_engine* engine, const std::string& fr
 // 对象形式的 handleEvent 必须是可调用的；getter 正常返回非可调用值时按规范
 // 报 TypeError（EventListener-handleEvent-not-callable-after-caught-exception）。
 // `this`：函数监听器用 currentTarget，对象监听器用监听器对象本身。
+static bool node_in_shadow_tree(lxb_dom_node_t* node);
+
 static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst current,
                                 JSValueConst ev, const std::string& type)
 {
