@@ -15031,21 +15031,6 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
     JS_FreeValue(ctx, win_event_target);
     bool       own_callable = JS_IsFunction(ctx, callable);
     std::string listener_frame;
-    JSValue global_map = JS_GetGlobalObject(ctx);
-    JSValue frame_map = JS_GetPropertyStr(ctx, global_map, "__wgListenerFrame");
-    if(JS_IsFunction(ctx, frame_map))
-    {
-        JSValue mapped = JS_Call(ctx, frame_map, global_map, 1, &callable);
-        if(JS_IsString(mapped))
-            listener_frame = js_to_string(ctx, mapped);
-        JS_FreeValue(ctx, mapped);
-    }
-    JS_FreeValue(ctx, frame_map);
-    JS_FreeValue(ctx, global_map);
-    JSValue fid_value = JS_GetPropertyStr(ctx, callable, "__wgFrameFid");
-    if(JS_IsString(fid_value))
-        listener_frame = js_to_string(ctx, fid_value);
-    JS_FreeValue(ctx, fid_value);
     if(listener_frame.empty())
     {
         JSValue target_fid = JS_GetPropertyStr(ctx, current, "__wgFrameFid");
