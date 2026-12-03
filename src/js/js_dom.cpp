@@ -22113,6 +22113,7 @@ static void install_web_api_shim(JSContext* ctx)
     var wgRtcPeers = [];
     g.RTCPeerConnection = function RTCPeerConnection() {
       var peer = this;
+      var peerListeners = {};
       this.localDescription = null; this.remoteDescription = null;
       this.connectionState = 'new'; this.signalingState = 'stable';
       this.ondatachannel = null; this.onicecandidate = null;
@@ -22124,6 +22125,18 @@ static void install_web_api_shim(JSContext* ctx)
       this.setRemoteDescription = function (description) { this.remoteDescription = description || null; return Promise.resolve(); };
       this.addIceCandidate = function () { return Promise.resolve(); };
       this.close = function () { this.connectionState = 'closed'; };
+      this.addEventListener = function (type, fn) {
+        if (typeof fn === 'function') (peerListeners[type] || (peerListeners[type] = [])).push(fn);
+      };
+      this.removeEventListener = function (type, fn) {
+        var list = peerListeners[type] || [];
+        var i = list.indexOf(fn); if (i >= 0) list.splice(i, 1);
+      };
+      this.dispatchEvent = function (ev) {
+        var list = (peerListeners[ev && ev.type] || []).slice();
+        for (var i = 0; i < list.length; i++) list[i].call(peer, ev);
+        return true;
+      };
     };
     g.RTCPeerConnection.prototype.createDataChannel = function (label) {
       var owner = this;
