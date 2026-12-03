@@ -24312,7 +24312,17 @@ static void install_named_element_globals(js_engine* engine)
                         }
                         if(!occupied)
                         {
-                            JS_SetPropertyStr(ctx, global, name.c_str(), wrap_element(ctx, c));
+                            JSValue named = wrap_element(ctx, c);
+                            size_t tag_len = 0;
+                            const lxb_char_t* tag = lxb_dom_element_local_name(el, &tag_len);
+                            if(tag && tag_len == 6 &&
+                               std::memcmp(tag, "iframe", 6) == 0)
+                            {
+                                JSValue window_proxy = JS_GetPropertyStr(ctx, named, "contentWindow");
+                                JS_FreeValue(ctx, named);
+                                named = window_proxy;
+                            }
+                            JS_SetPropertyStr(ctx, global, name.c_str(), named);
                             (*installed)++;
                         }
                     }
