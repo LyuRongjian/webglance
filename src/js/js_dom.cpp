@@ -4232,6 +4232,8 @@ JSValue js_remove_node(JSContext* ctx, JSValueConst this_val, int argc, JSValueC
     }
     if(node)
     {
+        lxb_dom_node_remove(node);
+        node->parent = nullptr;
         if(node->type == LXB_DOM_NODE_TYPE_DOCUMENT_TYPE)
         {
             lxb_dom_document_t* owner = node->owner_document;
@@ -4242,8 +4244,6 @@ JSValue js_remove_node(JSContext* ctx, JSValueConst this_val, int argc, JSValueC
                     owner->doctype = nullptr;
             }
         }
-        lxb_dom_node_remove(node);
-        node->parent = nullptr;
         mark_dirty(g_engine);
     }
     return JS_UNDEFINED;
