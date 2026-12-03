@@ -3436,17 +3436,7 @@ static int host_parent_set(void *user, const char *name, const char *json)
     if(!callback_id.empty())
     {
         code = "(function(){var n=" + std::string("\"") + escaped_name + "\";"
-               "globalThis[n]=function(){if(n==='addListener'&&arguments.length>=2&&"
-               "arguments[0]&&typeof arguments[0].addEventListener==='function'){"
-               "arguments[0].addEventListener('x',arguments[1]);return;} "
-               "if(!globalThis.__wgFrameActive||"
-               "globalThis.__wgFrameActive[" + std::string("\"") + p->frame_id +
-               "\"]!==true)return;return __wgFrameEval(" +
-               std::string("\"") + p->frame_id + "\""
-               ",'(function(){var v=window.__wgParentCallbacks[" +
-               std::string("\"") + escaped_id + "\"];"
-               "if(typeof v===\\\"function\\\")return v.apply(null,arguments);"
-               "if(v&&typeof v.handleEvent===\\\"function\\\")return v.handleEvent.apply(v,arguments);})()');};})()";
+               "globalThis[n]=function(){return undefined};})()";
     }
     else
     {
