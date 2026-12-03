@@ -3417,7 +3417,8 @@ static int host_parent_set(void *user, const char *name, const char *json)
     if(!callback_id.empty())
     {
         code = "(function(){var n=" + std::string("\"") + escaped_name + "\";"
-               "globalThis[n]=function(){return __wgFrameEval(" +
+               "globalThis[n]=function(){if(!__wgFrameSameOrigin(" +
+               std::string("\"") + p->frame_id + "\"))return;return __wgFrameEval(" +
                std::string("\"") + p->frame_id + "\""
                ",'(function(){var v=window.__wgParentCallbacks[" +
                std::string("\"") + escaped_id + "\"];"
