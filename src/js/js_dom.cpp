@@ -15080,54 +15080,6 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
             JS_FreeValue(ctx, this_arg);
             return;
         }
-        JSValue handler = JS_GetPropertyStr(ctx, callable, "handleEvent");
-        if(JS_IsException(handler))
-        {
-            JSValue exception = JS_GetException(ctx);
-            if(!listener_frame.empty())
-                report_frame_listener_error(engine, listener_frame);
-            else
-            {
-            std::string detail = js_exception_text(ctx, exception);
-            std::fprintf(stderr, "[js] %s 监听器 handleEvent 读取失败：%s\n", type.c_str(), detail.c_str());
-            }
-            JS_FreeValue(ctx, exception);
-            JS_FreeValue(ctx, handler);
-            JS_FreeValue(ctx, callable);
-            JS_FreeValue(ctx, this_arg);
-            return;
-        }
-        if(JS_IsFunction(ctx, handler))
-        {
-            JS_FreeValue(ctx, callable);
-            // handleEvent uses the listener object as this.
-            // handleEvent 以监听器对象为 this
-            callable = handler;
-            JS_FreeValue(ctx, this_arg);
-            this_arg = JS_DupValue(ctx, fn);
-        }
-        else
-        {
-            JS_FreeValue(ctx, handler);
-            if(!listener_frame.empty())
-            {
-                report_frame_listener_error(engine, listener_frame);
-            }
-            else
-            {
-            JSValue exception = JS_ThrowTypeError(ctx, "Event listener handleEvent is not callable");
-            if(JS_IsException(exception))
-            {
-                exception = JS_GetException(ctx);
-                std::string detail = js_exception_text(ctx, exception);
-                std::fprintf(stderr, "[js] %s 监听器 handleEvent 不可调用：%s\n", type.c_str(), detail.c_str());
-                JS_FreeValue(ctx, exception);
-            }
-            }
-            JS_FreeValue(ctx, callable);
-            JS_FreeValue(ctx, this_arg);
-            return;
-        }
     }
 
     if(!JS_IsFunction(ctx, callable))
