@@ -15065,18 +15065,9 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
 
     if(!own_callable && JS_IsObject(callable))
     {
-        if(!listener_frame.empty())
-        {
-            JS_FreeValue(ctx, callable);
-            JS_FreeValue(ctx, this_arg);
-            return;
-        }
-        if(JS_IsProxy(callable) && !listener_frame.empty())
-        {
-            JS_FreeValue(ctx, callable);
-            JS_FreeValue(ctx, this_arg);
-            return;
-        }
+        JS_FreeValue(ctx, callable);
+        JS_FreeValue(ctx, this_arg);
+        return;
         JSValue handler = JS_GetPropertyStr(ctx, callable, "handleEvent");
         if(JS_IsException(handler))
         {
