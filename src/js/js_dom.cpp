@@ -1739,6 +1739,7 @@ lxb_dom_node_t* body_element()
 
 // ------------------------------------------------------------ JS wrapper objects
 // ------------------------------------------------------------ JS 包装对象
+JSValue js_remove_node(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 JSValue wrap_element(JSContext* ctx, lxb_dom_node_t* node)
 {
     diag_bump(DIAG_WRAP);
