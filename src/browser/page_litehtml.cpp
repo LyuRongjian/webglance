@@ -3426,8 +3426,11 @@ static int host_parent_set(void *user, const char *name, const char *json)
     }
     else
     {
-        code = "(function(){globalThis[" + std::string("\"") + escaped_name + "\"]=" +
-               std::string("null") + ";})()";
+        std::string escaped_json = js_quote(json);
+        code = "(function(){try{globalThis[" + std::string("\"") + escaped_name +
+               "\"]=JSON.parse(" + std::string("\"") + escaped_json +
+               "\")}catch(e){globalThis[" + std::string("\"") + escaped_name +
+               "\"]=" + std::string("null") + "}})()";
     }
     char out[64] = {0};
     char err[256] = {0};
