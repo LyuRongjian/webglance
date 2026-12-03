@@ -4144,9 +4144,14 @@ static void insert_args_at(lxb_dom_node_t* parent, lxb_dom_node_t* ref, JSContex
         }
         if(node == parent) continue;
         dom_insert(frag_node, node, nullptr);
+        node->parent = frag_node;
     }
     if(frag_node->first_child)
+    {
         dom_insert(parent, frag_node, next);
+        for(lxb_dom_node_t* child = parent->first_child; child; child = child->next)
+            child->parent = parent;
+    }
 }
 
 JSValue element_before(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
