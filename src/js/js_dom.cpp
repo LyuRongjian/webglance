@@ -22101,6 +22101,11 @@ static void install_web_api_shim(JSContext* ctx)
     g.EventSource = function EventSource(url) {
       if (!(this instanceof g.EventSource)) return new g.EventSource(url);
       this.url = wgUsvUrl(url);
+      if (typeof this.url === 'string' && this.url.indexOf('%EF%BF%BD') >= 0 &&
+          !/^([a-zA-Z][a-zA-Z0-9+.-]*:|\/\/)/.test(this.url)) {
+        var base = g.location && g.location.href ? String(g.location.href).replace(/[^/]*$/, '') : '';
+        this.url = base + this.url;
+      }
       try { console.warn('[usv] EventSource.url=' + this.url); } catch (e) {}
       this.withCredentials = false;
       this.readyState = 0;
