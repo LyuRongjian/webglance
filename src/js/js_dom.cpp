@@ -18781,13 +18781,6 @@ static void install_web_api_shim(JSContext* ctx)
         Object.defineProperty(Event.prototype, 'timeStamp', {
           get: function () {
             var own = Object.getOwnPropertyDescriptor(this, 'timeStamp');
-            if (this.__wgFrameFid && typeof g.__wgFrameEval === 'function') {
-              try {
-                var childTime = Number(g.__wgFrameEval(this.__wgFrameFid,
-                  'new Event("timestamp-sync").timeStamp'));
-                if (isFinite(childTime)) return childTime;
-              } catch (e) {}
-            }
             if (own && 'value' in own) return own.value;
             return this.__wgTimestamp || 0;
           },
@@ -21530,12 +21523,6 @@ static void install_web_api_shim(JSContext* ctx)
           function FrameEvent(type, init) {
             var e = new g.Event(type, init);
             try { Object.defineProperty(e, '__wgFrameFid', { value: fid, configurable: true }); } catch (err) {}
-            try {
-              var ts = Number(__wgFrameEval(fid, 'new Event("timestamp-sync").timeStamp'));
-              Object.defineProperty(e, 'timeStamp', {
-                value: ts, writable: true, enumerable: true, configurable: true
-              });
-            } catch (err) {}
             return e;
           }
           FrameEvent.prototype = g.Event.prototype;
