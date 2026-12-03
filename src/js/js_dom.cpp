@@ -21653,47 +21653,14 @@ static void install_web_api_shim(JSContext* ctx)
       get DOMException() { return g.DOMException; },
       get ShadowRoot() { return g.ShadowRoot; },
       get EventTarget() {
-        if (!__wgFrameEvents[fid + ':target']) {
-          var FrameEventTarget = function () {
-            var target = new g.EventTarget();
-            try { Object.defineProperty(target, '__wgFrameFid', { value: fid, configurable: true }); } catch (e) {}
-            return target;
-          };
-          FrameEventTarget.prototype = g.EventTarget.prototype;
-          __wgFrameEvents[fid + ':target'] = FrameEventTarget;
-        }
-        return __wgFrameEvents[fid + ':target'];
+        return g.EventTarget;
       },
       get Object() { return g.Object; },
       get TypeError() {
-        if (!__wgFrameEvents[fid + ':typeerror']) {
-          var FrameTypeError = function (message) {
-            var error = Object.create(FrameTypeError.prototype);
-            try { Object.defineProperty(error, 'message', { value: String(message == null ? '' : message),
-                                                            writable: true, enumerable: true, configurable: true }); } catch (e) {}
-            try { Object.defineProperty(error, '__wgFrameFid', { value: fid, configurable: true }); } catch (e) {}
-            return error;
-          };
-          FrameTypeError.prototype = Object.create(g.TypeError.prototype);
-          try { Object.defineProperty(FrameTypeError.prototype, 'constructor',
-                                      { value: FrameTypeError, writable: true, enumerable: false, configurable: true }); } catch (e) {}
-          __wgFrameEvents[fid + ':typeerror'] = FrameTypeError;
-        }
-        return __wgFrameEvents[fid + ':typeerror'];
+        return g.TypeError;
       },
       get Function() {
-        if (!__wgFrameEvents[fid + ':function']) {
-          var FrameFunction = function () {
-            var args = Array.prototype.slice.call(arguments);
-            var fn = args.length ? g.Function.apply(null, args) : g.Function();
-            try { Object.defineProperty(fn, '__wgFrameFid', { value: fid, configurable: true }); } catch (e) {}
-            try { __wgListenerFrameMap.set(fn, fid); } catch (e) {}
-            return fn;
-          };
-          FrameFunction.prototype = g.Function.prototype;
-          __wgFrameEvents[fid + ':function'] = FrameFunction;
-        }
-        return __wgFrameEvents[fid + ':function'];
+        return g.Function;
       },
       get Comment() {
         if (!__wgFrameComments[fid]) {
