@@ -21673,13 +21673,9 @@ static void install_web_api_shim(JSContext* ctx)
         }
         return __wgFrameEvents[fid];
       },
-      get Function() { return g.Function; },
-      get EventTarget() { return g.EventTarget; },
-      get Event() { return __wgFrameEvents[fid] || g.Event; },
       get AbortController() { return g.AbortController; },
       get AbortSignal() { return g.AbortSignal; },
       get Promise() { return g.Promise; },
-      get Object() { return g.Object; },
       get Array() { return g.Array; },
       get event() {
         return __wgFrameSameOrigin(fid) ? __wgFrameEval(fid, 'window.event') : undefined;
