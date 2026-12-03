@@ -21570,6 +21570,7 @@ static void install_web_api_shim(JSContext* ctx)
     postMessage: function (data, targetOrigin) {
       __wgParentPost(__wgFrameJSON(data), targetOrigin == null ? '*' : String(targetOrigin));
     },
+    count: 0,
     get document() { return null; },
     get frames() { return []; },
     get length() { return 0; },
@@ -21581,6 +21582,10 @@ static void install_web_api_shim(JSContext* ctx)
   try { Object.defineProperty(g, '__wgParentCallbacks', { value: __wgParentCallbacks, configurable: true }); } catch (e) {}
   var __wgParentWindow = (typeof Proxy === 'function')
     ? new Proxy(__wgParentTarget, {
+        get: function (target, prop) {
+          if (typeof prop === 'string' && prop in target) return target[prop];
+          return undefined;
+        },
         set: function (target, prop, value) {
           if (typeof prop === 'string' && prop !== 'location') {
             if (typeof value === 'function' || (value && typeof value === 'object')) {
