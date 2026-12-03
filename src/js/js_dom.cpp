@@ -4234,6 +4234,7 @@ JSValue js_remove_node(JSContext* ctx, JSValueConst this_val, int argc, JSValueC
     {
         lxb_dom_node_remove(node);
         node->parent = nullptr;
+        JS_DefinePropertyValueStr(ctx, this_val, "parentNode", JS_NULL, JS_PROP_C_W_E);
         if(node->type == LXB_DOM_NODE_TYPE_DOCUMENT_TYPE)
         {
             lxb_dom_document_t* owner = node->owner_document;
