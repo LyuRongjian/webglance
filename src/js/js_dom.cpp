@@ -21659,7 +21659,17 @@ static void install_web_api_shim(JSContext* ctx)
       get DOMException() { return g.DOMException; },
       get ShadowRoot() { return g.ShadowRoot; },
       get EventTarget() {
-        return g.EventTarget;
+        if (!__wgFrameEvents[fid + ':target']) {
+          var FrameEventTarget = function () {
+            var target = new g.EventTarget();
+            try { Object.defineProperty(target, '__wgFrameFid',
+                                        { value: fid, configurable: true }); } catch (e) {}
+            return target;
+          };
+          FrameEventTarget.prototype = g.EventTarget.prototype;
+          __wgFrameEvents[fid + ':target'] = FrameEventTarget;
+        }
+        return __wgFrameEvents[fid + ':target'];
       },
       get Object() { return g.Object; },
       get TypeError() {
