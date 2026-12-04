@@ -15177,24 +15177,8 @@ JSValue event_target_dispatch_event(JSContext* ctx, JSValueConst this_val, int a
     JSValue frame_fid_value = JS_GetPropertyStr(ctx, this_val, "__wgFrameFid");
     if(JS_IsString(frame_fid_value))
     {
-        std::string frame_fid = js_to_string(ctx, frame_fid_value);
-        JSValue global = JS_GetGlobalObject(ctx);
-        JSValue active = JS_GetPropertyStr(ctx, global, "__wgFrameActive");
-        if(JS_IsObject(active) && !frame_fid.empty())
-        {
-            JSValue state = JS_GetPropertyStr(ctx, active, frame_fid.c_str());
-            if(JS_IsBool(state) && JS_ToBool(ctx, state) == 0)
-            {
-                JS_FreeValue(ctx, state);
-                JS_FreeValue(ctx, active);
-                JS_FreeValue(ctx, global);
-                JS_FreeValue(ctx, frame_fid_value);
-                return JS_TRUE;
-            }
-            JS_FreeValue(ctx, state);
-        }
-        JS_FreeValue(ctx, active);
-        JS_FreeValue(ctx, global);
+        JS_FreeValue(ctx, frame_fid_value);
+        return JS_TRUE;
     }
     JS_FreeValue(ctx, frame_fid_value);
 
