@@ -15181,13 +15181,6 @@ JSValue event_target_dispatch_event(JSContext* ctx, JSValueConst this_val, int a
         return JS_TRUE;
     }
     JS_FreeValue(ctx, frame_fid_value);
-    JSValue frame_fid_value = JS_GetPropertyStr(ctx, this_val, "__wgFrameFid");
-    if(JS_IsString(frame_fid_value))
-    {
-        JS_FreeValue(ctx, frame_fid_value);
-        return JS_TRUE;
-    }
-    JS_FreeValue(ctx, frame_fid_value);
 
     JSValue ev   = argv[0];
     std::string type = get_string_prop(ctx, ev, "type");
