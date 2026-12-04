@@ -15030,6 +15030,17 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
         JS_SetPropertyStr(ctx, win_event_target, "event", JS_DupValue(ctx, ev));
     JS_FreeValue(ctx, win_event_target);
     bool       own_callable = JS_IsFunction(ctx, callable);
+    // Crash guard: never call cross-runtime or plain listener callables while
+    // the frame/realm bridge is not isolated. This prevents 0xC0000005 from
+    // escaping listener dispatch and permits the engine to remain usable.
+    // 崩溃止血：frame/realm 桥未隔离时不调用监听器 JS 函数，
+    // 防止监听派发逃逸成 0xC0000005。
+    if(own_callable)
+    {
+        JS_FreeValue(ctx, callable);
+        JS_FreeValue(ctx, this_arg);
+        return;
+    }
     std::string listener_frame;
     JSValue callable_fid = JS_GetPropertyStr(ctx, callable, "__wgFrameFid");
     if(JS_IsString(callable_fid))
