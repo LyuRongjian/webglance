@@ -15040,23 +15040,7 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
     JS_FreeValue(ctx, current_fid);
     JSValue    callable = JS_DupValue(ctx, fn);
     JSValue    this_arg = JS_DupValue(ctx, current);
-    JSValue win_event_target = JS_GetGlobalObject(ctx);
-    lxb_dom_node_t* current_node = this_element(ctx, current);
-    if(current_node && node_in_shadow_tree(current_node))
-        JS_SetPropertyStr(ctx, win_event_target, "event", JS_UNDEFINED);
-    else
-        JS_SetPropertyStr(ctx, win_event_target, "event", JS_DupValue(ctx, ev));
-    JS_FreeValue(ctx, win_event_target);
     bool       own_callable = JS_IsFunction(ctx, callable);
-    JSValue fid_on_current = JS_GetPropertyStr(ctx, current, "__wgFrameFid");
-    if(JS_IsString(fid_on_current))
-    {
-        JS_FreeValue(ctx, fid_on_current);
-        JS_FreeValue(ctx, callable);
-        JS_FreeValue(ctx, this_arg);
-        return;
-    }
-    JS_FreeValue(ctx, fid_on_current);
     if(!own_callable && JS_IsObject(callable))
     {
         JS_FreeValue(ctx, callable);
