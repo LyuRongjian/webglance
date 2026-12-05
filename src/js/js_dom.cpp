@@ -21432,6 +21432,7 @@ static void install_web_api_shim(JSContext* ctx)
     return d;
   }
   var __wgFrameWindows = {};
+  var __wgFrameWindowListeners = {};
   g.__wgFrameWindowListeners = __wgFrameWindowListeners;
   var __wgListenerFrameMap = new WeakMap();
   g.__wgListenerFrame = function (listener) {
