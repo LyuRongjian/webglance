@@ -2657,9 +2657,26 @@ static JSValue js_parent_set_fn(JSContext* ctx, JSValueConst, int argc, JSValueC
 
 static JSValue js_frame_eval_fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int)
 {
-    (void) ctx;
-    (void) argc;
-    (void) argv;
+    if(argc < 2) return JS_NULL;
+    const mini_ele::js_host* h = frame_host();
+    if(!h || !h->frame_eval) return JS_NULL;
+    std::string id   = js_to_string(ctx, argv[0]);
+    std::string code = js_to_string(ctx, argv[1]);
+    char out[4096] = {0};
+    char err[512] = {0};
+    if(!h->frame_eval(h->user, id.c_str(), code.c_str(), out, (int) sizeof(out),
+                       err, (int) sizeof(err)))
+        return JS_NULL;
+    if(out[0] == '"' || out[0] == '{' || out[0] == '[')
+    {
+        JSValue parsed = JS_ParseJSON(ctx, out, std::strlen(out), "<frame-json>");
+        if(!JS_IsException(parsed)) return parsed;
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+    if(!std::strcmp(out, "true")) return JS_TRUE;
+    if(!std::strcmp(out, "false")) return JS_FALSE;
+    if(!std::strcmp(out, "null")) return JS_NULL;
+    if(out[0]) return JS_NewString(ctx, out);
     return JS_NULL;
 }
 
