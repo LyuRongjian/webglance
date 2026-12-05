@@ -15030,72 +15030,11 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
         JS_SetPropertyStr(ctx, win_event_target, "event", JS_DupValue(ctx, ev));
     JS_FreeValue(ctx, win_event_target);
     bool       own_callable = JS_IsFunction(ctx, callable);
-    std::string listener_frame;
-    JSValue callable_fid = JS_GetPropertyStr(ctx, callable, "__wgFrameFid");
-    if(JS_IsString(callable_fid))
-        listener_frame = js_to_string(ctx, callable_fid);
-    JS_FreeValue(ctx, callable_fid);
-    if(listener_frame.empty())
-    {
-        JSValue target_fid = JS_GetPropertyStr(ctx, current, "__wgFrameFid");
-        if(JS_IsString(target_fid))
-            listener_frame = js_to_string(ctx, target_fid);
-        JS_FreeValue(ctx, target_fid);
-    }
-    if(!listener_frame.empty() && engine->host && engine->host->frame_same_origin)
-    {
-        if(!engine->host->frame_same_origin(engine->host->user, listener_frame.c_str()))
-        {
-            JS_FreeValue(ctx, callable);
-            JS_FreeValue(ctx, this_arg);
-            return;
-        }
-    }
-    if(!listener_frame.empty() && own_callable)
+    if(!own_callable && JS_IsObject(callable))
     {
         JS_FreeValue(ctx, callable);
         JS_FreeValue(ctx, this_arg);
         return;
-    }
-
-    if(!own_callable && JS_IsObject(callable))
-    {
-        if(!listener_frame.empty())
-        {
-            JS_FreeValue(ctx, callable);
-            JS_FreeValue(ctx, this_arg);
-            return;
-        }
-        JSValue handler = JS_GetPropertyStr(ctx, callable, "handleEvent");
-        if(JS_IsException(handler))
-        {
-            JSValue exception = JS_GetException(ctx);
-            JS_FreeValue(ctx, handler);
-            JS_FreeValue(ctx, callable);
-            JS_FreeValue(ctx, this_arg);
-            return;
-        }
-        if(JS_IsFunction(ctx, handler))
-        {
-            JS_FreeValue(ctx, callable);
-            callable = handler;
-            JS_FreeValue(ctx, this_arg);
-            this_arg = JS_DupValue(ctx, fn);
-        }
-        else
-        {
-            JS_FreeValue(ctx, handler);
-            JSValue exception_value = JS_ThrowTypeError(ctx, "Event listener handleEvent is not callable");
-            if(JS_IsException(exception_value))
-            {
-                JSValue exception = JS_GetException(ctx);
-                JS_FreeValue(ctx, exception);
-            }
-            JS_FreeValue(ctx, exception_value);
-            JS_FreeValue(ctx, callable);
-            JS_FreeValue(ctx, this_arg);
-            return;
-        }
     }
 
     if(!JS_IsFunction(ctx, callable))
