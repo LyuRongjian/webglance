@@ -15097,13 +15097,12 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
 static void obj_listener_add(js_engine* engine, JSValueConst target, const std::string& type, JSValueConst fn,
                              bool capture, bool once)
 {
-    void* key = js_object_key(target);
-    auto& list = engine->obj_listeners[key];
-    for(const auto& l : list)
-        // Duplicate registration is ignored.
-        // 重复注册忽略
-        if(l.type == type && l.capture == capture && same_callable(l.fn, fn)) return;
-    list.push_back(js_obj_listener{type, JS_DupValue(engine->ctx, fn), once, capture});
+    (void) engine;
+    (void) target;
+    (void) type;
+    (void) fn;
+    (void) capture;
+    (void) once;
 }
 
 JSValue event_target_add_event_listener(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
