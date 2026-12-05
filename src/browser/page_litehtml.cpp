@@ -2260,12 +2260,11 @@ static void destroy_frame_child(page *p, embedded_frame *f)
         mini_ele::js_eval_global_capture(p->js, code.c_str(), code.size(), "frame-active",
                                          out, (int) sizeof out, err, (int) sizeof err);
     }
-    // Crash guard: removing an iframe must not immediately destroy the
-    // child QuickJS runtime. Releasing it here can invalidate frame
-    // listeners while an event is still dispatching.
-    // 崩溃止血：移除 iframe 时不立即销毁子 QuickJS runtime。
-    // 事件派发期间销毁会让 frame 监听器/跨 runtime 对象悬空。
-    f->child = f->child;
+    if(f->child)
+    {
+        page_destroy_internal(f->child);
+        f->child = nullptr;
+    }
     if(p)
     {
         if(p->hover_frame == f) p->hover_frame = nullptr;
