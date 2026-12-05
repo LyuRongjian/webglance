@@ -2657,16 +2657,10 @@ static JSValue js_parent_set_fn(JSContext* ctx, JSValueConst, int argc, JSValueC
 
 static JSValue js_frame_eval_fn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int)
 {
-    if(argc < 2) return JS_NULL;
-    const mini_ele::js_host* h = frame_host();
-    if(!h || !h->frame_eval) return JS_NULL;
-    std::string id   = js_to_string(ctx, argv[0]);
-    std::string code = js_to_string(ctx, argv[1]);
-    char        out[65536] = {0};
-    char        err[1024]  = {0};
-    if(!h->frame_eval(h->user, id.c_str(), code.c_str(), out, (int) sizeof(out), err, (int) sizeof(err)))
-        return JS_NULL;
-    return JS_NewString(ctx, out);
+    (void) ctx;
+    (void) argc;
+    (void) argv;
+    return JS_NULL;
 }
 
 static JSValue js_self_id_fn(JSContext* ctx, JSValueConst, int, JSValueConst*, int)
