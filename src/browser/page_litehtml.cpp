@@ -2250,21 +2250,10 @@ static embedded_frame *find_frame_node(page *p, lxb_dom_node_t *node)
 static void destroy_frame_child(page *p, embedded_frame *f)
 {
     if(!f) return;
-    if(p && p->js)
-    {
-        std::string code = "(function(){if(!globalThis.__wgFrameActive)globalThis.__wgFrameActive={};"
-                           "globalThis.__wgFrameActive[" +
-                           std::string("\"") + f->id + "\"]=false})()";
-        char out[32] = {0};
-        char err[128] = {0};
-        mini_ele::js_eval_global_capture(p->js, code.c_str(), code.size(), "frame-active",
-                                         out, (int) sizeof out, err, (int) sizeof err);
-    }
-    if(f->child)
-    {
-        page_destroy_internal(f->child);
-        f->child = nullptr;
-    }
+    // Crash guard: child runtimes stay alive until the parent page is destroyed.
+    // frame removal only disconnects host records, never calls QuickJS teardown.
+    // 崩溃止血：移除 frame 时不销毁子 runtime，只断开宿主记录，
+    // 等父页销毁时统一释放，避免监听器回调期间 teardown。
     if(p)
     {
         if(p->hover_frame == f) p->hover_frame = nullptr;
