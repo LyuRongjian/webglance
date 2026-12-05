@@ -15202,10 +15202,6 @@ JSValue event_target_dispatch_event(JSContext* ctx, JSValueConst this_val, int a
     JS_SetPropertyStr(ctx, ev, "eventPhase", JS_NewInt32(ctx, 2));
 
     JS_SetPropertyStr(ctx, ev, "defaultPrevented", JS_FALSE);
-    JSValue win = JS_GetGlobalObject(ctx);
-    JSValue old_window_event = JS_GetPropertyStr(ctx, win, "event");
-    bool set_window_event = JS_IsUndefined(old_window_event) || JS_IsObject(old_window_event);
-    if(set_window_event) JS_SetPropertyStr(ctx, win, "event", JS_DupValue(ctx, ev));
     auto found = engine->obj_listeners.find(js_object_key(this_val));
     std::vector<size_t> dead;
     if(found != engine->obj_listeners.end())
@@ -15231,14 +15227,6 @@ JSValue event_target_dispatch_event(JSContext* ctx, JSValueConst this_val, int a
     JS_SetPropertyStr(ctx, ev, "defaultPrevented", JS_NewBool(ctx, engine->prevented));
     JS_SetPropertyStr(ctx, ev, "eventPhase", JS_NewInt32(ctx, 0));
     bool prevented = engine->prevented;
-    if(set_window_event)
-    {
-        JS_SetPropertyStr(ctx, win, "event", old_window_event);
-        JS_FreeValue(ctx, old_window_event);
-    }
-    else
-        JS_FreeValue(ctx, old_window_event);
-    JS_FreeValue(ctx, win);
     engine->prevented = old_prevented;
     engine->stop      = old_stop;
     engine->immediate = old_immediate;
