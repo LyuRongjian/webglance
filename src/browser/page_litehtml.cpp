@@ -3435,11 +3435,7 @@ static int host_parent_set(void *user, const char *name, const char *json)
     std::string code;
     if(!callback_id.empty())
     {
-        code = "(function(){var n=" + std::string("\"") + escaped_name + "\";"
-               "var fn=function(){return undefined};"
-               "try{Object.defineProperty(fn,'__wgFrameFid',{value:" +
-               std::string("\"") + p->frame_id + "\",configurable:true});}catch(e){}"
-               "globalThis[n]=fn;})()";
+        code = "(function(){return undefined})()";
     }
     else
     {

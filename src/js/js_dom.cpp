@@ -15041,34 +15041,6 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
         JS_FreeValue(ctx, this_arg);
         return;
     }
-    std::string listener_frame;
-    JSValue callable_fid = JS_GetPropertyStr(ctx, callable, "__wgFrameFid");
-    if(JS_IsString(callable_fid))
-        listener_frame = js_to_string(ctx, callable_fid);
-    JS_FreeValue(ctx, callable_fid);
-    if(listener_frame.empty())
-    {
-        JSValue target_fid = JS_GetPropertyStr(ctx, current, "__wgFrameFid");
-        if(JS_IsString(target_fid))
-            listener_frame = js_to_string(ctx, target_fid);
-        JS_FreeValue(ctx, target_fid);
-    }
-    if(!listener_frame.empty() && engine->host && engine->host->frame_same_origin)
-    {
-        if(!engine->host->frame_same_origin(engine->host->user, listener_frame.c_str()))
-        {
-            JS_FreeValue(ctx, callable);
-            JS_FreeValue(ctx, this_arg);
-            return;
-        }
-    }
-    if(!listener_frame.empty() && own_callable)
-    {
-        JS_FreeValue(ctx, callable);
-        JS_FreeValue(ctx, this_arg);
-        return;
-    }
-
     if(!own_callable && JS_IsObject(callable))
     {
         JS_FreeValue(ctx, callable);
@@ -15156,13 +15128,6 @@ JSValue event_target_dispatch_event(JSContext* ctx, JSValueConst this_val, int a
 {
     js_engine* engine = engine_for_ctx(ctx);
     if(!engine || argc < 1 || !JS_IsObject(argv[0])) return JS_TRUE;
-    JSValue frame_fid_value = JS_GetPropertyStr(ctx, this_val, "__wgFrameFid");
-    if(JS_IsString(frame_fid_value))
-    {
-        JS_FreeValue(ctx, frame_fid_value);
-        return JS_TRUE;
-    }
-    JS_FreeValue(ctx, frame_fid_value);
 
     JSValue ev   = argv[0];
     std::string type = get_string_prop(ctx, ev, "type");
@@ -21625,17 +21590,7 @@ static void install_web_api_shim(JSContext* ctx)
       get DOMException() { return g.DOMException; },
       get ShadowRoot() { return g.ShadowRoot; },
       get EventTarget() {
-        if (!__wgFrameEvents[fid + ':target']) {
-          var FrameEventTarget = function () {
-            var target = new g.EventTarget();
-            try { Object.defineProperty(target, '__wgFrameFid',
-                                        { value: fid, configurable: true }); } catch (e) {}
-            return target;
-          };
-          FrameEventTarget.prototype = g.EventTarget.prototype;
-          __wgFrameEvents[fid + ':target'] = FrameEventTarget;
-        }
-        return __wgFrameEvents[fid + ':target'];
+        return g.EventTarget;
       },
       get Object() { return g.Object; },
       get TypeError() {
