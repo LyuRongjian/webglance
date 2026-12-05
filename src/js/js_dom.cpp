@@ -3254,7 +3254,7 @@ JSValue element_get_attributes(JSContext* ctx, JSValueConst this_val, int, JSVal
 
     JSValue proxy = JS_NewProxy(ctx, target, handler);
     JS_FreeValue(ctx, target);
-    JS_FreeValue(ctx, handle_value);
+    JS_FreeValue(ctx, handler);
     return proxy;
 }
 
@@ -15078,7 +15078,7 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
         }
         else
         {
-            JS_FreeValue(ctx, handler);
+            JS_FreeValue(ctx, handle_value);
             JSValue exception_value = JS_ThrowTypeError(ctx, "Event listener handleEvent is not callable");
             if(JS_IsException(exception_value))
             {
