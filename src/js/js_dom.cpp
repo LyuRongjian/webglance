@@ -15031,6 +15031,13 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
 {
     if(!engine || !engine->ctx) return;
     JSContext* ctx = engine->ctx;
+    JSValue current_fid = JS_GetPropertyStr(ctx, current, "__wgFrameFid");
+    if(JS_IsString(current_fid))
+    {
+        JS_FreeValue(ctx, current_fid);
+        return;
+    }
+    JS_FreeValue(ctx, current_fid);
     JSValue    callable = JS_DupValue(ctx, fn);
     JSValue    this_arg = JS_DupValue(ctx, current);
     JSValue win_event_target = JS_GetGlobalObject(ctx);
