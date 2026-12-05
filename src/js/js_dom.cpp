@@ -15030,22 +15030,72 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
         JS_SetPropertyStr(ctx, win_event_target, "event", JS_DupValue(ctx, ev));
     JS_FreeValue(ctx, win_event_target);
     bool       own_callable = JS_IsFunction(ctx, callable);
-    // Crash guard: never call cross-runtime or plain listener callables while
-    // the frame/realm bridge is not isolated. This prevents 0xC0000005 from
-    // escaping listener dispatch and permits the engine to remain usable.
-    // 崩溃止血：frame/realm 桥未隔离时不调用监听器 JS 函数，
-    // 防止监听派发逃逸成 0xC0000005。
-    if(own_callable)
+    std::string listener_frame;
+    JSValue callable_fid = JS_GetPropertyStr(ctx, callable, "__wgFrameFid");
+    if(JS_IsString(callable_fid))
+        listener_frame = js_to_string(ctx, callable_fid);
+    JS_FreeValue(ctx, callable_fid);
+    if(listener_frame.empty())
+    {
+        JSValue target_fid = JS_GetPropertyStr(ctx, current, "__wgFrameFid");
+        if(JS_IsString(target_fid))
+            listener_frame = js_to_string(ctx, target_fid);
+        JS_FreeValue(ctx, target_fid);
+    }
+    if(!listener_frame.empty() && engine->host && engine->host->frame_same_origin)
+    {
+        if(!engine->host->frame_same_origin(engine->host->user, listener_frame.c_str()))
+        {
+            JS_FreeValue(ctx, callable);
+            JS_FreeValue(ctx, this_arg);
+            return;
+        }
+    }
+    if(!listener_frame.empty() && own_callable)
     {
         JS_FreeValue(ctx, callable);
         JS_FreeValue(ctx, this_arg);
         return;
     }
+
     if(!own_callable && JS_IsObject(callable))
     {
-        JS_FreeValue(ctx, callable);
-        JS_FreeValue(ctx, this_arg);
-        return;
+        if(!listener_frame.empty())
+        {
+            JS_FreeValue(ctx, callable);
+            JS_FreeValue(ctx, this_arg);
+            return;
+        }
+        JSValue handler = JS_GetPropertyStr(ctx, callable, "handleEvent");
+        if(JS_IsException(handler))
+        {
+            JSValue exception = JS_GetException(ctx);
+            JS_FreeValue(ctx, handler);
+            JS_FreeValue(ctx, callable);
+            JS_FreeValue(ctx, this_arg);
+            return;
+        }
+        if(JS_IsFunction(ctx, handler))
+        {
+            JS_FreeValue(ctx, callable);
+            callable = handler;
+            JS_FreeValue(ctx, this_arg);
+            this_arg = JS_DupValue(ctx, fn);
+        }
+        else
+        {
+            JS_FreeValue(ctx, handler);
+            JSValue exception_value = JS_ThrowTypeError(ctx, "Event listener handleEvent is not callable");
+            if(JS_IsException(exception_value))
+            {
+                JSValue exception = JS_GetException(ctx);
+                JS_FreeValue(ctx, exception);
+            }
+            JS_FreeValue(ctx, exception_value);
+            JS_FreeValue(ctx, callable);
+            JS_FreeValue(ctx, this_arg);
+            return;
+        }
     }
 
     if(!JS_IsFunction(ctx, callable))
@@ -15128,6 +15178,13 @@ JSValue event_target_dispatch_event(JSContext* ctx, JSValueConst this_val, int a
 {
     js_engine* engine = engine_for_ctx(ctx);
     if(!engine || argc < 1 || !JS_IsObject(argv[0])) return JS_TRUE;
+    JSValue frame_fid_value = JS_GetPropertyStr(ctx, this_val, "__wgFrameFid");
+    if(JS_IsString(frame_fid_value))
+    {
+        JS_FreeValue(ctx, frame_fid_value);
+        return JS_TRUE;
+    }
+    JS_FreeValue(ctx, frame_fid_value);
 
     JSValue ev   = argv[0];
     std::string type = get_string_prop(ctx, ev, "type");
@@ -21514,15 +21571,30 @@ static void install_web_api_shim(JSContext* ctx)
       },
       addEventListener: function (type, fn, options) {
         if (typeof fn !== 'function' && (!fn || typeof fn.handleEvent !== 'function')) return;
-        if (__wgFrameSameOrigin(fid))
-          __wgFrameEval(fid, '(function(){window.addEventListener(' + JSON.stringify(String(type)) +
-            ',function(e){},' + (options && options.capture ? 'true' : 'false') + ')})()');
+        var key = String(type);
+        var list = __wgFrameWindowListeners[fid] || (__wgFrameWindowListeners[fid] = {});
+        var entries = list[key] || (list[key] = []);
+        if (entries.indexOf(fn) < 0) entries.push(fn);
       },
-      removeEventListener: function () {},
+      removeEventListener: function (type, fn) {
+        var list = __wgFrameWindowListeners[fid];
+        var entries = list && list[String(type)];
+        if (!entries) return;
+        var i = entries.indexOf(fn); if (i >= 0) entries.splice(i, 1);
+      },
       dispatchEvent: function (ev) {
-        if (__wgFrameSameOrigin(fid))
-          __wgFrameEval(fid, '(function(){window.dispatchEvent(new Event(' +
-            JSON.stringify(String(ev && ev.type ? ev.type : '')) + ',{bubbles:true,cancelable:true}))})()');
+        var list = __wgFrameWindowListeners[fid];
+        var entries = list && list[String(ev && ev.type ? ev.type : '')];
+        if (entries) {
+          entries = entries.slice();
+          for (var i = 0; i < entries.length; i++) {
+            try {
+              var fn = entries[i];
+              if (typeof fn === 'function') fn.call(w, ev);
+              else if (fn && typeof fn.handleEvent === 'function') fn.handleEvent.call(fn, ev);
+            } catch (e) {}
+          }
+        }
         return true;
       },
       // Window.origin and location.origin differ: about:blank/srcdoc/javascript: child frames have location.origin 'null', but the window inherits the parent origin.
@@ -21575,7 +21647,17 @@ static void install_web_api_shim(JSContext* ctx)
       get DOMException() { return g.DOMException; },
       get ShadowRoot() { return g.ShadowRoot; },
       get EventTarget() {
-        return g.EventTarget;
+        if (!__wgFrameEvents[fid + ':target']) {
+          var FrameEventTarget = function () {
+            var target = new g.EventTarget();
+            try { Object.defineProperty(target, '__wgFrameFid',
+                                        { value: fid, configurable: true }); } catch (e) {}
+            return target;
+          };
+          FrameEventTarget.prototype = g.EventTarget.prototype;
+          __wgFrameEvents[fid + ':target'] = FrameEventTarget;
+        }
+        return __wgFrameEvents[fid + ':target'];
       },
       get Object() { return g.Object; },
       get TypeError() {
