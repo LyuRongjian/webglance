@@ -15061,12 +15061,19 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
 static void obj_listener_add(js_engine* engine, JSValueConst target, const std::string& type, JSValueConst fn,
                              bool capture, bool once)
 {
-    (void) engine;
-    (void) target;
-    (void) type;
-    (void) fn;
-    (void) capture;
-    (void) once;
+    if(!engine || !engine->ctx) return;
+    JSValue fid = JS_GetPropertyStr(engine->ctx, target, "__wgFrameFid");
+    if(JS_IsString(fid))
+    {
+        JS_FreeValue(engine->ctx, fid);
+        return;
+    }
+    JS_FreeValue(engine->ctx, fid);
+    void* key = js_object_key(target);
+    auto& list = engine->obj_listeners[key];
+    for(const auto& l : list)
+        if(l.type == type && l.capture == capture && same_callable(l.fn, fn)) return;
+    list.push_back(js_obj_listener{type, JS_DupValue(engine->ctx, fn), once, capture});
 }
 
 JSValue event_target_add_event_listener(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv)
