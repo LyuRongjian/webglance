@@ -15022,21 +15022,80 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
     JSContext* ctx = engine->ctx;
     JSValue    callable = JS_DupValue(ctx, fn);
     JSValue    this_arg = JS_DupValue(ctx, current);
+    JSValue win_event_target = JS_GetGlobalObject(ctx);
+    lxb_dom_node_t* current_node = this_element(ctx, current);
+    if(current_node && node_in_shadow_tree(current_node))
+        JS_SetPropertyStr(ctx, win_event_target, "event", JS_UNDEFINED);
+    else
+        JS_SetPropertyStr(ctx, win_event_target, "event", JS_DupValue(ctx, ev));
+    JS_FreeValue(ctx, win_event_target);
     bool       own_callable = JS_IsFunction(ctx, callable);
-    if(!own_callable && JS_IsObject(callable))
+    std::string listener_frame;
+    JSValue callable_fid = JS_GetPropertyStr(ctx, callable, "__wgFrameFid");
+    if(JS_IsString(callable_fid))
+        listener_frame = js_to_string(ctx, callable_fid);
+    JS_FreeValue(ctx, callable_fid);
+    if(listener_frame.empty())
     {
-        JSValue result = JS_Call(ctx, callable, this_arg, 1, &ev);
-        if(JS_IsException(result))
+        JSValue target_fid = JS_GetPropertyStr(ctx, current, "__wgFrameFid");
+        if(JS_IsString(target_fid))
+            listener_frame = js_to_string(ctx, target_fid);
+        JS_FreeValue(ctx, target_fid);
+    }
+    if(!listener_frame.empty() && engine->host && engine->host->frame_same_origin)
+    {
+        if(!engine->host->frame_same_origin(engine->host->user, listener_frame.c_str()))
         {
-            JSValue exception = JS_GetException(ctx);
-            std::string detail = js_exception_text(ctx, exception);
-            std::fprintf(stderr, "[js] %s 监听器出错：%s\n", type.c_str(), detail.c_str());
-            JS_FreeValue(ctx, exception);
+            JS_FreeValue(ctx, callable);
+            JS_FreeValue(ctx, this_arg);
+            return;
         }
-        JS_FreeValue(ctx, result);
+    }
+    if(!listener_frame.empty() && own_callable)
+    {
         JS_FreeValue(ctx, callable);
         JS_FreeValue(ctx, this_arg);
         return;
+    }
+
+    if(!own_callable && JS_IsObject(callable))
+    {
+        if(!listener_frame.empty())
+        {
+            JS_FreeValue(ctx, callable);
+            JS_FreeValue(ctx, this_arg);
+            return;
+        }
+        JSValue handler = JS_GetPropertyStr(ctx, callable, "handleEvent");
+        if(JS_IsException(handler))
+        {
+            JSValue exception = JS_GetException(ctx);
+            JS_FreeValue(ctx, handler);
+            JS_FreeValue(ctx, callable);
+            JS_FreeValue(ctx, this_arg);
+            return;
+        }
+        if(JS_IsFunction(ctx, handler))
+        {
+            JS_FreeValue(ctx, callable);
+            callable = handler;
+            JS_FreeValue(ctx, this_arg);
+            this_arg = JS_DupValue(ctx, fn);
+        }
+        else
+        {
+            JS_FreeValue(ctx, handler);
+            JSValue exception_value = JS_ThrowTypeError(ctx, "Event listener handleEvent is not callable");
+            if(JS_IsException(exception_value))
+            {
+                JSValue exception = JS_GetException(ctx);
+                JS_FreeValue(ctx, exception);
+            }
+            JS_FreeValue(ctx, exception_value);
+            JS_FreeValue(ctx, callable);
+            JS_FreeValue(ctx, this_arg);
+            return;
+        }
     }
 
     if(!JS_IsFunction(ctx, callable))
@@ -15054,6 +15113,16 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
         return;
     }
 
+    JSValue result = JS_Call(ctx, callable, this_arg, 1, &ev);
+    if(JS_IsException(result))
+    {
+        JSValue exception = JS_GetException(ctx);
+        std::string detail = js_exception_text(ctx, exception);
+        std::fprintf(stderr, "[js] %s 监听器出错：%s\n", type.c_str(), detail.c_str());
+        console_push(engine, 2, "[js] " + type + " 监听器出错：" + detail);
+        JS_FreeValue(ctx, exception);
+    }
+    JS_FreeValue(ctx, result);
     JS_FreeValue(ctx, callable);
     JS_FreeValue(ctx, this_arg);
 }
@@ -15061,17 +15130,11 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
 static void obj_listener_add(js_engine* engine, JSValueConst target, const std::string& type, JSValueConst fn,
                              bool capture, bool once)
 {
-    if(!engine || !engine->ctx) return;
-    JSValue fid = JS_GetPropertyStr(engine->ctx, target, "__wgFrameFid");
-    if(JS_IsString(fid))
-    {
-        JS_FreeValue(engine->ctx, fid);
-        return;
-    }
-    JS_FreeValue(engine->ctx, fid);
     void* key = js_object_key(target);
     auto& list = engine->obj_listeners[key];
     for(const auto& l : list)
+        // Duplicate registration is ignored.
+        // 重复注册忽略
         if(l.type == type && l.capture == capture && same_callable(l.fn, fn)) return;
     list.push_back(js_obj_listener{type, JS_DupValue(engine->ctx, fn), once, capture});
 }
