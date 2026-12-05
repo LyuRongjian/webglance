@@ -15041,6 +15041,15 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
         JS_SetPropertyStr(ctx, win_event_target, "event", JS_DupValue(ctx, ev));
     JS_FreeValue(ctx, win_event_target);
     bool       own_callable = JS_IsFunction(ctx, callable);
+    JSValue fid_on_current = JS_GetPropertyStr(ctx, current, "__wgFrameFid");
+    if(JS_IsString(fid_on_current))
+    {
+        JS_FreeValue(ctx, fid_on_current);
+        JS_FreeValue(ctx, callable);
+        JS_FreeValue(ctx, this_arg);
+        return;
+    }
+    JS_FreeValue(ctx, fid_on_current);
     if(!own_callable && JS_IsObject(callable))
     {
         JS_FreeValue(ctx, callable);
