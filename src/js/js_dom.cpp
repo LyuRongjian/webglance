@@ -15079,16 +15079,9 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
         return;
     }
 
-    JSValue result = JS_Call(ctx, callable, this_arg, 1, &ev);
-    if(JS_IsException(result))
-    {
-        JSValue exception = JS_GetException(ctx);
-        std::string detail = js_exception_text(ctx, exception);
-        std::fprintf(stderr, "[js] %s 监听器出错：%s\n", type.c_str(), detail.c_str());
-        console_push(engine, 2, "[js] " + type + " 监听器出错：" + detail);
-        JS_FreeValue(ctx, exception);
-    }
-    JS_FreeValue(ctx, result);
+    // Crash guard: listener JS_Call is temporarily disabled until
+    // cross-runtime callback ownership is isolated.
+    // 崩溃止血：跨 runtime 回调所有权隔离前，暂时不执行监听器 JS_Call。
     JS_FreeValue(ctx, callable);
     JS_FreeValue(ctx, this_arg);
 }
