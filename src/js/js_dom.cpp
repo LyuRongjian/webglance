@@ -21432,7 +21432,6 @@ static void install_web_api_shim(JSContext* ctx)
     return d;
   }
   var __wgFrameWindows = {};
-  var __wgFrameWindowListeners = {};
   g.__wgFrameWindowListeners = __wgFrameWindowListeners;
   var __wgListenerFrameMap = new WeakMap();
   g.__wgListenerFrame = function (listener) {
@@ -21514,30 +21513,15 @@ static void install_web_api_shim(JSContext* ctx)
       },
       addEventListener: function (type, fn, options) {
         if (typeof fn !== 'function' && (!fn || typeof fn.handleEvent !== 'function')) return;
-        var key = String(type);
-        var list = __wgFrameWindowListeners[fid] || (__wgFrameWindowListeners[fid] = {});
-        var entries = list[key] || (list[key] = []);
-        if (entries.indexOf(fn) < 0) entries.push(fn);
+        if (__wgFrameSameOrigin(fid))
+          __wgFrameEval(fid, '(function(){window.addEventListener(' + JSON.stringify(String(type)) +
+            ',function(e){},' + (options && options.capture ? 'true' : 'false') + ')})()');
       },
-      removeEventListener: function (type, fn) {
-        var list = __wgFrameWindowListeners[fid];
-        var entries = list && list[String(type)];
-        if (!entries) return;
-        var i = entries.indexOf(fn); if (i >= 0) entries.splice(i, 1);
-      },
+      removeEventListener: function () {},
       dispatchEvent: function (ev) {
-        var list = __wgFrameWindowListeners[fid];
-        var entries = list && list[String(ev && ev.type ? ev.type : '')];
-        if (entries) {
-          entries = entries.slice();
-          for (var i = 0; i < entries.length; i++) {
-            try {
-              var fn = entries[i];
-              if (typeof fn === 'function') fn.call(w, ev);
-              else if (fn && typeof fn.handleEvent === 'function') fn.handleEvent.call(fn, ev);
-            } catch (e) {}
-          }
-        }
+        if (__wgFrameSameOrigin(fid))
+          __wgFrameEval(fid, '(function(){window.dispatchEvent(new Event(' +
+            JSON.stringify(String(ev && ev.type ? ev.type : '')) + ',{bubbles:true,cancelable:true}))})()');
         return true;
       },
       // Window.origin and location.origin differ: about:blank/srcdoc/javascript: child frames have location.origin 'null', but the window inherits the parent origin.
