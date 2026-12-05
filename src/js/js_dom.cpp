@@ -15025,15 +15025,6 @@ static void call_event_listener(js_engine* engine, JSValueConst fn, JSValueConst
     bool       own_callable = JS_IsFunction(ctx, callable);
     if(!own_callable && JS_IsObject(callable))
     {
-        JSValue result = JS_Call(ctx, callable, this_arg, 1, &ev);
-        if(JS_IsException(result))
-        {
-            JSValue exception = JS_GetException(ctx);
-            std::string detail = js_exception_text(ctx, exception);
-            std::fprintf(stderr, "[js] %s 监听器出错：%s\n", type.c_str(), detail.c_str());
-            JS_FreeValue(ctx, exception);
-        }
-        JS_FreeValue(ctx, result);
         JS_FreeValue(ctx, callable);
         JS_FreeValue(ctx, this_arg);
         return;
